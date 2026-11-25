@@ -435,7 +435,7 @@ getJobHandler
   -> Handler (JobResponse (ApiJobWithStatus (Job.Stored payload)))
 getJobHandler tableName config jobId =
   (\(found, jobStatus) -> JobResponse {job = ApiJobWithStatus {ajwsJob = found, ajwsStatus = jobStatus}})
-    <$> orNotFound config (Ops.getJobByIdWithStatus (serverSchema config) tableName jobId) jobNotFound
+    <$> orNotFound config jobNotFound (Ops.getJobByIdWithStatus (serverSchema config) tableName jobId)
 
 -- | Cancel a job (delete it from the queue).
 cancelJobHandler
@@ -730,7 +730,7 @@ reEnqueueArchiveHandler tableName config archiveId edit = do
   let schemaName = serverSchema config
       reEnqueue = Ops.reEnqueueFromArchiveWithPayload schemaName tableName archiveId (editPayload <$> edit)
   NoContent
-    <$ orNotFound config (withDbTransaction (reEnqueue >>= traverse (Ops.typedRow @payload))) archivedJobNotFound
+    <$ orNotFound config archivedJobNotFound (withDbTransaction (reEnqueue >>= traverse (Ops.typedRow @payload)))
 
 -- | Purge one archived job by its archive primary key.
 deleteArchiveHandler
@@ -1360,10 +1360,10 @@ keyPage config page mLimit mOffset =
 -- | Run an action. 'Nothing' throws the given error.
 orNotFound
   :: ArbiterServerConfig m
-  -> m (Maybe a)
   -> ServerError
+  -> m (Maybe a)
   -> Handler a
-orNotFound config action notFound =
+orNotFound config notFound action =
   runDb config action >>= maybe (throwError notFound) pure
 
 -- | Set or clear a policy's override params, then return the updated view.
@@ -1384,7 +1384,7 @@ updateRateLimitPolicyHandler config prefix upd@(RateLimitPolicyUpdate mMax mRefi
   -- An all-absent patch reads the view without rewriting the row.
   let update = when (any isJust [mMax, mRefill, mInterval]) (void (HL.updateRateLimitPolicyOverrides prefix upd))
   invalidating (rateLimitPoliciesCache config) $
-    orNotFound config (update >> HL.getRateLimitPolicy prefix) rateLimitPolicyNotFound
+    orNotFound config rateLimitPolicyNotFound (update >> HL.getRateLimitPolicy prefix)
 
 -- | Refill every bucket for a prefix to full. Returns the number reset. 404s an unknown prefix.
 resetRateLimitBucketsHandler
@@ -1396,7 +1396,7 @@ resetRateLimitBucketsHandler
 resetRateLimitBucketsHandler config prefix =
   invalidating (rateLimitPoliciesCache config) $
     RateLimitResetResponse
-      <$> orNotFound config (onRateLimitPolicy prefix (HL.resetRateLimitBuckets prefix)) rateLimitPolicyNotFound
+      <$> orNotFound config rateLimitPolicyNotFound (onRateLimitPolicy prefix (HL.resetRateLimitBuckets prefix))
 
 -- | Run an action for a rate-limit policy. 'Nothing' for an unknown prefix.
 onRateLimitPolicy :: (MonadArbiter m) => Text -> m a -> m (Maybe a)
@@ -1422,7 +1422,7 @@ addRateLimitTokensHandler config prefix key request = do
       (T.stripPrefix (prefix <> ":") key)
   let grant = HL.addRateLimitTokens RateLimitKey {rlkPrefix = prefix, rlkSuffix = suffix} (addedTokens request)
   invalidating (rateLimitPoliciesCache config) $
-    AddTokensResponse <$> orNotFound config (onRateLimitPolicy prefix grant) rateLimitPolicyNotFound
+    AddTokensResponse <$> orNotFound config rateLimitPolicyNotFound (onRateLimitPolicy prefix grant)
 
 -- | Delete full buckets idle for @idle@ seconds, the maintenance idle age by default.
 pruneRateLimitBucketsHandler
@@ -1489,7 +1489,7 @@ updateConcurrencyPolicyHandler config prefix upd@(ConcurrencyPolicyUpdate mLimit
   -- An absent overrideLimit reads the view without rewriting the row.
   let action = when (isJust mLimit) (void (HL.updateConcurrencyPolicyOverrides prefix upd)) >> HL.getConcurrencyPolicy prefix
   invalidating (concurrencyPoliciesCache config) $
-    orNotFound config action concurrencyPolicyNotFound
+    orNotFound config concurrencyPolicyNotFound action
 
 -- | Recompute every key's in-flight count from live jobs. Returns rows repaired.
 reconcileConcurrencyHandler
