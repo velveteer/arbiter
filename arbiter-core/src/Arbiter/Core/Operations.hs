@@ -1195,6 +1195,12 @@ lockTreesWith :: (MonadArbiter m) => SchemaName -> TableName -> Bool -> [Int64] 
 lockTreesWith schemaName tableName withParents ids =
   treesLockedBy ids (Tmpl.lockJobTreesSQL schemaName tableName withParents ids)
 
+-- | 'lockJobsAndParents', then 'lockJobTrees' over the jobs named.
+lockPairsAndTrees :: (MonadArbiter m) => SchemaName -> TableName -> [(Int64, Maybe Int64)] -> m TreesLocked
+lockPairsAndTrees schemaName tableName pairs = do
+  lockJobsAndParents schemaName tableName pairs
+  lockJobTrees schemaName tableName (map fst pairs)
+
 -- | Take the parents' advisory locks, then 'lockJobTrees' over the jobs named.
 lockParentsAndTrees :: (MonadArbiter m) => SchemaName -> TableName -> [Int64] -> m TreesLocked
 lockParentsAndTrees schemaName tableName ids = do
@@ -1373,9 +1379,7 @@ moveToDLQ
   -> JobRead payload
   -> m Int64
 moveToDLQ locks schemaName tableName errorMsg job = withDbTransaction $ do
-  held <- holdTreeLocks locks $ do
-    lockJobsAndParents schemaName tableName [(jobId, parentId job)]
-    lockJobTrees schemaName tableName [jobId]
+  held <- holdTreeLocks locks (lockPairsAndTrees schemaName tableName [(jobId, parentId job)])
   rollup <- not . null <$> rollupIdsNow schemaName tableName [jobId]
   fmap fst $
     moveToDLQFieldsInner
@@ -1446,10 +1450,7 @@ moveToDLQFieldsInner
   -> Bool
   -> m (Int64, Int64)
 moveToDLQFieldsInner locks move schemaName tableName errorMsg jobId cseq mParentId rollup = do
-  held <-
-    holdTreeLocks
-      locks
-      (lockJobsAndParents schemaName tableName [(jobId, mParentId)] *> lockJobTrees schemaName tableName [jobId])
+  held <- holdTreeLocks locks (lockPairsAndTrees schemaName tableName [(jobId, mParentId)])
   if treeLocked held jobId then moveLocked held else pure (0, 0)
   where
     moveLocked held = do
@@ -1514,10 +1515,9 @@ moveToDLQBatch
 moveToDLQBatch _ _ [] = pure 0
 moveToDLQBatch schemaName tableName jobsWithErrors = withDbTransaction $ do
   let requestedIds = map (primaryKey . fst) jobsWithErrors
-  lockJobsAndParents schemaName tableName [(primaryKey job, parentId job) | (job, _) <- jobsWithErrors]
-  rollupIds <- Set.fromList <$> rollupIdsNow schemaName tableName requestedIds
   -- Every row the move will lock, plus the trees, in one descending pass.
-  held <- lockJobTrees schemaName tableName requestedIds
+  held <- lockPairsAndTrees schemaName tableName [(primaryKey job, parentId job) | (job, _) <- jobsWithErrors]
+  rollupIds <- Set.fromList <$> rollupIdsNow schemaName tableName requestedIds
   let lockedJobs = filter (treeLocked held . primaryKey . fst) jobsWithErrors
       (jobs, msgs) = unzip lockedJobs
       ids = map primaryKey jobs
@@ -2816,9 +2816,7 @@ sweepExhaustedForQueue
   -> m Int64
 sweepExhaustedForQueue schemaName tableName = withDbTransaction $ do
   exhausted <- MA.executeQuery (Tmpl.selectExhaustedJobsSQL schemaName tableName exhaustedSweepBatch)
-  let ids = [jobId | (jobId, _, _, _) <- exhausted]
-  lockJobsAndParents schemaName tableName [(jobId, mParentId) | (jobId, _, mParentId, _) <- exhausted]
-  held <- lockJobTrees schemaName tableName ids
+  held <- lockPairsAndTrees schemaName tableName [(jobId, mParentId) | (jobId, _, mParentId, _) <- exhausted]
   sum <$> traverse (moveOne held) exhausted
   where
     moveOne held (jobId, cseq, mParentId, rollup) =
