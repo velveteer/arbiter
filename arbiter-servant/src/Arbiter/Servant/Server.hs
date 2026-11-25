@@ -70,7 +70,7 @@ import Control.Concurrent.STM
   , writeTChan
   )
 import Control.Exception (bracket_)
-import Control.Monad (guard, join, mfilter, void, when)
+import Control.Monad (forever, guard, join, mfilter, void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (encode)
 import Data.ByteString (ByteString)
@@ -1039,7 +1039,7 @@ eventsServer config = Tagged $ \_req sendResponse -> do
             let keepalive = write ": keepalive\n\n" >> flush
                 event payload = write ("data: " <> Builder.byteString payload <> "\n\n") >> flush
                 awaitReady = timeout sseKeepaliveMicros (atomically (ready >>= check)) >>= maybe (keepalive >> awaitReady) pure
-                pump = timeout sseKeepaliveMicros (atomically (readTChan events)) >>= maybe keepalive event >> pump
+                pump = forever (timeout sseKeepaliveMicros (atomically (readTChan events)) >>= maybe keepalive event)
             -- The connected event says the channel is subscribed.
             awaitReady
             event "{\"event\":\"connected\",\"message\":\"Stream connected\"}"
