@@ -31,12 +31,9 @@ module Arbiter.Simple.MonadArbiter
   , simpleExecuteStatement
   , simpleWithDbTransaction
   , simpleRunHandlerWithConnection
-
-    -- * Connection
-  , simpleWithConnection
   ) where
 
-import Arbiter.Core.Backend (HasPoolState, pinConnection, withConn, withSavepointTransaction)
+import Arbiter.Core.Backend (HasPoolState, withConn, withSavepointTransaction)
 import Arbiter.Core.MonadArbiter
   ( Col (..)
   , NullCol (..)
@@ -60,10 +57,6 @@ import Database.PostgreSQL.Simple.ToField (Action (..), ToField (..), toField)
 import Database.PostgreSQL.Simple.TypeInfo.Static qualified as TI
 import Database.PostgreSQL.Simple.Types (PGArray (..), Query (..))
 import UnliftIO (MonadUnliftIO)
-
--- | Pin one pooled connection for the action.
-simpleWithConnection :: (HasPoolState Connection m, MonadUnliftIO m) => m a -> m a
-simpleWithConnection = pinConnection
 
 -- | Run a query, decoding rows.
 simpleExecuteQuery

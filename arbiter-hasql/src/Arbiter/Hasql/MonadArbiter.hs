@@ -34,12 +34,9 @@ module Arbiter.Hasql.MonadArbiter
   , hasqlExecuteStatement
   , hasqlWithDbTransaction
   , hasqlRunHandlerWithConnection
-
-    -- * Connection
-  , hasqlWithConnection
   ) where
 
-import Arbiter.Core.Backend (HasPoolState, pinConnection, withConn, withSavepointTransaction)
+import Arbiter.Core.Backend (HasPoolState, withConn, withSavepointTransaction)
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (orThrowInternal)
 import Arbiter.Core.MonadArbiter (Query (..))
@@ -56,10 +53,6 @@ import UnliftIO (MonadUnliftIO, mask, onException, tryAny)
 import Arbiter.Hasql.Compat (connectionInTransaction, runSQL)
 import Arbiter.Hasql.Decode qualified as Decode
 import Arbiter.Hasql.Encode qualified as Encode
-
--- | Pin one pooled connection for the action.
-hasqlWithConnection :: (HasPoolState Hasql.Connection m, MonadUnliftIO m) => m a -> m a
-hasqlWithConnection = pinConnection
 
 -- | Run a query unprepared, decoding rows.
 hasqlExecuteQuery
