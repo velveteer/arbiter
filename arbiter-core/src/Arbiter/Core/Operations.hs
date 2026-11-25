@@ -1192,10 +1192,8 @@ lockJobSubtrees schemaName tableName = lockTreesWith schemaName tableName False
 
 -- | 'lockJobTrees', with the parents when the flag is set.
 lockTreesWith :: (MonadArbiter m) => SchemaName -> TableName -> Bool -> [Int64] -> m TreesLocked
-lockTreesWith _ _ _ [] = pure (TreesLocked Set.empty)
 lockTreesWith schemaName tableName withParents ids =
-  TreesLocked . Set.fromList . catMaybes
-    <$> MA.executeQuery (Tmpl.lockJobTreesSQL schemaName tableName withParents ids)
+  treesLockedBy ids (Tmpl.lockJobTreesSQL schemaName tableName withParents ids)
 
 -- | Take the parents' advisory locks, then 'lockJobTrees' over the jobs named.
 lockParentsAndTrees :: (MonadArbiter m) => SchemaName -> TableName -> [Int64] -> m TreesLocked
@@ -1206,9 +1204,13 @@ lockParentsAndTrees schemaName tableName ids = do
 -- | Apply 'lockJobTrees' to the complete tree of each named job. Use these locks
 -- before tree cancellation.
 lockJobTreesFromRoot :: (MonadArbiter m) => SchemaName -> TableName -> [Int64] -> m TreesLocked
-lockJobTreesFromRoot _ _ [] = pure (TreesLocked Set.empty)
 lockJobTreesFromRoot schemaName tableName ids =
-  TreesLocked . Set.fromList . catMaybes <$> MA.executeQuery (Tmpl.lockJobTreesFromRootSQL schemaName tableName ids)
+  treesLockedBy ids (Tmpl.lockJobTreesFromRootSQL schemaName tableName ids)
+
+-- | Run a tree lock query over the ids named, unless there are none.
+treesLockedBy :: (MonadArbiter m) => [Int64] -> Q.Query (Maybe Int64) -> m TreesLocked
+treesLockedBy [] _ = pure (TreesLocked Set.empty)
+treesLockedBy _ query = TreesLocked . Set.fromList . catMaybes <$> MA.executeQuery query
 
 -- | Wake a suspended parent when all children are done. The caller holds the parent's
 -- advisory lock.
