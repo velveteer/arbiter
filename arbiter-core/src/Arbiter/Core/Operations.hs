@@ -263,7 +263,7 @@ import Data.Either (fromRight, partitionEithers)
 import Data.Foldable (for_, toList, traverse_)
 import Data.Int (Int64)
 import Data.IntMap qualified as IntMap
-import Data.List (unsnoc)
+import Data.List (unfoldr, unsnoc)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict (Map)
@@ -1031,12 +1031,9 @@ claimJobsBatchedCached statements maxBatches
 
 -- | Split a NonEmpty list into chunks of at most @size@ elements.
 chunksOfNE :: Int -> NonEmpty a -> [NonEmpty a]
-chunksOfNE size (leader :| others) = go (leader : others)
+chunksOfNE size = unfoldr (fmap split . NE.nonEmpty) . toList
   where
-    go [] = []
-    go (next : more) =
-      let (chunk, rest) = splitAt (size - 1) more
-       in (next :| chunk) : go rest
+    split (next :| more) = first (next :|) (splitAt (size - 1) more)
 
 -- | Whether acking this job tees it into the archive (positive @archiveFor@).
 archivesOnAck :: JobRead payload -> Bool
