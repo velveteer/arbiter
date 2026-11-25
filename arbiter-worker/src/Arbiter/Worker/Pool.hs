@@ -263,28 +263,21 @@ drainPool
   -> m ()
 drainPool logCfg mTimeout workQueue claimsStopped = do
   tryLog logCfg Info "Starting graceful shutdown. Draining in-flight jobs..."
-  result <- case mTimeout of
-    Nothing -> Right () <$ drainLoop
-    Just timeoutSecs ->
-      Async.race (threadDelay (Ops.micros timeoutSecs)) waitForDrain
+  result <- Async.race (maybe (forever logProgress) (threadDelay . Ops.micros) mTimeout) waitForDrain
   case result of
     Right () -> tryLog logCfg Info "All workers are now idle. Graceful shutdown complete."
     Left () -> tryLog logCfg Warning "Graceful shutdown timed out. Some jobs may still be in-flight."
   where
     waitForDrain = atomically (claimsStopped *> (inFlight workQueue >>= checkSTM . (== 0)))
-    drainLoop = do
-      drainOrTick <- Async.race (threadDelay (Ops.micros drainProgressInterval)) waitForDrain
-      case drainOrTick of
-        Right () -> pure ()
-        Left () -> do
-          (busy, qLen) <- atomically ((,) <$> busyCount workQueue <*> queuedCount workQueue)
-          tryLog logCfg Info $
-            "Graceful shutdown: waiting for "
-              <> showText busy
-              <> " busy worker(s), "
-              <> showText qLen
-              <> " job(s) in queue..."
-          drainLoop
+    logProgress = do
+      threadDelay (Ops.micros drainProgressInterval)
+      (busy, qLen) <- atomically ((,) <$> busyCount workQueue <*> queuedCount workQueue)
+      tryLog logCfg Info $
+        "Graceful shutdown: waiting for "
+          <> showText busy
+          <> " busy worker(s), "
+          <> showText qLen
+          <> " job(s) in queue..."
 
 -- | Ticks at most once per 'workerHeartbeatInterval', gated by a proof-of-work signal unless paused.
 -- Each tick bumps @arbiter_workers.last_heartbeat@, reconciles the registry
