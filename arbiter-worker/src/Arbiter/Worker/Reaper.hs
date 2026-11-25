@@ -29,12 +29,12 @@ import Data.Proxy (Proxy (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
-import UnliftIO (MonadUnliftIO, SomeException, tryAny)
+import UnliftIO (MonadUnliftIO, SomeException)
 import UnliftIO.Concurrent (threadDelay)
 
 import Arbiter.Worker.Config (MaintenanceOp (..), maintenanceOpName)
-import Arbiter.Worker.Logger (LogConfig, LogLevel (..), tryLog, warnEx)
-import Arbiter.Worker.Logger.Internal (runHook)
+import Arbiter.Worker.Logger (LogConfig, LogLevel (..), tryLog)
+import Arbiter.Worker.Logger.Internal (runHook, tryWarnEither)
 
 -- | Run schema-wide maintenance, with each operation independently gated
 -- across all worker pools.
@@ -88,10 +88,8 @@ runMaintenancePass
   -> m [MaintenanceOp]
 runMaintenancePass logCfg report pace stmtTimeout = do
   schema <- Arb.getSchema
-  tryAny (Ops.schemaQueues schema (registryTableNames (Proxy @(RegistryOf m))))
-    >>= either
-      (\exception -> [minBound .. maxBound] <$ warnEx logCfg "Reaper queue discovery failed, pass skipped" exception)
-      (maintainQueues logCfg report pace stmtTimeout schema)
+  tryWarnEither logCfg "Reaper queue discovery failed, pass skipped" (Ops.schemaQueues schema (registryTableNames (Proxy @(RegistryOf m))))
+    >>= either (const (pure [minBound .. maxBound])) (maintainQueues logCfg report pace stmtTimeout schema)
 
 -- | 'runMaintenancePass' over the given queues.
 maintainQueues
@@ -202,6 +200,4 @@ tryReaperOp logCfg schema stmtTimeout task every work =
     Ops.runGatedBounded schema task every stmtTimeout work
 
 reaperGate :: (MonadUnliftIO m) => LogConfig -> Text -> m a -> m (Either SomeException a)
-reaperGate logCfg task action =
-  tryAny action
-    >>= either (\exception -> Left exception <$ warnEx logCfg ("Reaper op failed: " <> task) exception) (pure . Right)
+reaperGate logCfg task = tryWarnEither logCfg ("Reaper op failed: " <> task)
