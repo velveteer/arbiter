@@ -197,6 +197,14 @@ workerNotFound = err404 {errBody = "Worker not found"}
 concurrencyPolicyNotFound :: ServerError
 concurrencyPolicyNotFound = err404 {errBody = "Concurrency policy not found"}
 
+-- | 409 with this body.
+conflict :: LBS.ByteString -> ServerError
+conflict body = err409 {errBody = body}
+
+-- | 400 with this body.
+badRequest :: LBS.ByteString -> ServerError
+badRequest body = err400 {errBody = body}
+
 -- | Answer a handler that decided its own error.
 noContentOr :: Either ServerError () -> Handler NoContent
 noContentOr = either throwError (const (pure NoContent))
@@ -239,7 +247,7 @@ mutateJob
   -> Handler NoContent
 mutateJob tableName config jobId mutate refuse =
   mutateOr config mutate $ \schemaName ->
-    maybe (Left jobNotFound) (\(job, status) -> Left err409 {errBody = refuse job status})
+    maybe (Left jobNotFound) (\(job, status) -> Left (conflict (refuse job status)))
       <$> Ops.getJobByIdWithStatus @_ @payload schemaName tableName jobId
 
 -- | Run a mutation over a parent's subtree. When it changes no row, it succeeds, unless the parent is gone.
@@ -396,8 +404,8 @@ insertJobHandler tableName config (ApiJobWrite jobWrite) = do
       _ -> pure (Left blocked)
   either throwError (\fresh -> pure JobResponse {job = fresh}) found
   where
-    vanished = err409 {errBody = "Duplicate job was deleted before it could be read"}
-    blocked = err409 {errBody = "Replace blocked: existing job is actively claimed, force-cancel flagged, or has children"}
+    vanished = conflict "Duplicate job was deleted before it could be read"
+    blocked = conflict "Replace blocked: existing job is actively claimed, force-cancel flagged, or has children"
 
 -- | Insert multiple jobs in a single batch operation.
 insertJobsBatchHandler
@@ -507,7 +515,7 @@ moveToDLQHandler tableName config jobId =
     move job = decide <$> Ops.moveToDLQ Ops.TakeLocks schemaName tableName "Manually moved to DLQ via admin API" job
     decide rowsAffected
       | rowsAffected > 0 = Right ()
-      | otherwise = Left err409 {errBody = "Job was concurrently modified"}
+      | otherwise = Left (conflict "Job was concurrently modified")
 
 -- | Pause all children of a parent job.
 pauseChildrenHandler
@@ -638,7 +646,7 @@ retryFromDLQHandler tableName config dlqId edit =
         >>= maybe missing (const (pure (Right ())))
     missing = refuse <$> Ops.dlqJobExists schemaName tableName dlqId
     refuse exists
-      | exists = Left err409 {errBody = "Cannot retry: parent job no longer exists (not in queue or DLQ)"}
+      | exists = Left (conflict "Cannot retry: parent job no longer exists (not in queue or DLQ)")
       | otherwise = Left dlqJobNotFound
 
 -- | Delete a job from DLQ permanently.
@@ -929,7 +937,7 @@ withHeldJob tableName config jobId lease finalize =
   where
     schemaName = serverSchema config
     notFound = Left jobNotFound
-    refuse body = Left err409 {errBody = body}
+    refuse body = Left (conflict body)
     held job = Job.claimedBy job == Just (jlClaimedBy lease) && Job.claimSeq job == jlClaimSeq lease
     finalizeHeld job
       | not (held job) = pure (refuse "Job is not held by this lease")
@@ -995,7 +1003,7 @@ setDLQRetentionHandler
   -> DLQRetentionRequest
   -> Handler NoContent
 setDLQRetentionHandler config queue (DLQRetentionRequest retention) = do
-  when (any (<= 0) retention) $ throwError err400 {errBody = "retentionSeconds must be positive"}
+  when (any (<= 0) retention) $ throwError (badRequest "retentionSeconds must be positive")
   NoContent <$ runDb config (Ops.setQueueDLQRetention (serverSchema config) queue (realToFrac <$> retention))
 
 -- | Flip the @paused@ flag for a queue, creating its @arbiter_queues@ row when missing.
@@ -1111,7 +1119,7 @@ updateCronScheduleHandler config name update = do
     traverse (const (Ops.getCronScheduleByName schemaName name)) outcome
 
   case result of
-    Left err -> throwError err400 {errBody = LBS.fromStrict (encodeUtf8 err)}
+    Left err -> throwError (badRequest (LBS.fromStrict (encodeUtf8 err)))
     Right Nothing -> throwError cronScheduleNotFound
     Right (Just row) -> flip cronScheduleView row <$> liftIO getCurrentTime
 
@@ -1128,8 +1136,8 @@ runCronScheduleHandler config name = do
   outcome <- runDb config $ Ops.requestCronRun schemaName name
   case outcome of
     Ops.RunReqNotFound -> throwError cronScheduleNotFound
-    Ops.RunReqDisabled -> throwError err409 {errBody = "Cron schedule is disabled"}
-    Ops.RunReqPending -> throwError err409 {errBody = "Cron schedule already has a run pending"}
+    Ops.RunReqDisabled -> throwError (conflict "Cron schedule is disabled")
+    Ops.RunReqPending -> throwError (conflict "Cron schedule already has a run pending")
     Ops.RunReqStamped -> pure NoContent
 
 -- | Workers API handlers.
@@ -1372,7 +1380,7 @@ updateRateLimitPolicyHandler config prefix upd@(RateLimitPolicyUpdate mMax mRefi
         | any (< 0) (join mRefill) = Just "override refill amount must be >= 0"
         | any (<= 0) (join mInterval) = Just "override interval must be > 0"
         | otherwise = Nothing
-  traverse_ (\msg -> throwError err400 {errBody = msg}) invalid
+  traverse_ (throwError . badRequest) invalid
   -- An all-absent patch reads the view without rewriting the row.
   let update = when (any isJust [mMax, mRefill, mInterval]) (void (HL.updateRateLimitPolicyOverrides prefix upd))
   invalidating (rateLimitPoliciesCache config) $
@@ -1406,10 +1414,10 @@ addRateLimitTokensHandler
   -> AddTokensRequest
   -> Handler AddTokensResponse
 addRateLimitTokensHandler config prefix key request = do
-  when (addedTokens request <= 0) $ throwError err400 {errBody = "tokens must be > 0"}
+  when (addedTokens request <= 0) $ throwError (badRequest "tokens must be > 0")
   suffix <-
     maybe
-      (throwError err400 {errBody = "The bucket key does not start with the policy prefix"})
+      (throwError (badRequest "The bucket key does not start with the policy prefix"))
       pure
       (T.stripPrefix (prefix <> ":") key)
   let grant = HL.addRateLimitTokens RateLimitKey {rlkPrefix = prefix, rlkSuffix = suffix} (addedTokens request)
@@ -1425,7 +1433,7 @@ pruneRateLimitBucketsHandler
   -> Handler PruneResponse
 pruneRateLimitBucketsHandler config mIdle = do
   let idle = maybe (maintenanceBucketIdle config) realToFrac mIdle
-  when (idle < 0) $ throwError err400 {errBody = "idle must be >= 0"}
+  when (idle < 0) $ throwError (badRequest "idle must be >= 0")
   invalidating (rateLimitPoliciesCache config) $
     PruneResponse <$> runDb config (HL.pruneRateLimitBuckets idle)
 
@@ -1477,7 +1485,7 @@ updateConcurrencyPolicyHandler
   -> ConcurrencyPolicyUpdate
   -> Handler ConcurrencyPolicyView
 updateConcurrencyPolicyHandler config prefix upd@(ConcurrencyPolicyUpdate mLimit) = do
-  when (any (< 0) (join mLimit)) $ throwError err400 {errBody = "override limit must be >= 0"}
+  when (any (< 0) (join mLimit)) $ throwError (badRequest "override limit must be >= 0")
   -- An absent overrideLimit reads the view without rewriting the row.
   let action = when (isJust mLimit) (void (HL.updateConcurrencyPolicyOverrides prefix upd)) >> HL.getConcurrencyPolicy prefix
   invalidating (concurrencyPoliciesCache config) $
