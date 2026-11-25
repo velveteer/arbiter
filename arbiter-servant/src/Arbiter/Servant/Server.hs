@@ -32,7 +32,7 @@ import Arbiter.Core.Job.Types (DedupKey (..), JobPayload, JobStatus, isRollup, k
 import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.JobResult (EncodeJobResult, encodeJobResult)
 import Arbiter.Core.Listen (Notification (..), withChannels)
-import Arbiter.Core.MonadArbiter (HasRegistry, MonadArbiter, getListener, getSchema, withDbTransaction)
+import Arbiter.Core.MonadArbiter (HasRegistry, MonadArbiter, RegistryOf, getListener, getSchema, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistryTables (..), SpecName, SpecPayload, SpecResult)
 import Arbiter.Core.Queues qualified as Queues
@@ -228,8 +228,8 @@ mutateOr404 config missing mutate =
 -- | Run a job mutation. When it touches no row, re-read the job and answer 404, or
 -- the 409 that @refuse@ derives from the job and its status.
 mutateJob
-  :: forall (payload :: Type) registry m
-   . (HasRegistry m registry)
+  :: forall (payload :: Type) m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -243,8 +243,8 @@ mutateJob tableName config jobId mutate refuse =
 
 -- | Run a mutation over a parent's subtree. When it changes no row, it succeeds, unless the parent is gone.
 mutateChildren
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -258,8 +258,8 @@ mutateChildren tableName config jobId mutate =
 -- | Create an 'ArbiterServerConfig' over a backend runner. SSE needs the
 -- @enableEventStreaming@ migration option and a backend with a listener.
 createArbiterServer
-  :: forall m registry
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => (forall a. m a -> IO a)
   -> IO (ArbiterServerConfig m)
 createArbiterServer run = do
@@ -291,35 +291,35 @@ createArbiterServer run = do
 
 -- | Jobs API handlers for a specific table.
 jobsServer
-  :: forall registry payload result m
-   . (EncodeJobResult result, HasRegistry m registry, JobPayload payload)
+  :: forall payload result m
+   . (EncodeJobResult result, JobPayload payload, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> JobsAPI payload result (AsServerT Handler)
 jobsServer table config =
   JobsAPI
-    { listJobs = listJobsHandler @registry @payload table config
-    , insertJob = insertJobHandler @registry @payload table config
-    , insertJobsBatch = insertJobsBatchHandler @registry @payload table config
-    , getJob = getJobHandler @registry @payload table config
-    , cancelJob = cancelJobHandler @registry table config
-    , forceCancelJob = forceCancelJobHandler @registry table config
-    , promoteJob = promoteJobHandler @registry table config
-    , rescheduleJob = rescheduleJobHandler @registry table config
-    , moveToDLQ = moveToDLQHandler @registry table config
-    , pauseChildren = pauseChildrenHandler @registry table config
-    , resumeChildren = resumeChildrenHandler @registry table config
-    , suspendJob = suspendJobHandler @registry table config
-    , resumeJob = resumeJobHandler @registry table config
-    , ackClaimedJob = ackClaimedJobHandler @registry @result table config
-    , nackClaimedJob = nackClaimedJobHandler @registry table config
-    , extendClaimedJob = extendClaimedJobHandler @registry table config
+    { listJobs = listJobsHandler @payload table config
+    , insertJob = insertJobHandler @payload table config
+    , insertJobsBatch = insertJobsBatchHandler @payload table config
+    , getJob = getJobHandler @payload table config
+    , cancelJob = cancelJobHandler table config
+    , forceCancelJob = forceCancelJobHandler table config
+    , promoteJob = promoteJobHandler table config
+    , rescheduleJob = rescheduleJobHandler table config
+    , moveToDLQ = moveToDLQHandler table config
+    , pauseChildren = pauseChildrenHandler table config
+    , resumeChildren = resumeChildrenHandler table config
+    , suspendJob = suspendJobHandler table config
+    , resumeJob = resumeJobHandler table config
+    , ackClaimedJob = ackClaimedJobHandler @result table config
+    , nackClaimedJob = nackClaimedJobHandler table config
+    , extendClaimedJob = extendClaimedJobHandler table config
     }
 
 -- | List jobs with pagination and composable filters.
 listJobsHandler
-  :: forall registry (payload :: Type) m
-   . (HasRegistry m registry)
+  :: forall (payload :: Type) m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Maybe PageLimit
@@ -377,8 +377,8 @@ listJobsHandler tableName config mLimit mOffset mGroupKey mParentId mJobId roots
 
 -- | Insert a new job into the queue.
 insertJobHandler
-  :: forall registry payload m
-   . (HasRegistry m registry, JobPayload payload)
+  :: forall payload m
+   . (JobPayload payload, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> ApiJobWrite payload
@@ -400,8 +400,8 @@ insertJobHandler tableName config (ApiJobWrite jobWrite) = do
 
 -- | Insert multiple jobs in a single batch operation.
 insertJobsBatchHandler
-  :: forall registry payload m
-   . (HasRegistry m registry, JobPayload payload)
+  :: forall payload m
+   . (JobPayload payload, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> BatchInsertRequest payload
@@ -418,8 +418,8 @@ insertJobsBatchHandler tableName config (BatchInsertRequest apiWrites) = do
 
 -- | Fetch a job by id.
 getJobHandler
-  :: forall registry (payload :: Type) m
-   . (HasRegistry m registry)
+  :: forall (payload :: Type) m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -430,8 +430,8 @@ getJobHandler tableName config jobId =
 
 -- | Cancel a job (delete it from the queue).
 cancelJobHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -442,8 +442,8 @@ cancelJobHandler tableName config jobId =
 
 -- | Cascade-cancel a job and async-cancel any in-flight handlers via NOTIFY.
 forceCancelJobHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -453,8 +453,8 @@ forceCancelJobHandler tableName config jobId =
 
 -- | Promote a job (make it immediately visible).
 promoteJobHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -475,8 +475,8 @@ heldReason job status
 -- | Set when a job next becomes visible. Refuses an in-flight, suspended,
 -- cancel-flagged or exhausted job.
 rescheduleJobHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -491,8 +491,8 @@ rescheduleJobHandler tableName config jobId request =
 
 -- | Move a job to the dead letter queue.
 moveToDLQHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -510,8 +510,8 @@ moveToDLQHandler tableName config jobId =
 
 -- | Pause all children of a parent job.
 pauseChildrenHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -521,8 +521,8 @@ pauseChildrenHandler tableName config jobId =
 
 -- | Resume all suspended children of a parent job.
 resumeChildrenHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -532,8 +532,8 @@ resumeChildrenHandler tableName config jobId =
 
 -- | Suspend a job (make it unclaimable).
 suspendJobHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -548,8 +548,8 @@ suspendJobHandler tableName config jobId =
 -- | Resume a suspended job, making it claimable again. Refuses a finalizer with children
 -- still running.
 resumeJobHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -564,16 +564,16 @@ resumeJobHandler tableName config jobId =
 
 -- | DLQ API handlers for a specific table.
 dlqServer
-  :: forall registry payload m
-   . (HasRegistry m registry, JobPayload payload)
+  :: forall payload m
+   . (JobPayload payload, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> DLQAPI payload (AsServerT Handler)
 dlqServer table config =
   DLQAPI
-    { listDLQ = listDLQHandler @registry @payload table config
-    , retryFromDLQ = retryFromDLQHandler @registry @payload table config
-    , deleteDLQ = deleteDLQHandler @registry table config
+    { listDLQ = listDLQHandler @payload table config
+    , retryFromDLQ = retryFromDLQHandler @payload table config
+    , deleteDLQ = deleteDLQHandler table config
     , deleteDLQBatch = deleteBatchHandler config (`Ops.deleteDLQJobsBatch` table)
     , retryDLQBatch = \(BatchRetryRequest dlqIds) ->
         retriedResponse config (\schemaName -> Ops.retryFromDLQBatch schemaName table dlqIds)
@@ -584,8 +584,8 @@ dlqServer table config =
 
 -- | List DLQ jobs with pagination and composable filters.
 listDLQHandler
-  :: forall registry (payload :: Type) m
-   . (HasRegistry m registry)
+  :: forall (payload :: Type) m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Maybe PageLimit
@@ -620,8 +620,8 @@ retriedResponse config retry = BatchRetryResponse <$> runDb config (retry (serve
 -- | Retry a DLQ job back into the main queue, with its payload replaced when the
 -- request carries one. 409 when its parent is gone.
 retryFromDLQHandler
-  :: forall registry (payload :: Type) m
-   . (HasRegistry m registry, JobPayload payload)
+  :: forall (payload :: Type) m
+   . (JobPayload payload, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -642,8 +642,8 @@ retryFromDLQHandler tableName config dlqId edit =
 
 -- | Delete a job from DLQ permanently.
 deleteDLQHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -663,23 +663,23 @@ deleteBatchHandler config deleteRows (BatchDeleteRequest rowIds) = do
 
 -- | Archive API handler for a specific table.
 archiveServer
-  :: forall registry payload m
-   . (HasRegistry m registry, JobPayload payload)
+  :: forall payload m
+   . (JobPayload payload, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> ArchiveAPI payload (AsServerT Handler)
 archiveServer table config =
   ArchiveAPI
-    { listArchive = listArchiveHandler @registry @payload table config
-    , reEnqueueArchive = reEnqueueArchiveHandler @registry @payload table config
-    , deleteArchive = deleteArchiveHandler @registry table config
+    { listArchive = listArchiveHandler @payload table config
+    , reEnqueueArchive = reEnqueueArchiveHandler @payload table config
+    , deleteArchive = deleteArchiveHandler table config
     , deleteArchiveBatch = deleteBatchHandler config (`Ops.deleteArchiveJobsBatch` table)
     }
 
 -- | List archived jobs with pagination and composable filters.
 listArchiveHandler
-  :: forall registry (payload :: Type) m
-   . (HasRegistry m registry)
+  :: forall (payload :: Type) m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Maybe PageLimit
@@ -710,8 +710,8 @@ listArchiveHandler tableName config mLimit mOffset mParentId mJobId mGroupKey mK
 -- | Re-enqueue an archived job as a fresh job, with its payload replaced when the
 -- request carries one. 404 if the archive row is gone.
 reEnqueueArchiveHandler
-  :: forall registry (payload :: Type) m
-   . (HasRegistry m registry, JobPayload payload)
+  :: forall (payload :: Type) m
+   . (JobPayload payload, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -725,8 +725,8 @@ reEnqueueArchiveHandler tableName config archiveId edit = do
 
 -- | Purge one archived job by its archive primary key.
 deleteArchiveHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -736,20 +736,20 @@ deleteArchiveHandler tableName config archiveId =
 
 -- | Stats API handler for a specific table.
 statsServer
-  :: forall registry payload m
-   . (HasRegistry m registry, JobPayload payload)
+  :: forall payload m
+   . (JobPayload payload, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> StatsAPI (AsServerT Handler)
 statsServer tableName config =
   StatsAPI
-    { getStats = getStatsHandler @registry tableName config (kindsFor @payload)
+    { getStats = getStatsHandler tableName config (kindsFor @payload)
     }
 
 -- | Get queue statistics.
 getStatsHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> [Text]
@@ -765,8 +765,8 @@ getStatsHandler tableName config kinds =
 
 -- | Every queue's stats in one request, for the landing overview.
 getAllStatsHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> [(Text, [Text])]
   -> Handler AllStatsResponse
@@ -776,20 +776,20 @@ getAllStatsHandler config queueKinds =
 
 -- | Table API handlers for a specific table.
 tableServer
-  :: forall registry payload result m
-   . (EncodeJobResult result, HasRegistry m registry, JobPayload payload)
+  :: forall payload result m
+   . (EncodeJobResult result, JobPayload payload, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> TableAPI payload result (AsServerT Handler)
 tableServer table config =
   TableAPI
-    { jobs = jobsServer @registry @payload @result table config
-    , claimJobs = claimJobsHandler @registry @payload table config
-    , dlq = dlqServer @registry @payload table config
-    , archive = archiveServer @registry @payload table config
-    , stats = statsServer @registry @payload table config
+    { jobs = jobsServer @payload @result table config
+    , claimJobs = claimJobsHandler @payload table config
+    , dlq = dlqServer @payload table config
+    , archive = archiveServer @payload table config
+    , stats = statsServer @payload table config
     , listKinds = pure (kindsFor @payload)
-    , listGroups = listGroupsHandler @registry table config
+    , listGroups = listGroupsHandler table config
     , getDetails = runDb config (Ops.getQueue (serverSchema config) table)
     , pauseQueue = setQueuePausedHandler config table True
     , resumeQueue = setQueuePausedHandler config table False
@@ -798,8 +798,8 @@ tableServer table config =
 
 -- | A page of a queue's open groups, largest first.
 listGroupsHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Maybe PageLimit
@@ -834,8 +834,8 @@ toPage (limit, offset) total rows =
 -- | Lease visible jobs to a consumer outside a worker pool. Each returned job
 -- contains the claim sequence and claimant required for finalization.
 claimJobsHandler
-  :: forall registry payload m
-   . (HasRegistry m registry, JobPayload payload)
+  :: forall payload m
+   . (JobPayload payload, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> ClaimRequest
@@ -869,15 +869,15 @@ claimJobsHandler tableName config req = liftIO $ do
 -- | Complete a job that the caller holds. Store an optional result in the
 -- parent rollup or archive entry, as worker @ackWith@ does.
 ackClaimedJobHandler
-  :: forall registry result m
-   . (EncodeJobResult result, HasRegistry m registry)
+  :: forall result m
+   . (EncodeJobResult result, MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
   -> AckRequest result
   -> Handler NoContent
 ackClaimedJobHandler tableName config jobId req =
-  withHeldJob @registry tableName config jobId (arLease req) $ \schemaName job ->
+  withHeldJob tableName config jobId (arLease req) $ \schemaName job ->
     withDbTransaction $ do
       rows <- Ops.ackJob schemaName tableName job
       when (rows > 0) $ storeEncodedResult job (arResult req >>= encodeJobResult)
@@ -886,36 +886,36 @@ ackClaimedJobHandler tableName config jobId req =
 -- | Restore the attempt used by a claim. The job becomes available when its
 -- lease expires.
 nackClaimedJobHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
   -> JobLease
   -> Handler NoContent
 nackClaimedJobHandler tableName config jobId lease =
-  withHeldJob @registry tableName config jobId lease $ \schemaName job ->
+  withHeldJob tableName config jobId lease $ \schemaName job ->
     Ops.nackJob schemaName tableName Nothing job
 
 -- | Extend a held HTTP lease, equivalent to a worker heartbeat.
 extendClaimedJobHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
   -> ExtendRequest
   -> Handler NoContent
 extendClaimedJobHandler tableName config jobId req =
-  withHeldJob @registry tableName config jobId (erLease req) $ \schemaName job ->
+  withHeldJob tableName config jobId (erLease req) $ \schemaName job ->
     Ops.setVisibilityTimeout schemaName tableName (realToFrac (clamp leaseSecondsRange (erSeconds req))) job
 
 -- | Finalize the job identified by a lease. Refuse a lease that the caller no
 -- longer holds or a lease held by a registered worker. Each statement checks the claim
 -- sequence and writes no change after a lease is lost.
 withHeldJob
-  :: forall registry (payload :: Type) m
-   . (HasRegistry m registry)
+  :: forall (payload :: Type) m
+   . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -944,18 +944,18 @@ withHeldJob tableName config jobId lease finalize =
 
 -- | Maintenance API handler.
 maintenanceServer
-  :: forall registry m
-   . (HL.RegistryAdmissionPolicies registry, HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (HL.RegistryAdmissionPolicies (RegistryOf m), MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> MaintenanceAPI (AsServerT Handler)
-maintenanceServer config = MaintenanceAPI {runMaintenance = maintenanceHandler @registry config}
+maintenanceServer config = MaintenanceAPI {runMaintenance = maintenanceHandler config}
 
 -- | Run one maintenance pass. A worker pool's reaper does the same work. Operations
 -- exclude each other across callers. An operation another caller is running is
 -- skipped and absent from the response.
 maintenanceHandler
-  :: forall registry m
-   . (HL.RegistryAdmissionPolicies registry, HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (HL.RegistryAdmissionPolicies (RegistryOf m), MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Handler MaintenanceResponse
 maintenanceHandler config = liftIO $ do
@@ -975,21 +975,20 @@ maintenanceHandler config = liftIO $ do
 
 -- | Queues API handler.
 queuesServer
-  :: forall registry m
-   . (HasRegistry m registry, RegistryTables registry)
-  => Proxy registry
-  -> ArbiterServerConfig m
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  => ArbiterServerConfig m
   -> QueuesAPI (AsServerT Handler)
-queuesServer registryProxy config =
+queuesServer config =
   QueuesAPI
-    { listQueues = pure $ QueuesResponse {queues = registryTableNames registryProxy}
-    , getAllStats = getAllStatsHandler config (registryQueueKinds registryProxy)
+    { listQueues = pure $ QueuesResponse {queues = registryTableNames (Proxy @(RegistryOf m))}
+    , getAllStats = getAllStatsHandler config (registryQueueKinds (Proxy @(RegistryOf m)))
     }
 
 -- | Set a queue's DLQ retention. 400 for a retention that is not positive.
 setDLQRetentionHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> DLQRetentionRequest
@@ -1000,8 +999,8 @@ setDLQRetentionHandler config queue (DLQRetentionRequest retention) = do
 
 -- | Flip the @paused@ flag for a queue, creating its @arbiter_queues@ row when missing.
 setQueuePausedHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> Bool
@@ -1016,8 +1015,8 @@ setQueuePausedHandler config queue pauseFlag =
 -- event once its channel is subscribed. If 'enableSSE' is false or the backend
 -- has no listener, send one @disabled@ event and close the stream.
 eventsServer
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Tagged Handler Application
 eventsServer config = Tagged $ \_req sendResponse -> do
@@ -1062,8 +1061,8 @@ eventStreamingChannel = encodeUtf8 Schema.eventStreamingChannel
 
 -- | Cron API handlers.
 cronServer
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> CronAPI (AsServerT Handler)
 cronServer config =
@@ -1075,8 +1074,8 @@ cronServer config =
 
 -- | List cron schedules, optionally scoped to a queue.
 listCronSchedulesHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Maybe Text
   -> Handler CronSchedulesResponse
@@ -1098,8 +1097,8 @@ cronScheduleView now row@CS.CronScheduleRow {CS.enabled = isEnabled} =
 
 -- | Update a cron schedule.
 updateCronScheduleHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> CronScheduleUpdate
@@ -1118,8 +1117,8 @@ updateCronScheduleHandler config name update = do
 -- | Request an out-of-band run of a cron schedule. A disabled schedule is
 -- refused. A schedule with a run already pending is refused.
 runCronScheduleHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> Handler NoContent
@@ -1134,8 +1133,8 @@ runCronScheduleHandler config name = do
 
 -- | Workers API handlers.
 workersServer
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> WorkersAPI (AsServerT Handler)
 workersServer config =
@@ -1147,8 +1146,8 @@ workersServer config =
 
 -- | List workers, optionally scoped to a queue and/or to recent heartbeats.
 listWorkersHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Maybe Text
   -> Maybe Double
@@ -1161,8 +1160,8 @@ listWorkersHandler config mQueue mLiveSecs = do
 -- | Set a worker's @paused@ flag. The worker reconciles its local state on
 -- the next heartbeat.
 setWorkerPausedHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Bool
   -> UUID
@@ -1172,8 +1171,8 @@ setWorkerPausedHandler config pauseFlag workerId =
 
 -- | Rate-limit management/observability handlers.
 rateLimitsServer
-  :: forall registry m
-   . (HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> RateLimitsAPI (AsServerT Handler)
 rateLimitsServer config =
@@ -1188,8 +1187,8 @@ rateLimitsServer config =
 
 -- | Liveness and readiness handlers.
 healthServer
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> HealthAPI (AsServerT Handler)
 healthServer config =
@@ -1201,8 +1200,8 @@ healthServer config =
 -- | Readiness for probes and the dashboard. An unreachable database is a 503.
 -- Both answers carry the same body.
 healthHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Handler HealthResponse
 healthHandler config = do
@@ -1218,8 +1217,8 @@ healthHandler config = do
 
 -- | Timed database health probe. Cancellation propagates.
 probeHealth
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> IO HealthResponse
 probeHealth config = cachedFor healthCacheTtl (healthCache config) $ do
@@ -1316,8 +1315,8 @@ cachedRead config cell wrap action = liftIO $ cachedFor (statsCacheTtl config) c
 
 -- | List policies with bucket stats and currently-throttled job counts.
 listRateLimitsHandler
-  :: forall registry m
-   . (HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Handler RateLimitPoliciesResponse
 listRateLimitsHandler config =
@@ -1329,8 +1328,8 @@ listRateLimitsHandler config =
 
 -- | List a prefix's buckets with fill levels, paginated.
 listRateLimitBucketsHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> Maybe KeyPageLimit
@@ -1360,8 +1359,8 @@ orNotFound config action notFound =
 
 -- | Set or clear a policy's override params, then return the updated view.
 updateRateLimitPolicyHandler
-  :: forall registry m
-   . (HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Text
   -> RateLimitPolicyUpdate
@@ -1380,8 +1379,8 @@ updateRateLimitPolicyHandler config prefix upd@(RateLimitPolicyUpdate mMax mRefi
 
 -- | Refill every bucket for a prefix to full. Returns the number reset. 404s an unknown prefix.
 resetRateLimitBucketsHandler
-  :: forall registry m
-   . (HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Text
   -> Handler RateLimitResetResponse
@@ -1398,8 +1397,8 @@ onRateLimitPolicy prefix action =
 -- | Add tokens to one bucket, named by its full key as the bucket listing shows it,
 -- and wake the key's throttled jobs. 404s an unknown prefix. 400s a key outside it.
 addRateLimitTokensHandler
-  :: forall registry m
-   . (HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Text
   -> Text
@@ -1418,8 +1417,8 @@ addRateLimitTokensHandler config prefix key request = do
 
 -- | Delete full buckets idle for @idle@ seconds, the maintenance idle age by default.
 pruneRateLimitBucketsHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Maybe Double
   -> Handler PruneResponse
@@ -1431,8 +1430,8 @@ pruneRateLimitBucketsHandler config mIdle = do
 
 -- | Concurrency management/observability handlers.
 concurrencyServer
-  :: forall registry m
-   . (HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> ConcurrencyAPI (AsServerT Handler)
 concurrencyServer config =
@@ -1446,8 +1445,8 @@ concurrencyServer config =
 
 -- | List concurrency policies with their default/override limit and live key/in-flight stats.
 listConcurrencyHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Handler ConcurrencyPoliciesResponse
 listConcurrencyHandler config =
@@ -1459,8 +1458,8 @@ listConcurrencyHandler config =
 
 -- | List a prefix's keys with in-flight fill levels, paginated.
 listConcurrencyKeysHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> Maybe KeyPageLimit
@@ -1470,8 +1469,8 @@ listConcurrencyKeysHandler config prefix = keyPage config (HL.listConcurrencyKey
 
 -- | Set or clear a concurrency policy's override limit, then return the updated view.
 updateConcurrencyPolicyHandler
-  :: forall registry m
-   . (HasRegistry m registry)
+  :: forall m
+   . (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> ConcurrencyPolicyUpdate
@@ -1485,8 +1484,8 @@ updateConcurrencyPolicyHandler config prefix upd@(ConcurrencyPolicyUpdate mLimit
 
 -- | Recompute every key's in-flight count from live jobs. Returns rows repaired.
 reconcileConcurrencyHandler
-  :: forall registry m
-   . (HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Handler ConcurrencyReconcileResponse
 reconcileConcurrencyHandler config =
@@ -1495,8 +1494,8 @@ reconcileConcurrencyHandler config =
 
 -- | Delete drained concurrency keys with no live job. Returns rows deleted.
 pruneConcurrencyKeysHandler
-  :: forall registry m
-   . (HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Handler PruneResponse
 pruneConcurrencyKeysHandler config =
@@ -1505,13 +1504,13 @@ pruneConcurrencyKeysHandler config =
 
 -- | Server for the shared top-level routes.
 sharedServer
-  :: forall registry m
-   . (HL.RegistryAdmissionPolicies registry, HasRegistry m registry, RegistryTables registry)
+  :: forall m
+   . (HL.RegistryAdmissionPolicies (RegistryOf m), MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> ServerT SharedAPI Handler
 sharedServer config =
-  queuesServer @registry (Proxy @registry) config
-    :<|> maintenanceServer @registry config
+  queuesServer config
+    :<|> maintenanceServer config
     :<|> eventsServer config
     :<|> cronServer config
     :<|> workersServer config
@@ -1544,7 +1543,7 @@ instance
   where
   buildServer config =
     let tableName = T.pack $ symbolVal (Proxy @(SpecName spec))
-     in tableServer @registry @(SpecPayload spec) @(SpecResult spec) tableName config
+     in tableServer @(SpecPayload spec) @(SpecResult spec) tableName config
           :<|> buildServer @registry @rest config
 
 -- | Complete Arbiter server at @\/api\/...@.
