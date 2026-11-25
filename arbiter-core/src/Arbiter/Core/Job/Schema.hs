@@ -53,6 +53,7 @@ module Arbiter.Core.Job.Schema
   , eventStreamingChannel
   , pauseNotifyChannel
   , pauseNotifyChannelPrefix
+  , pauseNotifyChannelSQL
   , cancelNotifyChannel
   , cronRunNotifyChannel
 
@@ -93,7 +94,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import NeatInterpolation (text)
 
-import Arbiter.Core.SqlLiterals (defaultMaxAttemptsSQL, dollarQuote, maxIdentifierBytes, quoteIdentifier, textLiteral)
+import Arbiter.Core.SqlLiterals (defaultMaxAttemptsSQL, dollarQuote, intLiteral, maxIdentifierBytes, quoteIdentifier, textLiteral)
 
 -- | PostgreSQL schema name, e.g. @"arbiter"@.
 type SchemaName = Text
@@ -118,6 +119,17 @@ pauseNotifyChannelPrefix schemaName = "arbiter_pause_" <> schemaName <> "_"
 -- channel for their own queue.
 pauseNotifyChannel :: SchemaName -> Text -> Text
 pauseNotifyChannel schemaName = truncatedChannel (pauseNotifyChannelPrefix schemaName)
+
+-- | SQL for 'pauseNotifyChannel' of the queue that the SQL expression @queueExpr@ names.
+pauseNotifyChannelSQL :: SchemaName -> Text -> Text
+pauseNotifyChannelSQL schemaName queueExpr =
+  "LEFT("
+    <> textLiteral (pauseNotifyChannelPrefix schemaName)
+    <> " || "
+    <> queueExpr
+    <> ", "
+    <> intLiteral maxIdentifierBytes
+    <> ")"
 
 -- | Prefix for per-queue cancel NOTIFY channels. See 'cancelNotifyChannel'.
 cancelNotifyChannelPrefix :: SchemaName -> Text

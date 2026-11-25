@@ -25,11 +25,10 @@ import Data.UUID.Types (UUID)
 import NeatInterpolation (text)
 
 import Arbiter.Core.Codec (codecColumns, joinColumns, workerRowWithHealthCodec)
-import Arbiter.Core.Job.Schema (SchemaName, pauseNotifyChannelPrefix)
+import Arbiter.Core.Job.Schema (SchemaName, pauseNotifyChannelSQL)
 import Arbiter.Core.Queues (arbiterQueuesTable)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, rows)
-import Arbiter.Core.SqlLiterals (intLiteral, maxIdentifierBytes, textLiteral)
 import Arbiter.Core.Worker (WorkerRow, arbiterWorkersTable)
 
 -- | The worker read columns, in codec order, with @health@ derived from the heartbeat.
@@ -109,8 +108,7 @@ setWorkerPausedSQL :: SchemaName -> Bool -> UUID -> Query Int64
 setWorkerPausedSQL schemaName paused workerId =
   let tbl = arbiterWorkersTable schemaName
       queuesTbl = arbiterQueuesTable schemaName
-      chanPrefix = textLiteral (pauseNotifyChannelPrefix schemaName)
-      maxIdent = intLiteral maxIdentifierBytes
+      channel = pauseNotifyChannelSQL schemaName "updated.queue_name"
    in [sql|
         WITH updated AS (
           UPDATE ${tbl} SET paused = #{paused :: CBool} WHERE worker_id = #{workerId :: CUuid}
@@ -118,7 +116,7 @@ setWorkerPausedSQL schemaName paused workerId =
         ),
         notif AS (
           SELECT pg_notify(
-            LEFT(${chanPrefix} || updated.queue_name, ${maxIdent}),
+            ${channel},
             json_build_object(
               'worker_id', updated.worker_id,
               'paused', updated.paused OR COALESCE(queue_row.paused, FALSE)
