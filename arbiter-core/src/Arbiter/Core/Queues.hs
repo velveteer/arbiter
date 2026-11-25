@@ -24,7 +24,7 @@ import Data.Time (NominalDiffTime, UTCTime)
 import GHC.Generics (Generic)
 
 import Arbiter.Core.Job.Schema (SchemaName)
-import Arbiter.Core.SqlLiterals (sharedTable)
+import Arbiter.Core.SqlLiterals (addColumnSQL, sharedTable)
 
 -- | A row of the @arbiter_queues@ table.
 data QueueRow = QueueRow
@@ -71,9 +71,7 @@ createQueuesTableSQL schemaName =
 -- | Idempotent migration adding the @dlq_retention_secs@ column. A retention must be positive.
 addDLQRetentionColumnSQL :: SchemaName -> Text
 addDLQRetentionColumnSQL schemaName =
-  "ALTER TABLE "
-    <> arbiterQueuesTable schemaName
-    <> " ADD COLUMN IF NOT EXISTS dlq_retention_secs BIGINT CHECK (dlq_retention_secs > 0);"
+  addColumnSQL (arbiterQueuesTable schemaName) "dlq_retention_secs BIGINT CHECK (dlq_retention_secs > 0)"
 
 -- | Add a row with defaults for each queue in the one @text[]@ parameter. Rows that
 -- exist are left alone.

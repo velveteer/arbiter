@@ -94,7 +94,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import NeatInterpolation (text)
 
-import Arbiter.Core.SqlLiterals (defaultMaxAttemptsSQL, dollarQuote, intLiteral, maxIdentifierBytes, quoteIdentifier, textLiteral)
+import Arbiter.Core.SqlLiterals (addColumnSQL, defaultMaxAttemptsSQL, dollarQuote, intLiteral, maxIdentifierBytes, quoteIdentifier, textLiteral)
 
 -- | PostgreSQL schema name, e.g. @"arbiter"@.
 type SchemaName = Text
@@ -296,8 +296,8 @@ addKindColumnSQL schemaName tableName =
 addClaimedByColumnSQL :: SchemaName -> TableName -> Text
 addClaimedByColumnSQL schemaName tableName =
   T.unlines
-    [ "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS claimed_by UUID;"
-    , "ALTER TABLE " <> jobQueueDLQTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS claimed_by UUID;"
+    [ addColumnSQL (jobQueueTable schemaName tableName) "claimed_by UUID"
+    , addColumnSQL (jobQueueDLQTable schemaName tableName) "claimed_by UUID"
     ]
 
 -- | Idempotent migration adding the @cancel_requested_at@ column to a queue's
@@ -305,7 +305,7 @@ addClaimedByColumnSQL schemaName tableName =
 addCancelRequestedAtColumnSQL :: SchemaName -> TableName -> Text
 addCancelRequestedAtColumnSQL schemaName tableName =
   T.unlines
-    [ "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ;"
+    [ addColumnSQL (jobQueueTable schemaName tableName) "cancel_requested_at TIMESTAMPTZ"
     , "CREATE INDEX IF NOT EXISTS "
         <> quoteIdentifier ("idx_" <> tableName <> "_cancel_requested")
         <> " ON "
@@ -317,8 +317,8 @@ addCancelRequestedAtColumnSQL schemaName tableName =
 addArchiveForColumnSQL :: SchemaName -> TableName -> Text
 addArchiveForColumnSQL schemaName tableName =
   T.unlines
-    [ "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS archive_for INT;"
-    , "ALTER TABLE " <> jobQueueDLQTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS archive_for INT;"
+    [ addColumnSQL (jobQueueTable schemaName tableName) "archive_for INT"
+    , addColumnSQL (jobQueueDLQTable schemaName tableName) "archive_for INT"
     ]
 
 -- | Backfill NULL @max_attempts@ to the default and set the column default.

@@ -19,7 +19,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 
 import Arbiter.Core.Job.Schema (SchemaName)
-import Arbiter.Core.SqlLiterals (sharedTable)
+import Arbiter.Core.SqlLiterals (addColumnSQL, sharedTable)
 
 -- | Qualified name of the gates table.
 arbiterGatesTable :: SchemaName -> Text
@@ -46,4 +46,4 @@ createGatesTableSQL schemaName =
 -- | Add the @metadata@ column a task stores its result or resume state in.
 addGateMetadataColumnSQL :: SchemaName -> Text
 addGateMetadataColumnSQL schemaName =
-  "ALTER TABLE " <> arbiterGatesTable schemaName <> " ADD COLUMN IF NOT EXISTS metadata JSONB;"
+  addColumnSQL (arbiterGatesTable schemaName) "metadata JSONB"

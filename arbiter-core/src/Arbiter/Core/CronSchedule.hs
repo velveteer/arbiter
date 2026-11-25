@@ -47,7 +47,7 @@ import GHC.Generics (Generic)
 
 import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Json (patchOptions)
-import Arbiter.Core.SqlLiterals (sharedTable)
+import Arbiter.Core.SqlLiterals (addColumnSQL, sharedTable)
 
 -- | A row from the @cron_schedules@ table.
 data CronScheduleRow = CronScheduleRow
@@ -161,23 +161,21 @@ createCronSchedulesTableSQL schemaName =
 addTimezoneColumnSQL :: SchemaName -> Text
 addTimezoneColumnSQL schemaName =
   T.unlines
-    [ "ALTER TABLE " <> cronSchedulesTable schemaName <> " ADD COLUMN IF NOT EXISTS default_timezone TEXT;"
-    , "ALTER TABLE " <> cronSchedulesTable schemaName <> " ADD COLUMN IF NOT EXISTS override_timezone TEXT;"
+    [ addColumnSQL (cronSchedulesTable schemaName) "default_timezone TEXT"
+    , addColumnSQL (cronSchedulesTable schemaName) "override_timezone TEXT"
     ]
 
 -- | Idempotent migration adding the queue name column to an existing table.
 addQueueNameColumnSQL :: SchemaName -> Text
 addQueueNameColumnSQL schemaName =
-  "ALTER TABLE "
-    <> cronSchedulesTable schemaName
-    <> " ADD COLUMN IF NOT EXISTS queue_name TEXT NOT NULL DEFAULT 'pre-migration';"
+  addColumnSQL (cronSchedulesTable schemaName) "queue_name TEXT NOT NULL DEFAULT 'pre-migration'"
 
 -- | Idempotent migration adding the manual run-request column to an existing table.
 addRunRequestedColumnSQL :: SchemaName -> Text
 addRunRequestedColumnSQL schemaName =
-  "ALTER TABLE " <> cronSchedulesTable schemaName <> " ADD COLUMN IF NOT EXISTS run_requested_at TIMESTAMPTZ;"
+  addColumnSQL (cronSchedulesTable schemaName) "run_requested_at TIMESTAMPTZ"
 
 -- | Idempotent migration adding the manual last-run column to an existing table.
 addLastManualRunColumnSQL :: SchemaName -> Text
 addLastManualRunColumnSQL schemaName =
-  "ALTER TABLE " <> cronSchedulesTable schemaName <> " ADD COLUMN IF NOT EXISTS last_manual_run_at TIMESTAMPTZ;"
+  addColumnSQL (cronSchedulesTable schemaName) "last_manual_run_at TIMESTAMPTZ"

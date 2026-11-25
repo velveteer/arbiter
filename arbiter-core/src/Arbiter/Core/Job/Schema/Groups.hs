@@ -43,7 +43,7 @@ import Arbiter.Core.Job.Schema
   , maintenanceFunctionNames
   , qualifiedName
   )
-import Arbiter.Core.SqlLiterals (attemptsLeftSQL, dollarQuote, lockGroupKeyOnConflictSQL, quoteIdentifier)
+import Arbiter.Core.SqlLiterals (addColumnSQL, attemptsLeftSQL, dollarQuote, lockGroupKeyOnConflictSQL, quoteIdentifier)
 
 -- | Partial index over @(group_key, priority, id)@, read by the claim's LATERAL
 -- subqueries and by the maintenance triggers recomputing a group's minima.
@@ -112,8 +112,8 @@ migrateGroupsReadyRankingSQL schemaName tableName =
       tbl = jobQueueTable schemaName tableName
       qidx suffix = quoteIdentifier ("idx_" <> tableName <> suffix)
    in T.unlines
-        [ "ALTER TABLE " <> groupsTbl <> " ADD COLUMN IF NOT EXISTS ready_count INT NOT NULL DEFAULT 0;"
-        , "ALTER TABLE " <> groupsTbl <> " ADD COLUMN IF NOT EXISTS next_due TIMESTAMPTZ;"
+        [ addColumnSQL groupsTbl "ready_count INT NOT NULL DEFAULT 0"
+        , addColumnSQL groupsTbl "next_due TIMESTAMPTZ"
         , "UPDATE " <> groupsTbl <> " g SET"
         , "  min_priority = sub.mp, min_id = sub.mi, ready_count = COALESCE(sub.rc, 0), next_due = sub.nd"
         , "FROM ("

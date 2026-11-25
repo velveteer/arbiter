@@ -43,7 +43,7 @@ import Arbiter.Core.Job.Schema
   , statementTriggerSQL
   )
 import Arbiter.Core.RateLimit.Spec (Durability (..), RateLimitPolicy (..))
-import Arbiter.Core.SqlLiterals (dollarQuote, doubleLiteral, sharedTable, textLiteral)
+import Arbiter.Core.SqlLiterals (addColumnSQL, dollarQuote, doubleLiteral, sharedTable, textLiteral)
 
 -- | Qualified name of the app-global policies table.
 arbiterRateLimitPoliciesTable :: SchemaName -> Text
@@ -115,11 +115,11 @@ upsertRateLimitPolicyRowSQL schemaName policy =
 addRateLimitColumnsSQL :: SchemaName -> TableName -> Text
 addRateLimitColumnsSQL schemaName tableName =
   T.unlines
-    [ "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS rate_limit_key TEXT;"
-    , "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS rate_limit_prefix TEXT;"
-    , "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS throttled_until TIMESTAMPTZ;"
-    , "ALTER TABLE " <> jobQueueDLQTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS rate_limit_key TEXT;"
-    , "ALTER TABLE " <> jobQueueDLQTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS rate_limit_prefix TEXT;"
+    [ addColumnSQL (jobQueueTable schemaName tableName) "rate_limit_key TEXT"
+    , addColumnSQL (jobQueueTable schemaName tableName) "rate_limit_prefix TEXT"
+    , addColumnSQL (jobQueueTable schemaName tableName) "throttled_until TIMESTAMPTZ"
+    , addColumnSQL (jobQueueDLQTable schemaName tableName) "rate_limit_key TEXT"
+    , addColumnSQL (jobQueueDLQTable schemaName tableName) "rate_limit_prefix TEXT"
     ]
 
 -- | Add the per-job token cost column to a queue's job and DLQ tables. Defaulted to
@@ -128,12 +128,8 @@ addRateLimitColumnsSQL schemaName tableName =
 addRateLimitCostColumnSQL :: SchemaName -> TableName -> Text
 addRateLimitCostColumnSQL schemaName tableName =
   T.unlines
-    [ "ALTER TABLE "
-        <> jobQueueTable schemaName tableName
-        <> " ADD COLUMN IF NOT EXISTS rate_limit_cost DOUBLE PRECISION NOT NULL DEFAULT 1;"
-    , "ALTER TABLE "
-        <> jobQueueDLQTable schemaName tableName
-        <> " ADD COLUMN IF NOT EXISTS rate_limit_cost DOUBLE PRECISION NOT NULL DEFAULT 1;"
+    [ addColumnSQL (jobQueueTable schemaName tableName) "rate_limit_cost DOUBLE PRECISION NOT NULL DEFAULT 1"
+    , addColumnSQL (jobQueueDLQTable schemaName tableName) "rate_limit_cost DOUBLE PRECISION NOT NULL DEFAULT 1"
     ]
 
 -- | Per-queue trigger functions that seed a full token bucket row for each
