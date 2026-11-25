@@ -17,6 +17,7 @@ import Arbiter.Core.JobResult
 import Arbiter.Core.Listen qualified as Listen
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.Threads (micros)
 import Arbiter.Core.QueueRegistry (RegistryTables (..))
 import Arbiter.Core.Trace (ConsumeShape, consumeSpanFor, toConsumeShape)
 import Control.Exception qualified as E
@@ -258,14 +259,14 @@ drainPool
   -> m ()
 drainPool logCfg mTimeout workQueue claimsStopped = do
   tryLog logCfg Info "Starting graceful shutdown. Draining in-flight jobs..."
-  result <- Async.race (maybe (forever logProgress) (threadDelay . Ops.micros) mTimeout) waitForDrain
+  result <- Async.race (maybe (forever logProgress) (threadDelay . micros) mTimeout) waitForDrain
   case result of
     Right () -> tryLog logCfg Info "All workers are now idle. Graceful shutdown complete."
     Left () -> tryLog logCfg Warning "Graceful shutdown timed out. Some jobs may still be in-flight."
   where
     waitForDrain = atomically (claimsStopped *> (inFlight workQueue >>= checkSTM . (== 0)))
     logProgress = do
-      threadDelay (Ops.micros drainProgressInterval)
+      threadDelay (micros drainProgressInterval)
       (busy, qLen) <- atomically ((,) <$> busyCount workQueue <*> queuedCount workQueue)
       tryLog logCfg Info $
         "Graceful shutdown: waiting for "
@@ -293,7 +294,7 @@ heartbeatLoop config schemaName queueName = do
     logCfg = logConfig config
     sig = heartbeatSignal config
     readShuttingDown = isShuttingDown (workerStateVar config)
-    cadenceMicros = Ops.micros (workerHeartbeatInterval config)
+    cadenceMicros = micros (workerHeartbeatInterval config)
     throttledWait = do
       delayVar <- registerDelay cadenceMicros
       atomically $ do

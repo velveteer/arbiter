@@ -18,6 +18,7 @@ import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf)
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.Threads (micros)
 import Arbiter.Core.QueueRegistry (RegistryTables (..))
 import Arbiter.Core.RateLimit.Spec (registryRateLimitPolicies)
 import Control.Monad (forever, void, when)
@@ -52,7 +53,7 @@ reaperLoop
 reaperLoop logCfg report pace stmtTimeout =
   forever $ do
     void $ runMaintenancePass logCfg report pace stmtTimeout
-    threadDelay (Ops.micros (paceWindow pace))
+    threadDelay (micros (paceWindow pace))
 
 -- | Gaps between runs of each kind of work, and the bucket idle age. A zero gap
 -- runs that work every pass.

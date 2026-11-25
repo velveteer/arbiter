@@ -9,7 +9,8 @@ module Arbiter.Otel.Gauges
 import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.FailureGate (clearFailure, holdFailure)
 import Arbiter.Core.MonadArbiter (MonadArbiter)
-import Arbiter.Core.Operations (Shared (..), micros)
+import Arbiter.Core.Operations (Shared (..))
+import Arbiter.Core.Threads (micros)
 import Arbiter.Worker.Logger
   ( FailureGate
   , LogConfig (..)

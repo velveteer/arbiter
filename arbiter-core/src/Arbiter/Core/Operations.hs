@@ -242,7 +242,6 @@ module Arbiter.Core.Operations
   , runGatedState
   , runGatedStateBounded
   , setLocalStatementTimeout
-  , micros
   , gateNameFor
   , Shared (..)
   ) where
@@ -348,7 +347,6 @@ import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Gates
   ( Shared (..)
   , gateNameFor
-  , micros
   , runGated
   , runGatedBounded
   , runGatedShared

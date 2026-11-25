@@ -4,7 +4,7 @@ module Arbiter.Worker.NotificationListener
   ) where
 
 import Arbiter.Core.Listen (Notification)
-import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.Threads (micros)
 import Control.Monad (when)
 import Data.Time (NominalDiffTime)
 import UnliftIO (MonadUnliftIO)
@@ -28,7 +28,7 @@ runNotificationConsumer readState pollDelay notifVar wakeTrigger action = do
   when (state == Running) (action Nothing)
   loop
   where
-    pollMicros = Ops.micros pollDelay
+    pollMicros = micros pollDelay
 
     loop = nextCommand >>= step
 
