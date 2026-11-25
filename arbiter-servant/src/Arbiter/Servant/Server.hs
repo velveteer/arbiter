@@ -21,6 +21,7 @@ module Arbiter.Servant.Server
   , defaultMaintenanceSparseInterval
   , defaultMaintenanceTimeout
   , BuildServer (..)
+  , ServesRegistry
   , CacheCell
   ) where
 
@@ -1546,6 +1547,10 @@ instance
      in tableServer @(SpecPayload spec) @(SpecResult spec) tableName config
           :<|> buildServer @registry @rest config
 
+-- | A backend @m@ that serves the full API for @registry@.
+type ServesRegistry registry m =
+  (BuildServer registry registry, HasRegistry m registry, HasServer (ArbiterAPI registry) '[])
+
 -- | Complete Arbiter server at @\/api\/...@.
 arbiterServer
   :: forall registry m
@@ -1557,10 +1562,7 @@ arbiterServer = buildServer @registry @registry
 -- | Hoisted server for integration into a route tree using a custom monad.
 arbiterServerHoisted
   :: forall registry m n
-   . ( BuildServer registry registry
-     , HasRegistry m registry
-     , HasServer (ArbiterAPI registry) '[]
-     )
+   . (ServesRegistry registry m)
   => (forall x. Handler x -> n x)
   -> ArbiterServerConfig m
   -> ServerT (ArbiterAPI registry) n
@@ -1570,10 +1572,7 @@ arbiterServerHoisted natTrans config =
 -- | Convert to WAI Application.
 arbiterApp
   :: forall registry m
-   . ( BuildServer registry registry
-     , HasRegistry m registry
-     , HasServer (ArbiterAPI registry) '[]
-     )
+   . (ServesRegistry registry m)
   => ArbiterServerConfig m
   -> Application
 arbiterApp config =
@@ -1582,10 +1581,7 @@ arbiterApp config =
 -- | Run the API server on a port. Prints a start line to stdout.
 runArbiterAPI
   :: forall registry m
-   . ( BuildServer registry registry
-     , HasRegistry m registry
-     , HasServer (ArbiterAPI registry) '[]
-     )
+   . (ServesRegistry registry m)
   => Port
   -> ArbiterServerConfig m
   -> IO ()

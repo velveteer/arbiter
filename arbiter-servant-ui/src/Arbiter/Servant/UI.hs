@@ -41,9 +41,8 @@ module Arbiter.Servant.UI
   , arbiterAppWithAdminDev
   ) where
 
-import Arbiter.Core.MonadArbiter (HasRegistry)
 import Arbiter.Servant.API (ArbiterAPI)
-import Arbiter.Servant.Server (ArbiterServerConfig, BuildServer, arbiterServer)
+import Arbiter.Servant.Server (ArbiterServerConfig, ServesRegistry, arbiterServer)
 import Codec.Compression.GZip (compress)
 import Control.Exception (IOException, catch)
 import Data.ByteString (ByteString)
@@ -319,10 +318,7 @@ adminUIServerDevHoisted natTrans dir = hoistServer (Proxy @AdminUI) natTrans (ad
 -- | The API at @\/api@ and the admin UI at the root, in one application.
 arbiterAppWithAdmin
   :: forall registry m
-   . ( BuildServer registry registry
-     , HasRegistry m registry
-     , HasServer (ArbiterAPI registry) '[]
-     )
+   . (ServesRegistry registry m)
   => ArbiterServerConfig m
   -> Application
 arbiterAppWithAdmin config =
@@ -333,10 +329,7 @@ arbiterAppWithAdmin config =
 -- | 'arbiterAppWithAdmin' serving the UI from disk.
 arbiterAppWithAdminDev
   :: forall registry m
-   . ( BuildServer registry registry
-     , HasRegistry m registry
-     , HasServer (ArbiterAPI registry) '[]
-     )
+   . (ServesRegistry registry m)
   => FilePath
   -- ^ The static directory.
   -> ArbiterServerConfig m
