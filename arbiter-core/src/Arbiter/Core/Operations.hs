@@ -2236,27 +2236,6 @@ instance FromJSON QueueStats where
       <*> obj .: "kindCounts"
       <*> obj .: "dlqKindCounts"
 
--- | All-zero counts, the fallback for an aggregate query that returned no row.
-emptyQueueStats :: QueueStats
-emptyQueueStats =
-  QueueStats
-    { totalJobs = 0
-    , readyJobs = 0
-    , inFlightJobs = 0
-    , scheduledJobs = 0
-    , backoffJobs = 0
-    , throttledJobs = 0
-    , suspendedJobs = 0
-    , cancelledJobs = 0
-    , exhaustedJobs = 0
-    , blockedJobs = 0
-    , oldestReadyAgeSeconds = Nothing
-    , oldestInFlightAgeSeconds = Nothing
-    , dlqJobs = 0
-    , kindCounts = Map.empty
-    , dlqKindCounts = Map.empty
-    }
-
 -- | The per-status depths a 'QueueStats' carries, labelled by wire name. Blocked is
 -- a stats partition only. A row's own status reads ready.
 queueStatusCounts :: QueueStats -> [(Text, Int64)]
@@ -2309,8 +2288,7 @@ getQueueStats
   -- ^ The labels the payload declares. 'kindCounts' covers these labels.
   -> m QueueStats
 getQueueStats schemaName tableName kinds =
-  -- The aggregate query returns one row. The empty fallback covers an unexpected truncation.
-  fromMaybe emptyQueueStats <$> MA.queryMaybe (Tmpl.getQueueStatsSQL statsRowCodec schemaName tableName kinds)
+  queryOne "getQueueStats" (Tmpl.getQueueStatsSQL statsRowCodec schemaName tableName kinds)
 
 -- | A landing-overview row: a queue's stats, pause flag and worker counts.
 data QueueOverview = QueueOverview
