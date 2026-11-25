@@ -170,7 +170,7 @@ runGatedShared schemaName task interval maxAge work =
     -- Base onException. UnliftIO's masks the handler uninterruptibly.
     publish claimedAt previous = withRunInIO $ \run ->
       run
-        (work >>= \result -> result <$ MA.executeStatement (Sql.setGateMetadataSQL schemaName (toJSON result) claimedAt task))
+        (work >>= \result -> result <$ MA.executeStatement (Sql.setGateMetadataSQL schemaName task (toJSON result) claimedAt))
         `E.onException` run (reopen claimedAt previous)
     reopen claimedAt previous =
       void

@@ -1078,10 +1078,10 @@ mkAckStatements schemaName tableName =
     , ackBatchFor = \archiving -> if archiving then ackBatchArchiving else ackBatchPlain
     }
   where
-    ackPlain = Tmpl.smartAckJobSQL False schemaName tableName
-    ackArchiving = Tmpl.smartAckJobSQL True schemaName tableName
-    ackBatchPlain = Tmpl.smartAckJobsBatchSQL False schemaName tableName
-    ackBatchArchiving = Tmpl.smartAckJobsBatchSQL True schemaName tableName
+    ackPlain = Tmpl.smartAckJobSQL schemaName tableName False
+    ackArchiving = Tmpl.smartAckJobSQL schemaName tableName True
+    ackBatchPlain = Tmpl.smartAckJobsBatchSQL schemaName tableName False
+    ackBatchArchiving = Tmpl.smartAckJobsBatchSQL schemaName tableName True
 
 -- | A pool's statements, rendered once. A call binds only its parameters.
 data JobStatements = JobStatements
@@ -1459,7 +1459,7 @@ moveToDLQFieldsInner locks move schemaName tableName errorMsg (DLQMoveTarget job
   where
     moveLocked held = do
       when rollup $ snapshotTreeRollups schemaName tableName jobId
-      rows <- countOr0 (Tmpl.moveToDLQSQL move schemaName tableName jobId cseq errorMsg)
+      rows <- countOr0 (Tmpl.moveToDLQSQL schemaName tableName move jobId cseq errorMsg)
       if rows > 0
         then do
           cascaded <- if rollup then cascadeChildrenToDLQ schemaName tableName jobId parentMovedToDLQ else pure 0
