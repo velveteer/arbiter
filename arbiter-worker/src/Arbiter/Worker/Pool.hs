@@ -118,13 +118,8 @@ runWorkerPool config = do
   mode <- poolMode config statements
   effectsFor <- poolEffects config statements consumeSpan
 
-  tryAny (registerSelf config schemaName queueName)
-    >>= either
-      ( \exception ->
-          warnEx (logConfig config) "Worker registry insert failed, starting paused" exception
-            *> atomically (writePause config True)
-      )
-      (traverse_ (atomically . writePause config))
+  tryWarnWith (logConfig config) "Worker registry insert failed, starting paused" (Just True) (registerSelf config schemaName queueName)
+    >>= traverse_ (atomically . writePause config)
   tryWarn
     (logConfig config)
     "Retiring cron schedules failed"
