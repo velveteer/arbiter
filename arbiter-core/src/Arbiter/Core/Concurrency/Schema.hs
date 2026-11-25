@@ -42,6 +42,7 @@ import Arbiter.Core.Job.Schema
   , jobQueueDLQTable
   , jobQueueTable
   , maintenanceFunctionNames
+  , queueIndexName
   )
 import Arbiter.Core.SqlLiterals (addColumnSQL, dollarQuote, intLiteral, sharedTable, textLiteral)
 
@@ -104,7 +105,7 @@ addConcurrencyColumnsSQL schemaName tableName =
 createConcurrencyIndexSQL :: SchemaName -> TableName -> Text
 createConcurrencyIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_concurrency")
+    (queueIndexName tableName "concurrency")
     (jobQueueTable schemaName tableName)
     "concurrency_key"
     (Just "concurrency_key IS NOT NULL")

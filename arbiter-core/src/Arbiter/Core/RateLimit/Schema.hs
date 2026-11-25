@@ -40,6 +40,7 @@ import Arbiter.Core.Job.Schema
   , jobQueueDLQTable
   , jobQueueTable
   , maintenanceFunctionNames
+  , queueIndexName
   , statementTriggerSQL
   )
 import Arbiter.Core.RateLimit.Spec (Durability (..), RateLimitPolicy (..))
@@ -232,7 +233,7 @@ createRateLimitBucketTriggersSQL schemaName tableName =
 createThrottledIndexSQL :: SchemaName -> TableName -> Text
 createThrottledIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_throttled")
+    (queueIndexName tableName "throttled")
     (jobQueueTable schemaName tableName)
     "rate_limit_prefix, rate_limit_key"
     (Just "throttled_until IS NOT NULL")

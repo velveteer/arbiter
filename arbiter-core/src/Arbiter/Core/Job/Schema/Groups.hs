@@ -42,6 +42,7 @@ import Arbiter.Core.Job.Schema
   , jobQueueTable
   , maintenanceFunctionNames
   , qualifiedName
+  , queueIndexName
   )
 import Arbiter.Core.SqlLiterals (addColumnSQL, attemptsLeftSQL, dollarQuote, lockGroupKeyOnConflictSQL, quoteIdentifier)
 
@@ -50,7 +51,7 @@ import Arbiter.Core.SqlLiterals (addColumnSQL, attemptsLeftSQL, dollarQuote, loc
 createJobQueueGroupKeyIndexSQL :: SchemaName -> TableName -> Text
 createJobQueueGroupKeyIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_group_key")
+    (queueIndexName tableName "group_key")
     (jobQueueTable schemaName tableName)
     "group_key, priority ASC, id ASC"
     (Just "group_key IS NOT NULL")
@@ -61,7 +62,7 @@ createJobQueueGroupKeyIndexSQL schemaName tableName =
 createJobQueueGroupRetriedIndexSQL :: SchemaName -> TableName -> Text
 createJobQueueGroupRetriedIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_group_retried")
+    (queueIndexName tableName "group_retried")
     (jobQueueTable schemaName tableName)
     "group_key, attempts DESC, priority ASC, id ASC"
     (Just "group_key IS NOT NULL AND attempts > 0")
@@ -71,7 +72,7 @@ createJobQueueGroupRetriedIndexSQL schemaName tableName =
 createJobQueueGroupedDueIndexSQL :: SchemaName -> TableName -> Text
 createJobQueueGroupedDueIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_grouped_due")
+    (queueIndexName tableName "grouped_due")
     (jobQueueTable schemaName tableName)
     "group_key, not_visible_until ASC"
     (Just "group_key IS NOT NULL AND not_visible_until IS NOT NULL AND NOT suspended")
@@ -81,7 +82,7 @@ createJobQueueGroupedDueIndexSQL schemaName tableName =
 createJobQueueGroupInFlightIndexSQL :: SchemaName -> TableName -> Text
 createJobQueueGroupInFlightIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_group_in_flight")
+    (queueIndexName tableName "group_in_flight")
     (jobQueueTable schemaName tableName)
     "group_key, not_visible_until DESC NULLS LAST"
     ( Just
@@ -110,7 +111,7 @@ migrateGroupsReadyRankingSQL :: SchemaName -> TableName -> Text
 migrateGroupsReadyRankingSQL schemaName tableName =
   let groupsTbl = jobQueueGroupsTable schemaName tableName
       tbl = jobQueueTable schemaName tableName
-      qidx suffix = quoteIdentifier ("idx_" <> tableName <> suffix)
+      qidx = quoteIdentifier . queueIndexName tableName
    in T.unlines
         [ addColumnSQL groupsTbl "ready_count INT NOT NULL DEFAULT 0"
         , addColumnSQL groupsTbl "next_due TIMESTAMPTZ"
@@ -124,14 +125,14 @@ migrateGroupsReadyRankingSQL schemaName tableName =
         , "    MIN(not_visible_until) FILTER (WHERE not_visible_until IS NOT NULL AND NOT suspended) AS nd"
         , "  FROM " <> tbl <> " WHERE group_key IS NOT NULL GROUP BY group_key"
         , ") sub WHERE g.group_key = sub.group_key;"
-        , "DROP INDEX IF EXISTS " <> qualifiedName schemaName ("idx_" <> tableName <> "_groups_ranking") <> ";"
+        , "DROP INDEX IF EXISTS " <> qualifiedName schemaName (queueIndexName tableName "groups_ranking") <> ";"
         , "CREATE INDEX IF NOT EXISTS "
-            <> qidx "_groups_ranking"
+            <> qidx "groups_ranking"
             <> " ON "
             <> groupsTbl
             <> " (min_priority ASC, min_id ASC) WHERE ready_count > 0 AND in_flight_until IS NULL;"
         , "CREATE INDEX IF NOT EXISTS "
-            <> qidx "_groups_next_due"
+            <> qidx "groups_next_due"
             <> " ON "
             <> groupsTbl
             <> " (next_due ASC) WHERE next_due IS NOT NULL;"
@@ -141,7 +142,7 @@ migrateGroupsReadyRankingSQL schemaName tableName =
 createGroupsEmptiedIndexSQL :: SchemaName -> TableName -> Text
 createGroupsEmptiedIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_groups_emptied")
+    (queueIndexName tableName "groups_emptied")
     (jobQueueGroupsTable schemaName tableName)
     "group_key"
     (Just "job_count = 0")
