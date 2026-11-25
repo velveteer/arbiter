@@ -8,6 +8,7 @@
 module Arbiter.Core.Sql.Claim
   ( ClaimAdmission (..)
   , claimJobsBatchedSQL
+  , clampedCost
   , concHeadroomPred
   , groupHeadBatch
   ) where
@@ -49,9 +50,13 @@ grpRankExpr =
          END AS grp_rank
   |]
 
--- | A job's cost, floored at 0 and capped at the bucket max.
+-- | The cost of the job row @alias@, floored at 0 and capped at @maxExpr@.
+clampedCost :: Text -> Text -> Text
+clampedCost alias maxExpr = "LEAST(GREATEST(" <> alias <> ".rate_limit_cost, 0), " <> maxExpr <> ")"
+
+-- | A candidate's cost, floored at 0 and capped at the bucket max.
 clampedCostExpr :: Text
-clampedCostExpr = "LEAST(GREATEST(candidate.rate_limit_cost, 0), bucket.max_tokens)"
+clampedCostExpr = clampedCost "candidate" "bucket.max_tokens"
 
 -- | A group's claimable rows in claim order: the two index-served head runs,
 -- merged with retried rows first. Projects @extras@, @priority@ and @id@ over alias @job@.

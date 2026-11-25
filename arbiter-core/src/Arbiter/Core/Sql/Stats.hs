@@ -27,7 +27,7 @@ import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
 import Arbiter.Core.Job.Status (JobStatus (Ready), jobStatusToText)
 import Arbiter.Core.Queues (arbiterQueuesTable)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitPoliciesTable, arbiterRateLimitsTable)
-import Arbiter.Core.Sql.Claim (concHeadroomPred, groupHeadBatch)
+import Arbiter.Core.Sql.Claim (clampedCost, concHeadroomPred, groupHeadBatch)
 import Arbiter.Core.Sql.Jobs (claimablePred, jobStatusCaseSQL, unionAllOverQueueTables)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, rawRows, rows)
@@ -157,6 +157,7 @@ groupHeadsSQL schemaName tableName =
 rateLimitHeadroomPred :: Text -> Text -> Text -> Text
 rateLimitHeadroomPred buckets rlPolicies alias =
   let effMax = effectivePolicyCol "policy" "max_tokens"
+      cost = clampedCost alias effMax
    in [text|
         (${alias}.rate_limit_key IS NULL OR NOT EXISTS (
           SELECT 1 FROM ${rlPolicies} policy
@@ -164,7 +165,7 @@ rateLimitHeadroomPred buckets rlPolicies alias =
           WHERE policy.prefix_id = ${alias}.rate_limit_prefix
             AND NOT (${effMax} > 0
                      AND (bucket.rate_limit_key IS NULL
-                          OR LEAST(GREATEST(${alias}.rate_limit_cost, 0), ${effMax}) <= ${refilledBucketTokens}))
+                          OR ${cost} <= ${refilledBucketTokens}))
           OFFSET 0
         ))
       |]
