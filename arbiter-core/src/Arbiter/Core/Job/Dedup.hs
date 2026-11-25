@@ -9,9 +9,7 @@ module Arbiter.Core.Job.Dedup
     -- | Internal to the arbiter packages. Not covered by the PVP.
   , dedupParts
   , dedupFromParts
-  , dedupStrategyText
   , isReplaceDuplicate
-  , dedupFromStrategy
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.:), (.=))
