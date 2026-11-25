@@ -16,6 +16,7 @@ import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTable)
+import Arbiter.Core.Sql.Tree (jobLockKey)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Exception (finally, throwIO)
@@ -855,9 +856,7 @@ ancestorSpawnLockOrder shared run schema table withConn reset = do
         "SELECT 1 FROM (SELECT "
           <> (if shared then "pg_advisory_xact_lock_shared" else "pg_advisory_xact_lock")
           <> "(hashtextextended('"
-          <> schema
-          <> "."
-          <> table
+          <> jobLockKey schema table
           <> "', "
           <> T.pack (show (primaryKey root))
           <> "))) advisory"

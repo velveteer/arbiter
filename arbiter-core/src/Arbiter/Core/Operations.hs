@@ -1137,7 +1137,7 @@ distinctParents = Set.toAscList . Set.fromList . catMaybes
 -- row lock the caller goes on to take.
 lockJobParents :: (MonadArbiter m) => SchemaName -> TableName -> [Maybe Int64] -> m ()
 lockJobParents schemaName tableName parents =
-  unless (null pids) $ void $ MA.executeQueryPrepared (Tmpl.advisoryXactLockManySQL (schemaName <> "." <> tableName) pids)
+  unless (null pids) $ void $ MA.executeQueryPrepared (Tmpl.advisoryXactLockManySQL schemaName tableName pids)
   where
     pids = distinctParents parents
 
