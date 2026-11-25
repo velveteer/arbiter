@@ -512,7 +512,7 @@ addRateLimitTokens
   -> m Int64
 addRateLimitTokens key amount =
   withDbTransaction $ onRegistry $ \schemaName queues ->
-    Ops.addRateLimitTokens schemaName key amount >> Ops.wakeThrottledJobsForKey schemaName queues key
+    Ops.addRateLimitTokens schemaName key amount *> Ops.wakeThrottledJobsForKey schemaName queues key
 
 -- | Delete reclaimable idle (full) buckets. Returns the number pruned. The worker
 -- pool reaper runs this. A full bucket re-seeds at full on next use.
@@ -583,11 +583,11 @@ updateRateLimitPolicyOverrides
   => Text
   -> RateLimitPolicyUpdate
   -> m Int64
-updateRateLimitPolicyOverrides prefix upd = onRegistry $ \schemaName queues -> do
-  affected <- Ops.updateRateLimitPolicyOverrides schemaName prefix upd
-  -- Wake after the override commits.
-  when (affected > 0) $ void $ Ops.wakeThrottledJobs schemaName queues prefix
-  pure affected
+updateRateLimitPolicyOverrides prefix upd =
+  withDbTransaction $ onRegistry $ \schemaName queues -> do
+    affected <- Ops.updateRateLimitPolicyOverrides schemaName prefix upd
+    when (affected > 0) $ void $ Ops.wakeThrottledJobs schemaName queues prefix
+    pure affected
 
 -- | Override a policy with this shape, until it is cleared. Returns rows affected.
 setRateLimit :: (MonadArbiter m, RegistryTables (RegistryOf m)) => RateLimitPolicy -> m Int64
