@@ -2306,7 +2306,7 @@ getQueueStats
   -- ^ The labels the payload declares. 'kindCounts' covers these labels.
   -> m QueueStats
 getQueueStats schemaName tableName kinds =
-  queryOne "getQueueStats" (Tmpl.getQueueStatsSQL statsRowCodec schemaName tableName kinds)
+  queryOne "getQueueStats" (Q.rows statsRowCodec (Tmpl.getQueueStatsSQL schemaName tableName kinds))
 
 -- | A landing-overview row: a queue's stats, pause flag and worker counts.
 data QueueOverview = QueueOverview
@@ -2360,7 +2360,7 @@ getAllQueueStats
   -> m [QueueOverview]
 getAllQueueStats _ [] = pure []
 getAllQueueStats schemaName queueKinds =
-  MA.executeQuery (Tmpl.allQueueStatsSQL allStatsRowCodec schemaName queueKinds)
+  MA.executeQuery (Q.rows allStatsRowCodec (Tmpl.allQueueStatsSQL schemaName queueKinds))
 
 -- | One open group, read from the queue's groups summary.
 data GroupSummary = GroupSummary
@@ -2444,7 +2444,7 @@ listGroups
 listGroups schemaName tableName key limit offset = do
   found <-
     MA.executeQuery
-      (Tmpl.listGroupsSQL groupSummaryCodec schemaName tableName key (fromIntegral limit) (fromIntegral offset))
+      (Q.rows groupSummaryCodec (Tmpl.listGroupsSQL schemaName tableName key (fromIntegral limit) (fromIntegral offset)))
   traverse withStatus found
   where
     withStatus (summary, rawStatus) = do

@@ -20,7 +20,6 @@ import Data.Text qualified as T
 import NeatInterpolation (text)
 
 import Arbiter.Core.Admission (effectivePolicyCol)
-import Arbiter.Core.Codec (RowCodec)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyPoliciesTable, arbiterConcurrencyTable)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueDLQTable, jobQueueGroupsTable, jobQueueTable)
 import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
@@ -30,7 +29,7 @@ import Arbiter.Core.RateLimit.Schema (arbiterRateLimitPoliciesTable, arbiterRate
 import Arbiter.Core.Sql.Claim (clampedCost, concHeadroomPred, groupHeadBatch)
 import Arbiter.Core.Sql.Jobs (claimablePred, jobStatusCaseSQL, unionAllOverQueueTables)
 import Arbiter.Core.Sql.QQ (sql)
-import Arbiter.Core.Sql.Query (Query, rawRows, rows)
+import Arbiter.Core.Sql.Query (Query, raw)
 import Arbiter.Core.Sql.RateLimit (refilledBucketTokens)
 import Arbiter.Core.Sql.Workers (workerStaleSQL)
 import Arbiter.Core.SqlLiterals (textLiteral)
@@ -40,8 +39,8 @@ import Arbiter.Core.Worker (arbiterWorkersTable)
 -- The ready age covers ready and blocked rows and runs from when the row became visible.
 -- Counts follow the 'jobStatusCaseSQL' taxonomy, with blocked rows split out of ready,
 -- and sum to @total_jobs@.
-getQueueStatsSQL :: RowCodec a -> SchemaName -> TableName -> [Text] -> Query a
-getQueueStatsSQL codec schemaName tableName kinds = rawRows codec (queueStatsSelect DlqByKind schemaName tableName kinds)
+getQueueStatsSQL :: SchemaName -> TableName -> [Text] -> Query ()
+getQueueStatsSQL schemaName tableName kinds = raw (queueStatsSelect DlqByKind schemaName tableName kinds)
 
 -- | How a stats row counts the DLQ.
 data DlqCount = DlqByKind | DlqTotal
@@ -178,11 +177,11 @@ declaredKindSQL kinds =
    in [text|CASE WHEN kind IN (${literals}) THEN kind END|]
 
 -- | Every queue's stats in one query, tagged by name. Caller guards the empty list.
-allQueueStatsSQL :: RowCodec a -> SchemaName -> [(TableName, [Text])] -> Query a
-allQueueStatsSQL codec schemaName queueKinds =
+allQueueStatsSQL :: SchemaName -> [(TableName, [Text])] -> Query ()
+allQueueStatsSQL schemaName queueKinds =
   let queuesTbl = arbiterQueuesTable schemaName
       workersTbl = arbiterWorkersTable schemaName
-   in rawRows codec $ unionAllOverQueueTables schemaName (map fst queueKinds) $ \tableName _ ->
+   in raw $ unionAllOverQueueTables schemaName (map fst queueKinds) $ \tableName _ ->
         let stats = queueStatsSelect DlqTotal schemaName tableName (fromMaybe [] (lookup tableName queueKinds))
             queue = textLiteral tableName
          in [text|
@@ -223,26 +222,24 @@ countChildrenBatchSQL schemaName tableName jobIds =
 
 -- | A page of a queue's open groups from the summary table, largest first, each with
 -- its head: the job that holds the group or that its next claim takes.
-listGroupsSQL :: RowCodec a -> SchemaName -> TableName -> Maybe Text -> Int64 -> Int64 -> Query a
-listGroupsSQL codec schemaName tableName groupKey limit offset =
+listGroupsSQL :: SchemaName -> TableName -> Maybe Text -> Int64 -> Int64 -> Query ()
+listGroupsSQL schemaName tableName groupKey limit offset =
   let groupsTbl = jobQueueGroupsTable schemaName tableName
       keyFilter = openGroupKeyFilter groupKey
       heads = groupListHeadSQL schemaName tableName
-   in rows
-        codec
-        [sql|
-          SELECT summary.group_key, summary.job_count::int8 AS job_count,
-                 summary.ready_count::int8 AS ready_count, summary.next_due, summary.in_flight_until,
-                 COALESCE(summary.in_flight_until > NOW(), FALSE) AS in_flight,
-                 head.id AS head_id, COALESCE(head.blocked, FALSE) AS head_blocked, head.status AS head_status
-          FROM (
-            SELECT * FROM ${groupsTbl} summary
-            WHERE summary.job_count > 0 ${keyFilter}
-            ORDER BY summary.job_count DESC, summary.group_key ASC
-            LIMIT #{limit :: CInt8} OFFSET #{offset :: CInt8}
-          ) summary
-          LEFT JOIN LATERAL (${heads}) head ON TRUE
+   in [sql|
+        SELECT summary.group_key, summary.job_count::int8 AS job_count,
+               summary.ready_count::int8 AS ready_count, summary.next_due, summary.in_flight_until,
+               COALESCE(summary.in_flight_until > NOW(), FALSE) AS in_flight,
+               head.id AS head_id, COALESCE(head.blocked, FALSE) AS head_blocked, head.status AS head_status
+        FROM (
+          SELECT * FROM ${groupsTbl} summary
+          WHERE summary.job_count > 0 ${keyFilter}
           ORDER BY summary.job_count DESC, summary.group_key ASC
+          LIMIT #{limit :: CInt8} OFFSET #{offset :: CInt8}
+        ) summary
+        LEFT JOIN LATERAL (${heads}) head ON TRUE
+        ORDER BY summary.job_count DESC, summary.group_key ASC
         |]
 
 -- | The number of open groups 'listGroupsSQL' pages through.
