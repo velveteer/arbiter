@@ -125,6 +125,7 @@ module Arbiter.Core.HighLevel
   , insertResultUnsafe
   , getResultsByParent
   , getDLQChildErrorsByParent
+  , Ops.ChildResultsRaw (..)
   , readChildResultsRaw
   , Ops.mergeRawChildResults
   , persistParentState
@@ -1274,14 +1275,13 @@ getDLQChildErrorsByParent parentJobId =
   onQueue @payload $ \schemaName tableName ->
     Ops.getDLQChildErrorsByParent schemaName tableName parentJobId
 
--- | Read all child data for a rollup finalizer. Returns
--- @(childId->result, childId->error, parentStateSnapshot, dlqRowId->error)@.
+-- | Read all child data for a rollup finalizer.
 readChildResultsRaw
   :: forall payload m
    . (QueueOperation m payload)
   => Int64
   -- ^ Parent job id
-  -> m (Map Int64 Value, Map Int64 Text, Maybe Value, Map Int64 Text)
+  -> m Ops.ChildResultsRaw
 readChildResultsRaw parentJobId =
   onQueue @payload $ \schemaName tableName ->
     Ops.readChildResultsRaw schemaName tableName parentJobId

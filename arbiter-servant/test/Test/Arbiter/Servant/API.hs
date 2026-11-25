@@ -1578,8 +1578,8 @@ spec connStr = do
       postJson (ackPath child) body `shouldRespondWith` 204
 
       liftIO $ do
-        (results, _, _, _) <- runSimpleDb mkEnv $ Ops.readChildResultsRaw testSchema testTable parent
-        Map.lookup (primaryKey child) results `shouldBe` Just (toJSON ["done" :: Text])
+        raw <- runSimpleDb mkEnv $ Ops.readChildResultsRaw testSchema testTable parent
+        Map.lookup (primaryKey child) (Ops.rawResults raw) `shouldBe` Just (toJSON ["done" :: Text])
 
     it "POST /:id/ack refuses a result the queue's type does not accept" $ do
       liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "wrong result"))

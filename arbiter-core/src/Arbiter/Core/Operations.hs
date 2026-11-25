@@ -23,6 +23,7 @@ module Arbiter.Core.Operations
   , getDLQChildErrorsByParent
   , persistParentState
   , getParentStateSnapshot
+  , ChildResultsRaw (..)
   , readChildResultsRaw
   , mergeRawChildResults
 
@@ -892,42 +893,50 @@ getParentStateSnapshot
 getParentStateSnapshot schemaName tableName jobId =
   join <$> MA.queryMaybe (Tmpl.getParentStateSnapshotSQL schemaName tableName jobId)
 
+-- | A rollup finalizer's child results, DLQ errors and @parent_state@ snapshot.
+data ChildResultsRaw = ChildResultsRaw
+  { rawResults :: !(Map Int64 Value)
+  -- ^ Results by child id
+  , rawChildErrors :: !(Map Int64 Text)
+  -- ^ DLQ errors by child id
+  , rawSnapshot :: !(Maybe Value)
+  , rawDLQErrors :: !(Map Int64 Text)
+  -- ^ DLQ errors by DLQ row id
+  }
+
 -- | Read child results, DLQ errors, and the @parent_state@ snapshot for a rollup
--- finalizer in a single query. Returns
--- @(childId->result, childId->error, parentStateSnapshot, dlqRowId->error)@.
+-- finalizer in a single query.
 readChildResultsRaw
   :: (MonadArbiter m)
   => SchemaName
   -> TableName
   -> Int64
   -- ^ Parent job id
-  -> m (Map Int64 Value, Map Int64 Text, Maybe Value, Map Int64 Text)
+  -> m ChildResultsRaw
 readChildResultsRaw schemaName tableName parentJobId = do
   rows <- MA.executeQuery (Tmpl.readChildResultsSQL schemaName tableName parentJobId)
-  foldM parseRow (Map.empty, Map.empty, Nothing, Map.empty) rows
+  foldM parseRow (ChildResultsRaw Map.empty Map.empty Nothing Map.empty) rows
   where
-    parseRow (!results, !errors, !snap, !dlqFailures) row = case row of
+    parseRow raw row = case row of
       ("r", Just cid, Just val, _, _) ->
-        pure (Map.insert cid val results, errors, snap, dlqFailures)
+        pure raw {rawResults = Map.insert cid val (rawResults raw)}
       ("e", Just jid, _, mErr, Just dlqPk) ->
         let err = fromMaybe "" mErr
-         in pure (results, Map.insert jid err errors, snap, Map.insert dlqPk err dlqFailures)
+         in pure
+              raw
+                { rawChildErrors = Map.insert jid err (rawChildErrors raw)
+                , rawDLQErrors = Map.insert dlqPk err (rawDLQErrors raw)
+                }
       ("s", _, Just val, _, _) ->
-        pure (results, errors, Just val, dlqFailures)
+        pure raw {rawSnapshot = Just val}
       _ -> throwParsing $ "readChildResultsRaw: unexpected row: " <> showText row
 
 -- | Merge DLQ errors, child results and the snapshot, left-biased in that order.
-mergeRawChildResults
-  :: Map Int64 Value
-  -> Map Int64 Text
-  -> Maybe Value
-  -> Map Int64 (Either Text Value)
-mergeRawChildResults results failures mSnapshot =
-  Map.map Left failures
-    `Map.union` Map.map Right results
-    `Map.union` base
-  where
-    base = foldMap decodeOrEmpty mSnapshot
+mergeRawChildResults :: ChildResultsRaw -> Map Int64 (Either Text Value)
+mergeRawChildResults raw =
+  Map.map Left (rawChildErrors raw)
+    `Map.union` Map.map Right (rawResults raw)
+    `Map.union` foldMap decodeOrEmpty (rawSnapshot raw)
 
 -- | Collapse a batch's own dedup keys in input order, matching sequential 'insertJob'
 -- calls. An ignore key keeps its first job, a replace key its last, and a replace
@@ -1492,8 +1501,7 @@ snapshotTreeRollups
 snapshotTreeRollups schemaName tableName parentJobId = do
   rollupIds <- MA.executeQuery (Tmpl.treeRollupIdsSQL schemaName tableName parentJobId)
   for_ rollupIds $ \rid -> do
-    (results, errors, snap, _) <- readChildResultsRaw schemaName tableName rid
-    let merged = mergeRawChildResults results errors snap
+    merged <- mergeRawChildResults <$> readChildResultsRaw schemaName tableName rid
     unless (Map.null merged)
       $ void
       $ persistParentState schemaName tableName rid (toJSON merged)
