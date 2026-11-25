@@ -94,6 +94,7 @@ module Arbiter.Core.Operations
 
     -- * Dead-letter queue operations
   , moveToDLQ
+  , DLQMoveTarget (..)
   , moveToDLQFields
   , moveToDLQBatch
   , retryFromDLQ
@@ -1381,23 +1382,31 @@ moveToDLQ
 moveToDLQ locks schemaName tableName errorMsg job = withDbTransaction $ do
   held <- holdTreeLocks locks (lockPairsAndTrees schemaName tableName [(jobId, parentId job)])
   rollup <- not . null <$> rollupIdsNow schemaName tableName [jobId]
-  fmap fst $
-    moveToDLQFieldsInner
+  fst
+    <$> moveToDLQFieldsInner
       (LocksHeld held)
       Tmpl.MoveNow
       schemaName
       tableName
       errorMsg
-      jobId
-      (claimSeq job)
-      (parentId job)
-      rollup
+      DLQMoveTarget {moveJobId = jobId, moveClaimSeq = claimSeq job, moveParentId = parentId job, moveRollup = rollup}
   where
     jobId = primaryKey job
 
 -- | The ids among these whose current row is a rollup finalizer.
 rollupIdsNow :: (MonadArbiter m) => SchemaName -> TableName -> [Int64] -> m [Int64]
 rollupIdsNow schemaName tableName ids = MA.executeQueryPrepared (Tmpl.rollupIdsSQL schemaName tableName ids)
+
+-- | The fields of a job that 'moveToDLQFields' moves.
+data DLQMoveTarget = DLQMoveTarget
+  { moveJobId :: Int64
+  , moveClaimSeq :: Int64
+  -- ^ Claim token (for the optimistic move check)
+  , moveParentId :: Maybe Int64
+  -- ^ Parent id, if a child
+  , moveRollup :: Bool
+  -- ^ Whether the job is a rollup finalizer
+  }
 
 -- | 'moveToDLQ' driven by scalar fields, for callers without a typed 'JobRead'.
 moveToDLQFields
@@ -1408,17 +1417,10 @@ moveToDLQFields
   -> TableName
   -> Text
   -- ^ Error message (the final error that caused the DLQ move)
-  -> Int64
-  -- ^ Job id
-  -> Int64
-  -- ^ Claim token (for the optimistic move check)
-  -> Maybe Int64
-  -- ^ Parent id, if a child
-  -> Bool
-  -- ^ Whether the job is a rollup finalizer
+  -> DLQMoveTarget
   -> m Int64
-moveToDLQFields locks move schemaName tableName errorMsg jobId cseq mParentId rollup =
-  fst <$> moveTreeToDLQFields locks move schemaName tableName errorMsg jobId cseq mParentId rollup
+moveToDLQFields locks move schemaName tableName errorMsg target =
+  fst <$> moveTreeToDLQFields locks move schemaName tableName errorMsg target
 
 -- | 'moveToDLQFields', returning the job's moved row count and its descendants' count.
 moveTreeToDLQFields
@@ -1428,13 +1430,10 @@ moveTreeToDLQFields
   -> SchemaName
   -> TableName
   -> Text
-  -> Int64
-  -> Int64
-  -> Maybe Int64
-  -> Bool
+  -> DLQMoveTarget
   -> m (Int64, Int64)
-moveTreeToDLQFields locks move schemaName tableName errorMsg jobId cseq mParentId rollup =
-  withDbTransaction $ moveToDLQFieldsInner locks move schemaName tableName errorMsg jobId cseq mParentId rollup
+moveTreeToDLQFields locks move schemaName tableName errorMsg target =
+  withDbTransaction $ moveToDLQFieldsInner locks move schemaName tableName errorMsg target
 
 -- | 'moveTreeToDLQFields' run inside the caller's transaction.
 moveToDLQFieldsInner
@@ -1444,12 +1443,9 @@ moveToDLQFieldsInner
   -> SchemaName
   -> TableName
   -> Text
-  -> Int64
-  -> Int64
-  -> Maybe Int64
-  -> Bool
+  -> DLQMoveTarget
   -> m (Int64, Int64)
-moveToDLQFieldsInner locks move schemaName tableName errorMsg jobId cseq mParentId rollup = do
+moveToDLQFieldsInner locks move schemaName tableName errorMsg (DLQMoveTarget jobId cseq mParentId rollup) = do
   held <- holdTreeLocks locks (lockPairsAndTrees schemaName tableName [(jobId, mParentId)])
   if treeLocked held jobId then moveLocked held else pure (0, 0)
   where
@@ -2829,10 +2825,7 @@ sweepExhaustedForQueue schemaName tableName = withDbTransaction $ do
                 schemaName
                 tableName
                 sweepError
-                jobId
-                cseq
-                mParentId
-                rollup
+                (DLQMoveTarget jobId cseq mParentId rollup)
           )
     sweepError = "max attempts exceeded (reaper sweep)"
 

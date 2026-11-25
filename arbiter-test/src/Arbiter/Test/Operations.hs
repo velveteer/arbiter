@@ -1849,10 +1849,7 @@ operationsSpec mkMessage mkResult runM = do
           schemaName
           (HL.queueTable @payload @m)
           "max attempts exceeded (reaper sweep)"
-          (primaryKey inserted)
-          (claimSeq (head claimed))
-          Nothing
-          False
+          (Ops.DLQMoveTarget (primaryKey inserted) (claimSeq (head claimed)) Nothing False)
       moved `shouldBe` 0
       dlqAll env >>= (`shouldBe` [])
       getJob env (primaryKey inserted) >>= (`shouldSatisfy` isJust)
