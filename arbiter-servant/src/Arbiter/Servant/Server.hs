@@ -699,7 +699,7 @@ listArchiveHandler tableName config mLimit mOffset mParentId mJobId mGroupKey mK
   readPage config mLimit mOffset page (Ops.countArchiveFiltered schemaName tableName filters)
   where
     schemaName = serverSchema config
-    page = Ops.listArchiveFiltered schemaName tableName filters mSortBy mSortDir
+    page = Ops.listArchiveFilteredOrdered schemaName tableName filters mSortBy mSortDir
     filters =
       catMaybes $
         listingFilters mParentId mGroupKey mKind mPayload

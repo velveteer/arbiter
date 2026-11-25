@@ -767,7 +767,7 @@ listArchiveFiltered
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
 listArchiveFiltered filters limit offset = onQueue @payload $ \schemaName tableName ->
-  Ops.listArchiveFiltered schemaName tableName filters Nothing Nothing limit offset >>= traverse Ops.typedArchiveRow
+  Ops.listArchiveFiltered schemaName tableName filters limit offset >>= traverse Ops.typedArchiveRow
 
 -- | Count filtered archived jobs.
 countArchiveFiltered
