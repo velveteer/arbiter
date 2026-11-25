@@ -124,7 +124,6 @@ import Data.Aeson
   , pairs
   , withObject
   , withText
-  , (.!=)
   , (.:)
   , (.:?)
   , (.=)
@@ -399,7 +398,7 @@ instance ToJSON MaintenanceResponse where
 
 instance FromJSON MaintenanceResponse where
   parseJSON = withObject "MaintenanceResponse" $ \obj ->
-    MaintenanceResponse <$> obj .: "ops" <*> obj .:? "failed" .!= []
+    MaintenanceResponse <$> obj .: "ops" <*> obj .: "failed"
 
 -- | JSON that a request can leave out. An empty body decodes as 'Nothing'. A request
 -- with no content type is read as this type and must have an empty body.
