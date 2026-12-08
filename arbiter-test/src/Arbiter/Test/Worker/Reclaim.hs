@@ -22,7 +22,7 @@ import Control.Concurrent (threadDelay)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (traverse_)
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (atomicWriteIORef, newIORef, readIORef)
 import Test.Hspec
 
 import Arbiter.Test.Poll (bumpRef, waitUntil, withLinkedAsync)
@@ -74,7 +74,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
 
         let jobHandler _job = liftIO $ do
               reclaimJob connStr schema table jobId
-              atomicModifyIORef' handlerCompleted (\_ -> (True, ()))
+              atomicWriteIORef handlerCompleted True
 
         config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler jobHandler)
         let configWithHooks =
@@ -149,7 +149,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
         let jobHandler _job = liftIO $ do
               reclaimJob connStr schema table jobId
               threadDelay afterReclaimMicros
-              atomicModifyIORef' handlerCompleted (\_ -> (True, ()))
+              atomicWriteIORef handlerCompleted True
 
         config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler jobHandler)
         let configWithHooks =

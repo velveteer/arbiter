@@ -105,7 +105,7 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (toJSON)
 import Data.ByteString (ByteString)
 import Data.Foldable (for_, toList, traverse_)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', atomicWriteIORef, newIORef, readIORef, writeIORef)
 import Data.Int (Int32, Int64)
 import Data.List (find, partition)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -2267,7 +2267,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
                   liftIO $ atomicModifyIORef' cancelledRef (\seen -> (primaryKey job : seen, ()))
               }
           handler jobs _cbs = do
-            liftIO $ atomicModifyIORef' startedRef (\_ -> (length jobs, ()))
+            liftIO $ atomicWriteIORef startedRef $! length jobs
             liftIO $ threadDelay longHandlerMicros
       Right (parent :| children) <-
         runM env

@@ -22,7 +22,7 @@ import Arbiter.Core.QueueRegistry (TableForPayload)
 import Arbiter.Core.Sql.Query (rawRows)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Monad (replicateM, replicateM_, void, when)
+import Control.Monad (replicateM, replicateM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
@@ -87,7 +87,7 @@ claimAckLoop claim maxStreak onJob = go 0
 drainAll :: IO [a] -> (a -> IO ()) -> IO ()
 drainAll claim onJob = do
   jobs <- claim
-  if null jobs then pure () else for_ jobs onJob >> drainAll claim onJob
+  unless (null jobs) $ for_ jobs onJob >> drainAll claim onJob
 
 -- | Find duplicate entries in a list. O(n log n).
 findDuplicates :: (Ord a) => [a] -> [a]
@@ -569,7 +569,7 @@ raceConditionSpec mkMessage runM = do
                 , any hasGaps (perGroup groupName)
                 ]
 
-          when (not (null gappedGroups)) $
+          unless (null gappedGroups) $
             atomicModifyIORef' gapCount (\count -> (count + length gappedGroups, ()))
 
           -- Drain remaining
