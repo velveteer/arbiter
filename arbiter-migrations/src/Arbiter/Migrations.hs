@@ -311,9 +311,7 @@ renderedIdentifiers table =
          ]
   where
     probeSchema = "arbiter"
-    quoted = everyOther . T.splitOn "\""
-    everyOther (_ : name : rest) = name : everyOther rest
-    everyOther _ = []
+    quoted body = [name | (index, name) <- zip [0 :: Int ..] (T.splitOn "\"" body), odd index]
 
 -- | Reject an empty or over-long schema name, and queue names that are empty, exceed
 -- 'maxQueueNameBytes', generate a schema-wide arbiter table, or generate the same

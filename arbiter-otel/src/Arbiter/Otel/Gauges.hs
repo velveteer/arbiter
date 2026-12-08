@@ -8,8 +8,10 @@ module Arbiter.Otel.Gauges
 
 import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.FailureGate (clearFailure, holdFailure)
+import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.MonadArbiter (MonadArbiter)
-import Arbiter.Core.Operations (Shared (..), micros)
+import Arbiter.Core.Operations (Shared (..))
+import Arbiter.Core.Threads (micros)
 import Arbiter.Worker.Logger
   ( FailureGate
   , LogConfig (..)
@@ -54,8 +56,8 @@ startGauges
   -- ^ Base log config for the loop.
   -> (forall a. m a -> IO a)
   -- ^ Runs a database action.
-  -> Text
-  -> [(Text, [Text])]
+  -> SchemaName
+  -> [(TableName, [Text])]
   -- ^ Each queue table and its payload kind labels.
   -> NominalDiffTime
   -- ^ Refresh interval. The minimum is one second.
@@ -70,8 +72,8 @@ withGaugeLoop
   => Tel.Telemetry
   -> LogConfig
   -> (forall a. m a -> IO a)
-  -> Text
-  -> [(Text, [Text])]
+  -> SchemaName
+  -> [(TableName, [Text])]
   -> (IO () -> IO b)
   -> IO b
 withGaugeLoop tel baseLog runDb schema queueKinds use =
@@ -82,8 +84,8 @@ prepareGauges
   => Tel.Telemetry
   -> LogConfig
   -> (forall a. m a -> IO a)
-  -> Text
-  -> [(Text, [Text])]
+  -> SchemaName
+  -> [(TableName, [Text])]
   -> NominalDiffTime
   -> IO (IO (), IO ())
 prepareGauges tel baseLog runDb schema queueKinds requestedInterval

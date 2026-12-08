@@ -53,6 +53,7 @@ module Arbiter.Core.Job.Schema
   , eventStreamingChannel
   , pauseNotifyChannel
   , pauseNotifyChannelPrefix
+  , pauseNotifyChannelSQL
   , cancelNotifyChannel
   , cronRunNotifyChannel
 
@@ -74,6 +75,7 @@ module Arbiter.Core.Job.Schema
   , queueTableNames
   , dlqSuffix
   , qualifiedName
+  , queueIndexName
   , jobQueueTable
   , jobQueueDLQTable
   , jobQueueArchiveTable
@@ -89,11 +91,13 @@ module Arbiter.Core.Job.Schema
   , statementTriggerSQL
   ) where
 
+import Data.ByteString qualified as BS
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding (encodeUtf8)
 import NeatInterpolation (text)
 
-import Arbiter.Core.SqlLiterals (defaultMaxAttemptsSQL, dollarQuote, maxIdentifierBytes, quoteIdentifier, textLiteral)
+import Arbiter.Core.SqlLiterals (addColumnSQL, defaultMaxAttemptsSQL, dollarQuote, intLiteral, maxIdentifierBytes, quoteIdentifier, textLiteral)
 
 -- | PostgreSQL schema name, e.g. @"arbiter"@.
 type SchemaName = Text
@@ -119,6 +123,20 @@ pauseNotifyChannelPrefix schemaName = "arbiter_pause_" <> schemaName <> "_"
 pauseNotifyChannel :: SchemaName -> Text -> Text
 pauseNotifyChannel schemaName = truncatedChannel (pauseNotifyChannelPrefix schemaName)
 
+-- | SQL for 'pauseNotifyChannel' of the queue that the SQL expression @queueExpr@ names.
+pauseNotifyChannelSQL :: SchemaName -> Text -> Text
+pauseNotifyChannelSQL schemaName queueExpr =
+  let prefix = textLiteral (pauseNotifyChannelPrefix schemaName)
+      limit = intLiteral maxIdentifierBytes
+   in [text|
+        (SELECT LEFT(channel.name, chars)
+         FROM (SELECT ${prefix} || ${queueExpr}) AS channel (name),
+              generate_series(${limit}, 0, -1) AS chars
+         WHERE octet_length(LEFT(channel.name, chars)) <= ${limit}
+         ORDER BY chars DESC
+         LIMIT 1)
+      |]
+
 -- | Prefix for per-queue cancel NOTIFY channels. See 'cancelNotifyChannel'.
 cancelNotifyChannelPrefix :: SchemaName -> Text
 cancelNotifyChannelPrefix schemaName = "arbiter_cancel_" <> schemaName <> "_"
@@ -132,9 +150,14 @@ cancelNotifyChannel schemaName = truncatedChannel (cancelNotifyChannelPrefix sch
 cronRunNotifyChannel :: SchemaName -> Text
 cronRunNotifyChannel = truncatedChannel "arbiter_cron_run_"
 
--- | A channel name from a prefix and a suffix, cut to the identifier limit.
+-- | A channel name from a prefix and a suffix, cut to the identifier limit in
+-- UTF-8 bytes without splitting a character, as PostgreSQL cuts identifiers.
 truncatedChannel :: Text -> Text -> Text
-truncatedChannel prefix suffix = T.take maxIdentifierBytes (prefix <> suffix)
+truncatedChannel prefix suffix = T.take fittingChars channel
+  where
+    channel = prefix <> suffix
+    fittingChars = length (takeWhile (<= maxIdentifierBytes) (scanl1 (+) (map utf8Bytes (T.unpack channel))))
+    utf8Bytes = BS.length . encodeUtf8 . T.singleton
 
 -- | Per-table NOTIFY trigger function name.
 notifyFunctionName :: TableName -> Text
@@ -194,6 +217,10 @@ eventStreamingObjectCommentPrefix = "arbiter:event-stream:"
 -- See 'notifyAdoptedObjectComment'.
 eventStreamingAdoptedObjectComment :: Text
 eventStreamingAdoptedObjectComment = eventStreamingObjectCommentPrefix <> "adopted"
+
+-- | A queue's index name: @queueIndexName "jobs" "parent_id"@ -> @idx_jobs_parent_id@
+queueIndexName :: TableName -> Text -> Text
+queueIndexName tableName suffix = "idx_" <> tableName <> "_" <> suffix
 
 -- | Any schema-qualified name: @qualifiedName "arbiter" "arbiter_workers"@ -> @"arbiter"."arbiter_workers"@
 qualifiedName :: SchemaName -> TableName -> Text
@@ -284,8 +311,8 @@ addKindColumnSQL schemaName tableName =
 addClaimedByColumnSQL :: SchemaName -> TableName -> Text
 addClaimedByColumnSQL schemaName tableName =
   T.unlines
-    [ "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS claimed_by UUID;"
-    , "ALTER TABLE " <> jobQueueDLQTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS claimed_by UUID;"
+    [ addColumnSQL (jobQueueTable schemaName tableName) "claimed_by UUID"
+    , addColumnSQL (jobQueueDLQTable schemaName tableName) "claimed_by UUID"
     ]
 
 -- | Idempotent migration adding the @cancel_requested_at@ column to a queue's
@@ -293,9 +320,9 @@ addClaimedByColumnSQL schemaName tableName =
 addCancelRequestedAtColumnSQL :: SchemaName -> TableName -> Text
 addCancelRequestedAtColumnSQL schemaName tableName =
   T.unlines
-    [ "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS cancel_requested_at TIMESTAMPTZ;"
+    [ addColumnSQL (jobQueueTable schemaName tableName) "cancel_requested_at TIMESTAMPTZ"
     , "CREATE INDEX IF NOT EXISTS "
-        <> quoteIdentifier ("idx_" <> tableName <> "_cancel_requested")
+        <> quoteIdentifier (queueIndexName tableName "cancel_requested")
         <> " ON "
         <> jobQueueTable schemaName tableName
         <> " (id ASC) WHERE cancel_requested_at IS NOT NULL;"
@@ -305,8 +332,8 @@ addCancelRequestedAtColumnSQL schemaName tableName =
 addArchiveForColumnSQL :: SchemaName -> TableName -> Text
 addArchiveForColumnSQL schemaName tableName =
   T.unlines
-    [ "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS archive_for INT;"
-    , "ALTER TABLE " <> jobQueueDLQTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS archive_for INT;"
+    [ addColumnSQL (jobQueueTable schemaName tableName) "archive_for INT"
+    , addColumnSQL (jobQueueDLQTable schemaName tableName) "archive_for INT"
     ]
 
 -- | Backfill NULL @max_attempts@ to the default and set the column default.
@@ -399,7 +426,7 @@ indexSQLWith create name tbl columns predicate =
 createArchiveCompletedAtIndexSQL :: SchemaName -> TableName -> Text
 createArchiveCompletedAtIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_archive_completed_at")
+    (queueIndexName tableName "archive_completed_at")
     (jobQueueArchiveTable schemaName tableName)
     "completed_at DESC"
     Nothing
@@ -408,7 +435,7 @@ createArchiveCompletedAtIndexSQL schemaName tableName =
 createArchiveExpiresAtIndexSQL :: SchemaName -> TableName -> Text
 createArchiveExpiresAtIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_archive_expires_at")
+    (queueIndexName tableName "archive_expires_at")
     (jobQueueArchiveTable schemaName tableName)
     "archive_expires_at"
     Nothing
@@ -416,13 +443,13 @@ createArchiveExpiresAtIndexSQL schemaName tableName =
 -- | Index on archive @job_id@ for by-id lookups ('Arbiter.Core.HighLevel.getArchiveJobById').
 createArchiveJobIdIndexSQL :: SchemaName -> TableName -> Text
 createArchiveJobIdIndexSQL schemaName tableName =
-  indexSQL ("idx_" <> tableName <> "_archive_job_id") (jobQueueArchiveTable schemaName tableName) "job_id" Nothing
+  indexSQL (queueIndexName tableName "archive_job_id") (jobQueueArchiveTable schemaName tableName) "job_id" Nothing
 
 -- | Index on archive @parent_id@ for per-tree history lookups.
 createArchiveParentIdIndexSQL :: SchemaName -> TableName -> Text
 createArchiveParentIdIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_archive_parent_id")
+    (queueIndexName tableName "archive_parent_id")
     (jobQueueArchiveTable schemaName tableName)
     "parent_id"
     (Just "parent_id IS NOT NULL")
@@ -430,14 +457,14 @@ createArchiveParentIdIndexSQL schemaName tableName =
 -- | Index on archive @group_key@ for per-group history lookups.
 createArchiveGroupKeyIndexSQL :: SchemaName -> TableName -> Text
 createArchiveGroupKeyIndexSQL schemaName tableName =
-  indexSQL ("idx_" <> tableName <> "_archive_group_key") (jobQueueArchiveTable schemaName tableName) "group_key" Nothing
+  indexSQL (queueIndexName tableName "archive_group_key") (jobQueueArchiveTable schemaName tableName) "group_key" Nothing
 
 -- | Ranking index over ready ungrouped jobs (@not_visible_until IS NULL AND NOT
 -- suspended@). The claim's ordered @LIMIT@ stops the scan at the first ready rows.
 createJobQueueUngroupedReadyRankingIndexSQL :: SchemaName -> TableName -> Text
 createJobQueueUngroupedReadyRankingIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_ungrouped_ready_ranking")
+    (queueIndexName tableName "ungrouped_ready_ranking")
     (jobQueueTable schemaName tableName)
     "priority ASC, id ASC"
     (Just "group_key IS NULL AND not_visible_until IS NULL AND NOT suspended")
@@ -447,7 +474,7 @@ createJobQueueUngroupedReadyRankingIndexSQL schemaName tableName =
 createJobQueueUngroupedDueIndexSQL :: SchemaName -> TableName -> Text
 createJobQueueUngroupedDueIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_ungrouped_due")
+    (queueIndexName tableName "ungrouped_due")
     (jobQueueTable schemaName tableName)
     "not_visible_until ASC"
     (Just "group_key IS NULL AND not_visible_until IS NOT NULL AND NOT suspended")
@@ -457,7 +484,7 @@ createJobQueueUngroupedDueIndexSQL schemaName tableName =
 migrateUngroupedReadySplitIndexesSQL :: SchemaName -> TableName -> Text
 migrateUngroupedReadySplitIndexesSQL schemaName tableName =
   T.unlines
-    [ "DROP INDEX IF EXISTS " <> qualifiedName schemaName ("idx_" <> tableName <> "_ungrouped_ranking") <> ";"
+    [ "DROP INDEX IF EXISTS " <> qualifiedName schemaName (queueIndexName tableName "ungrouped_ranking") <> ";"
     , createJobQueueUngroupedReadyRankingIndexSQL schemaName tableName
     , createJobQueueUngroupedDueIndexSQL schemaName tableName
     ]
@@ -465,18 +492,18 @@ migrateUngroupedReadySplitIndexesSQL schemaName tableName =
 -- | Index on DLQ @group_key@, for per-group failure listings.
 createDLQGroupKeyIndexSQL :: SchemaName -> TableName -> Text
 createDLQGroupKeyIndexSQL schemaName tableName =
-  indexSQL ("idx_" <> tableName <> "_dlq_group_key") (jobQueueDLQTable schemaName tableName) "group_key" Nothing
+  indexSQL (queueIndexName tableName "dlq_group_key") (jobQueueDLQTable schemaName tableName) "group_key" Nothing
 
 -- | Index on DLQ @failed_at@, for the most-recent-first listing.
 createDLQFailedAtIndexSQL :: SchemaName -> TableName -> Text
 createDLQFailedAtIndexSQL schemaName tableName =
-  indexSQL ("idx_" <> tableName <> "_dlq_failed_at") (jobQueueDLQTable schemaName tableName) "failed_at DESC" Nothing
+  indexSQL (queueIndexName tableName "dlq_failed_at") (jobQueueDLQTable schemaName tableName) "failed_at DESC" Nothing
 
 -- | Index on DLQ @parent_id@, for per-parent child lookups and counts.
 createDLQParentIdIndexSQL :: SchemaName -> TableName -> Text
 createDLQParentIdIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_dlq_parent_id")
+    (queueIndexName tableName "dlq_parent_id")
     (jobQueueDLQTable schemaName tableName)
     "parent_id"
     (Just "parent_id IS NOT NULL")
@@ -485,7 +512,7 @@ createDLQParentIdIndexSQL schemaName tableName =
 createDedupKeyIndexSQL :: SchemaName -> TableName -> Text
 createDedupKeyIndexSQL schemaName tableName =
   uniqueIndexSQL
-    ("idx_" <> tableName <> "_dedup_key")
+    (queueIndexName tableName "dedup_key")
     (jobQueueTable schemaName tableName)
     "dedup_key"
     (Just "dedup_key IS NOT NULL")
@@ -494,7 +521,7 @@ createDedupKeyIndexSQL schemaName tableName =
 createParentIdIndexSQL :: SchemaName -> TableName -> Text
 createParentIdIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_parent_id")
+    (queueIndexName tableName "parent_id")
     (jobQueueTable schemaName tableName)
     "parent_id"
     (Just "parent_id IS NOT NULL")

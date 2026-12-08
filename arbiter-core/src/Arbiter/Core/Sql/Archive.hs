@@ -59,8 +59,8 @@ archiveAckCte schemaName tableName ackCte =
 
 -- | Set a completed root job's stored @result@ on its archive row. No-ops without
 -- an archive row.
-updateArchiveResultSQL :: SchemaName -> TableName -> Value -> Int64 -> Query ()
-updateArchiveResultSQL schemaName tableName result jobId =
+updateArchiveResultSQL :: SchemaName -> TableName -> Int64 -> Value -> Query ()
+updateArchiveResultSQL schemaName tableName jobId result =
   let archiveTbl = jobQueueArchiveTable schemaName tableName
    in [sql|UPDATE ${archiveTbl} SET result = #{result :: CJsonb} WHERE job_id = #{jobId :: CInt8}|]
 

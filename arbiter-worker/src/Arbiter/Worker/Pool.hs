@@ -17,6 +17,7 @@ import Arbiter.Core.JobResult
 import Arbiter.Core.Listen qualified as Listen
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.Threads (micros)
 import Arbiter.Core.QueueRegistry (RegistryTables (..))
 import Arbiter.Core.Trace (ConsumeShape, consumeSpanFor, toConsumeShape)
 import Control.Exception qualified as E
@@ -118,13 +119,8 @@ runWorkerPool config = do
   mode <- poolMode config statements
   effectsFor <- poolEffects config statements consumeSpan
 
-  tryAny (registerSelf config schemaName queueName)
-    >>= either
-      ( \exception ->
-          warnEx (logConfig config) "Worker registry insert failed, starting paused" exception
-            *> atomically (writePause config True)
-      )
-      (traverse_ (atomically . writePause config))
+  tryWarnWith (logConfig config) "Worker registry insert failed, starting paused" (Just True) (registerSelf config schemaName queueName)
+    >>= traverse_ (atomically . writePause config)
   tryWarn
     (logConfig config)
     "Retiring cron schedules failed"
@@ -263,28 +259,21 @@ drainPool
   -> m ()
 drainPool logCfg mTimeout workQueue claimsStopped = do
   tryLog logCfg Info "Starting graceful shutdown. Draining in-flight jobs..."
-  result <- case mTimeout of
-    Nothing -> Right () <$ drainLoop
-    Just timeoutSecs ->
-      Async.race (threadDelay (Ops.micros timeoutSecs)) waitForDrain
+  result <- Async.race (maybe (forever logProgress) (threadDelay . micros) mTimeout) waitForDrain
   case result of
     Right () -> tryLog logCfg Info "All workers are now idle. Graceful shutdown complete."
     Left () -> tryLog logCfg Warning "Graceful shutdown timed out. Some jobs may still be in-flight."
   where
     waitForDrain = atomically (claimsStopped *> (inFlight workQueue >>= checkSTM . (== 0)))
-    drainLoop = do
-      drainOrTick <- Async.race (threadDelay (Ops.micros drainProgressInterval)) waitForDrain
-      case drainOrTick of
-        Right () -> pure ()
-        Left () -> do
-          (busy, qLen) <- atomically ((,) <$> busyCount workQueue <*> queuedCount workQueue)
-          tryLog logCfg Info $
-            "Graceful shutdown: waiting for "
-              <> showText busy
-              <> " busy worker(s), "
-              <> showText qLen
-              <> " job(s) in queue..."
-          drainLoop
+    logProgress = do
+      threadDelay (micros drainProgressInterval)
+      (busy, qLen) <- atomically ((,) <$> busyCount workQueue <*> queuedCount workQueue)
+      tryLog logCfg Info $
+        "Graceful shutdown: waiting for "
+          <> showText busy
+          <> " busy worker(s), "
+          <> showText qLen
+          <> " job(s) in queue..."
 
 -- | Ticks at most once per 'workerHeartbeatInterval', gated by a proof-of-work signal unless paused.
 -- Each tick bumps @arbiter_workers.last_heartbeat@, reconciles the registry
@@ -305,7 +294,7 @@ heartbeatLoop config schemaName queueName = do
     logCfg = logConfig config
     sig = heartbeatSignal config
     readShuttingDown = isShuttingDown (workerStateVar config)
-    cadenceMicros = Ops.micros (workerHeartbeatInterval config)
+    cadenceMicros = micros (workerHeartbeatInterval config)
     throttledWait = do
       delayVar <- registerDelay cadenceMicros
       atomically $ do

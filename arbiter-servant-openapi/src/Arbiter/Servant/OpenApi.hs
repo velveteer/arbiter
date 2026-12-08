@@ -31,14 +31,7 @@ import Arbiter.Core.Job.Types
   , JobStatus
   , PayloadKeys (PayloadKeys)
   , Stored
-  , defaultJob
   , jobStatusToText
-  , setArchiveFor
-  , setDedupKey
-  , setGroupKey
-  , setMaxAttempts
-  , setNotVisibleUntil
-  , setPriority
   )
 import Arbiter.Core.Job.Types.Internal (JobRecord (Job))
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (RateLimitKey))
@@ -591,18 +584,10 @@ instance (ToSchema payload) => ToSchema (ApiJobWrite payload) where
   declareNamedSchema _ =
     carrying @payload
       $ objectSchema "JobWrite" ["payload"]
-      $ ( \value group priority visibleAt dedup attempts retention ->
-            setArchiveFor retention
-              . setMaxAttempts attempts
-              . setDedupKey dedup
-              . setNotVisibleUntil visibleAt
-              . setPriority priority
-              . setGroupKey group
-              $ defaultJob value
-        )
+      $ mkApiJobWrite
         <$> payloadProp @payload "payload"
         <*> opt @Text "groupKey"
-        <*> prop @Int32 "priority"
+        <*> (Just <$> prop @Int32 "priority")
         <*> opt @UTCTime "notVisibleUntil"
         <*> opt @DedupKey "dedupKey"
         <*> opt @Int32 "maxAttempts"

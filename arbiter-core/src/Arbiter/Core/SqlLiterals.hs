@@ -18,6 +18,7 @@ module Arbiter.Core.SqlLiterals
   , sharedTable
   , lockGroupKeyOnConflictSQL
   , dollarQuote
+  , addColumnSQL
   ) where
 
 import Data.Text (Text)
@@ -77,3 +78,7 @@ lockGroupKeyOnConflictSQL = "ON CONFLICT (group_key) DO UPDATE SET group_key = E
 -- | The plpgsql function-body delimiter.
 dollarQuote :: Text
 dollarQuote = "$$"
+
+-- | @ALTER TABLE ... ADD COLUMN IF NOT EXISTS@ for one column definition.
+addColumnSQL :: Text -> Text -> Text
+addColumnSQL table column = "ALTER TABLE " <> table <> " ADD COLUMN IF NOT EXISTS " <> column <> ";"

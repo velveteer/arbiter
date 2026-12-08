@@ -42,8 +42,9 @@ import Arbiter.Core.Job.Schema
   , jobQueueDLQTable
   , jobQueueTable
   , maintenanceFunctionNames
+  , queueIndexName
   )
-import Arbiter.Core.SqlLiterals (dollarQuote, intLiteral, sharedTable, textLiteral)
+import Arbiter.Core.SqlLiterals (addColumnSQL, dollarQuote, intLiteral, sharedTable, textLiteral)
 
 -- | Qualified name of the global per-key in-flight count table.
 arbiterConcurrencyTable :: SchemaName -> Text
@@ -94,17 +95,17 @@ createConcurrencyTableSQL schemaName =
 addConcurrencyColumnsSQL :: SchemaName -> TableName -> Text
 addConcurrencyColumnsSQL schemaName tableName =
   T.unlines
-    [ "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS concurrency_key TEXT;"
-    , "ALTER TABLE " <> jobQueueTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS concurrency_prefix TEXT;"
-    , "ALTER TABLE " <> jobQueueDLQTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS concurrency_key TEXT;"
-    , "ALTER TABLE " <> jobQueueDLQTable schemaName tableName <> " ADD COLUMN IF NOT EXISTS concurrency_prefix TEXT;"
+    [ addColumnSQL (jobQueueTable schemaName tableName) "concurrency_key TEXT"
+    , addColumnSQL (jobQueueTable schemaName tableName) "concurrency_prefix TEXT"
+    , addColumnSQL (jobQueueDLQTable schemaName tableName) "concurrency_key TEXT"
+    , addColumnSQL (jobQueueDLQTable schemaName tableName) "concurrency_prefix TEXT"
     ]
 
 -- | Partial index on @concurrency_key@ over keyed jobs, for the recount and the prune.
 createConcurrencyIndexSQL :: SchemaName -> TableName -> Text
 createConcurrencyIndexSQL schemaName tableName =
   indexSQL
-    ("idx_" <> tableName <> "_concurrency")
+    (queueIndexName tableName "concurrency")
     (jobQueueTable schemaName tableName)
     "concurrency_key"
     (Just "concurrency_key IS NOT NULL")

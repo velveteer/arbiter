@@ -7,6 +7,7 @@ module Arbiter.Servant.Types
   ( -- * Jobs
     ApiJobWithStatus (..)
   , ApiJobWrite (..)
+  , mkApiJobWrite
   , JobResponse (..)
   , JobsResponse (..)
   , RescheduleRequest (..)
@@ -123,9 +124,7 @@ import Data.Aeson
   , pairs
   , withObject
   , withText
-  , (.!=)
   , (.:)
-  , (.:!)
   , (.:?)
   , (.=)
   )
@@ -133,7 +132,7 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types (Object, Pair, Parser)
 import Data.ByteString.Lazy.Char8 qualified as LBS8
 import Data.Char (isSpace)
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import Data.Map.Strict (Map)
 import Data.Proxy (Proxy (..))
 import Data.String (IsString)
@@ -179,22 +178,41 @@ instance (ToJSON payload) => ToJSON (ApiJobWrite payload) where
       ]
 
 instance (FromJSON payload) => FromJSON (ApiJobWrite payload) where
-  parseJSON = withObject "JobWrite" $ \obj -> do
-    payload <- obj .: "payload"
-    group <- obj .:? "groupKey"
-    priority <- obj .:? "priority"
-    visibleAt <- obj .:? "notVisibleUntil"
-    dedup <- obj .:? "dedupKey"
-    attempts <- obj .:? "maxAttempts"
-    retention <- obj .:! "archiveFor" .!= Nothing
-    pure . ApiJobWrite
-      $ Arb.setArchiveFor retention
-      $ Arb.setMaxAttempts attempts
-      $ Arb.setDedupKey dedup
-      $ Arb.setNotVisibleUntil visibleAt
-      $ maybe id Arb.setPriority priority
-      $ Arb.setGroupKey group
-      $ Arb.defaultJob payload
+  parseJSON = withObject "JobWrite" $ \obj ->
+    mkApiJobWrite
+      <$> obj .: "payload"
+      <*> obj .:? "groupKey"
+      <*> obj .:? "priority"
+      <*> obj .:? "notVisibleUntil"
+      <*> obj .:? "dedupKey"
+      <*> obj .:? "maxAttempts"
+      <*> obj .:? "archiveFor"
+
+-- | A job write from the fields the REST API accepts. A missing priority keeps the
+-- default.
+mkApiJobWrite
+  :: payload
+  -> Maybe Text
+  -- ^ Group key
+  -> Maybe Int32
+  -- ^ Priority
+  -> Maybe UTCTime
+  -- ^ Not visible until
+  -> Maybe Arb.DedupKey
+  -> Maybe Int32
+  -- ^ Max attempts
+  -> Maybe Int32
+  -- ^ Archive retention
+  -> ApiJobWrite payload
+mkApiJobWrite payload group priority visibleAt dedup attempts retention =
+  ApiJobWrite
+    . Arb.setArchiveFor retention
+    . Arb.setMaxAttempts attempts
+    . Arb.setDedupKey dedup
+    . Arb.setNotVisibleUntil visibleAt
+    . maybe id Arb.setPriority priority
+    . Arb.setGroupKey group
+    $ Arb.defaultJob payload
 
 -- | Page size of a listing, with the size it takes when the request omits it.
 newtype PageSize (def :: Nat) = PageSize {unPageSize :: Int}
@@ -380,7 +398,7 @@ instance ToJSON MaintenanceResponse where
 
 instance FromJSON MaintenanceResponse where
   parseJSON = withObject "MaintenanceResponse" $ \obj ->
-    MaintenanceResponse <$> obj .: "ops" <*> obj .:? "failed" .!= []
+    MaintenanceResponse <$> obj .: "ops" <*> obj .: "failed"
 
 -- | JSON that a request can leave out. An empty body decodes as 'Nothing'. A request
 -- with no content type is read as this type and must have an empty body.

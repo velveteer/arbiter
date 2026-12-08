@@ -23,6 +23,7 @@ module Arbiter.Core.JobTree
 import Control.Exception (Exception)
 import Control.Monad (when)
 import Data.Aeson (Object, Value (..))
+import Data.Function (on)
 import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
@@ -133,20 +134,16 @@ insertJobTree schemaName tableName tree =
       inserted <-
         Ops.insertJobTreeNodeStamped schemaName tableName stamp mParentId (Just emptyState) susp jobW
           >>= orFail "insertJobTree: parent insert failed (dedup conflict)"
-      descendants <- insertChildren (primaryKey inserted) (NE.toList children)
+      descendants <- concat <$> traverse (insertRun (primaryKey inserted)) (NE.groupBy ((==) `on` isLeaf) children)
       pure (inserted :| descendants)
       where
         -- Batch adjacent leaves. Nested trees keep their position.
-        insertChildren _ [] = pure []
-        insertChildren parentPK children'@(Leaf _ : _) = do
-          let (leaves, rest) = span isLeaf children'
-              leafWrites = [job | Leaf job <- leaves]
+        insertRun parentPK run@(Leaf _ :| _) = do
+          let leafWrites = [job | Leaf job <- NE.toList run]
           leafJobs <- Ops.insertJobTreeLeavesStamped schemaName tableName stamp parentPK leafWrites
           when (length leafJobs /= length leafWrites)
             $ UE.throwIO
             $ TreeInsertFailed "insertJobTree: leaf batch insert had dedup conflicts"
-          (leafJobs <>) <$> insertChildren parentPK rest
-        insertChildren parentPK (subTree : rest) = do
-          subTreeJobs <- go stamp (Just parentPK) True subTree
-          remaining <- insertChildren parentPK rest
-          pure (NE.toList subTreeJobs <> remaining)
+          pure leafJobs
+        insertRun parentPK subTrees =
+          concatMap NE.toList <$> traverse (go stamp (Just parentPK) True) (NE.toList subTrees)

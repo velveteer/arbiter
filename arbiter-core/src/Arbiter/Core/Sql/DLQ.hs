@@ -64,8 +64,8 @@ sweepableGuard =
 
 -- | Move a job to the DLQ in one statement. Copy the carried job columns
 -- ('Arbiter.Core.Sql.Jobs.dlqCarriedCols') and the failure message.
-moveToDLQSQL :: DLQMove -> SchemaName -> TableName -> Int64 -> Int64 -> Text -> Query Int64
-moveToDLQSQL move schemaName tableName jobId cseq errorMsg =
+moveToDLQSQL :: SchemaName -> TableName -> DLQMove -> Int64 -> Int64 -> Text -> Query Int64
+moveToDLQSQL schemaName tableName move jobId cseq errorMsg =
   let tbl = jobQueueTable schemaName tableName
       dlqTbl = jobQueueDLQTable schemaName tableName
       exhausted = mwhen (move == MoveIfExhausted) [text|AND ${sweepableGuard}|]

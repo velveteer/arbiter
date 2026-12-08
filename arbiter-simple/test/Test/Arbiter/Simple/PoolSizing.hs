@@ -82,7 +82,7 @@ spec connStr = do
     it "rejects a retired cron schedule still in cronJobs" $ do
       let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
           handler _conn _job = pure ()
-          Right nightly = cronJob "nightly" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (SimpleTask "nightly"))
+      Right nightly <- pure (cronJob "nightly" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (SimpleTask "nightly")))
       config <- transactionalWorkerConfig 1 handler :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
       validateWorkerConfig config {cronJobs = [nightly], retiredCronJobs = ["nightly"]} `shouldSatisfy` isLeft
 

@@ -30,6 +30,7 @@ module Arbiter.Core.Sql.Tree
   , getParentIdsSQL
   , advisoryXactLockAncestorsSQL
   , advisoryXactLockManySQL
+  , jobLockKey
   , jobExistsSQL
   , insertResultSQL
   , insertResultsBatchSQL
@@ -56,7 +57,7 @@ import Arbiter.Core.Job.Schema
   , jobQueueResultsTable
   , jobQueueTable
   )
-import Arbiter.Core.Sql.QQ (sql, stmt)
+import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Core.SqlLiterals (intLiteral, textLiteral)
 
@@ -508,7 +509,7 @@ jobExistsSQL schemaName tableName jobId =
 advisoryXactLockAncestorsSQL :: SchemaName -> TableName -> Bool -> [Int64] -> Query (Maybe Text)
 advisoryXactLockAncestorsSQL schemaName tableName shareAbove jobIds =
   let tbl = jobQueueTable schemaName tableName
-      key = schemaName <> "." <> tableName
+      key = jobLockKey schemaName tableName
    in [sql|
         WITH RECURSIVE ancestors AS (
           SELECT id, parent_id, 0 AS depth FROM ${tbl} WHERE id = ANY(#{jobIds :: [CInt8]})
@@ -538,11 +539,16 @@ getParentIdsSQL schemaName tableName jobIds =
   let tbl = jobQueueTable schemaName tableName
    in [sql|SELECT @{parent_id :: Maybe CInt8} FROM ${tbl} WHERE id = ANY(#{jobIds :: [CInt8]})|]
 
--- | Take the transaction-scoped advisory locks keyed by a @schema.table@ string and
--- the ids named, ascending, in one round trip.
-advisoryXactLockManySQL :: Text -> [Int64] -> Query (Maybe Text)
-advisoryXactLockManySQL =
-  [stmt|SELECT pg_advisory_xact_lock(hashtextextended(#{key :: CText}, id))::text AS @{result :: Maybe CText} FROM unnest(#{pids :: [CInt8]}::bigint[]) AS job_ids(id) ORDER BY id|]
+-- | The @schema.table@ string that keys a queue's job advisory locks.
+jobLockKey :: SchemaName -> TableName -> Text
+jobLockKey schemaName tableName = schemaName <> "." <> tableName
+
+-- | Take the transaction-scoped advisory locks of the ids named, ascending, in one
+-- round trip.
+advisoryXactLockManySQL :: SchemaName -> TableName -> [Int64] -> Query (Maybe Text)
+advisoryXactLockManySQL schemaName tableName pids =
+  let key = jobLockKey schemaName tableName
+   in [sql|SELECT pg_advisory_xact_lock(hashtextextended(#{key :: CText}, id))::text AS @{result :: Maybe CText} FROM unnest(#{pids :: [CInt8]}::bigint[]) AS job_ids(id) ORDER BY id|]
 
 -- ---------------------------------------------------------------------------
 -- Results Table Operations
@@ -601,8 +607,8 @@ getDLQChildErrorsByParentSQL schemaName tableName parentId =
       |]
 
 -- | Snapshot child results into @parent_state@ before a DLQ move.
-persistParentStateSQL :: SchemaName -> TableName -> Value -> Int64 -> Query ()
-persistParentStateSQL schemaName tableName parentState jobId =
+persistParentStateSQL :: SchemaName -> TableName -> Int64 -> Value -> Query ()
+persistParentStateSQL schemaName tableName jobId parentState =
   let tbl = jobQueueTable schemaName tableName
    in [sql|
         UPDATE ${tbl} SET parent_state = #{parentState :: CJsonb}, updated_at = NOW() WHERE id = #{jobId :: CInt8}

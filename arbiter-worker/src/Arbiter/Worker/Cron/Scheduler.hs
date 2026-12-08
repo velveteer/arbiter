@@ -22,6 +22,7 @@ import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Job.Types (DedupKey (IgnoreDuplicate), setDedupKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter, getSchema, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.Threads (micros)
 import Control.Monad (unless, void, when)
 import Control.Monad.IO.Class (MonadIO)
 import Data.Either (fromRight)
@@ -353,7 +354,7 @@ maxTickDelay = 120
 computeDelayMicros :: UTCTime -> Int
 computeDelayMicros now =
   let nextMinute = truncateToMinute (addUTCTime oneMinute now)
-   in max 0 (min (Ops.micros maxTickDelay) (Ops.micros (diffUTCTime nextMinute now)))
+   in max 0 (min (micros maxTickDelay) (micros (diffUTCTime nextMinute now)))
 
 -- | Why the scheduler woke.
 data WakeReason = WakeShutdown | WakeMinute | WakeRunNow

@@ -136,8 +136,8 @@ bumpGateStateSQL schemaName task payload =
 
 -- | Publish what the task computed, stamped with the claim the work started from.
 -- The gate's interval restarts from the publish.
-setGateMetadataSQL :: SchemaName -> Value -> UTCTime -> Text -> Query ()
-setGateMetadataSQL schemaName metadata claimedAt task =
+setGateMetadataSQL :: SchemaName -> Text -> Value -> UTCTime -> Query ()
+setGateMetadataSQL schemaName task metadata claimedAt =
   let tbl = arbiterGatesTable schemaName
    in [sql|
         UPDATE ${tbl}

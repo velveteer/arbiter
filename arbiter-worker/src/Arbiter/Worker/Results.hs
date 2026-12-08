@@ -31,10 +31,8 @@ childResults
   -> m (Map Int64 (Either Text (ResultOf m payload)), Map Int64 Text)
 childResults job = do
   schema <- getSchema
-  (results, failures, snapshot, dlqFailures) <-
-    Ops.readChildResultsRaw schema (queueName job) (primaryKey job)
-  let raw = Ops.mergeRawChildResults results failures snapshot
-  pure (Map.map (>>= decodeJobResult) raw, dlqFailures)
+  raw <- Ops.readChildResultsRaw schema (queueName job) (primaryKey job)
+  pure (Map.map (>>= decodeJobResult) (Ops.mergeRawChildResults raw), Ops.rawDLQErrors raw)
 
 -- | 'childResults' with successfully decoded values combined through 'Monoid'.
 mergedChildResults

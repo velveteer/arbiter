@@ -1849,10 +1849,12 @@ operationsSpec mkMessage mkResult runM = do
           schemaName
           (HL.queueTable @payload @m)
           "max attempts exceeded (reaper sweep)"
-          (primaryKey inserted)
-          (claimSeq (head claimed))
-          Nothing
-          False
+          Ops.DLQMoveTarget
+            { Ops.moveJobId = primaryKey inserted
+            , Ops.moveClaimSeq = claimSeq (head claimed)
+            , Ops.moveParentId = Nothing
+            , Ops.moveRollup = False
+            }
       moved `shouldBe` 0
       dlqAll env >>= (`shouldBe` [])
       getJob env (primaryKey inserted) >>= (`shouldSatisfy` isJust)
@@ -2844,8 +2846,8 @@ operationsSpec mkMessage mkResult runM = do
       -- The parent is resumed
       Just parentResumed <- getJob env (primaryKey parent)
       suspended parentResumed `shouldBe` False
-      (_, childFailures, _, _) <- runM env (HL.readChildResultsRaw @payload (primaryKey parent))
-      Map.keys childFailures `shouldBe` [primaryKey (head claimedChild)]
+      raw <- runM env (HL.readChildResultsRaw @payload (primaryKey parent))
+      Map.keys (HL.rawChildErrors raw) `shouldBe` [primaryKey (head claimedChild)]
 
     it "moveToDLQ snapshots the rollup's own child results before the cascade" $ \env -> do
       Right (parent :| _) <-
@@ -2864,9 +2866,9 @@ operationsSpec mkMessage mkResult runM = do
 
       [dlq] <- dlqAll env
       Just requeued <- runM env (HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey dlq))
-      (results, failures, snapshot, _) <- runM env (HL.readChildResultsRaw @payload (primaryKey requeued))
-      Map.keys results `shouldBe` []
-      Map.keys (HL.mergeRawChildResults results failures snapshot) `shouldBe` [primaryKey child]
+      raw <- runM env (HL.readChildResultsRaw @payload (primaryKey requeued))
+      Map.keys (HL.rawResults raw) `shouldBe` []
+      Map.keys (HL.mergeRawChildResults raw) `shouldBe` [primaryKey child]
 
     it "multi-level: grandparent wakes when all descendants complete" $ \env -> do
       -- Build: Grandparent → Parent → [Child1, Child2] using nested finalizers

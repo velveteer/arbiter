@@ -31,7 +31,7 @@ import Arbiter.Core.Exceptions (displayEx, throwInternal, throwNack)
 import Arbiter.Core.Job.Kind (HasKind (..), constructorKind, constructorKinds)
 import Arbiter.Core.Job.Status (JobStatus (Ready), jobStatusFromText)
 import Arbiter.Core.Job.Types (PayloadColumns (..), defaultJob)
-import Arbiter.Core.Operations (FilterTable (..), QueueStats, buildWhereClause, statsRowCodec)
+import Arbiter.Core.Operations (FilterTable (..), buildWhereClause, statsRowCodec)
 import Arbiter.Core.Sql.Claim (ClaimAdmission (..), claimJobsBatchedSQL)
 import Arbiter.Core.Sql.Jobs (JobFilter (..))
 import Arbiter.Core.Sql.QQ (sql)
@@ -150,8 +150,8 @@ instance HasKind Envelope where
   kindsFor = map lowerFirst (constructorKinds @KindPayload)
 
 -- | The per-queue stats query over a declared label set.
-statsSQL :: [Text] -> Query QueueStats
-statsSQL = getQueueStatsSQL statsRowCodec "arbiter" "jobs"
+statsSQL :: [Text] -> Query ()
+statsSQL = getQueueStatsSQL "arbiter" "jobs"
 
 sqlOf :: Query a -> Text
 sqlOf = T.strip . qSql
@@ -365,7 +365,7 @@ main = hspec $ do
       rendered `shouldSatisfy` T.isInfixOf "AS dlq_count FROM \"arbiter\".\"jobs_dlq\" GROUP BY 1"
 
     it "counts every queue's DLQ from the index, without the per-label pass" $ do
-      let rendered = squished (allQueueStatsSQL statsRowCodec "arbiter" [("jobs", kindsFor @KindPayload)])
+      let rendered = squished (allQueueStatsSQL "arbiter" [("jobs", kindsFor @KindPayload)])
       rendered `shouldSatisfy` T.isInfixOf "(SELECT COUNT(*)::int8 FROM \"arbiter\".\"jobs_dlq\") AS dlq_jobs"
       rendered `shouldSatisfy` (not . T.isInfixOf "dlq_by_kind")
 

@@ -125,6 +125,7 @@ module Arbiter.Core.HighLevel
   , insertResultUnsafe
   , getResultsByParent
   , getDLQChildErrorsByParent
+  , Ops.ChildResultsRaw (..)
   , readChildResultsRaw
   , Ops.mergeRawChildResults
   , persistParentState
@@ -511,7 +512,7 @@ addRateLimitTokens
   -> m Int64
 addRateLimitTokens key amount =
   withDbTransaction $ onRegistry $ \schemaName queues ->
-    Ops.addRateLimitTokens schemaName key amount >> Ops.wakeThrottledJobsForKey schemaName queues key
+    Ops.addRateLimitTokens schemaName key amount *> Ops.wakeThrottledJobsForKey schemaName queues key
 
 -- | Delete reclaimable idle (full) buckets. Returns the number pruned. The worker
 -- pool reaper runs this. A full bucket re-seeds at full on next use.
@@ -766,7 +767,7 @@ listArchiveFiltered
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
 listArchiveFiltered filters limit offset = onQueue @payload $ \schemaName tableName ->
-  Ops.listArchiveFiltered schemaName tableName filters Nothing Nothing limit offset >>= traverse Ops.typedArchiveRow
+  Ops.listArchiveFiltered schemaName tableName filters limit offset >>= traverse Ops.typedArchiveRow
 
 -- | Count filtered archived jobs.
 countArchiveFiltered
@@ -1274,14 +1275,13 @@ getDLQChildErrorsByParent parentJobId =
   onQueue @payload $ \schemaName tableName ->
     Ops.getDLQChildErrorsByParent schemaName tableName parentJobId
 
--- | Read all child data for a rollup finalizer. Returns
--- @(childId->result, childId->error, parentStateSnapshot, dlqRowId->error)@.
+-- | Read all child data for a rollup finalizer.
 readChildResultsRaw
   :: forall payload m
    . (QueueOperation m payload)
   => Int64
   -- ^ Parent job id
-  -> m (Map Int64 Value, Map Int64 Text, Maybe Value, Map Int64 Text)
+  -> m Ops.ChildResultsRaw
 readChildResultsRaw parentJobId =
   onQueue @payload $ \schemaName tableName ->
     Ops.readChildResultsRaw schemaName tableName parentJobId

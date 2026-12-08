@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
@@ -18,11 +19,11 @@ import Data.Int (Int64)
 import Data.Text (Text)
 
 import Arbiter.Core.Codec (codecColumns, joinColumns, queueRowCodec)
-import Arbiter.Core.Job.Schema (SchemaName, dlqSuffix, pauseNotifyChannelPrefix)
+import Arbiter.Core.Job.Schema (SchemaName, dlqSuffix, pauseNotifyChannelSQL)
 import Arbiter.Core.Queues (QueueRow, arbiterQueuesTable)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, rows)
-import Arbiter.Core.SqlLiterals (intLiteral, maxIdentifierBytes, textLiteral)
+import Arbiter.Core.SqlLiterals (textLiteral)
 import Arbiter.Core.Worker (arbiterWorkersTable)
 
 -- | The @arbiter_queues@ read columns, in codec order.
@@ -44,8 +45,7 @@ setQueuePausedSQL :: SchemaName -> Text -> Bool -> Query Int64
 setQueuePausedSQL schemaName queue paused =
   let tbl = arbiterQueuesTable schemaName
       workersTbl = arbiterWorkersTable schemaName
-      chanPrefix = textLiteral (pauseNotifyChannelPrefix schemaName)
-      maxIdent = intLiteral maxIdentifierBytes
+      channel = pauseNotifyChannelSQL schemaName "worker.queue_name"
    in [sql|
         WITH upsert AS (
           INSERT INTO ${tbl} AS queue_row (queue_name, paused, paused_at)
@@ -63,7 +63,7 @@ setQueuePausedSQL schemaName queue paused =
         ),
         notif AS (
           SELECT pg_notify(
-            LEFT(${chanPrefix} || worker.queue_name, ${maxIdent}),
+            ${channel},
             json_build_object(
               'worker_id', worker.worker_id,
               'paused', worker.paused OR upserted.paused

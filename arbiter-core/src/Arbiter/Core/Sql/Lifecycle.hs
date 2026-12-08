@@ -34,8 +34,8 @@ import Arbiter.Core.SqlLiterals (attemptsLeftSQL)
 -- running, and wakes a suspended parent whose last child left the queue. Returns 1,
 -- or 0 for a job gone, reclaimed or cancelled. When @archiveEnabled@, the deleted row
 -- is teed into the archive per-row on @archive_for@.
-smartAckJobSQL :: Bool -> SchemaName -> TableName -> Int64 -> Int64 -> Query Int64
-smartAckJobSQL archiveEnabled schemaName tableName =
+smartAckJobSQL :: SchemaName -> TableName -> Bool -> Int64 -> Int64 -> Query Int64
+smartAckJobSQL schemaName tableName archiveEnabled =
   let tbl = jobQueueTable schemaName tableName
       returning = if archiveEnabled then "*" else "id, parent_id, group_key" :: Text
       archived = mwhen archiveEnabled (archiveAckCte schemaName tableName "ack")
@@ -70,8 +70,8 @@ smartAckJobSQL archiveEnabled schemaName tableName =
 -- child completed. The wake check excludes acked children explicitly. Returns the
 -- ids acked or suspended. Gone or reclaimed jobs are absent. Locks rows in descending id order.
 -- The caller holds the parent locks.
-smartAckJobsBatchSQL :: Bool -> SchemaName -> TableName -> [Int64] -> [Int64] -> Query Int64
-smartAckJobsBatchSQL archiveEnabled schemaName tableName =
+smartAckJobsBatchSQL :: SchemaName -> TableName -> Bool -> [Int64] -> [Int64] -> Query Int64
+smartAckJobsBatchSQL schemaName tableName archiveEnabled =
   let tbl = jobQueueTable schemaName tableName
       returning = if archiveEnabled then "job.*" else "job.id, job.parent_id, job.group_key" :: Text
       archived = mwhen archiveEnabled (archiveAckCte schemaName tableName "ack")
@@ -141,8 +141,8 @@ setVisibilityTimeoutSQL schemaName tableName secs jobId cseq =
 -- @secs@ at or below 0 clears the lease. The statement never waits on a lock. It takes
 -- the group summaries first, then the rows, both with SKIP LOCKED, and a row whose
 -- summary or row is busy reads back unchanged. The caller attaches the row decoder.
-setVisibilityTimeoutBatchSQL :: SchemaName -> TableName -> [JobRead payload] -> Double -> Query ()
-setVisibilityTimeoutBatchSQL schemaName tableName jobs secs =
+setVisibilityTimeoutBatchSQL :: SchemaName -> TableName -> Double -> [JobRead payload] -> Query ()
+setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
   let tbl = jobQueueTable schemaName tableName
       groupsTbl = jobQueueGroupsTable schemaName tableName
       leaseUntil = leaseDeadline secs

@@ -23,6 +23,7 @@ module Arbiter.Core.Operations
   , getDLQChildErrorsByParent
   , persistParentState
   , getParentStateSnapshot
+  , ChildResultsRaw (..)
   , readChildResultsRaw
   , mergeRawChildResults
 
@@ -40,7 +41,6 @@ module Arbiter.Core.Operations
   , deadLetterRejected
 
     -- * Row decoding
-  , decodeRow
   , typedRow
   , typedDLQRow
   , typedArchiveRow
@@ -94,6 +94,7 @@ module Arbiter.Core.Operations
 
     -- * Dead-letter queue operations
   , moveToDLQ
+  , DLQMoveTarget (..)
   , moveToDLQFields
   , moveToDLQBatch
   , retryFromDLQ
@@ -109,6 +110,7 @@ module Arbiter.Core.Operations
     -- * Archive operations
   , listArchiveJobs
   , listArchiveFiltered
+  , listArchiveFilteredOrdered
   , getArchiveJobById
   , listArchiveJobsByGroup
   , countArchiveFiltered
@@ -139,8 +141,6 @@ module Arbiter.Core.Operations
   , listDLQFiltered
   , listDLQFilteredOrdered
   , countDLQFiltered
-  , listDLQJobsByParent
-  , countDLQJobsByParent
 
     -- * Admin operations
   , listJobs
@@ -239,7 +239,6 @@ module Arbiter.Core.Operations
   , runGatedState
   , runGatedStateBounded
   , setLocalStatementTimeout
-  , micros
   , gateNameFor
   , Shared (..)
   ) where
@@ -263,7 +262,7 @@ import Data.Either (fromRight, partitionEithers)
 import Data.Foldable (for_, toList, traverse_)
 import Data.Int (Int64)
 import Data.IntMap qualified as IntMap
-import Data.List (unsnoc)
+import Data.List (unfoldr, unsnoc)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict (Map)
@@ -345,7 +344,6 @@ import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Gates
   ( Shared (..)
   , gateNameFor
-  , micros
   , runGated
   , runGatedBounded
   , runGatedShared
@@ -877,7 +875,7 @@ persistParentState
   -> m Int64
 persistParentState schemaName tableName jobId state =
   MA.executeStatement
-    (Tmpl.persistParentStateSQL schemaName tableName state jobId)
+    (Tmpl.persistParentStateSQL schemaName tableName jobId state)
 
 -- | Read a job's raw @parent_state@ snapshot, which a DLQ-retried finalizer comes back
 -- carrying.
@@ -891,42 +889,50 @@ getParentStateSnapshot
 getParentStateSnapshot schemaName tableName jobId =
   join <$> MA.queryMaybe (Tmpl.getParentStateSnapshotSQL schemaName tableName jobId)
 
+-- | A rollup finalizer's child results, DLQ errors and @parent_state@ snapshot.
+data ChildResultsRaw = ChildResultsRaw
+  { rawResults :: !(Map Int64 Value)
+  -- ^ Results by child id
+  , rawChildErrors :: !(Map Int64 Text)
+  -- ^ DLQ errors by child id
+  , rawSnapshot :: !(Maybe Value)
+  , rawDLQErrors :: !(Map Int64 Text)
+  -- ^ DLQ errors by DLQ row id
+  }
+
 -- | Read child results, DLQ errors, and the @parent_state@ snapshot for a rollup
--- finalizer in a single query. Returns
--- @(childId->result, childId->error, parentStateSnapshot, dlqRowId->error)@.
+-- finalizer in a single query.
 readChildResultsRaw
   :: (MonadArbiter m)
   => SchemaName
   -> TableName
   -> Int64
   -- ^ Parent job id
-  -> m (Map Int64 Value, Map Int64 Text, Maybe Value, Map Int64 Text)
+  -> m ChildResultsRaw
 readChildResultsRaw schemaName tableName parentJobId = do
   rows <- MA.executeQuery (Tmpl.readChildResultsSQL schemaName tableName parentJobId)
-  foldM parseRow (Map.empty, Map.empty, Nothing, Map.empty) rows
+  foldM parseRow (ChildResultsRaw Map.empty Map.empty Nothing Map.empty) rows
   where
-    parseRow (!results, !errors, !snap, !dlqFailures) row = case row of
+    parseRow !raw row = case row of
       ("r", Just cid, Just val, _, _) ->
-        pure (Map.insert cid val results, errors, snap, dlqFailures)
+        pure raw {rawResults = Map.insert cid val (rawResults raw)}
       ("e", Just jid, _, mErr, Just dlqPk) ->
         let err = fromMaybe "" mErr
-         in pure (results, Map.insert jid err errors, snap, Map.insert dlqPk err dlqFailures)
+         in pure
+              raw
+                { rawChildErrors = Map.insert jid err (rawChildErrors raw)
+                , rawDLQErrors = Map.insert dlqPk err (rawDLQErrors raw)
+                }
       ("s", _, Just val, _, _) ->
-        pure (results, errors, Just val, dlqFailures)
+        pure raw {rawSnapshot = Just val}
       _ -> throwParsing $ "readChildResultsRaw: unexpected row: " <> showText row
 
 -- | Merge DLQ errors, child results and the snapshot, left-biased in that order.
-mergeRawChildResults
-  :: Map Int64 Value
-  -> Map Int64 Text
-  -> Maybe Value
-  -> Map Int64 (Either Text Value)
-mergeRawChildResults results failures mSnapshot =
-  Map.map Left failures
-    `Map.union` Map.map Right results
-    `Map.union` base
-  where
-    base = foldMap decodeOrEmpty mSnapshot
+mergeRawChildResults :: ChildResultsRaw -> Map Int64 (Either Text Value)
+mergeRawChildResults raw =
+  Map.map Left (rawChildErrors raw)
+    `Map.union` Map.map Right (rawResults raw)
+    `Map.union` foldMap decodeOrEmpty (rawSnapshot raw)
 
 -- | Collapse a batch's own dedup keys in input order, matching sequential 'insertJob'
 -- calls. An ignore key keeps its first job, a replace key its last, and a replace
@@ -1031,12 +1037,9 @@ claimJobsBatchedCached statements maxBatches
 
 -- | Split a NonEmpty list into chunks of at most @size@ elements.
 chunksOfNE :: Int -> NonEmpty a -> [NonEmpty a]
-chunksOfNE size (leader :| others) = go (leader : others)
+chunksOfNE size = unfoldr (fmap split . NE.nonEmpty) . toList
   where
-    go [] = []
-    go (next : more) =
-      let (chunk, rest) = splitAt (size - 1) more
-       in (next :| chunk) : go rest
+    split (next :| more) = first (next :|) (splitAt (size - 1) more)
 
 -- | Whether acking this job tees it into the archive (positive @archiveFor@).
 archivesOnAck :: JobRead payload -> Bool
@@ -1072,10 +1075,10 @@ mkAckStatements schemaName tableName =
     , ackBatchFor = \archiving -> if archiving then ackBatchArchiving else ackBatchPlain
     }
   where
-    ackPlain = Tmpl.smartAckJobSQL False schemaName tableName
-    ackArchiving = Tmpl.smartAckJobSQL True schemaName tableName
-    ackBatchPlain = Tmpl.smartAckJobsBatchSQL False schemaName tableName
-    ackBatchArchiving = Tmpl.smartAckJobsBatchSQL True schemaName tableName
+    ackPlain = Tmpl.smartAckJobSQL schemaName tableName False
+    ackArchiving = Tmpl.smartAckJobSQL schemaName tableName True
+    ackBatchPlain = Tmpl.smartAckJobsBatchSQL schemaName tableName False
+    ackBatchArchiving = Tmpl.smartAckJobsBatchSQL schemaName tableName True
 
 -- | A pool's statements, rendered once. A call binds only its parameters.
 data JobStatements = JobStatements
@@ -1137,7 +1140,7 @@ distinctParents = Set.toAscList . Set.fromList . catMaybes
 -- row lock the caller goes on to take.
 lockJobParents :: (MonadArbiter m) => SchemaName -> TableName -> [Maybe Int64] -> m ()
 lockJobParents schemaName tableName parents =
-  unless (null pids) $ void $ MA.executeQueryPrepared (Tmpl.advisoryXactLockManySQL (schemaName <> "." <> tableName) pids)
+  unless (null pids) $ void $ MA.executeQueryPrepared (Tmpl.advisoryXactLockManySQL schemaName tableName pids)
   where
     pids = distinctParents parents
 
@@ -1195,10 +1198,14 @@ lockJobSubtrees schemaName tableName = lockTreesWith schemaName tableName False
 
 -- | 'lockJobTrees', with the parents when the flag is set.
 lockTreesWith :: (MonadArbiter m) => SchemaName -> TableName -> Bool -> [Int64] -> m TreesLocked
-lockTreesWith _ _ _ [] = pure (TreesLocked Set.empty)
 lockTreesWith schemaName tableName withParents ids =
-  TreesLocked . Set.fromList . catMaybes
-    <$> MA.executeQuery (Tmpl.lockJobTreesSQL schemaName tableName withParents ids)
+  treesLockedBy ids (Tmpl.lockJobTreesSQL schemaName tableName withParents ids)
+
+-- | 'lockJobsAndParents', then 'lockJobTrees' over the jobs named.
+lockJobsParentsAndTrees :: (MonadArbiter m) => SchemaName -> TableName -> [(Int64, Maybe Int64)] -> m TreesLocked
+lockJobsParentsAndTrees schemaName tableName pairs = do
+  lockJobsAndParents schemaName tableName pairs
+  lockJobTrees schemaName tableName (map fst pairs)
 
 -- | Take the parents' advisory locks, then 'lockJobTrees' over the jobs named.
 lockParentsAndTrees :: (MonadArbiter m) => SchemaName -> TableName -> [Int64] -> m TreesLocked
@@ -1209,9 +1216,13 @@ lockParentsAndTrees schemaName tableName ids = do
 -- | Apply 'lockJobTrees' to the complete tree of each named job. Use these locks
 -- before tree cancellation.
 lockJobTreesFromRoot :: (MonadArbiter m) => SchemaName -> TableName -> [Int64] -> m TreesLocked
-lockJobTreesFromRoot _ _ [] = pure (TreesLocked Set.empty)
 lockJobTreesFromRoot schemaName tableName ids =
-  TreesLocked . Set.fromList . catMaybes <$> MA.executeQuery (Tmpl.lockJobTreesFromRootSQL schemaName tableName ids)
+  treesLockedBy ids (Tmpl.lockJobTreesFromRootSQL schemaName tableName ids)
+
+-- | Run a tree lock query over the ids named, unless there are none.
+treesLockedBy :: (MonadArbiter m) => [Int64] -> Q.Query (Maybe Int64) -> m TreesLocked
+treesLockedBy [] _ = pure (TreesLocked Set.empty)
+treesLockedBy _ query = TreesLocked . Set.fromList . catMaybes <$> MA.executeQuery query
 
 -- | Wake a suspended parent when all children are done. The caller holds the parent's
 -- advisory lock.
@@ -1289,7 +1300,7 @@ setVisibilityTimeoutBatch _ _ _ [] = pure []
 setVisibilityTimeoutBatch schemaName tableName timeout jobs =
   MA.executeQuery
     $ Q.rows visibilityUpdateCodec
-    $ Tmpl.setVisibilityTimeoutBatchSQL schemaName tableName jobs (realToFrac timeout)
+    $ Tmpl.setVisibilityTimeoutBatchSQL schemaName tableName (realToFrac timeout) jobs
 
 -- | Park a failed job for its retry backoff, recording the error. Returns 0 for a job
 -- another worker holds or a suspended job.
@@ -1374,27 +1385,33 @@ moveToDLQ
   -> JobRead payload
   -> m Int64
 moveToDLQ locks schemaName tableName errorMsg job = withDbTransaction $ do
-  held <- holdTreeLocks locks $ do
-    lockJobsAndParents schemaName tableName [(jobId, parentId job)]
-    lockJobTrees schemaName tableName [jobId]
+  held <- holdTreeLocks locks (lockJobsParentsAndTrees schemaName tableName [(jobId, parentId job)])
   rollup <- not . null <$> rollupIdsNow schemaName tableName [jobId]
-  fmap fst $
-    moveToDLQFieldsInner
+  fst
+    <$> moveToDLQFieldsInner
       (LocksHeld held)
       Tmpl.MoveNow
       schemaName
       tableName
       errorMsg
-      jobId
-      (claimSeq job)
-      (parentId job)
-      rollup
+      DLQMoveTarget {moveJobId = jobId, moveClaimSeq = claimSeq job, moveParentId = parentId job, moveRollup = rollup}
   where
     jobId = primaryKey job
 
 -- | The ids among these whose current row is a rollup finalizer.
 rollupIdsNow :: (MonadArbiter m) => SchemaName -> TableName -> [Int64] -> m [Int64]
 rollupIdsNow schemaName tableName ids = MA.executeQueryPrepared (Tmpl.rollupIdsSQL schemaName tableName ids)
+
+-- | The fields of a job that 'moveToDLQFields' moves.
+data DLQMoveTarget = DLQMoveTarget
+  { moveJobId :: !Int64
+  , moveClaimSeq :: !Int64
+  -- ^ Claim token (for the optimistic move check)
+  , moveParentId :: !(Maybe Int64)
+  -- ^ Parent id, if a child
+  , moveRollup :: !Bool
+  -- ^ Whether the job is a rollup finalizer
+  }
 
 -- | 'moveToDLQ' driven by scalar fields, for callers without a typed 'JobRead'.
 moveToDLQFields
@@ -1405,17 +1422,10 @@ moveToDLQFields
   -> TableName
   -> Text
   -- ^ Error message (the final error that caused the DLQ move)
-  -> Int64
-  -- ^ Job id
-  -> Int64
-  -- ^ Claim token (for the optimistic move check)
-  -> Maybe Int64
-  -- ^ Parent id, if a child
-  -> Bool
-  -- ^ Whether the job is a rollup finalizer
+  -> DLQMoveTarget
   -> m Int64
-moveToDLQFields locks move schemaName tableName errorMsg jobId cseq mParentId rollup =
-  fst <$> moveTreeToDLQFields locks move schemaName tableName errorMsg jobId cseq mParentId rollup
+moveToDLQFields locks move schemaName tableName errorMsg target =
+  fst <$> moveTreeToDLQFields locks move schemaName tableName errorMsg target
 
 -- | 'moveToDLQFields', returning the job's moved row count and its descendants' count.
 moveTreeToDLQFields
@@ -1425,13 +1435,10 @@ moveTreeToDLQFields
   -> SchemaName
   -> TableName
   -> Text
-  -> Int64
-  -> Int64
-  -> Maybe Int64
-  -> Bool
+  -> DLQMoveTarget
   -> m (Int64, Int64)
-moveTreeToDLQFields locks move schemaName tableName errorMsg jobId cseq mParentId rollup =
-  withDbTransaction $ moveToDLQFieldsInner locks move schemaName tableName errorMsg jobId cseq mParentId rollup
+moveTreeToDLQFields locks move schemaName tableName errorMsg target =
+  withDbTransaction $ moveToDLQFieldsInner locks move schemaName tableName errorMsg target
 
 -- | 'moveTreeToDLQFields' run inside the caller's transaction.
 moveToDLQFieldsInner
@@ -1441,21 +1448,15 @@ moveToDLQFieldsInner
   -> SchemaName
   -> TableName
   -> Text
-  -> Int64
-  -> Int64
-  -> Maybe Int64
-  -> Bool
+  -> DLQMoveTarget
   -> m (Int64, Int64)
-moveToDLQFieldsInner locks move schemaName tableName errorMsg jobId cseq mParentId rollup = do
-  held <-
-    holdTreeLocks
-      locks
-      (lockJobsAndParents schemaName tableName [(jobId, mParentId)] *> lockJobTrees schemaName tableName [jobId])
+moveToDLQFieldsInner locks move schemaName tableName errorMsg DLQMoveTarget {moveJobId = jobId, moveClaimSeq = cseq, moveParentId = mParentId, moveRollup = rollup} = do
+  held <- holdTreeLocks locks (lockJobsParentsAndTrees schemaName tableName [(jobId, mParentId)])
   if treeLocked held jobId then moveLocked held else pure (0, 0)
   where
     moveLocked held = do
       when rollup $ snapshotTreeRollups schemaName tableName jobId
-      rows <- countOr0 (Tmpl.moveToDLQSQL move schemaName tableName jobId cseq errorMsg)
+      rows <- countOr0 (Tmpl.moveToDLQSQL schemaName tableName move jobId cseq errorMsg)
       if rows > 0
         then do
           cascaded <- if rollup then cascadeChildrenToDLQ schemaName tableName jobId parentMovedToDLQ else pure 0
@@ -1496,8 +1497,7 @@ snapshotTreeRollups
 snapshotTreeRollups schemaName tableName parentJobId = do
   rollupIds <- MA.executeQuery (Tmpl.treeRollupIdsSQL schemaName tableName parentJobId)
   for_ rollupIds $ \rid -> do
-    (results, errors, snap, _) <- readChildResultsRaw schemaName tableName rid
-    let merged = mergeRawChildResults results errors snap
+    merged <- mergeRawChildResults <$> readChildResultsRaw schemaName tableName rid
     unless (Map.null merged)
       $ void
       $ persistParentState schemaName tableName rid (toJSON merged)
@@ -1515,10 +1515,9 @@ moveToDLQBatch
 moveToDLQBatch _ _ [] = pure 0
 moveToDLQBatch schemaName tableName jobsWithErrors = withDbTransaction $ do
   let requestedIds = map (primaryKey . fst) jobsWithErrors
-  lockJobsAndParents schemaName tableName [(primaryKey job, parentId job) | (job, _) <- jobsWithErrors]
-  rollupIds <- Set.fromList <$> rollupIdsNow schemaName tableName requestedIds
   -- Every row the move will lock, plus the trees, in one descending pass.
-  held <- lockJobTrees schemaName tableName requestedIds
+  held <- lockJobsParentsAndTrees schemaName tableName [(primaryKey job, parentId job) | (job, _) <- jobsWithErrors]
+  rollupIds <- Set.fromList <$> rollupIdsNow schemaName tableName requestedIds
   let lockedJobs = filter (treeLocked held . primaryKey . fst) jobsWithErrors
       (jobs, msgs) = unzip lockedJobs
       ids = map primaryKey jobs
@@ -1691,7 +1690,7 @@ dlqPurgeBatch = 1000
 
 -- | List archived (completed) jobs with composable filters and a typed sort
 -- (defaulting to most recent first).
-listArchiveFiltered
+listArchiveFilteredOrdered
   :: forall m payload
    . (MonadArbiter m)
   => SchemaName
@@ -1704,7 +1703,7 @@ listArchiveFiltered
   -> Int
   -- ^ Offset
   -> m [Archive.ArchiveJob (Stored payload)]
-listArchiveFiltered schemaName tableName filters mSortBy mSortDir limit offset =
+listArchiveFilteredOrdered schemaName tableName filters mSortBy mSortDir limit offset =
   map toArchiveRow
     <$> MA.executeQuery
       ( Tmpl.listArchiveFilteredSQL
@@ -1716,6 +1715,22 @@ listArchiveFiltered schemaName tableName filters mSortBy mSortDir limit offset =
           (fromIntegral offset)
       )
 
+-- | List filtered archived jobs, most recent first.
+listArchiveFiltered
+  :: forall m payload
+   . (MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> [Tmpl.JobFilter]
+  -- ^ Composable filters
+  -> Int
+  -- ^ Limit
+  -> Int
+  -- ^ Offset
+  -> m [Archive.ArchiveJob (Stored payload)]
+listArchiveFiltered schemaName tableName filters =
+  listArchiveFilteredOrdered schemaName tableName filters Nothing Nothing
+
 -- | List archived jobs (most recent first).
 listArchiveJobs
   :: forall m payload
@@ -1725,7 +1740,7 @@ listArchiveJobs
   -> Int
   -> Int
   -> m [Archive.ArchiveJob (Stored payload)]
-listArchiveJobs schemaName tableName = listArchiveFiltered schemaName tableName [] Nothing Nothing
+listArchiveJobs schemaName tableName = listArchiveFiltered schemaName tableName []
 
 -- | Fetch a single archived job by its original job id.
 getArchiveJobById
@@ -1737,7 +1752,7 @@ getArchiveJobById
   -> m (Maybe (Archive.ArchiveJob (Stored payload)))
 getArchiveJobById schemaName tableName jobId =
   listToMaybe
-    <$> listArchiveFiltered schemaName tableName [Tmpl.FilterJobId jobId] Nothing Nothing 1 0
+    <$> listArchiveFiltered schemaName tableName [Tmpl.FilterJobId jobId] 1 0
 
 -- | Delete one archived job by its archive primary key. Returns rows deleted.
 deleteArchiveJob :: (MonadArbiter m) => SchemaName -> TableName -> Int64 -> m Int64
@@ -1779,7 +1794,7 @@ updateArchiveResult
   :: (MonadArbiter m) => SchemaName -> TableName -> Int64 -> Value -> m Int64
 updateArchiveResult schemaName tableName jobId result =
   MA.executeStatement
-    (Tmpl.updateArchiveResultSQL schemaName tableName result jobId)
+    (Tmpl.updateArchiveResultSQL schemaName tableName jobId result)
 
 -- | 'updateArchiveResult' for several @(job id, result)@ pairs in one statement.
 updateArchiveResultsBatch
@@ -1800,7 +1815,7 @@ listArchiveJobsByGroup
   -> Int
   -> m [Archive.ArchiveJob (Stored payload)]
 listArchiveJobsByGroup schemaName tableName key =
-  listArchiveFiltered schemaName tableName [Tmpl.FilterGroupKey key] Nothing Nothing
+  listArchiveFiltered schemaName tableName [Tmpl.FilterGroupKey key]
 
 -- | Count archived jobs with composable filters.
 countArchiveFiltered
@@ -2005,29 +2020,6 @@ toDLQRow (dlqId, dlqFailedAt, jobSnapshot) =
     , DLQ.failedAt = dlqFailedAt
     , DLQ.jobSnapshot = jobSnapshot
     }
-
--- | List a parent's children in the DLQ, most recently failed first.
-listDLQJobsByParent
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> Int64
-  -- ^ Parent job id
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [DLQ.DLQJob (Stored payload)]
-listDLQJobsByParent schemaName tableName parentJobId =
-  listDLQFiltered schemaName tableName [Tmpl.FilterParentId parentJobId]
-
--- | Count DLQ jobs matching a @parent_id@.
-countDLQJobsByParent
-  :: (MonadArbiter m)
-  => SchemaName -> TableName -> Int64 -> m Int64
-countDLQJobsByParent schemaName tableName parentJobId =
-  countDLQFiltered schemaName tableName [Tmpl.FilterParentId parentJobId]
 
 -- | List jobs, newest first.
 listJobs
@@ -2236,27 +2228,6 @@ instance FromJSON QueueStats where
       <*> obj .: "kindCounts"
       <*> obj .: "dlqKindCounts"
 
--- | All-zero counts, the fallback for an aggregate query that returned no row.
-emptyQueueStats :: QueueStats
-emptyQueueStats =
-  QueueStats
-    { totalJobs = 0
-    , readyJobs = 0
-    , inFlightJobs = 0
-    , scheduledJobs = 0
-    , backoffJobs = 0
-    , throttledJobs = 0
-    , suspendedJobs = 0
-    , cancelledJobs = 0
-    , exhaustedJobs = 0
-    , blockedJobs = 0
-    , oldestReadyAgeSeconds = Nothing
-    , oldestInFlightAgeSeconds = Nothing
-    , dlqJobs = 0
-    , kindCounts = Map.empty
-    , dlqKindCounts = Map.empty
-    }
-
 -- | The per-status depths a 'QueueStats' carries, labelled by wire name. Blocked is
 -- a stats partition only. A row's own status reads ready.
 queueStatusCounts :: QueueStats -> [(Text, Int64)]
@@ -2309,8 +2280,7 @@ getQueueStats
   -- ^ The labels the payload declares. 'kindCounts' covers these labels.
   -> m QueueStats
 getQueueStats schemaName tableName kinds =
-  -- The aggregate query returns one row. The empty fallback covers an unexpected truncation.
-  fromMaybe emptyQueueStats <$> MA.queryMaybe (Tmpl.getQueueStatsSQL statsRowCodec schemaName tableName kinds)
+  queryOne "getQueueStats" (Q.rows statsRowCodec (Tmpl.getQueueStatsSQL schemaName tableName kinds))
 
 -- | A landing-overview row: a queue's stats, pause flag and worker counts.
 data QueueOverview = QueueOverview
@@ -2364,7 +2334,7 @@ getAllQueueStats
   -> m [QueueOverview]
 getAllQueueStats _ [] = pure []
 getAllQueueStats schemaName queueKinds =
-  MA.executeQuery (Tmpl.allQueueStatsSQL allStatsRowCodec schemaName queueKinds)
+  MA.executeQuery (Q.rows allStatsRowCodec (Tmpl.allQueueStatsSQL schemaName queueKinds))
 
 -- | One open group, read from the queue's groups summary.
 data GroupSummary = GroupSummary
@@ -2448,7 +2418,7 @@ listGroups
 listGroups schemaName tableName key limit offset = do
   found <-
     MA.executeQuery
-      (Tmpl.listGroupsSQL groupSummaryCodec schemaName tableName key (fromIntegral limit) (fromIntegral offset))
+      (Q.rows groupSummaryCodec (Tmpl.listGroupsSQL schemaName tableName key (fromIntegral limit) (fromIntegral offset)))
   traverse withStatus found
   where
     withStatus (summary, rawStatus) = do
@@ -2839,9 +2809,7 @@ sweepExhaustedForQueue
   -> m Int64
 sweepExhaustedForQueue schemaName tableName = withDbTransaction $ do
   exhausted <- MA.executeQuery (Tmpl.selectExhaustedJobsSQL schemaName tableName exhaustedSweepBatch)
-  let ids = [jobId | (jobId, _, _, _) <- exhausted]
-  lockJobsAndParents schemaName tableName [(jobId, mParentId) | (jobId, _, mParentId, _) <- exhausted]
-  held <- lockJobTrees schemaName tableName ids
+  held <- lockJobsParentsAndTrees schemaName tableName [(jobId, mParentId) | (jobId, _, mParentId, _) <- exhausted]
   sum <$> traverse (moveOne held) exhausted
   where
     moveOne held (jobId, cseq, mParentId, rollup) =
@@ -2854,10 +2822,7 @@ sweepExhaustedForQueue schemaName tableName = withDbTransaction $ do
                 schemaName
                 tableName
                 sweepError
-                jobId
-                cseq
-                mParentId
-                rollup
+                DLQMoveTarget {moveJobId = jobId, moveClaimSeq = cseq, moveParentId = mParentId, moveRollup = rollup}
           )
     sweepError = "max attempts exceeded (reaper sweep)"
 

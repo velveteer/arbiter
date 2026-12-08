@@ -10,6 +10,7 @@ module Arbiter.Worker.Logger.Internal
   , poolLog
   , tryWarn
   , tryWarnWith
+  , tryWarnEither
   ) where
 
 import Arbiter.Core.Job.Types qualified as Job
@@ -17,8 +18,9 @@ import Control.Monad (void)
 import Data.Aeson (KeyValue (..), object)
 import Data.Aeson.Types (Pair)
 import Data.List.NonEmpty (NonEmpty (..), nonEmpty, toList)
+import Data.Either (fromRight)
 import Data.Text (Text)
-import UnliftIO (MonadUnliftIO, tryAny)
+import UnliftIO (MonadUnliftIO, SomeException, tryAny)
 
 import Arbiter.Worker.Logger (LogConfig (..), LogDestination (..), LogLevel (..), tryLog, warnEx)
 
@@ -75,5 +77,11 @@ tryWarn logCfg label act = tryWarnWith logCfg label () (void act)
 
 -- | Run an action and return a fallback value if it fails.
 tryWarnWith :: (MonadUnliftIO m) => LogConfig -> Text -> a -> m a -> m a
-tryWarnWith logCfg label fallback act =
-  tryAny act >>= either (\exception -> fallback <$ warnEx logCfg label exception) pure
+tryWarnWith logCfg label fallback act = fromRight fallback <$> tryWarnEither logCfg label act
+
+-- | Run an action and log a warning if it fails, keeping the failure.
+tryWarnEither :: (MonadUnliftIO m) => LogConfig -> Text -> m a -> m (Either SomeException a)
+tryWarnEither logCfg label act = do
+  result <- tryAny act
+  either (warnEx logCfg label) (const (pure ())) result
+  pure result

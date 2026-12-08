@@ -9,7 +9,8 @@ module Arbiter.Otel.Gauges.Coordination
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.MonadArbiter (MonadArbiter)
-import Arbiter.Core.Operations (Shared (..), gateNameFor, micros, runGatedShared)
+import Arbiter.Core.Operations (Shared (..), gateNameFor, runGatedShared)
+import Arbiter.Core.Threads (micros)
 import Arbiter.Worker.Logger (LogConfig, LogLevel (Warning), tryLog)
 import Control.Exception (Exception (..), SomeException)
 import Data.IORef (newIORef, readIORef, writeIORef)

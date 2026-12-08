@@ -24,7 +24,6 @@ module Arbiter.Core.Backend
   , PoolState (..)
   , HasPoolState (..)
   , withConn
-  , pinConnection
   , withSavepointTransaction
   ) where
 
@@ -175,10 +174,6 @@ withConn action = do
     (Just conn, _) -> action conn
     (Nothing, Just connPool) -> withRunInIO $ \run -> withResource connPool (run . action)
     (Nothing, Nothing) -> throwInternal noConnection
-
--- | Pin one pooled connection for the action.
-pinConnection :: (HasPoolState conn m, MonadUnliftIO m) => m a -> m a
-pinConnection action = withConn $ \conn -> localPoolState (\st -> st {pinned = Just (conn, maybe noTransactionDepth snd (pinned st))}) action
 
 -- | Transaction bracket over the backend's own statement runner and bracket. Nests via
 -- savepoints.
