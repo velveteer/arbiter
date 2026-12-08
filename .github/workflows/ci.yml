@@ -1,8 +1,5 @@
 name: CI
 
-env:
-  RELEASE_PACKAGES: arbiter-core arbiter-migrations arbiter-worker arbiter-test arbiter-libpq arbiter-simple arbiter-hasql arbiter-orville arbiter-servant arbiter-servant-openapi arbiter-servant-ui arbiter-otel
-
 on:
   push:
     branches: [main]
@@ -94,6 +91,11 @@ jobs:
         env:
           ARBITER_TEST_CONN_STRING: "host=localhost port=5432 user=postgres password=master dbname=postgres"
         run: cabal test all
+
+      - name: Resolve packages
+        run: |
+          packages=$(bash .github/release-packages.sh)
+          echo "RELEASE_PACKAGES=$packages" >> "$GITHUB_ENV"
 
       - name: Package release libraries
         run: |

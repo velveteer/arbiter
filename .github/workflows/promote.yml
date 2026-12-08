@@ -4,11 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0.0)'
+        description: 'Release tag (e.g. v0.1.0.0 or arbiter-core-v0.1.1.0)'
         required: true
 
 env:
-  RELEASE_PACKAGES: arbiter-core arbiter-migrations arbiter-worker arbiter-test arbiter-libpq arbiter-simple arbiter-hasql arbiter-orville arbiter-servant arbiter-servant-openapi arbiter-servant-ui arbiter-otel
   RELEASE_TAG: ${{ inputs.tag }}
 
 jobs:
@@ -19,12 +18,16 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
 
+      - name: Resolve packages
+        run: |
+          packages=$(bash .github/release-packages.sh "$RELEASE_TAG")
+          echo "RELEASE_PACKAGES=$packages" >> "$GITHUB_ENV"
+
       - name: Verify candidates exist
         run: |
           set -euo pipefail
           for pkg in $RELEASE_PACKAGES; do
             version=$(awk '/^version:/ { print $2; exit }' "$pkg/$pkg.cabal")
-            test "$RELEASE_TAG" = "v$version" || { echo "Tag $RELEASE_TAG does not match $pkg version $version"; exit 1; }
             url="https://hackage.haskell.org/package/${pkg}-${version}/candidate"
             echo "Checking $url"
             status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "$url")

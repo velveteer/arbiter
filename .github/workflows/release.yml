@@ -2,10 +2,7 @@ name: Release to Hackage
 
 on:
   push:
-    tags: ['v*']
-
-env:
-  RELEASE_PACKAGES: arbiter-core arbiter-migrations arbiter-worker arbiter-test arbiter-libpq arbiter-simple arbiter-hasql arbiter-orville arbiter-servant arbiter-servant-openapi arbiter-servant-ui arbiter-otel
+    tags: ['v*', 'arbiter-*-v*']
 
 jobs:
   dashboard:
@@ -56,6 +53,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+
+      - name: Resolve packages
+        run: |
+          packages=$(bash .github/release-packages.sh "$GITHUB_REF_NAME")
+          echo "RELEASE_PACKAGES=$packages" >> "$GITHUB_ENV"
 
       - name: Install system libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends liblzma-dev
