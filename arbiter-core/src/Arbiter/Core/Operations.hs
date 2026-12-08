@@ -41,7 +41,6 @@ module Arbiter.Core.Operations
   , deadLetterRejected
 
     -- * Row decoding
-  , decodeRow
   , typedRow
   , typedDLQRow
   , typedArchiveRow
