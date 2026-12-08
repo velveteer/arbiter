@@ -583,11 +583,11 @@ updateRateLimitPolicyOverrides
   => Text
   -> RateLimitPolicyUpdate
   -> m Int64
-updateRateLimitPolicyOverrides prefix upd =
-  withDbTransaction $ onRegistry $ \schemaName queues -> do
-    affected <- Ops.updateRateLimitPolicyOverrides schemaName prefix upd
-    when (affected > 0) $ void $ Ops.wakeThrottledJobs schemaName queues prefix
-    pure affected
+updateRateLimitPolicyOverrides prefix upd = onRegistry $ \schemaName queues -> do
+  affected <- Ops.updateRateLimitPolicyOverrides schemaName prefix upd
+  -- Wake after the override commits.
+  when (affected > 0) $ void $ Ops.wakeThrottledJobs schemaName queues prefix
+  pure affected
 
 -- | Override a policy with this shape, until it is cleared. Returns rows affected.
 setRateLimit :: (MonadArbiter m, RegistryTables (RegistryOf m)) => RateLimitPolicy -> m Int64
