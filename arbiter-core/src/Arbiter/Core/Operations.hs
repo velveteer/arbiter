@@ -142,8 +142,6 @@ module Arbiter.Core.Operations
   , listDLQFiltered
   , listDLQFilteredOrdered
   , countDLQFiltered
-  , listDLQJobsByParent
-  , countDLQJobsByParent
 
     -- * Admin operations
   , listJobs
@@ -2023,29 +2021,6 @@ toDLQRow (dlqId, dlqFailedAt, jobSnapshot) =
     , DLQ.failedAt = dlqFailedAt
     , DLQ.jobSnapshot = jobSnapshot
     }
-
--- | List a parent's children in the DLQ, most recently failed first.
-listDLQJobsByParent
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> Int64
-  -- ^ Parent job id
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [DLQ.DLQJob (Stored payload)]
-listDLQJobsByParent schemaName tableName parentJobId =
-  listDLQFiltered schemaName tableName [Tmpl.FilterParentId parentJobId]
-
--- | Count DLQ jobs matching a @parent_id@.
-countDLQJobsByParent
-  :: (MonadArbiter m)
-  => SchemaName -> TableName -> Int64 -> m Int64
-countDLQJobsByParent schemaName tableName parentJobId =
-  countDLQFiltered schemaName tableName [Tmpl.FilterParentId parentJobId]
 
 -- | List jobs, newest first.
 listJobs
