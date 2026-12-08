@@ -104,8 +104,8 @@ heartbeatWorkerSQL schemaName workerId =
       |]
 
 -- | Set @paused@ for a worker and NOTIFY its effective pause state.
-setWorkerPausedSQL :: SchemaName -> Bool -> UUID -> Query Int64
-setWorkerPausedSQL schemaName paused workerId =
+setWorkerPausedSQL :: SchemaName -> UUID -> Bool -> Query Int64
+setWorkerPausedSQL schemaName workerId paused =
   let tbl = arbiterWorkersTable schemaName
       queuesTbl = arbiterQueuesTable schemaName
       channel = pauseNotifyChannelSQL schemaName "updated.queue_name"

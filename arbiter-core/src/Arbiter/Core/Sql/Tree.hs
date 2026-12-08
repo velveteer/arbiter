@@ -607,8 +607,8 @@ getDLQChildErrorsByParentSQL schemaName tableName parentId =
       |]
 
 -- | Snapshot child results into @parent_state@ before a DLQ move.
-persistParentStateSQL :: SchemaName -> TableName -> Value -> Int64 -> Query ()
-persistParentStateSQL schemaName tableName parentState jobId =
+persistParentStateSQL :: SchemaName -> TableName -> Int64 -> Value -> Query ()
+persistParentStateSQL schemaName tableName jobId parentState =
   let tbl = jobQueueTable schemaName tableName
    in [sql|
         UPDATE ${tbl} SET parent_state = #{parentState :: CJsonb}, updated_at = NOW() WHERE id = #{jobId :: CInt8}

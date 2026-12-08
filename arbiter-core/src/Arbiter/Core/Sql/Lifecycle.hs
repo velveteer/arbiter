@@ -141,8 +141,8 @@ setVisibilityTimeoutSQL schemaName tableName secs jobId cseq =
 -- @secs@ at or below 0 clears the lease. The statement never waits on a lock. It takes
 -- the group summaries first, then the rows, both with SKIP LOCKED, and a row whose
 -- summary or row is busy reads back unchanged. The caller attaches the row decoder.
-setVisibilityTimeoutBatchSQL :: SchemaName -> TableName -> [JobRead payload] -> Double -> Query ()
-setVisibilityTimeoutBatchSQL schemaName tableName jobs secs =
+setVisibilityTimeoutBatchSQL :: SchemaName -> TableName -> Double -> [JobRead payload] -> Query ()
+setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
   let tbl = jobQueueTable schemaName tableName
       groupsTbl = jobQueueGroupsTable schemaName tableName
       leaseUntil = leaseDeadline secs

@@ -54,7 +54,7 @@ heartbeatWorker schemaName workerId =
 -- | Set a worker's pause flag and notify the worker.
 setWorkerPaused :: (MonadArbiter m) => SchemaName -> UUID -> Bool -> m Int64
 setWorkerPaused schemaName workerId paused =
-  countOr0 (Sql.setWorkerPausedSQL schemaName paused workerId)
+  countOr0 (Sql.setWorkerPausedSQL schemaName workerId paused)
 
 -- | Mark a worker as gracefully draining.
 markWorkerShuttingDown :: (MonadArbiter m) => SchemaName -> UUID -> m Int64

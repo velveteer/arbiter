@@ -876,7 +876,7 @@ persistParentState
   -> m Int64
 persistParentState schemaName tableName jobId state =
   MA.executeStatement
-    (Tmpl.persistParentStateSQL schemaName tableName state jobId)
+    (Tmpl.persistParentStateSQL schemaName tableName jobId state)
 
 -- | Read a job's raw @parent_state@ snapshot, which a DLQ-retried finalizer comes back
 -- carrying.
@@ -1301,7 +1301,7 @@ setVisibilityTimeoutBatch _ _ _ [] = pure []
 setVisibilityTimeoutBatch schemaName tableName timeout jobs =
   MA.executeQuery
     $ Q.rows visibilityUpdateCodec
-    $ Tmpl.setVisibilityTimeoutBatchSQL schemaName tableName jobs (realToFrac timeout)
+    $ Tmpl.setVisibilityTimeoutBatchSQL schemaName tableName (realToFrac timeout) jobs
 
 -- | Park a failed job for its retry backoff, recording the error. Returns 0 for a job
 -- another worker holds or a suspended job.
@@ -1795,7 +1795,7 @@ updateArchiveResult
   :: (MonadArbiter m) => SchemaName -> TableName -> Int64 -> Value -> m Int64
 updateArchiveResult schemaName tableName jobId result =
   MA.executeStatement
-    (Tmpl.updateArchiveResultSQL schemaName tableName result jobId)
+    (Tmpl.updateArchiveResultSQL schemaName tableName jobId result)
 
 -- | 'updateArchiveResult' for several @(job id, result)@ pairs in one statement.
 updateArchiveResultsBatch
