@@ -91,8 +91,10 @@ module Arbiter.Core.Job.Schema
   , statementTriggerSQL
   ) where
 
+import Data.ByteString qualified as BS
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding (encodeUtf8)
 import NeatInterpolation (text)
 
 import Arbiter.Core.SqlLiterals (addColumnSQL, defaultMaxAttemptsSQL, dollarQuote, intLiteral, maxIdentifierBytes, quoteIdentifier, textLiteral)
@@ -124,13 +126,16 @@ pauseNotifyChannel schemaName = truncatedChannel (pauseNotifyChannelPrefix schem
 -- | SQL for 'pauseNotifyChannel' of the queue that the SQL expression @queueExpr@ names.
 pauseNotifyChannelSQL :: SchemaName -> Text -> Text
 pauseNotifyChannelSQL schemaName queueExpr =
-  "LEFT("
-    <> textLiteral (pauseNotifyChannelPrefix schemaName)
-    <> " || "
-    <> queueExpr
-    <> ", "
-    <> intLiteral maxIdentifierBytes
-    <> ")"
+  let prefix = textLiteral (pauseNotifyChannelPrefix schemaName)
+      limit = intLiteral maxIdentifierBytes
+   in [text|
+        (SELECT LEFT(channel.name, chars)
+         FROM (SELECT ${prefix} || ${queueExpr}) AS channel (name),
+              generate_series(${limit}, 0, -1) AS chars
+         WHERE octet_length(LEFT(channel.name, chars)) <= ${limit}
+         ORDER BY chars DESC
+         LIMIT 1)
+      |]
 
 -- | Prefix for per-queue cancel NOTIFY channels. See 'cancelNotifyChannel'.
 cancelNotifyChannelPrefix :: SchemaName -> Text
@@ -145,9 +150,14 @@ cancelNotifyChannel schemaName = truncatedChannel (cancelNotifyChannelPrefix sch
 cronRunNotifyChannel :: SchemaName -> Text
 cronRunNotifyChannel = truncatedChannel "arbiter_cron_run_"
 
--- | A channel name from a prefix and a suffix, cut to the identifier limit.
+-- | A channel name from a prefix and a suffix, cut to the identifier limit in
+-- UTF-8 bytes without splitting a character, as PostgreSQL cuts identifiers.
 truncatedChannel :: Text -> Text -> Text
-truncatedChannel prefix suffix = T.take maxIdentifierBytes (prefix <> suffix)
+truncatedChannel prefix suffix = T.take fittingChars channel
+  where
+    channel = prefix <> suffix
+    fittingChars = length (takeWhile (<= maxIdentifierBytes) (scanl1 (+) (map utf8Bytes (T.unpack channel))))
+    utf8Bytes = BS.length . encodeUtf8 . T.singleton
 
 -- | Per-table NOTIFY trigger function name.
 notifyFunctionName :: TableName -> Text

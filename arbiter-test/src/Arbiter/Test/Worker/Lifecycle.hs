@@ -986,6 +986,17 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
             map WR.workerId rows `shouldContain` [wid]
 
     describe "Queue pause" $ do
+      it "cuts the pause channel to the identifier limit in bytes, as LISTEN does" $ \_ -> do
+        let queue = T.replicate 40 "é"
+            full = Schema.pauseNotifyChannelPrefix schema <> queue
+        (rendered, listened) <- withConn connStr $ \conn -> do
+          [Only rendered] <- query conn (toQuery ("SELECT " <> Schema.pauseNotifyChannelSQL schema "?::text")) (Only queue)
+          execute_ conn ("LISTEN \"" <> full <> "\"")
+          [Only listened] <- PG.query_ conn "SELECT pg_listening_channels()"
+          pure (rendered, listened)
+        Schema.pauseNotifyChannel schema queue `shouldBe` listened
+        rendered `shouldBe` listened
+
       it "stamps paused_at on first pause and clears it on resume" $ \env -> do
         void $ runM env $ Ops.ensureQueue schema table
         void $ runM env $ Ops.setQueuePaused schema table True
