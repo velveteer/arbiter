@@ -10,7 +10,6 @@ module Arbiter.Core.Operations.Gates
   , runGatedStateBounded
   , setLocalStatementTimeout
   , gateNameFor
-  , micros
   , Shared (..)
   ) where
 
