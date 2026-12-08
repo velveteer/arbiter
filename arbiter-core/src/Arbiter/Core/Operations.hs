@@ -916,7 +916,7 @@ readChildResultsRaw schemaName tableName parentJobId = do
   rows <- MA.executeQuery (Tmpl.readChildResultsSQL schemaName tableName parentJobId)
   foldM parseRow (ChildResultsRaw Map.empty Map.empty Nothing Map.empty) rows
   where
-    parseRow raw row = case row of
+    parseRow !raw row = case row of
       ("r", Just cid, Just val, _, _) ->
         pure raw {rawResults = Map.insert cid val (rawResults raw)}
       ("e", Just jid, _, mErr, Just dlqPk) ->
