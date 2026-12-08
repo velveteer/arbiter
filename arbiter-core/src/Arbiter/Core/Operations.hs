@@ -1407,12 +1407,12 @@ rollupIdsNow schemaName tableName ids = MA.executeQueryPrepared (Tmpl.rollupIdsS
 
 -- | The fields of a job that 'moveToDLQFields' moves.
 data DLQMoveTarget = DLQMoveTarget
-  { moveJobId :: Int64
-  , moveClaimSeq :: Int64
+  { moveJobId :: !Int64
+  , moveClaimSeq :: !Int64
   -- ^ Claim token (for the optimistic move check)
-  , moveParentId :: Maybe Int64
+  , moveParentId :: !(Maybe Int64)
   -- ^ Parent id, if a child
-  , moveRollup :: Bool
+  , moveRollup :: !Bool
   -- ^ Whether the job is a rollup finalizer
   }
 
@@ -1453,7 +1453,7 @@ moveToDLQFieldsInner
   -> Text
   -> DLQMoveTarget
   -> m (Int64, Int64)
-moveToDLQFieldsInner locks move schemaName tableName errorMsg (DLQMoveTarget jobId cseq mParentId rollup) = do
+moveToDLQFieldsInner locks move schemaName tableName errorMsg DLQMoveTarget {moveJobId = jobId, moveClaimSeq = cseq, moveParentId = mParentId, moveRollup = rollup} = do
   held <- holdTreeLocks locks (lockPairsAndTrees schemaName tableName [(jobId, mParentId)])
   if treeLocked held jobId then moveLocked held else pure (0, 0)
   where
@@ -2848,7 +2848,7 @@ sweepExhaustedForQueue schemaName tableName = withDbTransaction $ do
                 schemaName
                 tableName
                 sweepError
-                (DLQMoveTarget jobId cseq mParentId rollup)
+                DLQMoveTarget {moveJobId = jobId, moveClaimSeq = cseq, moveParentId = mParentId, moveRollup = rollup}
           )
     sweepError = "max attempts exceeded (reaper sweep)"
 
