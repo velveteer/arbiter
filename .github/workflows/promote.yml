@@ -3,35 +3,62 @@ name: Promote Hackage Candidates
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag (e.g. v0.1.0.0 or arbiter-core-v0.1.1.0)'
+      release:
+        description: 'Release (v0.1.0.0 for every package, arbiter-core-v0.1.1.0 for one)'
         required: true
 
 env:
-  RELEASE_TAG: ${{ inputs.tag }}
+  RELEASE: ${{ inputs.release }}
+
+permissions:
+  contents: write
 
 jobs:
   promote:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.tag }}
 
       - name: Resolve packages
         run: |
-          packages=$(bash .github/release-packages.sh "$RELEASE_TAG")
+          packages=$(bash .github/release-packages.sh "$RELEASE")
           echo "RELEASE_PACKAGES=$packages" >> "$GITHUB_ENV"
 
-      - name: Verify candidates exist
+      - name: Refuse an existing tag
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE" > /dev/null; then
+            echo "Tag $RELEASE already exists"
+            exit 1
+          fi
+
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.14'
+          cabal-version: '3.14'
+
+      - name: Package
+        run: |
+          cabal update
+          for pkg in $RELEASE_PACKAGES; do
+            cabal sdist "$pkg"
+          done
+
+      - name: Match candidates to this commit
         run: |
           set -euo pipefail
+          mkdir -p hackage
           for pkg in $RELEASE_PACKAGES; do
             version=$(awk '/^version:/ { print $2; exit }' "$pkg/$pkg.cabal")
-            url="https://hackage.haskell.org/package/${pkg}-${version}/candidate"
-            echo "Checking $url"
-            status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "$url")
-            test "$status" = 200 || { echo "Expected candidate at $url (HTTP $status)"; exit 1; }
+            id="${pkg}-${version}"
+            published=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "https://hackage.haskell.org/package/${id}")
+            if [ "$published" = 200 ]; then
+              url="https://hackage.haskell.org/package/${id}/${id}.tar.gz"
+            else
+              url="https://hackage.haskell.org/package/${id}/candidate/${id}.tar.gz"
+            fi
+            echo "Comparing $url"
+            curl --fail --silent --show-error --location --output "hackage/${id}.tar.gz" "$url"
+            cmp "hackage/${id}.tar.gz" "dist-newstyle/sdist/${id}.tar.gz" || { echo "$url does not match ${id} built at $GITHUB_SHA"; exit 1; }
           done
 
       - name: Promote candidates
@@ -42,12 +69,22 @@ jobs:
           set -euo pipefail
           for pkg in $RELEASE_PACKAGES; do
             version=$(awk '/^version:/ { print $2; exit }' "$pkg/$pkg.cabal")
+            url="https://hackage.haskell.org/package/${pkg}-${version}"
+            status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "$url")
+            if [ "$status" = 200 ]; then
+              echo "${pkg}-${version} is already published"
+              continue
+            fi
             echo "Publishing candidate ${pkg}-${version}..."
             curl --fail --silent --show-error --output /dev/null \
               --user "$HACKAGE_USERNAME:$HACKAGE_PASSWORD" \
               --header 'Accept: text/html' --request POST \
-              "https://hackage.haskell.org/package/${pkg}-${version}/candidate/publish"
-            url="https://hackage.haskell.org/package/${pkg}-${version}"
+              "${url}/candidate/publish"
             status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "$url")
             test "$status" = 200 || { echo "Published package not found at $url (HTTP $status)"; exit 1; }
           done
+
+      - name: Tag
+        run: |
+          git tag "$RELEASE" "$GITHUB_SHA"
+          git push origin "$RELEASE"

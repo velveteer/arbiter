@@ -1,8 +1,14 @@
-name: Release to Hackage
+name: Upload Hackage Candidates
 
 on:
-  push:
-    tags: ['v*', 'arbiter-*-v*']
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Release (v0.1.0.0 for every package, arbiter-core-v0.1.1.0 for one)'
+        required: true
+
+env:
+  RELEASE: ${{ inputs.release }}
 
 jobs:
   dashboard:
@@ -56,7 +62,7 @@ jobs:
 
       - name: Resolve packages
         run: |
-          packages=$(bash .github/release-packages.sh "$GITHUB_REF_NAME")
+          packages=$(bash .github/release-packages.sh "$RELEASE")
           echo "RELEASE_PACKAGES=$packages" >> "$GITHUB_ENV"
 
       - name: Install system libraries
