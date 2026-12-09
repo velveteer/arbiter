@@ -259,15 +259,15 @@ connectionLoop :: RunningHub -> ListenConn -> IO () -> IO ()
 connectionLoop hub conn onReady = do
   desired <- reconcile hub conn
   onReady
-  loop desired
+  lastActive <- getMonotonicTime >>= newIORef
+  registerDelay pingIdleMicros >>= loop lastActive desired
   where
-    loop desired = do
+    loop lastActive desired idle = do
       mNotify <- listenNotifies conn
       case mNotify of
-        Just notification -> dispatch hub notification >> loop desired
+        Just notification -> dispatch hub notification >> loop lastActive desired idle
         Nothing -> do
           socketFd <- listenSocket conn >>= maybe (throwInternal "connection has no socket") pure
-          idle <- registerDelay pingIdleMicros
           wake <-
             bracket (threadWaitReadSTM socketFd) snd $ \(waitRead, _) ->
               atomically $
@@ -275,12 +275,19 @@ connectionLoop hub conn onReady = do
                   `orElse` (Changed <$ (readTVar (hubHandlers hub) >>= check . (/= desired) . Map.keysSet))
                   `orElse` (Idle <$ (readTVar idle >>= check))
           case wake of
-            Idle -> ping conn >> loop desired
-            Readable -> consume >> loop desired
-            Changed -> consume >> reconcile hub conn >>= loop
-    consume = do
+            Idle -> nextIdle lastActive >>= loop lastActive desired
+            Readable -> consume lastActive >> loop lastActive desired idle
+            Changed -> consume lastActive >> reconcile hub conn >>= \changed -> loop lastActive changed idle
+    consume lastActive = do
       consumed <- listenConsumeInput conn
       unless consumed $ throwInternal "consumeInput failed"
+      getMonotonicTime >>= writeIORef lastActive
+    nextIdle lastActive = do
+      quiet <- (-) <$> getMonotonicTime <*> readIORef lastActive
+      let remaining = pingIdleMicros - floor (quiet * microsPerSecond)
+      if remaining > 0
+        then registerDelay remaining
+        else ping conn >> getMonotonicTime >>= writeIORef lastActive >> registerDelay pingIdleMicros
 
 -- | What ended the hub's wait on its connection.
 data Wake = Readable | Changed | Idle

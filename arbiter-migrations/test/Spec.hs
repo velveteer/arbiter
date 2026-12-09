@@ -17,7 +17,7 @@ import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTableName)
 import Arbiter.Core.RateLimit.Spec (Durability (Durable), RateLimitPolicy (..))
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Control.Concurrent.Async (replicateConcurrently)
-import Control.Exception (bracket, bracket_)
+import Control.Exception (SomeException, bracket, bracket_, try)
 import Control.Monad (void)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
@@ -419,24 +419,31 @@ migrationLockTests connStr =
               migrate ddlBounded
           assertBool "expected a table lock timeout" (tableLockTimedOut held)
           migrate ddlBounded >>= shouldMigrate
-    , testCase "replaces a stale trigger function on the next run" $
+    , testCase "rolls back a failed run whole by default" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          void . PG.execute_ conn . sql $
+            "CREATE SCHEMA "
+              <> lockSchema
+              <> "; CREATE VIEW "
+              <> lockSchema
+              <> ".lock_probe_jobs_groups AS SELECT 1 AS blocker"
+          outcome <- try (migrate defaultMigrationConfig) :: IO (Either SomeException (MigrationResult String))
+          assertBool "expected the run to fail" (either (const True) (/= MigrationSuccess) outcome)
+          [PG.Only jobsTable] <-
+            PG.query conn "SELECT to_regclass(?)::text" (PG.Only (lockSchema <> ".lock_probe_jobs"))
+          jobsTable @?= (Nothing :: Maybe Text)
+    , testCase "replaces an older trigger function on the next run" $
         withFreshSchema connStr lockSchema $ \conn -> do
           migrate defaultMigrationConfig >>= shouldMigrate
-          void . PG.execute_ conn . sql $
-            "CREATE OR REPLACE FUNCTION "
-              <> lockSchema
-              <> "."
-              <> groupsInsertFunction
-              <> "() RETURNS trigger AS $$ BEGIN RETURN NULL; END $$ LANGUAGE plpgsql"
+          stubGroupsInsert conn "arbiter-trigger-functions:v0"
           migrate defaultMigrationConfig >>= shouldMigrate
-          bodies <-
-            PG.query
-              conn
-              "SELECT function.prosrc FROM pg_proc function \
-              \JOIN pg_namespace namespace ON namespace.oid = function.pronamespace \
-              \WHERE namespace.nspname = ? AND function.proname = ?"
-              (lockSchema, groupsInsertFunction)
-          assertBool "expected the current function body" (any (T.isInfixOf "group_key" . PG.fromOnly) bodies)
+          groupsInsertBody conn >>= assertBool "expected the current function body" . T.isInfixOf "group_key"
+    , testCase "keeps a newer trigger function" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          stubGroupsInsert conn "arbiter-trigger-functions:v999"
+          migrate defaultMigrationConfig >>= shouldMigrate
+          groupsInsertBody conn >>= assertBool "expected the newer function body" . not . T.isInfixOf "group_key"
     ]
   where
     migrate = migrateIn lockSchema
@@ -445,6 +452,24 @@ migrationLockTests connStr =
     mixedCaseSchema = "Arbiter_MixedCase_Test"
     ddlBounded = defaultMigrationConfig {ddlLockTimeout = Just 0.25}
     groupsInsertFunction = "maintain_lock_probe_jobs_groups_insert" :: Text
+    qualifiedGroupsInsert = lockSchema <> "." <> groupsInsertFunction
+    stubGroupsInsert conn marker =
+      void . PG.execute_ conn . sql $
+        "CREATE OR REPLACE FUNCTION "
+          <> qualifiedGroupsInsert
+          <> "() RETURNS trigger AS $$ BEGIN RETURN NULL; END $$ LANGUAGE plpgsql; COMMENT ON FUNCTION "
+          <> qualifiedGroupsInsert
+          <> "() IS '"
+          <> marker
+          <> "'"
+    groupsInsertBody conn =
+      maybe "" PG.fromOnly . listToMaybe
+        <$> PG.query
+          conn
+          "SELECT function.prosrc FROM pg_proc function \
+          \JOIN pg_namespace namespace ON namespace.oid = function.pronamespace \
+          \WHERE namespace.nspname = ? AND function.proname = ?"
+          (lockSchema, groupsInsertFunction)
     tableLockTimedOut (MigrationError message) = "Timed out waiting on a table lock" `isInfixOf` message
     tableLockTimedOut MigrationSuccess = False
     bounded = defaultMigrationConfig {migrationLockTimeout = Just 0.25}

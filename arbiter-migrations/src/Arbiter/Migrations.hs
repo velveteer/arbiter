@@ -202,9 +202,10 @@ data MigrationConfig = MigrationConfig
   -- 'Nothing' (default) waits indefinitely.
   , ddlLockTimeout :: Maybe NominalDiffTime
   -- ^ Seconds each migration statement waits for a table lock, then the run returns
-  -- 'MigrationError'. Each script commits on its own. The scripts before a timed-out
-  -- one stay applied, and the next run resumes from it. 'Nothing' (default) leaves the
-  -- session's @lock_timeout@ as it is.
+  -- 'MigrationError'. With a timeout set, each script commits on its own. The scripts
+  -- before a timed-out one stay applied, and the next run resumes from it. 'Nothing'
+  -- (default) runs every script in one transaction and leaves the session's
+  -- @lock_timeout@ as it is.
   , retiredQueues :: [TableName]
   -- ^ Queues removed from the registry. Each run drops them as 'dropQueue' does. A
   -- queue the drop refuses stays until a later run. A name also in the registry
@@ -451,7 +452,7 @@ migrateSchema conn schemaName tableAdmissions config seeds = do
         defaultOptions
           { optVerbose = Quiet
           , optTableName = encodeUtf8 (migrationTable schemaName)
-          , optTransactionControl = TransactionPerStep
+          , optTransactionControl = maybe TransactionPerRun (const TransactionPerStep) (ddlLockTimeout config)
           }
 
   withDDLLockTimeout conn (ddlLockTimeout config) $ do
@@ -493,10 +494,38 @@ withDDLLockTimeout conn timeout@(Just _) act =
 -- | Replace a queue's trigger functions with the current versions.
 reconcileTriggerFunctions :: PG.Connection -> SchemaName -> TableName -> TableAdmission -> IO ()
 reconcileTriggerFunctions conn schemaName table admission =
-  traverse_ (executeSQL conn . (\sql -> sql schemaName table)) $
+  traverse_ (replaceOlderFunctions conn . (\sql -> sql schemaName table)) $
     [createGroupsTriggerFunctionsSQL]
       <> [createConcurrencyTriggerFunctionsSQL | tableConcurrency admission]
       <> [createRateLimitBucketTriggerFunctionsSQL | tableRateLimit admission]
+
+-- | The version stamped on the trigger functions this release installs. Raise it
+-- with any change to a trigger function generator.
+triggerFunctionsVersion :: Int
+triggerFunctionsVersion = 1
+
+-- | The comment marking a trigger function's version.
+triggerFunctionsMarker :: Int -> Text
+triggerFunctionsMarker version = "arbiter-trigger-functions:v" <> T.pack (show version)
+
+-- | Install rendered trigger functions and stamp each with 'triggerFunctionsVersion',
+-- unless every one already carries that version or a newer one.
+replaceOlderFunctions :: PG.Connection -> Text -> IO ()
+replaceOlderFunctions conn functionsSQL = do
+  current <-
+    exists
+      conn
+      "SELECT COALESCE(bool_and(COALESCE(substring(obj_description(to_regprocedure(fn || '()'), 'pg_proc') \
+      \FROM '^arbiter-trigger-functions:v([0-9]+)$')::int, 0) >= ?), FALSE) FROM unnest(?::text[]) fn"
+      (triggerFunctionsVersion, PGArray functionNames)
+  unless current $ do
+    executeSQL conn functionsSQL
+    traverse_ (executeSQL conn . stamp) functionNames
+  where
+    createPrefix = "CREATE OR REPLACE FUNCTION "
+    functionNames =
+      map (T.takeWhile (/= '(') . T.drop (T.length createPrefix) . snd) (T.breakOnAll createPrefix functionsSQL)
+    stamp name = "COMMENT ON FUNCTION " <> name <> "() IS '" <> triggerFunctionsMarker triggerFunctionsVersion <> "'"
 
 -- | Add an @arbiter_queues@ row for each migrated queue. Maintenance sweeps every
 -- queue listed there, including queues outside the pool's registry. Existing rows
