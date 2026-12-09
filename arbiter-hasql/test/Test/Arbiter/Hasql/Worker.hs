@@ -24,7 +24,6 @@ import Arbiter.Worker.Config (transactionalWorkerConfig)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.STM (atomically)
 import Data.ByteString (ByteString)
-import Data.Foldable (for_)
 import Data.IORef (newIORef, readIORef)
 import Data.Maybe (isJust)
 import Data.Proxy (Proxy (..))
@@ -105,28 +104,26 @@ dedicatedListenerSpec connStr =
 transportListenerSpec :: ByteString -> Spec
 transportListenerSpec connStr =
   describe "pool listener" $ do
-    for_ nativeConnect $ \connect ->
-      it "delivers a NOTIFY over the native transport" $ do
-        env <- createHasqlEnv (Proxy @HasqlListenRegistry) (connect connStr) listenSchema
-        Just listener <- runHasqlDb env getListener
-        received <- newIORef (0 :: Int)
-        let chan = "arbiter_hasql_native_listen"
-        withChannels listener quietHubLog [(chan, \_ -> bumpRef received)] $ \ready -> do
-          waitUntil 5_000 (atomically ready)
-          withConn connStr $ \conn -> execute_ conn "NOTIFY arbiter_hasql_native_listen"
-          waitUntil 5_000 $ (== 1) <$> readIORef received
-        destroyHasqlEnv env
-    for_ refusingCancelConnect $ \connect ->
-      it "stops on deregistration when the session cleanup fails" $ do
-        pool <- createHasqlPoolWith connect 2 connStr
-        env <- createHasqlEnvWithPool (Proxy @HasqlListenRegistry) pool listenSchema
-        Just listener <- runHasqlDb env getListener
-        stopped <-
-          timeout stopTimeoutMicros $
-            withChannels listener quietHubLog [("arbiter_hasql_refused_cancel", \_ -> pure ())] $ \ready ->
-              waitUntil 5_000 (atomically ready)
-        stopped `shouldSatisfy` isJust
-        destroyHasqlEnv env
+    it "delivers a NOTIFY over the native transport" $ do
+      env <- createHasqlEnv (Proxy @HasqlListenRegistry) (nativeConnect connStr) listenSchema
+      Just listener <- runHasqlDb env getListener
+      received <- newIORef (0 :: Int)
+      let chan = "arbiter_hasql_native_listen"
+      withChannels listener quietHubLog [(chan, \_ -> bumpRef received)] $ \ready -> do
+        waitUntil 5_000 (atomically ready)
+        withConn connStr $ \conn -> execute_ conn "NOTIFY arbiter_hasql_native_listen"
+        waitUntil 5_000 $ (== 1) <$> readIORef received
+      destroyHasqlEnv env
+    it "stops on deregistration when the session cleanup fails" $ do
+      pool <- createHasqlPoolWith refusingCancelConnect 2 connStr
+      env <- createHasqlEnvWithPool (Proxy @HasqlListenRegistry) pool listenSchema
+      Just listener <- runHasqlDb env getListener
+      stopped <-
+        timeout stopTimeoutMicros $
+          withChannels listener quietHubLog [("arbiter_hasql_refused_cancel", \_ -> pure ())] $ \ready ->
+            waitUntil 5_000 (atomically ready)
+      stopped `shouldSatisfy` isJust
+      destroyHasqlEnv env
 
 mqSchema :: Text
 mqSchema = "arbiter_hasql_mq_test"

@@ -1,6 +1,6 @@
 # arbiter-hasql (hasql)
 
-`hasql` and `resource-pool`. Handlers receive a `Hasql.Connection` in the
+`hasql` 2 and `resource-pool`. Handlers receive a `Hasql.Connection` in the
 worker transaction.
 
 ```haskell
@@ -12,14 +12,6 @@ ArbH.runHasqlDb env $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example
 
 `toHasqlConnect` takes the transport adapter and the connection string.
 `pqi-ffi` wraps libpq. `pqi-native` is pure Haskell.
-
-For hasql 1.10, turn off the `hasql2` flag in `cabal.project`. Then
-`toHasqlConnect` takes only the connection string:
-
-```text
-package arbiter-hasql
-  flags: -hasql2
-```
 
 Share a transaction with external hasql work:
 
