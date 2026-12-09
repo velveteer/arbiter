@@ -1970,7 +1970,11 @@ spec connStr = do
       flip finally (killThread streaming) $ do
         awaitChunk "\"event\":\"connected\"" `shouldReturn` True
         void . withResource sharedPool $ \conn ->
-          PG.execute_ conn (fromString ("NOTIFY " <> T.unpack Schema.eventStreamingChannel <> ", '{\"event\":\"ping\"}'"))
+          PG.query
+            conn
+            "SELECT pg_notify(?, '{\"event\":\"ping\"}')"
+            (PG.Only (Schema.eventStreamingChannel testSchema))
+            :: IO [PG.Only ()]
         awaitChunk "\"event\":\"ping\"" `shouldReturn` True
 
   describe "Maintenance API" $ do

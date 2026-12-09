@@ -109,9 +109,10 @@ type TableName = Text
 notificationChannelForTable :: TableName -> Text
 notificationChannelForTable tableName = tableName <> "_created"
 
--- | Channel name used by the event streaming (SSE) system.
-eventStreamingChannel :: Text
-eventStreamingChannel = "arbiter_job_events"
+-- | Per-schema NOTIFY channel for job events (the SSE stream). Each schema in a
+-- database streams on its own channel.
+eventStreamingChannel :: SchemaName -> Text
+eventStreamingChannel = truncatedChannel "arbiter_events_"
 
 -- | Prefix for per-queue pause NOTIFY channels. The full channel name appends
 -- the queue. SQL templates build the channel from @queue_name@ returned by a CTE.
@@ -658,11 +659,11 @@ createEventStreamingFunctionSQL schemaName =
         , "      job_id := OLD.id;"
         , "  END CASE;"
         , ""
-        , "  PERFORM pg_notify(" <> textLiteral eventStreamingChannel <> ","
+        , "  PERFORM pg_notify(" <> textLiteral (eventStreamingChannel schemaName) <> ","
         , "    json_build_object("
         , "      'event', event_type,"
         , "      'table', queue_name,"
-        , "      'job_id', job_id,"
+        , "      'jobId', job_id,"
         , "      'dlq', is_dlq"
         , "    )::text);"
         , "  RETURN NULL;"

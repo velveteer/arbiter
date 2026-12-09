@@ -1813,7 +1813,7 @@ export interface operations {
                         /** @enum {string} */
                         event: "job_inserted" | "job_updated" | "job_deleted" | "job_dlq" | "connected" | "disabled";
                         /** @description The job id. A DLQ row gives the id of the job it holds. */
-                        job_id?: number;
+                        jobId?: number;
                         message?: string;
                         /** @description The queue name. */
                         table?: string;

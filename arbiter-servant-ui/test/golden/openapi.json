@@ -2462,7 +2462,7 @@
                                             ],
                                             "type": "string"
                                         },
-                                        "job_id": {
+                                        "jobId": {
                                             "description": "The job id. A DLQ row gives the id of the job it holds.",
                                             "type": "integer"
                                         },

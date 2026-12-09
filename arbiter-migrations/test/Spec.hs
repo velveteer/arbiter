@@ -11,9 +11,11 @@
 -- @cabal test arbiter-migrations-tests --test-options=--accept@.
 module Main (main) where
 
+import Arbiter.Core.Job.Schema (eventStreamingChannel)
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTableName)
 import Arbiter.Core.RateLimit.Spec (Durability (Durable), RateLimitPolicy (..))
+import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Control.Concurrent.Async (replicateConcurrently)
 import Control.Exception (bracket, bracket_)
 import Control.Monad (void)
@@ -324,7 +326,7 @@ migrationReconciliationTests connStr =
           migrate triggerOn
           let tbl = reconciliationSchema <> ".migration_reconciliation_q"
           bracket (PG.connectPostgreSQL connStr) PG.close $ \lconn -> do
-            _ <- PG.execute_ lconn "LISTEN arbiter_job_events"
+            _ <- PG.execute_ lconn (sql ("LISTEN " <> quoteIdentifier (eventStreamingChannel reconciliationSchema)))
             _ <-
               PG.execute_
                 conn
@@ -359,12 +361,12 @@ migrationReconciliationTests connStr =
           migrate triggerOn
           let tbl = reconciliationSchema <> ".migration_reconciliation_q"
           bracket (PG.connectPostgreSQL connStr) PG.close $ \lconn -> do
-            _ <- PG.execute_ lconn "LISTEN arbiter_job_events"
+            _ <- PG.execute_ lconn (sql ("LISTEN " <> quoteIdentifier (eventStreamingChannel reconciliationSchema)))
             _ <- PG.execute_ conn (sql ("INSERT INTO " <> tbl <> " (payload) VALUES ('{}')"))
             nextEvent lconn >>= assertEvent "\"dlq\" : false"
             _ <- PG.execute_ conn (sql ("INSERT INTO " <> tbl <> "_dlq (job_id, payload) VALUES (4242, '{}')"))
             dlqEvent <- nextEvent lconn
-            assertEvent "\"job_id\" : 4242" dlqEvent
+            assertEvent "\"jobId\" : 4242" dlqEvent
             assertEvent "\"dlq\" : true" dlqEvent
     , testCase "preserves queue names ending in the DLQ suffix" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
