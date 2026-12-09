@@ -37,10 +37,11 @@ import Arbiter.Core.Listen.Driver
   ( ConnStatus (..)
   , ConnectDriver (..)
   , Polling (..)
+  , QueryDriver (..)
   , execOutcome
+  , interruptibleExec
   , withDriverListenConn
   )
-import Control.Monad ((>=>))
 import Data.Either (isRight)
 import Pqi qualified as PQ
 #else
@@ -119,8 +120,19 @@ toListenConn conn =
     { listenNotifies = fmap (Notification <$> PQ.notifyRelname <*> PQ.notifyExtra) <$> PQ.notifies conn
     , listenSocket = PQ.socket conn
     , listenConsumeInput = PQ.exec conn "" >>= fmap isRight . execOutcome PQ.EmptyQuery PQ.resultStatus
-    , listenExec = PQ.exec conn >=> execOutcome PQ.CommandOk PQ.resultStatus
+    , listenExec = interruptibleExec pqiQueryDriver (execOutcome PQ.CommandOk PQ.resultStatus) conn
     , listenEscapeIdentifier = PQ.escapeIdentifier conn
+    }
+
+pqiQueryDriver :: QueryDriver PQ.Connection PQ.Result
+pqiQueryDriver =
+  QueryDriver
+    { querySend = PQ.sendQuery
+    , queryConsumeInput = PQ.consumeInput
+    , queryIsBusy = PQ.isBusy
+    , queryGetResult = PQ.getResult
+    , querySocket = PQ.socket
+    , queryErrorMessage = PQ.errorMessage
     }
 
 pqiConnectDriver :: PQ.Adapter -> ConnectDriver PQ.Connection
