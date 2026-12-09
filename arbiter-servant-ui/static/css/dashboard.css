@@ -2123,7 +2123,7 @@ body.drawer-resizing .detail-drawer {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 0.1rem 0.4rem;
+  padding: 0.16rem 0.4rem 0.04rem;
   border-radius: 0.3rem;
   font-size: 0.7rem;
   font-family: var(--bs-font-monospace);
