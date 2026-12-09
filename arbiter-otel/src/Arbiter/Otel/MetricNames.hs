@@ -5,68 +5,80 @@ module Arbiter.Otel.MetricNames
   ( MetricName (..)
   , metricName
   , arbiterMetricNames
+
+    -- * Attribute keys
+  , queueKey
+  , jobKindKey
+  , outcomeKey
+  , jobStatusKey
+  , workerStateKey
+  , policyKindKey
+  , policyKey
+  , statisticKey
+  , operationKey
+  , tableKey
   ) where
 
 import Data.Text (Text)
 
--- | Every instrument the library registers. A job's @kind@ attribute is absent when its
--- label is not declared.
+-- | Every instrument the library registers. A job's @arbiter.job.kind@ attribute is
+-- absent when its label is not declared.
 data MetricName
   = -- Worker lifecycle
 
-    -- | Counter, no unit. Attributes: @queue@, @kind@.
+    -- | Counter, no unit. Attributes: @messaging.destination.name@, @arbiter.job.kind@.
     JobsClaimed
-  | -- | Counter, no unit. Attributes: @queue@, @outcome@ (success, dlq, cancelled, unavailable), @kind@.
+  | -- | Counter, no unit. Attributes: @messaging.destination.name@, @arbiter.job.outcome@ (success, dlq, cancelled, unavailable), @arbiter.job.kind@.
     -- One per claim that ends in neither a retry nor a release. A spawning job and its
     -- finalizer count once each.
     JobsProcessed
-  | -- | Counter, no unit. Attributes: @queue@, @kind@.
+  | -- | Counter, no unit. Attributes: @messaging.destination.name@, @arbiter.job.kind@.
     JobsRetried
-  | -- | Counter, no unit. Attributes: @queue@, @policy_kind@, @policy@.
+  | -- | Counter, no unit. Attributes: @messaging.destination.name@, @arbiter.policy.kind@, @arbiter.policy.prefix@.
     AdmissionAdmitted
-  | -- | Counter, no unit. Attributes: @op@.
+  | -- | Counter, no unit. Attributes: @arbiter.maintenance.operation@.
     MaintenanceRows
-  | -- | Histogram, @s@. Attributes: @queue@, @outcome@ (success, failure), @kind@.
+  | -- | Histogram, @s@. Attributes: @messaging.destination.name@, @arbiter.job.outcome@ (success, failure), @arbiter.job.kind@.
     HandlerDuration
   | -- Queue depth
 
-    -- | Gauge, @{job}@. Attributes: @queue@, @status@ (ready, blocked, in_flight, scheduled, backoff, throttled, suspended, cancelled, exhausted).
+    -- | Gauge, @{job}@. Attributes: @messaging.destination.name@, @arbiter.job.status@ (ready, blocked, in_flight, scheduled, backoff, throttled, suspended, cancelled, exhausted).
     QueueDepth
-  | -- | Gauge, @{job}@. Attributes: @queue@, @kind@.
+  | -- | Gauge, @{job}@. Attributes: @messaging.destination.name@, @arbiter.job.kind@.
     QueueDepthByKind
-  | -- | Gauge, @{job}@. Attributes: @queue@.
+  | -- | Gauge, @{job}@. Attributes: @messaging.destination.name@.
     QueueDlqDepth
-  | -- | Gauge, @1@, 1 when the queue is paused and 0 when not. Attributes: @queue@.
+  | -- | Gauge, @1@, 1 when the queue is paused and 0 when not. Attributes: @messaging.destination.name@.
     QueuePaused
-  | -- | Gauge, @s@. Attributes: @queue@.
+  | -- | Gauge, @s@. Attributes: @messaging.destination.name@.
     QueueOldestReadyAge
-  | -- | Gauge, @s@. Attributes: @queue@.
+  | -- | Gauge, @s@. Attributes: @messaging.destination.name@.
     QueueOldestInFlightAge
-  | -- | Gauge, @{worker}@. Attributes: @queue@, @state@ (active, paused).
+  | -- | Gauge, @{worker}@. Attributes: @messaging.destination.name@, @arbiter.worker.state@ (active, paused).
     Workers
   | -- Admission
 
-    -- | Gauge, @{key}@. Attributes: @policy_kind@, @policy@.
+    -- | Gauge, @{key}@. Attributes: @arbiter.policy.kind@, @arbiter.policy.prefix@.
     AdmissionKeys
-  | -- | Gauge, @{admission}@, in concurrency slots or rate-limit tokens. Attributes: @policy_kind@, @policy@.
+  | -- | Gauge, @{admission}@, in concurrency slots or rate-limit tokens. Attributes: @arbiter.policy.kind@, @arbiter.policy.prefix@.
     AdmissionLimit
-  | -- | Gauge, @{job}@. Attributes: @policy@.
+  | -- | Gauge, @{job}@. Attributes: @arbiter.policy.prefix@.
     AdmissionInFlight
-  | -- | Gauge, @{job}@. Attributes: @policy@.
+  | -- | Gauge, @{job}@. Attributes: @arbiter.policy.prefix@.
     AdmissionBusiestKey
-  | -- | Gauge, @{token}@. Attributes: @policy@, @stat@ (min, avg).
+  | -- | Gauge, @{token}@. Attributes: @arbiter.policy.prefix@, @arbiter.statistic@ (min, avg).
     AdmissionTokens
   | -- Postgres health
 
-    -- | Gauge, @{tuple}@. Attributes: @table@.
+    -- | Gauge, @{tuple}@. Attributes: @db.collection.name@.
     PgTableDeadTuples
-  | -- | Gauge, @{tuple}@. Attributes: @table@.
+  | -- | Gauge, @{tuple}@. Attributes: @db.collection.name@.
     PgTableLiveTuples
-  | -- | Gauge, @s@. Attributes: @table@.
+  | -- | Gauge, @s@. Attributes: @db.collection.name@.
     PgTableVacuumAge
-  | -- | Gauge, @By@. Attributes: @table@.
+  | -- | Gauge, @By@. Attributes: @db.collection.name@.
     PgTableSize
-  | -- | Gauge, @{transaction}@. Attributes: @table@.
+  | -- | Gauge, @{transaction}@. Attributes: @db.collection.name@.
     PgTableXidAge
   | -- | Gauge, @1@, 1 when reachable and 0 when not. No attributes.
     DbReachable
@@ -106,3 +118,43 @@ metricName = \case
 -- | Every metric name arbiter exports.
 arbiterMetricNames :: [Text]
 arbiterMetricNames = map metricName [minBound .. maxBound]
+
+-- | The queue, as the messaging semantic conventions name it.
+queueKey :: Text
+queueKey = "messaging.destination.name"
+
+-- | The job's payload kind label.
+jobKindKey :: Text
+jobKindKey = "arbiter.job.kind"
+
+-- | How a job's attempt ended.
+outcomeKey :: Text
+outcomeKey = "arbiter.job.outcome"
+
+-- | A job status.
+jobStatusKey :: Text
+jobStatusKey = "arbiter.job.status"
+
+-- | A worker's state.
+workerStateKey :: Text
+workerStateKey = "arbiter.worker.state"
+
+-- | An admission policy's kind: @rate_limit@ or @concurrency@.
+policyKindKey :: Text
+policyKindKey = "arbiter.policy.kind"
+
+-- | An admission policy's key prefix.
+policyKey :: Text
+policyKey = "arbiter.policy.prefix"
+
+-- | Which statistic a gauge reports.
+statisticKey :: Text
+statisticKey = "arbiter.statistic"
+
+-- | A maintenance operation.
+operationKey :: Text
+operationKey = "arbiter.maintenance.operation"
+
+-- | A table, as the database semantic conventions name it.
+tableKey :: Text
+tableKey = "db.collection.name"

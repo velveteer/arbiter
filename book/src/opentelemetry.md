@@ -24,7 +24,8 @@ it off. Logs go to OTel and to the configured log destination, with the job
 trace, id, queue, and attempt.
 
 To own the telemetry handle, open it with a bracket such as `withTelemetry`,
-or with `withExternalTelemetry` for providers your application owns. Its
+or with `withExternalTelemetry` for providers your application owns.
+`withTelemetryFromEnv` honors `OTEL_SDK_DISABLED`. Its
 `ExternalProviders` names the meter and logger providers and the gauge refresh
 interval, which should match the meter provider's export interval.
 Pass the handle and the gauge loop's base log config to `runWorkerPoolsWith`.
@@ -33,15 +34,16 @@ runner in `withGauges`.
 
 ## Traces
 
-An enqueue records the current span. A claim starts a `process <queue>`
-consumer span linked to it, across processes and for jobs a handler enqueues.
+An enqueue opens a `publish <queue>` producer span and stores its trace
+context on the job. A claim starts a `process <queue>` consumer span linked to
+it, across processes and for jobs a handler enqueues.
 A REST API enqueue joins the request trace under `newOpenTelemetryWaiMiddleware`
 (`hs-opentelemetry-instrumentation-wai`).
 
-Both spans carry the [payload kind](features/kinds.md) as `arbiter.kind`.
+Both spans carry the [payload kind](features/kinds.md) as `arbiter.job.kind`.
 
-`Arbiter.Core.Trace` annotates a job's span, opens child spans, and wraps an
-enqueue made outside a handler.
+`Arbiter.Core.Trace` annotates the active span, opens a producer span, and runs
+an action under a job's stored trace context.
 
 ## Metrics
 
@@ -54,12 +56,19 @@ or the OpenTelemetry Collector's `postgresql` receiver.
 [`Arbiter.Otel.MetricNames`](https://arbiterq.dev/arbiter-otel/Arbiter-Otel-MetricNames.html)
 lists each instrument with its type, unit, and attributes.
 
-Admission metrics are keyed by `policy`. The admitted counter and the keys and
-limit gauges also carry `policy_kind`, `rate_limit` or `concurrency`. The
-in-flight, busiest-key, and tokens gauges carry `policy` only.
+The queue attribute is `messaging.destination.name` and the table attribute is
+`db.collection.name`, per the semantic conventions. Others are under `arbiter.`.
 
-`kind` on `arbiter.queue.depth_by_kind` and the job counters is one of the payload's `kindsFor`
-labels, or absent.
+Admission metrics are keyed by `arbiter.policy.prefix`. The admitted counter
+and the keys and limit gauges also carry `arbiter.policy.kind`, `rate_limit` or
+`concurrency`. The in-flight and busiest-key gauges carry
+`arbiter.policy.prefix` only. The tokens gauge adds `arbiter.statistic`, `min`
+or `avg`.
+
+`arbiter.job.kind` on `arbiter.queue.depth_by_kind`, the job counters, and
+handler duration is one of the payload's `kindsFor` labels, or absent.
+
+Prometheus renders the dots as underscores: `messaging_destination_name`.
 
 One replica scans per interval and the rest export that reading.
 

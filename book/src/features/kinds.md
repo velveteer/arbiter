@@ -84,7 +84,7 @@ instance HasKind Envelope where
 | `GET /api/queues/:queue/stats` field `kindCounts` | Stored labels declared by `kindsFor` |
 | `arbiter.queue.depth_by_kind` | Stored labels declared by `kindsFor` |
 | `arbiter.jobs.*` metrics and the handler histogram | Stored labels declared by `kindsFor` |
-| Producer span attribute `arbiter.kind` | `kindOf` |
-| Consumer span attribute `arbiter.kind` | Stored job label |
+| Producer span attribute `arbiter.job.kind` | `kindOf` |
+| Consumer span attribute `arbiter.job.kind` | Stored job label |
 
 API details: [`Arbiter.Core.Job.Kind`](https://arbiterq.dev/arbiter-core/Arbiter-Core-Job-Kind.html).

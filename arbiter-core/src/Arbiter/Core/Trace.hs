@@ -270,15 +270,15 @@ producerArgs queue jobs =
 -- | What a job carries whichever end of the queue reads it.
 jobShapeAttrs :: Job payload key q ins adm -> [(Text, Attribute)]
 jobShapeAttrs job =
-  ("arbiter.priority", toAttribute (fromIntegral (JT.priority job) :: Int))
-    : foldMap (\group -> [("arbiter.group_key", toAttribute group)]) (JT.groupKey job)
+  ("arbiter.job.priority", toAttribute (fromIntegral (JT.priority job) :: Int))
+    : foldMap (\group -> [("arbiter.job.group_key", toAttribute group)]) (JT.groupKey job)
 
 writeAttrs :: (HasKind payload) => JobWrite payload -> AttributeMap
 writeAttrs job = HM.fromList (kindAttr (kindOf (JT.payload job)) <> jobShapeAttrs job)
 
 -- | The payload's variant label, absent for a payload that declares none.
 kindAttr :: Maybe Text -> [(Text, Attribute)]
-kindAttr label = [("arbiter.kind", toAttribute value) | value <- maybeToList label]
+kindAttr label = [("arbiter.job.kind", toAttribute value) | value <- maybeToList label]
 
 consumerArgs :: ConsumeSpan -> JobRead payload -> SpanArguments
 consumerArgs consumeSpan job =

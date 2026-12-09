@@ -111,6 +111,7 @@ import UnliftIO.Async (withAsync)
 
 import Arbiter.Otel qualified as Otel
 import Arbiter.Otel.Gauges.Cache qualified as Cache
+import Arbiter.Otel.MetricNames qualified as Names
 
 newtype Greeting = Greeting Text
   deriving stock (Eq, Generic, Show)
@@ -195,11 +196,28 @@ withProvisioned path checks = do
     else it "ships outside the package" $ pendingWith (path <> " is not in this tree")
 
 -- | Every @arbiter_*@ family a provisioned file names, with Prometheus-flattened dots.
--- Reads the whole file, including panel descriptions.
+-- Reads the whole file, including panel descriptions. Attribute labels are not families.
 referencedMetrics :: Text -> [Text]
-referencedMetrics = map (T.takeWhile nameChar . snd) . T.breakOnAll "arbiter_"
+referencedMetrics = filter (`notElem` declaredLabels) . map (T.takeWhile nameChar . snd) . T.breakOnAll "arbiter_"
   where
     nameChar char = isAsciiLower char || char == '_'
+
+-- | Every attribute key the library sets, as Prometheus renders it.
+declaredLabels :: [Text]
+declaredLabels =
+  map
+    (T.replace "." "_")
+    [ Names.queueKey
+    , Names.jobKindKey
+    , Names.outcomeKey
+    , Names.jobStatusKey
+    , Names.workerStateKey
+    , Names.policyKindKey
+    , Names.policyKey
+    , Names.statisticKey
+    , Names.operationKey
+    , Names.tableKey
+    ]
 
 -- | Every instrument the library registers, as Prometheus renders it.
 declaredMetrics :: [Text]
@@ -295,21 +313,22 @@ spec = do
 
         loop <- Otel.startGauges tel defaultLogConfig (runSimpleDb plainEnv) schema [(queue, kindsFor @Greeting)] 1
         withAsync loop $ \_ -> do
-          waitUntil 30_000 $ recordedWith "arbiter.queue.depth" [("queue", queue)] <$> collected env
+          waitUntil 30_000 $
+            recordedWith "arbiter.queue.depth" [("messaging.destination.name", queue)] <$> collected env
           points <- collected env
           traverse_
             (\(name, kvs) -> points `shouldSatisfy` recordedWith name kvs)
-            [ ("arbiter.jobs.processed", [("outcome", "success"), ("kind", "Greeting")])
-            , ("arbiter.jobs.processed", [("outcome", "dlq")])
-            , ("arbiter.jobs.processed", [("outcome", "cancelled")])
-            , ("arbiter.jobs.processed", [("outcome", "unavailable")])
-            , ("arbiter.maintenance.rows", [("op", "sweep-exhausted-jobs")])
-            , ("arbiter.queue.depth", [("queue", queue)])
-            , ("arbiter.queue.depth_by_kind", [("queue", queue), ("kind", "Greeting")])
-            , ("arbiter.queue.dlq_depth", [("queue", queue)])
-            , ("arbiter.queue.paused", [("queue", queue)])
-            , ("arbiter.pg.table.dead_tuples", [("table", queue)])
-            , ("arbiter.pg.table.xid_age", [("table", queue)])
+            [ ("arbiter.jobs.processed", [("arbiter.job.outcome", "success"), ("arbiter.job.kind", "Greeting")])
+            , ("arbiter.jobs.processed", [("arbiter.job.outcome", "dlq")])
+            , ("arbiter.jobs.processed", [("arbiter.job.outcome", "cancelled")])
+            , ("arbiter.jobs.processed", [("arbiter.job.outcome", "unavailable")])
+            , ("arbiter.maintenance.rows", [("arbiter.maintenance.operation", "sweep-exhausted-jobs")])
+            , ("arbiter.queue.depth", [("messaging.destination.name", queue)])
+            , ("arbiter.queue.depth_by_kind", [("messaging.destination.name", queue), ("arbiter.job.kind", "Greeting")])
+            , ("arbiter.queue.dlq_depth", [("messaging.destination.name", queue)])
+            , ("arbiter.queue.paused", [("messaging.destination.name", queue)])
+            , ("arbiter.pg.table.dead_tuples", [("db.collection.name", queue)])
+            , ("arbiter.pg.table.xid_age", [("db.collection.name", queue)])
             ]
 
   describe "instrument export" $
@@ -318,9 +337,10 @@ spec = do
       Otel.withExternalTelemetry (everySecond meterProvider) $ \tel -> do
         loop <- Otel.startGauges tel defaultLogConfig (runSimpleDb plainEnv) schema [(queue, kindsFor @Greeting)] 1
         withAsync loop $ \_ -> do
-          waitUntil 30_000 $ recordedWith "arbiter.admission.limit" [("policy", meteredPrefix)] <$> collected env
+          waitUntil 30_000 $
+            recordedWith "arbiter.admission.limit" [("arbiter.policy.prefix", meteredPrefix)] <$> collected env
           points <- collected env
-          points `shouldNotSatisfy` recordedWith "arbiter.admission.tokens" [("policy", meteredPrefix)]
+          points `shouldNotSatisfy` recordedWith "arbiter.admission.tokens" [("arbiter.policy.prefix", meteredPrefix)]
 
   -- The one series that tells a stopped refresh loop from a fresh reading.
   describe "reading staleness" $ do
@@ -408,7 +428,7 @@ spec = do
         waitUntil 20_000 $ elem hookTraceId . map (traceId . spanContext) <$> readIORef recorded
   where
     values = toList . appendOnlyBoundedCollectionValues
-    kindAttrOf hot = lookupAttributeByKey (hotAttributes hot) ("arbiter.kind" :: AttributeKey Text)
+    kindAttrOf hot = lookupAttributeByKey (hotAttributes hot) ("arbiter.job.kind" :: AttributeKey Text)
     spanContextOf header = decodeSpanContext (Just (encodeUtf8 header)) Nothing
     enqueue env greeting = insertRaw env (defaultJob greeting)
     insertRaw env job = do

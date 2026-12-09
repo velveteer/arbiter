@@ -14,7 +14,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.queue }}: the oldest ready job has waited over 5m."
+          summary: "{{ $labels.messaging_destination_name }}: the oldest ready job has waited over 5m."
           description: Ready work is not being claimed. Check for a paused queue (arbiter_queue_paused_ratio), an exhausted admission policy, or workers that are up but not claiming.
         noDataState: OK
         execErrState: Error
@@ -27,7 +27,7 @@ groups:
             model:
               refId: query
               instant: true
-              expr: max by (queue) (arbiter_queue_oldest_ready_age_seconds)
+              expr: max by (messaging_destination_name) (arbiter_queue_oldest_ready_age_seconds)
           - refId: threshold
             datasourceUid: __expr__
             model:
@@ -46,7 +46,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.queue }}: a job has held its lease for over 10m."
+          summary: "{{ $labels.messaging_destination_name }}: a job has held its lease for over 10m."
           description: Measured from the claim, so a handler that never returns keeps climbing. A handler-duration alert cannot see this one, since no duration is recorded until the handler returns. Set the threshold above the queue's slowest legitimate job.
         noDataState: OK
         execErrState: Error
@@ -59,7 +59,7 @@ groups:
             model:
               refId: query
               instant: true
-              expr: max by (queue) (arbiter_queue_oldest_in_flight_age_seconds)
+              expr: max by (messaging_destination_name) (arbiter_queue_oldest_in_flight_age_seconds)
           - refId: threshold
             datasourceUid: __expr__
             model:
@@ -78,7 +78,7 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "{{ $labels.queue }}: jobs are ready but no worker is registered."
+          summary: "{{ $labels.messaging_destination_name }}: jobs are ready but no worker is registered."
           description: Every worker for this queue has stopped or lost its registration.
         noDataState: OK
         execErrState: Error
@@ -91,7 +91,7 @@ groups:
             model:
               refId: query
               instant: true
-              expr: (max by (queue) (arbiter_queue_depth{status=~"ready|blocked"}) > 0) and on (queue) (sum by (queue) (arbiter_workers) == 0)
+              expr: (max by (messaging_destination_name) (arbiter_queue_depth{arbiter_job_status=~"ready|blocked"}) > 0) and on (messaging_destination_name) (sum by (messaging_destination_name) (arbiter_workers) == 0)
           - refId: threshold
             datasourceUid: __expr__
             model:
@@ -155,7 +155,7 @@ groups:
             model:
               refId: query
               instant: true
-              expr: ((sum(rate(arbiter_jobs_retried_total[5m])) or vector(0)) + (sum(rate(arbiter_jobs_processed_total{outcome="dlq"}[5m])) or vector(0))) / clamp_min((sum(rate(arbiter_jobs_retried_total[5m])) or vector(0)) + (sum(rate(arbiter_jobs_processed_total[5m])) or vector(0)), 0.001)
+              expr: ((sum(rate(arbiter_jobs_retried_total[5m])) or vector(0)) + (sum(rate(arbiter_jobs_processed_total{arbiter_job_outcome="dlq"}[5m])) or vector(0))) / clamp_min((sum(rate(arbiter_jobs_retried_total[5m])) or vector(0)) + (sum(rate(arbiter_jobs_processed_total[5m])) or vector(0)), 0.001)
           - refId: threshold
             datasourceUid: __expr__
             model:
@@ -174,7 +174,7 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "{{ $labels.table }}: transaction-id age over 1.5B."
+          summary: "{{ $labels.db_collection_name }}: transaction-id age over 1.5B."
           description: Autovacuum is not keeping up. Postgres refuses writes at 2B.
         noDataState: OK
         execErrState: Error
@@ -187,7 +187,7 @@ groups:
             model:
               refId: query
               instant: true
-              expr: max by (table) (arbiter_pg_table_xid_age)
+              expr: max by (db_collection_name) (arbiter_pg_table_xid_age)
           - refId: threshold
             datasourceUid: __expr__
             model:
@@ -206,7 +206,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.table }}: past the autovacuum threshold and no vacuum in over 24h."
+          summary: "{{ $labels.db_collection_name }}: past the autovacuum threshold and no vacuum in over 24h."
           description: A high-churn queue table that autovacuum has not reached accumulates dead tuples and slows the claim query. Only tables past postgres's own autovacuum trigger at its default settings count. An idle table never earns a vacuum and stays quiet.
         noDataState: OK
         execErrState: Error
@@ -219,7 +219,7 @@ groups:
             model:
               refId: query
               instant: true
-              expr: max by (table) (arbiter_pg_table_vacuum_age_seconds) and on (table) max by (table) (arbiter_pg_table_dead_tuples > (50 + 0.2 * arbiter_pg_table_live_tuples))
+              expr: max by (db_collection_name) (arbiter_pg_table_vacuum_age_seconds) and on (db_collection_name) max by (db_collection_name) (arbiter_pg_table_dead_tuples > (50 + 0.2 * arbiter_pg_table_live_tuples))
           - refId: threshold
             datasourceUid: __expr__
             model:
@@ -238,7 +238,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.table }}: past the autovacuum threshold and no vacuum has ever run."
+          summary: "{{ $labels.db_collection_name }}: past the autovacuum threshold and no vacuum has ever run."
           description: The age gauge is absent for this table. Neither autovacuum nor a manual vacuum has reached it. Check that autovacuum is enabled and not starved. The comparison mirrors postgres's own trigger at its default settings, and a table that has legitimately never earned a vacuum stays quiet. Raise it to match if you have tuned autovacuum_vacuum_threshold or autovacuum_vacuum_scale_factor.
         noDataState: OK
         execErrState: Error
@@ -251,7 +251,7 @@ groups:
             model:
               refId: query
               instant: true
-              expr: max by (table) (arbiter_pg_table_dead_tuples > (50 + 0.2 * arbiter_pg_table_live_tuples)) unless max by (table) (arbiter_pg_table_vacuum_age_seconds)
+              expr: max by (db_collection_name) (arbiter_pg_table_dead_tuples > (50 + 0.2 * arbiter_pg_table_live_tuples)) unless max by (db_collection_name) (arbiter_pg_table_vacuum_age_seconds)
           - refId: threshold
             datasourceUid: __expr__
             model:
@@ -270,7 +270,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.table }}: over 20% of the table is dead tuples."
+          summary: "{{ $labels.db_collection_name }}: over 20% of the table is dead tuples."
           description: Vacuum is not keeping up with the churn on this table, and the dead rows slow the claim query. A table autovacuum has never reached exports no age, and the age rules miss it.
         noDataState: OK
         execErrState: Error
@@ -283,7 +283,7 @@ groups:
             model:
               refId: query
               instant: true
-              expr: (max by (table) (arbiter_pg_table_dead_tuples) / clamp_min(max by (table) (arbiter_pg_table_dead_tuples + arbiter_pg_table_live_tuples), 1)) and (max by (table) (arbiter_pg_table_dead_tuples) > 100000)
+              expr: (max by (db_collection_name) (arbiter_pg_table_dead_tuples) / clamp_min(max by (db_collection_name) (arbiter_pg_table_dead_tuples + arbiter_pg_table_live_tuples), 1)) and (max by (db_collection_name) (arbiter_pg_table_dead_tuples) > 100000)
           - refId: threshold
             datasourceUid: __expr__
             model:
