@@ -81,7 +81,7 @@ test-suite arbiter-simple-tests
     Test.Arbiter.Simple.Worker
 
   build-depends:
-    , aeson              >=2.2     && <2.3
+    , aeson              >=2.2     && <2.4
     , arbiter-core       >=0.1     && <0.2
     , arbiter-simple
     , arbiter-test       >=0.1     && <0.2

@@ -57,7 +57,7 @@ library
     , postgresql-migration  >=0.2  && <0.3
     , postgresql-simple     >=0.6  && <0.8
     , text                  >=1.2  && <2.2
-    , time                  >=1.12 && <1.16
+    , time                  >=1.12 && <1.17
     , unliftio              >=0.2  && <0.3
 
 test-suite arbiter-migrations-tests
@@ -66,7 +66,7 @@ test-suite arbiter-migrations-tests
   hs-source-dirs: test
   main-is:        Spec.hs
   build-depends:
-    , aeson                 >=2.2  && <2.3
+    , aeson                 >=2.2  && <2.4
     , arbiter-core          >=0.1  && <0.2
     , arbiter-migrations
     , async                 >=2.2  && <2.3

@@ -49,7 +49,7 @@ library
     Arbiter.Servant.Types
 
   build-depends:
-    , aeson                >=2.2     && <2.3
+    , aeson                >=2.2     && <2.4
     , arbiter-core         >=0.1     && <0.2
     , arbiter-worker       >=0.1     && <0.2
     , base                 >=4.20    && <5
@@ -61,7 +61,7 @@ library
     , servant-server       >=0.19    && <0.21
     , stm                  >=2.5     && <2.6
     , text                 >=1.2     && <2.2
-    , time                 >=1.12    && <1.16
+    , time                 >=1.12    && <1.17
     , unliftio             >=0.2     && <0.3
     , uuid                 >=1.3     && <1.4
     , uuid-types           >=1.0     && <1.1
@@ -78,7 +78,7 @@ test-suite arbiter-servant-tests
     Test.Arbiter.Servant.Client
   ghc-options:    -threaded -rtsopts -with-rtsopts=-N
   build-depends:
-    , aeson                >=2.2     && <2.3
+    , aeson                >=2.2     && <2.4
     , arbiter-core         >=0.1     && <0.2
     , arbiter-servant
     , arbiter-simple       >=0.1     && <0.2
@@ -95,6 +95,6 @@ test-suite arbiter-servant-tests
     , servant              >=0.19    && <0.21
     , servant-client-core  >=0.19    && <0.21
     , text                 >=1.2     && <2.2
-    , time                 >=1.12    && <1.16
+    , time                 >=1.12    && <1.17
     , uuid-types           >=1.0     && <1.1
     , wai                  >=3.2     && <3.3

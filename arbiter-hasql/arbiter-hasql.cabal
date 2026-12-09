@@ -75,7 +75,7 @@ library
 
   if flag(hasql2)
     build-depends:
-      , hasql  >=2.0 && <2.1
+      , hasql  >=2.0 && <2.3
       , pqi    >=1.0 && <1.2
 
   else
@@ -115,7 +115,7 @@ test-suite arbiter-hasql-tests
 
   if flag(hasql2)
     build-depends:
-      , hasql       >=2.0 && <2.1
+      , hasql       >=2.0 && <2.3
       , pqi         >=1.0 && <1.2
       , pqi-ffi     >=1.0 && <1.1
       , pqi-native  >=1.0 && <1.1

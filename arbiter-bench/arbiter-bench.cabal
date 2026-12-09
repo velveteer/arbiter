@@ -44,7 +44,7 @@ benchmark benchmarks
   other-modules:  BenchHasql
   ghc-options:    -threaded -rtsopts "-with-rtsopts=-N -A128m"
   build-depends:
-    , aeson                 >=2.2  && <2.3
+    , aeson                 >=2.2  && <2.4
     , arbiter-core          >=0.1  && <0.2
     , arbiter-hasql         >=0.1  && <0.2
     , arbiter-migrations    >=0.1  && <0.2
@@ -63,12 +63,12 @@ benchmark benchmarks
     , tasty                 >=1.4  && <1.6
     , tasty-bench           >=0.3  && <0.6
     , text                  >=1.2  && <2.2
-    , time                  >=1.12 && <1.16
+    , time                  >=1.12 && <1.17
     , transformers          >=0.5  && <0.7
 
   if flag(hasql2)
     build-depends:
-      , hasql       >=2.0 && <2.1
+      , hasql       >=2.0 && <2.3
       , pqi-ffi     >=1.0 && <1.1
       , pqi-native  >=1.0 && <1.1
 

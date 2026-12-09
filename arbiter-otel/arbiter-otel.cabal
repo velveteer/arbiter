@@ -58,7 +58,7 @@ library
     Arbiter.Otel.Telemetry
 
   build-depends:
-    , aeson                 >=2.2  && <2.3
+    , aeson                 >=2.2  && <2.4
     , arbiter-core          >=0.1  && <0.2
     , arbiter-worker        >=0.1  && <0.2
     , base                  >=4.20 && <5
@@ -68,7 +68,7 @@ library
     , scientific            >=0.3  && <0.4
     , stm                   >=2.5  && <2.6
     , text                  >=1.2  && <2.2
-    , time                  >=1.12 && <1.16
+    , time                  >=1.12 && <1.17
     , transformers          >=0.5  && <0.7
     , unliftio              >=0.2  && <0.3
     , unordered-containers  >=0.2  && <0.3
@@ -80,7 +80,7 @@ test-suite arbiter-otel-tests
   main-is:        Spec.hs
   ghc-options:    -threaded -rtsopts -with-rtsopts=-N
   build-depends:
-    , aeson                            >=2.2     && <2.3
+    , aeson                            >=2.2     && <2.4
     , arbiter-core                     >=0.1     && <0.2
     , arbiter-migrations               >=0.1     && <0.2
     , arbiter-otel
@@ -95,5 +95,5 @@ test-suite arbiter-otel-tests
     , hs-opentelemetry-sdk             >=1.0     && <1.1
     , hspec                            >=2.8     && <2.12
     , text                             >=1.2     && <2.2
-    , time                             >=1.12    && <1.16
+    , time                             >=1.12    && <1.17
     , unliftio                         >=0.2     && <0.3
