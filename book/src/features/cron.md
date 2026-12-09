@@ -51,7 +51,8 @@ with two 01:30s. A `*` minute or hour field (`*/5 * * * *`, `0 * * * *`) runs
 through both 01:00 hours.
 
 **Backfill.** `Backfill n` replays ticks missed in the last `n` seconds after
-downtime or a scheduler pause.
+downtime or a scheduler pause. A `SkipOverlap` schedule replays only the
+earliest missed tick.
 If a tick fails to insert, the scheduler logs the failure and continues with
 later ticks. A failed tick is skipped once a later tick fires. For a `Backfill` schedule, a failed
 newest tick is retried on the next pass.

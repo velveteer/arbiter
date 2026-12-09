@@ -11,11 +11,13 @@
 -- @cabal test arbiter-migrations-tests --test-options=--accept@.
 module Main (main) where
 
+import Arbiter.Core.Job.Schema (eventStreamingChannel)
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTableName)
 import Arbiter.Core.RateLimit.Spec (Durability (Durable), RateLimitPolicy (..))
+import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Control.Concurrent.Async (replicateConcurrently)
-import Control.Exception (bracket, bracket_)
+import Control.Exception (SomeException, bracket, bracket_, try)
 import Control.Monad (void)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
@@ -324,7 +326,7 @@ migrationReconciliationTests connStr =
           migrate triggerOn
           let tbl = reconciliationSchema <> ".migration_reconciliation_q"
           bracket (PG.connectPostgreSQL connStr) PG.close $ \lconn -> do
-            _ <- PG.execute_ lconn "LISTEN arbiter_job_events"
+            _ <- PG.execute_ lconn (sql ("LISTEN " <> quoteIdentifier (eventStreamingChannel reconciliationSchema)))
             _ <-
               PG.execute_
                 conn
@@ -359,12 +361,12 @@ migrationReconciliationTests connStr =
           migrate triggerOn
           let tbl = reconciliationSchema <> ".migration_reconciliation_q"
           bracket (PG.connectPostgreSQL connStr) PG.close $ \lconn -> do
-            _ <- PG.execute_ lconn "LISTEN arbiter_job_events"
+            _ <- PG.execute_ lconn (sql ("LISTEN " <> quoteIdentifier (eventStreamingChannel reconciliationSchema)))
             _ <- PG.execute_ conn (sql ("INSERT INTO " <> tbl <> " (payload) VALUES ('{}')"))
             nextEvent lconn >>= assertEvent "\"dlq\" : false"
             _ <- PG.execute_ conn (sql ("INSERT INTO " <> tbl <> "_dlq (job_id, payload) VALUES (4242, '{}')"))
             dlqEvent <- nextEvent lconn
-            assertEvent "\"job_id\" : 4242" dlqEvent
+            assertEvent "\"jobId\" : 4242" dlqEvent
             assertEvent "\"dlq\" : true" dlqEvent
     , testCase "preserves queue names ending in the DLQ suffix" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
@@ -400,10 +402,76 @@ migrationLockTests connStr =
           held <- withMigrationLockHeld conn (migrate bounded)
           assertBool "expected a lock timeout" (timedOut held)
           migrate bounded >>= shouldMigrate
+    , testCase "migrates a mixed-case schema, and a second run applies nothing" $
+        withFreshSchema connStr mixedCaseSchema $ \conn -> do
+          migrateIn mixedCaseSchema defaultMigrationConfig >>= shouldMigrate
+          migrateIn mixedCaseSchema defaultMigrationConfig >>= shouldMigrate
+          history <-
+            PG.query_ conn (sql ("SELECT count(*) FROM " <> quoteIdentifier mixedCaseSchema <> ".schema_migrations"))
+          assertBool "expected history rows" (history > [PG.Only (0 :: Int64)])
+    , testCase "times out on a table lock under ddlLockTimeout, and the next run resumes" $
+        withFreshSchema connStr lockSchema $ \_ -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          held <- bracket (PG.connectPostgreSQL connStr) PG.close $ \holder ->
+            PG.withTransaction holder $ do
+              void . PG.execute_ holder . sql $
+                "LOCK TABLE " <> lockSchema <> ".schema_migrations IN ACCESS EXCLUSIVE MODE"
+              migrate ddlBounded
+          assertBool "expected a table lock timeout" (tableLockTimedOut held)
+          migrate ddlBounded >>= shouldMigrate
+    , testCase "rolls back a failed run whole by default" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          void . PG.execute_ conn . sql $
+            "CREATE SCHEMA "
+              <> lockSchema
+              <> "; CREATE VIEW "
+              <> lockSchema
+              <> ".lock_probe_jobs_groups AS SELECT 1 AS blocker"
+          outcome <- try (migrate defaultMigrationConfig) :: IO (Either SomeException (MigrationResult String))
+          assertBool "expected the run to fail" (either (const True) (/= MigrationSuccess) outcome)
+          [PG.Only jobsTable] <-
+            PG.query conn "SELECT to_regclass(?)::text" (PG.Only (lockSchema <> ".lock_probe_jobs"))
+          jobsTable @?= (Nothing :: Maybe Text)
+    , testCase "replaces an older trigger function on the next run" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          stubGroupsInsert conn "arbiter-trigger-functions:v0"
+          migrate defaultMigrationConfig >>= shouldMigrate
+          groupsInsertBody conn >>= assertBool "expected the current function body" . T.isInfixOf "group_key"
+    , testCase "keeps a newer trigger function" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          stubGroupsInsert conn "arbiter-trigger-functions:v999"
+          migrate defaultMigrationConfig >>= shouldMigrate
+          groupsInsertBody conn >>= assertBool "expected the newer function body" . not . T.isInfixOf "group_key"
     ]
   where
-    migrate config =
-      runMigrationsTrackedForTables connStr lockSchema [("lock_probe_jobs", allTableAdmission)] config noAdmissionSeeds
+    migrate = migrateIn lockSchema
+    migrateIn schema config =
+      runMigrationsTrackedForTables connStr schema [("lock_probe_jobs", allTableAdmission)] config noAdmissionSeeds
+    mixedCaseSchema = "Arbiter_MixedCase_Test"
+    ddlBounded = defaultMigrationConfig {ddlLockTimeout = Just 0.25}
+    groupsInsertFunction = "maintain_lock_probe_jobs_groups_insert" :: Text
+    qualifiedGroupsInsert = lockSchema <> "." <> groupsInsertFunction
+    stubGroupsInsert conn marker =
+      void . PG.execute_ conn . sql $
+        "CREATE OR REPLACE FUNCTION "
+          <> qualifiedGroupsInsert
+          <> "() RETURNS trigger AS $$ BEGIN RETURN NULL; END $$ LANGUAGE plpgsql; COMMENT ON FUNCTION "
+          <> qualifiedGroupsInsert
+          <> "() IS '"
+          <> marker
+          <> "'"
+    groupsInsertBody conn =
+      maybe "" PG.fromOnly . listToMaybe
+        <$> PG.query
+          conn
+          "SELECT function.prosrc FROM pg_proc function \
+          \JOIN pg_namespace namespace ON namespace.oid = function.pronamespace \
+          \WHERE namespace.nspname = ? AND function.proname = ?"
+          (lockSchema, groupsInsertFunction)
+    tableLockTimedOut (MigrationError message) = "Timed out waiting on a table lock" `isInfixOf` message
+    tableLockTimedOut MigrationSuccess = False
     bounded = defaultMigrationConfig {migrationLockTimeout = Just 0.25}
 
 dropSchema :: Text
@@ -670,8 +738,7 @@ timedOut MigrationSuccess = False
 eventTimeoutMicros :: Int
 eventTimeoutMicros = 1_000_000
 
--- | The next event for the reconciliation queue, within a second. Every schema in the
--- database shares the channel.
+-- | The next event for the reconciliation queue, within a second.
 nextEvent :: PG.Connection -> IO (Maybe ByteString)
 nextEvent lconn = timeout eventTimeoutMicros own
   where
@@ -686,7 +753,7 @@ withFreshSchema :: ByteString -> Text -> (PG.Connection -> IO a) -> IO a
 withFreshSchema connStr schemaName action =
   bracket (PG.connectPostgreSQL connStr) PG.close $ \conn -> do
     _ <- PG.execute_ conn "SET client_min_messages = WARNING"
-    _ <- PG.execute_ conn (sql ("DROP SCHEMA IF EXISTS " <> schemaName <> " CASCADE"))
+    _ <- PG.execute_ conn (sql ("DROP SCHEMA IF EXISTS " <> quoteIdentifier schemaName <> " CASCADE"))
     action conn
 
 sql :: Text -> Query

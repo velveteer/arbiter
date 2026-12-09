@@ -5,7 +5,7 @@ import { api } from '../api.js';
 import { CONFIG } from '../config.js';
 import { EMPTY, changedOverrides, formatCountdown } from '../format.js';
 import { toast } from '../store.js';
-import { submitForm, useArm, useBusy, useDetail, useSort, useSummary, useView } from '../use.js';
+import { submitForm, useArm, useBusy, useDetail, useSort, useView } from '../use.js';
 /** @import { Schema } from '../../../types/client' */
 
 // Display text for an overlap policy. The wire value stays as declared.
@@ -99,7 +99,6 @@ export const CronView = {
       saving: false,
       error: '',
     });
-    const disabling = reactive({ open: false, name: '' });
     const view = useView({
       noun: 'cron schedules',
       key: 'arb.cronRefresh',
@@ -121,7 +120,7 @@ export const CronView = {
         edit.on = false;
       },
     });
-    const summary = global ? useSummary('arb.summary.cron', view, () => schedules.value.length > 0) : '';
+    const disabling = reactive({ open: false, name: '' });
     const cols = computed(() => COLS.filter((c) => global || !c.global));
 
     // The drawer is the editor's home, so open it on this schedule first.
@@ -159,6 +158,7 @@ export const CronView = {
       );
       return submitForm(edit, async () => {
         await api.updateCron(edit.name, body);
+        toast(`Saved ${edit.name}`, 'success');
         edit.on = false;
         await view.reload();
       });
@@ -170,6 +170,7 @@ export const CronView = {
         async () => {
           try {
             await api.updateCron(name, { enabled });
+            toast(`${enabled ? 'Enabled' : 'Disabled'} ${name}`, 'success');
           } finally {
             await view.reload();
           }
@@ -209,7 +210,6 @@ export const CronView = {
       busy,
       edit,
       disabling,
-      summary,
       cols,
       ZONES,
       expression,
@@ -229,26 +229,18 @@ export const CronView = {
       canRun: (s) => s.enabled && !pending(s),
       runTitle: (s) => (!s.enabled ? 'Schedule is disabled' : pending(s) ? 'A run is already pending' : 'Request a run now'),
       nextRun: (s) => (s.nextRunAt ? formatCountdown(s.nextRunAt) : s.enabled ? EMPTY : 'Disabled'),
-      enabledCount: computed(() => schedules.value.filter((s) => s.enabled).length),
-      pendingCount: computed(() => schedules.value.filter(pending).length),
     };
     provide('cron', ctx);
     return ctx;
   },
   template: /* html */ `
-    <div v-if="global" class="queue-summary" :class="summary">
-      <qs :v="schedules.length" :l="pluralize(schedules.length, 'schedule')"/>
-      <qs :v="enabledCount" l="enabled"/>
-      <qs :v="pendingCount" l="run pending" :c="{ warn: pendingCount > 0 }"/>
-    </div>
     <div class="toolbar" v-show="view.ready"><refresh-control :view="view"/></div>
     <load-error :view="view"/>
     <div v-scroll-edges class="table-responsive" :aria-busy="view.loading" v-show="view.ready">
       <table class="table table-hover table-sm sticky-head table-fixed">
         <t-head :cols="cols" :sort="sort"/>
         <tbody>
-          <tr v-for="s in sort.rows" :key="s.name" class="detail-row" tabindex="0" @click="isRowClick($event) && d.view(s)"
-            @keydown.enter.self.prevent="d.toggle(s)" @keydown.space.self.prevent="d.toggle(s)">
+          <tr v-for="s in sort.rows" :key="s.name" class="detail-row" v-row-open="[d, s]">
             <td class="text-truncate" :title="s.name">{{ s.name }}</td>
             <td v-if="global" class="text-truncate"><a v-bind="queueLink(s.queueName)" :title="'Open ' + s.queueName">{{ s.queueName }}</a></td>
             <td>

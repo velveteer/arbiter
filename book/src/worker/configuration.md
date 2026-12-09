@@ -37,8 +37,8 @@ A manual or batched handler must ack, fail, or nack each job:
 
 | Handler | Unfinalized job |
 | --- | --- |
-| returns | redelivered after its lease expires |
-| throws | fails, then retries or moves to the DLQ |
+| returns | redelivered after its lease expires, with the attempt spent |
+| throws | handled as the exception directs. See [Error Handling](../features/error-handling.md) |
 
 A nack consumes no attempt. The job is redelivered after its lease expires.
 
@@ -55,4 +55,5 @@ fires at the savepoint release, before the outer commit.
 | `maxJobDuration` | longest a handler can run |
 
 Timing details: [Leases and Deadlines](deadlines.md).
+Reaper settings: [Maintenance](maintenance.md).
 Field reference: [`WorkerConfig` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html).

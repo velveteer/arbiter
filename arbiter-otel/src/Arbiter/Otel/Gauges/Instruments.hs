@@ -55,13 +55,13 @@ registerInstruments meter cache = do
   reg Name.QueueDepth "{job}" "Jobs in a queue by status" $
     observed $
       over queues $ \overview ->
-        [ ([("queue", overviewQueue overview), ("status", status)], fromIntegral count)
+        [ ([(Name.queueKey, overviewQueue overview), (Name.jobStatusKey, status)], fromIntegral count)
         | (status, count) <- queueStatusCounts (overviewStats overview)
         ]
   reg Name.QueueDepthByKind "{job}" "Jobs in a queue by payload variant" $
     observed $
       over queues $ \overview ->
-        [ ([("queue", overviewQueue overview), ("kind", kind)], fromIntegral count)
+        [ ([(Name.queueKey, overviewQueue overview), (Name.jobKindKey, kind)], fromIntegral count)
         | (kind, count) <- Map.toList (kindCounts (overviewStats overview))
         ]
   reg Name.QueueDlqDepth "{job}" "Jobs in a queue's dead-letter table" $
@@ -69,7 +69,7 @@ registerInstruments meter cache = do
   reg Name.QueuePaused "1" "1 when the queue is paused, 0 when not" $
     observed $
       over queues $
-        \overview -> [([("queue", overviewQueue overview)], if overviewQueuePaused overview then 1 else 0)]
+        \overview -> [([(Name.queueKey, overviewQueue overview)], if overviewQueuePaused overview then 1 else 0)]
   reg Name.QueueOldestReadyAge "s" "Time the oldest ready or blocked job has waited, 0 when none is waiting" $
     perQueue oldestReadyAgeSeconds
   reg Name.QueueOldestInFlightAge "s" "Time the longest-running job has been leased, 0 when none is in flight" $
@@ -79,8 +79,9 @@ registerInstruments meter cache = do
     observed $
       over queues $ \overview ->
         let paused = overviewWorkersPaused overview
-         in [ ([("queue", overviewQueue overview), ("state", "active")], fromIntegral (max 0 (overviewWorkersLive overview - paused)))
-            , ([("queue", overviewQueue overview), ("state", "paused")], fromIntegral paused)
+            stateOf state = [(Name.queueKey, overviewQueue overview), (Name.workerStateKey, state)]
+         in [ (stateOf "active", fromIntegral (max 0 (overviewWorkersLive overview - paused)))
+            , (stateOf "paused", fromIntegral paused)
             ]
 
   -- Keyed by policy prefix.
@@ -95,7 +96,7 @@ registerInstruments meter cache = do
   reg Name.AdmissionTokens "{token}" "Rate-limit tokens left across a policy's buckets" $
     observed $
       over rateLimits $ \policy ->
-        [ ([("policy", RL.prefix policy), ("stat", stat)], tokens)
+        [ ([(Name.policyKey, RL.prefix policy), (Name.statisticKey, stat)], tokens)
         | (stat, Just tokens) <- [("min", RL.minTokens policy), ("avg", RL.avgTokens policy)]
         ]
 
@@ -135,14 +136,16 @@ registerInstruments meter cache = do
     -- and valued.
     over pick label snap = concatMap label (pick snap)
     observed rows res = traverse_ (\(kvs, value) -> observe res value (attrs kvs)) . rows
-    perConcurrency field = observed (over concurrency (\policy -> [([("policy", Conc.prefix policy)], field policy)]))
+    perConcurrency field =
+      observed (over concurrency (\policy -> [([(Name.policyKey, Conc.prefix policy)], field policy)]))
     bothKinds concField rateField = observed $ \snap ->
-      [([("policy_kind", concurrencyKind), ("policy", Conc.prefix policy)], concField policy) | policy <- concurrency snap]
-        <> [([("policy_kind", rateLimitKind), ("policy", RL.prefix policy)], rateField policy) | policy <- rateLimits snap]
+      [(policyAttrs concurrencyKind (Conc.prefix policy), concField policy) | policy <- concurrency snap]
+        <> [(policyAttrs rateLimitKind (RL.prefix policy), rateField policy) | policy <- rateLimits snap]
+    policyAttrs kind prefix = [(Name.policyKindKey, kind), (Name.policyKey, prefix)]
     perTable field = perTableMaybe (Just . field)
     perTableMaybe field =
-      observed
-        (over tables (\tableHealth -> [([("table", Health.table tableHealth)], value) | value <- toList (field tableHealth)]))
+      observed . over tables $ \tableHealth ->
+        [([(Name.tableKey, Health.table tableHealth)], value) | value <- toList (field tableHealth)]
     perQueue field =
-      observed
-        (over queues (\overview -> [([("queue", overviewQueue overview)], fromMaybe 0 (field (overviewStats overview)))]))
+      observed . over queues $ \overview ->
+        [([(Name.queueKey, overviewQueue overview)], fromMaybe 0 (field (overviewStats overview)))]

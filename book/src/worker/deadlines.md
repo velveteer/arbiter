@@ -53,8 +53,13 @@ let reportConfig = config { Worker.maxJobDuration = Just 300 }
 
 ## Timing Constraints
 
-`jobHeartbeatInterval` must be less than `visibilityTimeout`. The pool refuses
-to start otherwise.
+The pool refuses to start unless:
+
+- `jobHeartbeatInterval` is less than `visibilityTimeout`.
+- `workerHeartbeatInterval` is less than `workerStaleThreshold`.
+- Worker count, batch size, and every interval, timeout, and threshold are
+  positive. `gracefulShutdownTimeout` may be zero.
+- `retiredCronJobs` names no schedule in `cronJobs`.
 
 After the database goes away, a handler continues for at most one
 `visibilityTimeout` after its last renewal. It continues for at least the

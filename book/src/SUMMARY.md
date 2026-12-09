@@ -31,6 +31,7 @@
 - [Wakeups (LISTEN/NOTIFY)](worker/wakeups.md)
 - [Logging](worker/logging.md)
 - [Liveness Probes](worker/liveness.md)
+- [Maintenance](worker/maintenance.md)
 - [Pausing Work](worker/pause.md)
 
 # Integration

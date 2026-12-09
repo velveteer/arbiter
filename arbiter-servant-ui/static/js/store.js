@@ -1,5 +1,5 @@
-// App-wide state: the queue set, health, the event stream, the top loader and toasts.
-import { markRaw, reactive, watch } from '../vendor/vue.esm-browser.prod.js';
+// App-wide state: the queue set, health, the top loader and toasts.
+import { reactive, watch } from '../vendor/vue.esm-browser.prod.js';
 import { api } from './api.js';
 import { TIMING, NARROW_MQ } from './config.js';
 import { route, navigate, listUrl, SYSTEM_VIEWS } from './router.js';
@@ -41,12 +41,6 @@ export const app = reactive({
   narrow: narrowQuery.matches,
   theme: document.documentElement.getAttribute('data-bs-theme') || 'dark',
   health: /** @type {Awaited<ReturnType<typeof api.health>> | null} */ (null),
-  // Off unless switched on, so a reader opts into the stream.
-  sseOff: load('arb.eventsOff', 1) !== 0,
-  sseDisabled: false,
-  connected: false,
-  dropped: false,
-  events: /** @type {any[]} */ ([]),
   loaders: 0,
   showLoader: false,
   toasts: /** @type {Toast[]} */ ([]),
@@ -69,31 +63,11 @@ export const app = reactive({
     if (this.health && 'reachable' in this.health) return 'Cannot reach the server';
     return { ok: 'Server healthy', down: 'Server cannot reach its database', unknown: 'Checking server health' }[this.healthState];
   },
-
-  // A stream that has not answered yet connects. Only one that was live and went away is disconnected.
-  get sseState() {
-    if (this.sseOff) return 'off';
-    if (this.connected) return 'connected';
-    return this.dropped ? 'disconnected' : 'connecting';
-  },
 });
 
 narrowQuery.addEventListener('change', (e) => {
   app.narrow = e.matches;
 });
-
-// ---- Bus ----
-
-const handlers = {};
-
-function emit(name, data) {
-  handlers[name]?.forEach((fn) => fn(data));
-}
-
-export function on(name, fn) {
-  (handlers[name] ??= new Set()).add(fn);
-  return () => handlers[name].delete(fn);
-}
 
 // ---- Top loader ----
 
@@ -161,124 +135,10 @@ export function toggleTheme() {
   stored((s) => s.setItem('arb.theme', app.theme));
 }
 
-// ---- Event stream ----
-
-let source = null;
-let hasConnected = false;
-let retryTimer = null;
-let retryMs = 0;
-let buffer = [];
-let flushTimer = null;
-let eventSeq = 0;
-
-export function toggleSSE() {
-  app.sseOff = !app.sseOff;
-  save('arb.eventsOff', app.sseOff ? 1 : 0);
-  if (app.sseOff) closeSSE();
-  else {
-    retryMs = 0;
-    connectSSE();
-  }
-}
-
-function closeSSE() {
-  clearTimeout(retryTimer);
-  retryTimer = null;
-  source?.close();
-  source = null;
-  app.connected = false;
-  app.dropped = false;
-}
+// ---- Boot ----
 
 // Doubles the last delay from base, up to max.
 const nextBackoff = (prev, base, max) => Math.min(prev ? prev * 2 : base, max);
-
-// The browser retries a stream that drops. One the server refuses closes for
-// good, so re-arm it here and back off to a slow re-probe.
-function retrySSE() {
-  if (app.sseOff || retryTimer) return;
-  retryMs = nextBackoff(retryMs, TIMING.sseRetryMs, TIMING.sseRetryMaxMs);
-  retryTimer = setTimeout(() => {
-    retryTimer = null;
-    connectSSE();
-  }, retryMs);
-}
-
-// A message that is not JSON is skipped.
-function parseEvent(event) {
-  try {
-    return JSON.parse(event.data);
-  } catch {
-    return null;
-  }
-}
-
-function onMessage(event) {
-  app.connected = true;
-  const data = parseEvent(event);
-  if (!data) return;
-  if (data.event === 'disabled') {
-    closeSSE();
-    app.sseDisabled = true;
-    retrySSE();
-  } else if (data.event === 'connected') {
-    // A reconnect missed events, so every view reloads.
-    if (hasConnected) emit('reconnect');
-    hasConnected = true;
-    app.dropped = false;
-    app.sseDisabled = false;
-    retryMs = 0;
-    clearTimeout(retryTimer);
-    retryTimer = null;
-  } else {
-    buffer.push(markRaw({ ...data, receivedAt: new Date().toISOString(), _seq: ++eventSeq }));
-    flushTimer ??= setTimeout(flush, TIMING.flushMs);
-  }
-}
-
-function connectSSE() {
-  if (app.sseOff) return;
-  source?.close();
-  source = api.events();
-  source.onmessage = onMessage;
-  source.onerror = () => {
-    if (app.connected) app.dropped = true;
-    app.connected = false;
-    if (!source || source.readyState === EventSource.CLOSED) retrySSE();
-  };
-}
-
-// The stream's first answer says whether the server streams events at all. A refusal asks again at the slow backoff.
-function probeSSE() {
-  if (!app.sseOff) return;
-  const probe = api.events();
-  probe.onmessage = (event) => {
-    probe.close();
-    app.sseDisabled = parseEvent(event)?.event === 'disabled';
-    if (app.sseDisabled) setTimeout(probeSSE, TIMING.sseRetryMaxMs);
-  };
-  probe.onerror = () => probe.close();
-}
-
-// Retention is per queue, so a busy queue does not evict a quiet one's tail.
-function flush() {
-  flushTimer = null;
-  const batch = buffer;
-  buffer = [];
-  const kept = new Map();
-  app.events = [...batch]
-    .reverse()
-    .concat(app.events)
-    .filter((e) => {
-      const q = e.table || '';
-      const n = (kept.get(q) ?? 0) + 1;
-      kept.set(q, n);
-      return n <= TIMING.maxEventsPerQueue;
-    });
-  emit('sse', batch);
-}
-
-// ---- Boot ----
 
 // A tick is skipped while a probe is out, so a slow server does not collect them.
 let healthReq = null;
@@ -347,19 +207,6 @@ export async function boot() {
     if (!document.hidden) loadHealth();
   });
   watch([() => route.nav, () => app.queues, () => app.queuesFailed], confirmQueue);
-  watch(
-    () => app.sseDisabled && route.view === 'events',
-    (gone) => {
-      if (gone) navigate(listUrl(), { replace: true });
-    },
-  );
-  if (app.sseOff) probeSSE();
-  else connectSSE();
-  // A page in the back/forward cache must not hold a connection from the per-host pool.
-  addEventListener('pagehide', closeSSE);
-  addEventListener('pageshow', (e) => {
-    if (e.persisted) connectSSE();
-  });
   const release = claimLoader();
   try {
     await loadQueues();

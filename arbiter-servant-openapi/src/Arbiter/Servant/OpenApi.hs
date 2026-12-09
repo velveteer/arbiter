@@ -290,7 +290,7 @@ jobEventSchema =
       [ ("event", Inline (stringEnum ["job_inserted", "job_updated", "job_deleted", "job_dlq", "connected", "disabled"]))
       , ("table", Inline mempty {_schemaType = Just OpenApiString, _schemaDescription = Just "The queue name."})
       ,
-        ( "job_id"
+        ( "jobId"
         , Inline
             mempty
               { _schemaType = Just OpenApiInteger

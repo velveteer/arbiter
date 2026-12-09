@@ -14,7 +14,6 @@ module Arbiter.Worker.MultiQueue
 
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as Arb
-import Arbiter.Core.Job.Types (RegistryAdmissionPolicies)
 import Arbiter.Core.JobResult (EncodeJobResult)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf)
 import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
@@ -39,22 +38,16 @@ import Arbiter.Worker.Config
   ( WorkerConfig (..)
   , workerStateVar
   )
-import Arbiter.Worker.EnabledQueues (getEnabledQueues, requestedQueues)
+import Arbiter.Worker.EnabledQueues (WorkerPoolSelectionException (..), getEnabledQueues, requestedQueues)
 import Arbiter.Worker.Logger (withIdentity, (.=))
 import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalid)
 import Arbiter.Worker.WorkerState (WorkerState (ShuttingDown))
-
--- | A requested queue has no configured pool, or selection is empty.
-newtype WorkerPoolSelectionException = WorkerPoolSelectionException Text
-  deriving stock (Eq, Show)
-  deriving anyclass (E.Exception)
 
 -- | A worker pool paired with its registry-derived queue name.
 data NamedWorkerPool m
   = forall payload.
   ( EncodeJobResult (ResultOf m payload)
   , QueueOperation m payload
-  , RegistryAdmissionPolicies (RegistryOf m)
   , RegistryTables (RegistryOf m)
   ) =>
   NamedWorkerPool
@@ -69,7 +62,6 @@ namedWorkerPool
   :: forall payload m
    . ( EncodeJobResult (ResultOf m payload)
      , QueueOperation m payload
-     , RegistryAdmissionPolicies (RegistryOf m)
      , RegistryTables (RegistryOf m)
      )
   => WorkerConfig m payload

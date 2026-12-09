@@ -2,9 +2,10 @@
 // the hash its sub-tab, and the other params belong to the view on screen.
 import { reactive } from '../vendor/vue.esm-browser.prod.js';
 
-// Each system view and queue tab by its route key, with its label.
-export const SYSTEM_VIEWS = { ratelimits: 'Rate Limits', concurrency: 'Concurrency', cron: 'Cron', workers: 'Workers', events: 'Events' };
-export const QUEUE_TABS = { stats: 'Stats', jobs: 'Jobs', groups: 'Groups', dlq: 'DLQ', archive: 'Archive', cron: 'Cron', workers: 'Workers' };
+// Each system view and queue tab by its route key, with its label. The first tab is the default.
+// Stats scans the whole queue table, so it is last and never opens on its own.
+export const SYSTEM_VIEWS = { ratelimits: 'Rate limits', concurrency: 'Concurrency', cron: 'Cron', workers: 'Workers' };
+export const QUEUE_TABS = { jobs: 'Jobs', groups: 'Groups', dlq: 'DLQ', archive: 'Archive', cron: 'Cron', workers: 'Workers', stats: 'Stats' };
 export const TAB_KEYS = Object.keys(QUEUE_TABS);
 
 // nav counts navigations: a view adopts the URL's params when it moves.

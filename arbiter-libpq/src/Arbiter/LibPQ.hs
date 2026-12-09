@@ -10,10 +10,11 @@ import Arbiter.Core.Listen.Driver
   ( ConnStatus (..)
   , ConnectDriver (..)
   , Polling (..)
+  , QueryDriver (..)
   , execOutcome
+  , interruptibleExec
   , withDriverListenConn
   )
-import Control.Monad ((>=>))
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.ByteString (ByteString)
 import Database.PostgreSQL.LibPQ qualified as PQ
@@ -35,6 +36,17 @@ connectDriver =
     connStatus PQ.ConnectionBad = ConnBad
     connStatus _ = ConnPending
 
+queryDriver :: QueryDriver PQ.Connection PQ.Result
+queryDriver =
+  QueryDriver
+    { querySend = PQ.sendQuery
+    , queryConsumeInput = PQ.consumeInput
+    , queryIsBusy = PQ.isBusy
+    , queryGetResult = PQ.getResult
+    , querySocket = PQ.socket
+    , queryErrorMessage = PQ.errorMessage
+    }
+
 -- | A 'ListenConn' over a libpq connection.
 libPQListenConn :: PQ.Connection -> ListenConn
 libPQListenConn conn =
@@ -42,7 +54,7 @@ libPQListenConn conn =
     { listenNotifies = fmap (Notification <$> PQ.notifyRelname <*> PQ.notifyExtra) <$> PQ.notifies conn
     , listenSocket = PQ.socket conn
     , listenConsumeInput = PQ.consumeInput conn
-    , listenExec = PQ.exec conn >=> execOutcome PQ.CommandOk PQ.resultStatus
+    , listenExec = interruptibleExec queryDriver (execOutcome PQ.CommandOk PQ.resultStatus) conn
     , listenEscapeIdentifier = PQ.escapeIdentifier conn
     }
 

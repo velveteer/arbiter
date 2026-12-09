@@ -46,6 +46,7 @@ module Arbiter.Worker.Config
   , heartbeatSignal
   , pulseHeartbeat
   , listenerReadyVar
+  , resetRuntime
   ) where
 
 import Arbiter.Core.Job.Types (JobRead, JobWrite, ObservabilityHooks, andThen, defaultObservabilityHooks)
@@ -125,6 +126,8 @@ data WorkerRuntime = WorkerRuntime
   , runtimePauseEpoch :: TVar Word64
   , runtimeHeartbeatSignal :: TMVar ()
   , runtimeListenerReadyVar :: TVar Bool
+  , runtimeStarted :: TVar Bool
+  -- ^ Set by the first run. Each later run resets the runtime.
   }
 
 -- | Configuration for a worker pool.
@@ -495,6 +498,7 @@ mkDefaultConfig workerCnt mode = do
   pauseTVar <- newTVarIO False
   pauseEpochTVar <- newTVarIO 0
   listenerReadyTVar <- newTVarIO False
+  startedTVar <- newTVarIO False
   uuid <- liftIO UUID.nextRandom
   tmpDir <- liftIO getTemporaryDirectory
   host <- liftIO getHostName
@@ -519,6 +523,7 @@ mkDefaultConfig workerCnt mode = do
             , runtimePauseEpoch = pauseEpochTVar
             , runtimeHeartbeatSignal = heartbeatTMVar
             , runtimeListenerReadyVar = listenerReadyTVar
+            , runtimeStarted = startedTVar
             }
       , livenessFile = Just livenessPath
       , gracefulShutdownTimeout = Just defaultGracefulShutdownTimeout
@@ -573,6 +578,19 @@ getWorkerState config = STM.atomically $ readEffectiveState config
 -- | Whether this pool's LISTEN channels are subscribed (or there is no listener).
 getListenerReady :: (MonadIO m) => WorkerConfig n payload -> m Bool
 getListenerReady config = STM.readTVarIO (listenerReadyVar config)
+
+-- | Return the runtime a previous run left behind to its starting state. The first
+-- run keeps it, including a shutdown requested before the run began.
+resetRuntime :: (MonadIO m) => WorkerConfig n payload -> m ()
+resetRuntime config = liftIO . STM.atomically $ do
+  started <- STM.swapTVar (runtimeStarted runtime) True
+  when started $ do
+    STM.writeTVar (runtimeStateVar runtime) Running
+    writePause config False
+    void $ STM.tryTakeTMVar (runtimeHeartbeatSignal runtime)
+    STM.writeTVar (runtimeListenerReadyVar runtime) False
+  where
+    runtime = workerRuntime config
 
 -- | Set the pause flag, superseding any reading a caller has in flight.
 writePause :: WorkerConfig n payload -> Bool -> STM.STM ()

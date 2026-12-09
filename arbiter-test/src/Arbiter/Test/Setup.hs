@@ -38,7 +38,7 @@ import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.RateLimit.Schema qualified as RL
 import Arbiter.Core.SchemaTables (allSchemaTables)
 import Arbiter.Core.Sql.Query (Piece (..))
-import Arbiter.Core.SqlLiterals (textLiteral)
+import Arbiter.Core.SqlLiterals (quoteIdentifier, textLiteral)
 import Arbiter.Migrations
   ( allTableAdmission
   , jobQueueMigrationsForTable
@@ -66,7 +66,7 @@ import Database.PostgreSQL.Simple.Types (Query (..))
 -- | Rebuild the schema with the shipped migration scripts.
 setupDDLWithConfig :: Bool -> Text -> Text -> Connection -> IO ()
 setupDDLWithConfig withNotify schemaName tableName conn = do
-  execute_ conn $ "DROP SCHEMA IF EXISTS " <> schemaName <> " CASCADE"
+  execute_ conn $ "DROP SCHEMA IF EXISTS " <> quoteIdentifier schemaName <> " CASCADE"
   execute_ conn $ Schema.createSchemaSQL schemaName
   traverse_ (runScript conn) $
     schemaLevelMigrations schemaName

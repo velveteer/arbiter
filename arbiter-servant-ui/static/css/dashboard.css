@@ -264,15 +264,6 @@ label.queue-sort-label,
   content: "\2713";
 }
 
-.event-queue-select {
-  max-width: 200px;
-}
-
-.event-log {
-  max-height: 500px;
-  overflow-y: auto;
-}
-
 .inline-error {
   display: inline-block;
   padding: .25rem .5rem;
@@ -299,8 +290,7 @@ label.queue-sort-label,
   border-bottom-color: var(--arb-teal-dim);
 }
 
-/* One pip vocabulary, shared by the health indicator and the events stream.
-   Shape carries the state, so neither reads by color alone. */
+/* The health indicator. Shape carries the state, so it never reads by color alone. */
 .status-pip {
   display: inline-flex;
   align-items: center;
@@ -317,31 +307,16 @@ label.queue-sort-label,
   background-color: var(--arb-text-muted);
 }
 
-/* Filled circle: the stream is live, or the server is healthy. */
-.status-pip.connected .status-dot,
+/* Filled circle: the server is healthy. */
 .status-pip.ok .status-dot {
   background-color: var(--arb-ok);
 }
 
-/* Hollow ring: a stream attempt is in flight. */
-.status-pip.connecting .status-dot {
-  background-color: transparent;
-  border: 2px solid var(--arb-text-muted);
-}
-
-/* Pulsing ring: the stream dropped, or the server cannot reach its database. */
-.status-pip.disconnected .status-dot,
+/* Pulsing ring: the server cannot reach its database. */
 .status-pip.down .status-dot {
   background-color: transparent;
   border: 2px solid var(--arb-danger);
   animation: pulse-dot 1.5s infinite;
-}
-
-/* Bar: switched off here. */
-.status-pip.off .status-dot {
-  height: 3px;
-  border-radius: 1px;
-  background-color: var(--arb-text-muted);
 }
 
 @keyframes pulse-dot {
@@ -1064,83 +1039,13 @@ label.queue-sort-label,
 
 .is-zero {
   color: var(--arb-text-muted) !important;
-  opacity: 0.55;
 }
 
 [data-bs-theme="dark"] .queue-card-ready.is-zero {
   text-shadow: none;
 }
 
-/* ---- Roll-up strip and toolbars ---- */
-/* A view that had a roll-up last time draws it at once, with skeleton bars for the
-   numbers until the load lands. A view that had none holds nothing, so an empty
-   one never opens a gap and closes it again. */
-.is-pending .qs-val {
-  position: relative;
-  display: inline-block;
-  min-width: 2.5ch;
-  color: transparent !important;
-  text-shadow: none;
-}
-
-/* Gives an empty value a line box, so it sits on the label's baseline. */
-.is-pending .qs-val::before {
-  content: "\00a0";
-}
-
-.is-pending .qs-val::after {
-  content: "";
-  position: absolute;
-  /* Sits on the baseline at cap height, where the digits land. */
-  inset: auto 0 0.5em;
-  height: 0.7em;
-  border-radius: 0.25rem;
-  background: linear-gradient(90deg, var(--arb-surface-hover) 25%, var(--arb-border) 50%, var(--arb-surface-hover) 75%);
-  background-size: 200% 100%;
-  animation: skeleton-sweep 1.2s ease-in-out infinite;
-}
-
-.queue-summary {
-  min-height: 3.25rem;
-  box-sizing: border-box;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.4rem 1.6rem;
-  margin-bottom: 1rem;
-  padding: 0.7rem 1.1rem;
-  background-color: var(--arb-surface);
-  border: 1px solid var(--arb-border);
-  border-radius: 0.6rem;
-}
-
-.qs-item {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 0.4rem;
-}
-
-.qs-val {
-  font-size: 1.15rem;
-  font-weight: 600;
-  color: var(--arb-text);
-  font-variant-numeric: tabular-nums;
-  transition: color 0.18s ease-out;
-}
-
-.qs-lbl {
-  font-size: 0.65rem;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--arb-text-muted);
-}
-
-.qs-sep {
-  width: 1px;
-  align-self: stretch;
-  background-color: var(--arb-border);
-}
-
+/* ---- Toolbars ---- */
 /* Every view's control strip. One definition keeps the gap and the wrap the same
    on every tab. */
 .toolbar,
@@ -1373,10 +1278,6 @@ label.queue-sort-label,
     min-width: 0;
   }
 
-  .qs-sep {
-    display: none;
-  }
-
 
   /* A control a finger has to find gets 24px to be found by. Links inside a table
      row are left alone: they read as inline text, and padding them would tear the
@@ -1421,10 +1322,6 @@ label.queue-sort-label,
 
   .form-switch .form-check-label {
     margin: 0;
-  }
-
-  .queue-summary {
-    gap: 0.3rem 1.1rem;
   }
 }
 
@@ -1471,14 +1368,12 @@ label.queue-sort-label,
 
 /* Semantic colors for a count, wherever one is shown. */
 .qc-val.warn,
-.qs-val.warn,
 .queue-row-num.warn,
 .stat-card .display-6.warn {
   color: var(--arb-gold-on-bg);
 }
 
 .qc-val.bad,
-.qs-val.bad,
 .queue-row-num.bad,
 .stat-card .display-6.bad {
   color: var(--arb-danger-on-bg);
@@ -2228,7 +2123,7 @@ body.drawer-resizing .detail-drawer {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 0.1rem 0.4rem;
+  padding: 0.16rem 0.4rem 0.04rem;
   border-radius: 0.3rem;
   font-size: 0.7rem;
   font-family: var(--bs-font-monospace);
@@ -2273,15 +2168,184 @@ a.gate-badge.is-empty {
   }
 }
 
-/* ---- Child rows (inline expand) ---- */
-.child-row {
-  border-left: 2px solid var(--arb-teal-dim);
+/* ---- Trees (jobs table and drawer) ---- */
+/* A tree cell indents by --tree-n guide columns. The guides sit in the indent, edge to edge. */
+.tree-cell {
+  --tree-w: 1rem;
+  --tree-left: 0px;
+  --tree-line: color-mix(in srgb, var(--arb-teal-dim) 55%, transparent);
+  position: relative;
 }
 
-.expand-arrow {
-  font-size: 0.65rem;
+.table td.tree-cell {
+  --tree-left: 0.25rem;
+  padding-left: calc(var(--tree-left) + var(--tree-n, 0) * var(--tree-w));
+}
+
+.tree-guides {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--tree-left);
+  display: flex;
+  pointer-events: none;
+}
+
+.tree-guides.is-clipped {
+  border-left: 1px dashed var(--tree-line);
+}
+
+.tree-guide {
+  position: relative;
+  flex: none;
+  width: var(--tree-w);
+}
+
+.tree-guide.is-on::before,
+.tree-elbow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  border-left: 1px solid var(--tree-line);
+}
+
+.tree-elbow.is-last::before {
+  bottom: 50%;
+}
+
+.tree-elbow::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  right: 0;
+  border-top: 1px solid var(--tree-line);
+}
+
+/* The caret and the id center on each other. The caret is one guide column wide, so a
+   child's elbow lines up under its parent's caret. */
+.tree-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.tree-toggle,
+.tree-toggle-spacer {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--tree-w);
+  height: 1.3rem;
+}
+
+.tree-toggle {
+  padding: 0;
+  border: 0;
+  border-radius: 0.2rem;
+  background: none;
   color: var(--arb-teal-on-bg);
+}
+
+.tree-toggle:hover {
+  background: var(--arb-hover);
+}
+
+.tree-toggle svg {
+  display: block;
+  width: 0.8rem;
+  height: 0.8rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   transition: transform 0.15s;
+}
+
+.tree-toggle.is-open svg {
+  transform: rotate(90deg);
+}
+
+.tree-toggle.is-loading svg {
+  opacity: 0.4;
+}
+
+/* In tree view a root and its open subtree share one stripe band. */
+.tree-table > tbody > tr.tree-band > * {
+  --bs-table-color-type: var(--bs-table-striped-color);
+  --bs-table-bg-type: var(--bs-table-striped-bg);
+}
+
+/* ---- Job drawer tabs and tree ---- */
+.drawer-tabs {
+  margin-bottom: 0.75rem;
+}
+
+.drawer-tabs .nav-link {
+  padding: 0.3rem 0.75rem;
+  font-size: 0.85rem;
+}
+
+.job-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 1.9rem;
+  padding-left: calc(var(--tree-n, 0) * var(--tree-w));
+  padding-right: 0.35rem;
+  border-radius: 0.25rem;
+  cursor: pointer;
+}
+
+.job-tree-row:hover {
+  background: var(--arb-hover);
+}
+
+.job-tree-row.is-current {
+  background: color-mix(in srgb, var(--arb-teal-dim) 14%, transparent);
+  box-shadow: inset 2px 0 0 var(--arb-teal-on-bg);
+}
+
+.job-tree-row.is-more {
+  cursor: default;
+}
+
+.job-tree-row.is-more:hover {
+  background: none;
+}
+
+.job-tree-row:focus-visible {
+  outline: 2px solid var(--arb-focus-outline);
+  outline-offset: -2px;
+}
+
+.job-tree-id {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.job-tree-row.is-current .job-tree-id {
+  font-weight: 600;
+}
+
+.job-tree-kind {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--arb-text-muted);
+  font-size: 0.85em;
+}
+
+.job-tree-count {
+  flex: none;
+  color: var(--arb-text-muted);
+  font-size: 0.8em;
+  font-variant-numeric: tabular-nums;
 }
 
 th.sortable {
@@ -2289,17 +2353,22 @@ th.sortable {
   user-select: none;
 }
 
-/* Fixed box: the caret glyphs differ in width. */
+/* Centred on the cap height of the uppercase label. */
 .sort-caret {
-  display: inline-block;
-  width: 0.85em;
-  margin-left: 0.3em;
-  text-align: center;
-  font-size: 0.85em;
-  opacity: 0.75;
+  width: 0.5em;
+  height: 0.75em;
+  margin-left: 0.4em;
+  vertical-align: -0.03em;
+  fill: currentColor;
 }
 
-th.sortable:hover .sort-caret {
+.sort-caret path {
+  opacity: 0.35;
+}
+
+.sort-caret.asc .up,
+.sort-caret.desc .down,
+th.sortable:hover .sort-caret:not(.asc, .desc) path {
   opacity: 1;
 }
 
@@ -2506,7 +2575,6 @@ th.sortable:focus-visible {
     font-size: 1rem;
   }
 
-  .qs-lbl,
   .qc-lbl,
   .qa-lbl,
   .queue-card-ready-label,
@@ -2519,10 +2587,6 @@ th.sortable:focus-visible {
   .small,
   small {
     font-size: 0.875rem;
-  }
-
-  .sort-caret {
-    font-size: 0.95em;
   }
 
   .badge {
@@ -2882,4 +2946,38 @@ th.sortable:focus-visible {
   .kind-row .kind-bar {
     display: none;
   }
+}
+
+/* ---- Policies: rate limits and concurrency share a nav entry ---- */
+.policy-switch {
+  display: flex;
+  gap: 0.25rem;
+  margin-bottom: 1rem;
+  border-bottom: 1px solid var(--arb-border);
+}
+
+.policy-switch-link {
+  padding: 0.4rem 0.8rem;
+  margin-bottom: -1px;
+  color: var(--arb-text-muted);
+  text-decoration: none;
+  border-bottom: 2px solid transparent;
+}
+
+.policy-switch-link:hover {
+  color: var(--arb-teal-on-bg);
+}
+
+.policy-switch-link.active {
+  color: var(--arb-teal-on-bg);
+  border-bottom-color: var(--arb-teal-on-bg);
+}
+
+.policy-switch-link:focus-visible {
+  outline: 2px solid var(--arb-focus-outline);
+  outline-offset: 1px;
+}
+
+.has-result {
+  color: var(--arb-teal-on-bg);
 }

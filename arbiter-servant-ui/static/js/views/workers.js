@@ -3,7 +3,8 @@
 import { shallowRef, reactive, computed, provide, inject } from '../../vendor/vue.esm-browser.prod.js';
 import { api } from '../api.js';
 import { shortId, tone } from '../format.js';
-import { useArm, useBusy, useDetail, useSort, useStored, useSummary, useView } from '../use.js';
+import { toast } from '../store.js';
+import { useArm, useBusy, useDetail, useSort, useStored, useView } from '../use.js';
 /** @import { Schema } from '../../../types/client' */
 
 // How many characters from the end of the worker id the pause confirmation asks for.
@@ -89,24 +90,14 @@ export const WorkersView = {
     const d = useDetail({ rows: () => sort.rows, id: (w) => w.workerId });
     const anyMetadata = computed(() => sort.rows.some((w) => w.metadata));
     const cols = computed(() => COLS.filter((c) => (global || !c.global) && (c.key !== 'metadata' || anyMetadata.value)));
-    const summary = global ? useSummary('arb.summary.workers', view, () => workers.value.length > 0) : '';
-    const counts = computed(() =>
-      workers.value.reduce(
-        (acc, w) => {
-          acc[w.health] += 1;
-          acc.paused += w.paused ? 1 : 0;
-          acc.threads += w.workerCount || 0;
-          return acc;
-        },
-        { live: 0, stale: 0, draining: 0, paused: 0, threads: 0 },
-      ),
-    );
+    const staleCount = computed(() => workers.value.filter((w) => w.health === 'stale').length);
 
     const setPaused = (w, paused) =>
       busy.run(
         w.workerId,
         async () => {
           await api.setWorkerPaused(w.workerId, paused);
+          toast(`${paused ? 'Paused' : 'Resumed'} worker ${shortId(w.workerId)}`, 'success');
           await view.reload();
         },
         `Failed to toggle worker ${shortId(w.workerId)}`,
@@ -124,8 +115,7 @@ export const WorkersView = {
       sort,
       d,
       cols,
-      summary,
-      counts,
+      staleCount,
       CONFIRM_CHARS,
       healthClass,
       setPaused,
@@ -136,19 +126,11 @@ export const WorkersView = {
     return ctx;
   },
   template: /* html */ `
-    <div v-if="global" class="queue-summary" :class="summary">
-      <qs :v="workers.length" :l="pluralize(workers.length, 'worker')"/>
-      <qs :v="counts.threads" :l="pluralize(counts.threads, 'thread')"/>
-      <qs :v="counts.live" l="live"/>
-      <qs :v="counts.stale" l="stale" :c="{ bad: counts.stale > 0 }"/>
-      <qs v-if="counts.draining" :v="counts.draining" l="draining"/>
-      <qs :v="counts.paused" l="paused" :c="{ warn: counts.paused > 0 }"/>
-    </div>
     <div class="toolbar" v-show="view.ready">
       <refresh-control :view="view"/>
       <div class="form-check form-switch mb-0">
         <input class="form-check-input" type="checkbox" :id="'workers-live-only-' + global" v-model="liveOnly">
-        <label class="form-check-label small" :for="'workers-live-only-' + global">Hide stale</label>
+        <label class="form-check-label small" :for="'workers-live-only-' + global">Hide stale<template v-if="staleCount"> ({{ staleCount }})</template></label>
       </div>
     </div>
     <load-error :view="view"/>
@@ -156,8 +138,7 @@ export const WorkersView = {
       <table class="table table-striped table-hover table-sm sticky-head table-fixed">
         <t-head :cols="cols" :sort="sort"/>
         <tbody>
-          <tr v-for="w in sort.rows" :key="w.workerId" class="detail-row" tabindex="0" @click="isRowClick($event) && d.view(w)"
-            @keydown.enter.self.prevent="d.toggle(w)" @keydown.space.self.prevent="d.toggle(w)">
+          <tr v-for="w in sort.rows" :key="w.workerId" class="detail-row" v-row-open="[d, w]">
             <td class="text-truncate"><code class="small" :title="w.workerId">{{ shortId(w.workerId) }}</code></td>
             <td v-if="global" class="text-truncate"><a v-bind="queueLink(w.queueName, 'workers')" :title="'Open ' + w.queueName">{{ w.queueName }}</a></td>
             <td class="text-truncate" :title="w.hostName ?? ''">{{ w.hostName ?? EMPTY }}</td>
@@ -187,9 +168,9 @@ export const WorkersView = {
           <kv l="Queue">{{ d.cur.queueName }}</kv>
           <kv l="Host">{{ d.cur.hostName ?? EMPTY }}</kv>
           <kv l="Threads">{{ d.cur.workerCount ?? EMPTY }}</kv>
-          <kv l="Started At">{{ formatTime(d.cur.startedAt, EMPTY) }}</kv>
-          <kv l="Last Heartbeat">{{ formatTime(d.cur.lastHeartbeat, EMPTY) }} <span class="text-muted ms-2">({{ formatAge(d.cur.lastHeartbeat) }})</span></kv>
-          <kv l="Stale Threshold">{{ d.cur.staleThresholdSecs }}s</kv>
+          <kv l="Started at">{{ formatTime(d.cur.startedAt, EMPTY) }}</kv>
+          <kv l="Last heartbeat">{{ formatTime(d.cur.lastHeartbeat, EMPTY) }} <span class="text-muted ms-2">({{ formatAge(d.cur.lastHeartbeat) }})</span></kv>
+          <kv l="Stale threshold">{{ d.cur.staleThresholdSecs }}s</kv>
           <kv l="Health"><span :class="healthClass(d.cur)">{{ d.cur.health }}</span></kv>
           <kv l="Paused">{{ d.cur.paused ? 'Yes' : 'No' }}</kv>
           <kv l="Metadata" wide><copy-block :text="formatJson(d.cur.metadata)"/></kv>

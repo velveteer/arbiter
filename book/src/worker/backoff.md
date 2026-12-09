@@ -14,7 +14,10 @@ config { Worker.jitter = Worker.NoJitter }
 The first failure is attempt 1. With the default `EqualJitter`,
 `exponentialBackoff 2.0` waits 1 to 2 seconds before the first retry.
 
+The default is `exponentialBackoff 2 1048576`.
+
 A nack skips the backoff. The job stays invisible for the rest of its lease.
-To change that, call `setVisibilityTimeout` before the nack.
+`nackAfter` sets the delay. `failRetryAfter` spends an attempt and retries
+after a given delay.
 
 Strategies and jitter modes: [`Arbiter.Worker.BackoffStrategy` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-BackoffStrategy.html).

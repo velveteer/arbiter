@@ -16,6 +16,7 @@ module Arbiter.Core.Sql.Concurrency
   , concurrencyPolicyExistsSQL
   , listConcurrencyKeysSQL
   , concurrencyHasAnyKeySQL
+  , concurrencyHasAnyPolicySQL
   , concurrencyCountsStaleSQL
   ) where
 
@@ -205,6 +206,12 @@ concurrencyHasAnyKeySQL :: SchemaName -> Query Bool
 concurrencyHasAnyKeySQL schemaName =
   let concTbl = arbiterConcurrencyTable schemaName
    in [sql|SELECT EXISTS (SELECT 1 FROM ${concTbl}) AS @{present :: CBool}|]
+
+-- | Whether any concurrency policy exists.
+concurrencyHasAnyPolicySQL :: SchemaName -> Query Bool
+concurrencyHasAnyPolicySQL schemaName =
+  let policies = arbiterConcurrencyPoliciesTable schemaName
+   in [sql|SELECT EXISTS (SELECT 1 FROM ${policies}) AS @{present :: CBool}|]
 
 -- | Whether a crash truncated the count table (a live keyed job has no count row).
 concurrencyCountsStaleSQL :: SchemaName -> [TableName] -> Query Bool

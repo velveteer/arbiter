@@ -5,7 +5,7 @@ module Main (main) where
 
 import Arbiter.Core.Concurrency.Spec (HasConcurrency (..), concurrencyBy, concurrencyPolicy)
 import Arbiter.Core.Exceptions (throwRetryable)
-import Arbiter.Core.HighLevel (QueueOperation, RegistryAdmissionPolicies)
+import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
   ( JobRead
@@ -884,7 +884,6 @@ runGatedSteadyTrial
   :: ( EncodeJobResult (ResultOf m payload)
      , QueueOperation SimpleM payload
      , QueueOperation m payload
-     , RegistryAdmissionPolicies (RegistryOf m)
      , RegistryTables (RegistryOf m)
      )
   => RunM m

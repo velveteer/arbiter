@@ -5,7 +5,7 @@
 module Arbiter.Test.Worker.Deadline (deadlineSpec) where
 
 import Arbiter.Core.Exceptions (JobForceCancelled (..))
-import Arbiter.Core.HighLevel (QueueOperation, RegistryAdmissionPolicies)
+import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ (DLQJob (..))
 import Arbiter.Core.Job.Types
@@ -141,7 +141,6 @@ deadlineSpec
   :: forall payload m env
    . ( Eq payload
      , QueueOperation m payload
-     , RegistryAdmissionPolicies (RegistryOf m)
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ ()
      )

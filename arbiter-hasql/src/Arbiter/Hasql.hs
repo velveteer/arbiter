@@ -14,7 +14,7 @@
 --     void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 --
--- @Pqi.Ffi@ is in the pqi-ffi package. On hasql 1.x 'toHasqlConnect' takes only the connection string.
+-- @Pqi.Ffi@ is in the pqi-ffi package.
 --
 -- "Arbiter.Hasql.MonadArbiter" has the primitives for an application's own instance.
 module Arbiter.Hasql

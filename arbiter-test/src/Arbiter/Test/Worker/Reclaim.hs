@@ -4,7 +4,7 @@
 -- | Reclaimed-job, stolen-job, and handler-exception tests, instantiated for each backend.
 module Arbiter.Test.Worker.Reclaim (reclaimSpec) where
 
-import Arbiter.Core.HighLevel (QueueOperation, RegistryAdmissionPolicies)
+import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
   ( ObservabilityHooks (..)
@@ -47,7 +47,6 @@ reclaimSpec
   :: forall payload m env
    . ( Eq payload
      , QueueOperation m payload
-     , RegistryAdmissionPolicies (RegistryOf m)
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ ()
      )

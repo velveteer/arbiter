@@ -125,9 +125,10 @@ otelHooks meterSet queue =
     byLabel build = \label -> Map.findWithDefault (build Nothing) label table
       where
         table = Map.fromList [(label, build label) | label <- Nothing : map Just (Set.toList declared)]
-    kindPair = foldMap (\kind -> [("kind", kind)])
-    queueAttr = byLabel (\label -> attrs (("queue", queue) : kindPair label))
-    outcomeAttr outcome = byLabel (\label -> attrs ([("queue", queue), ("outcome", outcome)] <> kindPair label))
+    kindPair = foldMap (\kind -> [(Name.jobKindKey, kind)])
+    queueAttr = byLabel (\label -> attrs ((Name.queueKey, queue) : kindPair label))
+    outcomeAttr outcome =
+      byLabel (\label -> attrs ([(Name.queueKey, queue), (Name.outcomeKey, outcome)] <> kindPair label))
     successAttr = outcomeAttr "success"
     failureAttr = outcomeAttr "failure"
     dlqAttr = outcomeAttr "dlq"
@@ -135,18 +136,22 @@ otelHooks meterSet queue =
     unavailableAttr = outcomeAttr "unavailable"
     -- The policy prefix.
     admissionThrough policyKind prefix =
-      counterAdd (admitted meterSet) 1 (attrs [("queue", queue), ("policy_kind", policyKind), ("policy", prefix)])
+      counterAdd
+        (admitted meterSet)
+        1
+        (attrs [(Name.queueKey, queue), (Name.policyKindKey, policyKind), (Name.policyKey, prefix)])
 
 -- | Record rows affected by a reaper operation. Schema-wide reaper work has no
 -- queue attribute.
 otelMaintenance :: (MonadIO m) => ArbiterMeters -> MaintenanceOp -> Int64 -> m ()
-otelMaintenance meterSet operation rowCount = liftIO (counterAdd (maintained meterSet) rowCount (attrs [("op", maintenanceOpName operation)]))
+otelMaintenance meterSet operation rowCount =
+  liftIO (counterAdd (maintained meterSet) rowCount (attrs [(Name.operationKey, maintenanceOpName operation)]))
 
 -- | Build an OTel attribute set from text key/value pairs.
 attrs :: [(Text, Text)] -> Attributes
 attrs kvs = unsafeAttributesFromListIgnoringLimits [(key, toAttribute value) | (key, value) <- kvs]
 
--- | The @policy_kind@ attribute for an admission metric, shared by counters and gauges.
+-- | The @arbiter.policy.kind@ attribute for an admission metric, shared by counters and gauges.
 rateLimitKind, concurrencyKind :: Text
 rateLimitKind = "rate_limit"
 concurrencyKind = "concurrency"

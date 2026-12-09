@@ -20,6 +20,7 @@ ArbS.runSimpleDb env $ Worker.runWorkerPools workers
 ```
 
 The dispatcher stops claiming and waits for in-flight jobs. `runWorkerPools`
-returns when they finish or after `gracefulShutdownTimeout`. A job still
+returns when they finish or after `gracefulShutdownTimeout` (default 30
+seconds, `Nothing` waits indefinitely). A job still
 running at the timeout is left unfinalized and redelivered after its
 lease expires.

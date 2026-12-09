@@ -68,8 +68,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (queue, status) (arbiter_queue_depth)",
-          "legendFormat": "{{queue}} / {{status}}"
+          "expr": "max by (messaging_destination_name, arbiter_job_status) (arbiter_queue_depth)",
+          "legendFormat": "{{messaging_destination_name}} / {{arbiter_job_status}}"
         }
       ],
       "fieldConfig": {
@@ -102,13 +102,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (queue) (arbiter_queue_oldest_ready_age_seconds)",
-          "legendFormat": "{{queue}} / waiting"
+          "expr": "max by (messaging_destination_name) (arbiter_queue_oldest_ready_age_seconds)",
+          "legendFormat": "{{messaging_destination_name}} / waiting"
         },
         {
           "refId": "B",
-          "expr": "max by (queue) (arbiter_queue_oldest_in_flight_age_seconds)",
-          "legendFormat": "{{queue}} / running"
+          "expr": "max by (messaging_destination_name) (arbiter_queue_oldest_in_flight_age_seconds)",
+          "legendFormat": "{{messaging_destination_name}} / running"
         }
       ]
     },
@@ -130,8 +130,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (queue, kind) (arbiter_queue_depth_by_kind)",
-          "legendFormat": "{{queue}} / {{kind}}"
+          "expr": "max by (messaging_destination_name, arbiter_job_kind) (arbiter_queue_depth_by_kind)",
+          "legendFormat": "{{messaging_destination_name}} / {{arbiter_job_kind}}"
         }
       ],
       "fieldConfig": {
@@ -164,8 +164,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (outcome) (rate(arbiter_jobs_processed_total[5m]))",
-          "legendFormat": "{{outcome}}"
+          "expr": "sum by (arbiter_job_outcome) (rate(arbiter_jobs_processed_total[5m]))",
+          "legendFormat": "{{arbiter_job_outcome}}"
         },
         {
           "refId": "B",
@@ -197,8 +197,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, queue) (rate(arbiter_jobs_handler_duration_seconds_bucket[5m])))",
-          "legendFormat": "{{queue}}"
+          "expr": "histogram_quantile(0.95, sum by (le, messaging_destination_name) (rate(arbiter_jobs_handler_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{messaging_destination_name}}"
         }
       ]
     },
@@ -225,8 +225,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (queue) (rate(arbiter_jobs_claimed_total[5m]))",
-          "legendFormat": "{{queue}}"
+          "expr": "sum by (messaging_destination_name) (rate(arbiter_jobs_claimed_total[5m]))",
+          "legendFormat": "{{messaging_destination_name}}"
         }
       ]
     },
@@ -274,8 +274,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (queue, state) (arbiter_workers)",
-          "legendFormat": "{{queue}} / {{state}}"
+          "expr": "max by (messaging_destination_name, arbiter_worker_state) (arbiter_workers)",
+          "legendFormat": "{{messaging_destination_name}} / {{arbiter_worker_state}}"
         }
       ]
     },
@@ -302,8 +302,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (queue) (arbiter_queue_dlq_depth)",
-          "legendFormat": "{{queue}}"
+          "expr": "max by (messaging_destination_name) (arbiter_queue_dlq_depth)",
+          "legendFormat": "{{messaging_destination_name}}"
         }
       ]
     },
@@ -346,8 +346,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (queue) (arbiter_queue_paused_ratio)",
-          "legendFormat": "{{queue}}"
+          "expr": "max by (messaging_destination_name) (arbiter_queue_paused_ratio)",
+          "legendFormat": "{{messaging_destination_name}}"
         }
       ]
     },
@@ -379,13 +379,13 @@
       "targets": [
         {
           "refId": "B",
-          "expr": "max by (policy) (arbiter_admission_limit{policy_kind=\"concurrency\"})",
-          "legendFormat": "{{policy}} cap per key"
+          "expr": "max by (arbiter_policy_prefix) (arbiter_admission_limit{arbiter_policy_kind=\"concurrency\"})",
+          "legendFormat": "{{arbiter_policy_prefix}} cap per key"
         },
         {
           "refId": "C",
-          "expr": "max by (policy) (arbiter_admission_busiest_key)",
-          "legendFormat": "{{policy}} fullest key"
+          "expr": "max by (arbiter_policy_prefix) (arbiter_admission_busiest_key)",
+          "legendFormat": "{{arbiter_policy_prefix}} fullest key"
         }
       ]
     },
@@ -417,8 +417,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (policy) (arbiter_admission_in_flight)",
-          "legendFormat": "{{policy}} in flight"
+          "expr": "max by (arbiter_policy_prefix) (arbiter_admission_in_flight)",
+          "legendFormat": "{{arbiter_policy_prefix}} in flight"
         }
       ]
     },
@@ -445,18 +445,18 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (policy) (arbiter_admission_tokens{stat=\"min\"})",
-          "legendFormat": "{{policy}} emptiest bucket"
+          "expr": "max by (arbiter_policy_prefix) (arbiter_admission_tokens{arbiter_statistic=\"min\"})",
+          "legendFormat": "{{arbiter_policy_prefix}} emptiest bucket"
         },
         {
           "refId": "B",
-          "expr": "max by (policy) (arbiter_admission_tokens{stat=\"avg\"})",
-          "legendFormat": "{{policy}} mean bucket"
+          "expr": "max by (arbiter_policy_prefix) (arbiter_admission_tokens{arbiter_statistic=\"avg\"})",
+          "legendFormat": "{{arbiter_policy_prefix}} mean bucket"
         },
         {
           "refId": "C",
-          "expr": "max by (policy) (arbiter_admission_limit{policy_kind=\"rate_limit\"})",
-          "legendFormat": "{{policy}} bucket size"
+          "expr": "max by (arbiter_policy_prefix) (arbiter_admission_limit{arbiter_policy_kind=\"rate_limit\"})",
+          "legendFormat": "{{arbiter_policy_prefix}} bucket size"
         }
       ]
     },
@@ -483,8 +483,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (policy_kind, policy) (rate(arbiter_admission_admitted_total[5m]))",
-          "legendFormat": "{{policy_kind}} {{policy}}"
+          "expr": "sum by (arbiter_policy_kind, arbiter_policy_prefix) (rate(arbiter_admission_admitted_total[5m]))",
+          "legendFormat": "{{arbiter_policy_kind}} {{arbiter_policy_prefix}}"
         }
       ]
     },
@@ -511,8 +511,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (op) (rate(arbiter_maintenance_rows_total[5m]))",
-          "legendFormat": "{{op}}"
+          "expr": "sum by (arbiter_maintenance_operation) (rate(arbiter_maintenance_rows_total[5m]))",
+          "legendFormat": "{{arbiter_maintenance_operation}}"
         }
       ]
     },
@@ -540,8 +540,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (policy_kind, policy) (arbiter_admission_keys)",
-          "legendFormat": "{{policy_kind}} / {{policy}}"
+          "expr": "max by (arbiter_policy_kind, arbiter_policy_prefix) (arbiter_admission_keys)",
+          "legendFormat": "{{arbiter_policy_kind}} / {{arbiter_policy_prefix}}"
         }
       ]
     },
@@ -665,8 +665,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (table) (arbiter_pg_table_dead_tuples)",
-          "legendFormat": "{{table}}"
+          "expr": "max by (db_collection_name) (arbiter_pg_table_dead_tuples)",
+          "legendFormat": "{{db_collection_name}}"
         }
       ],
       "fieldConfig": {
@@ -700,8 +700,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (table) (arbiter_pg_table_live_tuples)",
-          "legendFormat": "{{table}}"
+          "expr": "max by (db_collection_name) (arbiter_pg_table_live_tuples)",
+          "legendFormat": "{{db_collection_name}}"
         }
       ]
     },
@@ -728,8 +728,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (table) (arbiter_pg_table_size_bytes)",
-          "legendFormat": "{{table}}"
+          "expr": "max by (db_collection_name) (arbiter_pg_table_size_bytes)",
+          "legendFormat": "{{db_collection_name}}"
         }
       ]
     },
@@ -756,8 +756,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (table) (arbiter_pg_table_vacuum_age_seconds)",
-          "legendFormat": "{{table}}"
+          "expr": "max by (db_collection_name) (arbiter_pg_table_vacuum_age_seconds)",
+          "legendFormat": "{{db_collection_name}}"
         }
       ]
     },

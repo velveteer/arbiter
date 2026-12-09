@@ -35,7 +35,7 @@ import Arbiter.Core.Exceptions
   , throwScopedFailure
   , throwTreeCancel
   )
-import Arbiter.Core.HighLevel (QueueOperation, RegistryAdmissionPolicies)
+import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
@@ -208,7 +208,6 @@ workerSpec
   :: forall payload m env
    . ( Eq payload
      , QueueOperation m payload
-     , RegistryAdmissionPolicies (RegistryOf m)
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ Maybe [Text]
      , Show payload
@@ -2338,7 +2337,6 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
 listenerSpec
   :: forall payload m env
    . ( QueueOperation m payload
-     , RegistryAdmissionPolicies (RegistryOf m)
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ ()
      )
@@ -2451,7 +2449,6 @@ multiQueueListenerSpec
   :: forall payloadA payloadB m env
    . ( QueueOperation m payloadA
      , QueueOperation m payloadB
-     , RegistryAdmissionPolicies (RegistryOf m)
      , RegistryTables (RegistryOf m)
      , ResultOf m payloadA ~ ()
      , ResultOf m payloadB ~ ()

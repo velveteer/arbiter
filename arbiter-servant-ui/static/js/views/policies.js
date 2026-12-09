@@ -3,9 +3,9 @@
 import { ref, shallowRef, reactive, computed, watch, provide, inject } from '../../vendor/vue.esm-browser.prod.js';
 import { api } from '../api.js';
 import { EMPTY, PERCENT, changedOverrides, formatCompact, parseOverride, pct, pluralize } from '../format.js';
-import { route, navigate, params, queueUrl, replaceParams } from '../router.js';
+import { route, navigate, params, queueUrl, replaceParams, viewUrl } from '../router.js';
 import { toast } from '../store.js';
-import { submitForm, useArm, useBusy, useDetail, useSort, useSummary, useView } from '../use.js';
+import { submitForm, useArm, useBusy, useDetail, useSort, useView } from '../use.js';
 
 // Keys a drawer lists. The policy row carries the full count.
 const ITEM_LIMIT = 100;
@@ -13,7 +13,7 @@ const ITEM_LIMIT = 100;
 // The shared lifecycle. It polls the policies and keeps the key list of an open
 // drawer fresh without a spinner. It closes a drawer whose policy vanished. It
 // copies the open prefix into ?prefix=, so the drawer is a link.
-function usePolicies({ noun, key, summaryKey, fetch, fetchItems, countField, sortKeys, fields, update }) {
+function usePolicies({ noun, key, fetch, fetchItems, countField, sortKeys, sortBy = 'prefix', fields, update }) {
   const policies = shallowRef(/** @type {any[]} */ ([]));
   const items = shallowRef(/** @type {any[]} */ ([]));
   const itemsLoading = ref(false);
@@ -34,7 +34,8 @@ function usePolicies({ noun, key, summaryKey, fetch, fetchItems, countField, sor
       openWanted();
     },
   });
-  const sort = useSort(() => policies.value, sortKeys, 'prefix', ['prefix'], ['prefix']);
+  const sort = useSort(() => policies.value, sortKeys, '', ['prefix'], ['prefix']);
+  sort.set(sortBy);
   const d = useDetail({
     rows: () => sort.rows,
     id: (p) => p.prefix,
@@ -110,7 +111,6 @@ function usePolicies({ noun, key, summaryKey, fetch, fetchItems, countField, sor
     d,
     arm: useArm(),
     busy: useBusy(),
-    summary: useSummary(summaryKey, view, () => policies.value.length > 0),
     // Placeholders for the rows on the way, so the list opens at the height it keeps.
     expected: computed(() => Math.max(1, Math.min(total.value, ITEM_LIMIT))),
     itemsLabel: computed(() => `Keys (${total.value > ITEM_LIMIT ? ITEM_LIMIT + ' of ' : ''}${formatCompact(total.value)})`),
@@ -148,6 +148,7 @@ function usePolicies({ noun, key, summaryKey, fetch, fetchItems, countField, sor
       }
       submitForm(e, async () => {
         await update(e.prefix, changedOverrides(next, e.row));
+        toast(`Saved overrides for ${e.prefix}`, 'success');
         editing.value = false;
         await view.reload();
       });
@@ -155,6 +156,23 @@ function usePolicies({ noun, key, summaryKey, fetch, fetchItems, countField, sor
   });
   return ctx;
 }
+
+// Rate limits and concurrency share one nav entry. This switches between them.
+const PolicySwitch = {
+  setup: () => ({
+    route,
+    views: [
+      ['ratelimits', 'Rate limits'],
+      ['concurrency', 'Concurrency'],
+    ],
+    viewUrl,
+  }),
+  template: /* html */ `
+    <nav class="policy-switch" aria-label="Policy kind">
+      <a v-for="[v, label] in views" :key="v" class="policy-switch-link" :class="{ active: route.view === v }"
+        :aria-current="route.view === v ? 'page' : null" :href="viewUrl(v)" @click="go($event, viewUrl(v))">{{ label }}</a>
+    </nav>`,
+};
 
 // A drawer's key list. Its rows go in the slot, and placeholders hold its height while it loads.
 const KeyList = {
@@ -211,13 +229,13 @@ const RL_SORT_KEYS = {
 };
 
 const RL_COLS = [
-  { key: 'prefix', label: 'Prefix', weight: 22, sort: 'prefix' },
+  { key: 'prefix', label: 'Prefix', weight: 38, sort: 'prefix' },
   { key: 'rate', label: 'Rate', weight: 12, sort: 'rate' },
   { key: 'burst', label: 'Burst', weight: 8, sort: 'burst' },
   { key: 'keys', label: 'Keys', weight: 8, sort: 'keys' },
   { key: 'throttled', label: 'Throttled', weight: 10, sort: 'throttled' },
   { key: 'fill', label: 'Avg fill', weight: 16, sort: 'fill' },
-  { key: 'actions', label: 'Actions', weight: 24, cls: 'cell-actions' },
+  { key: 'actions', label: 'Actions', weight: 8, cls: 'cell-actions' },
 ];
 
 const RL_KEY_COLS = [
@@ -292,12 +310,11 @@ const RlFill = {
 };
 
 export const RateLimitsView = {
-  components: { RlMenu, RlThrottled, RlFill, KeyList, OverrideEditor },
+  components: { PolicySwitch, RlMenu, RlThrottled, RlFill, KeyList, OverrideEditor },
   setup() {
     const P = usePolicies({
       noun: 'rate limits',
       key: 'arb.rateLimitRefresh',
-      summaryKey: 'arb.summary.ratelimits',
       fetch: api.rateLimits,
       fetchItems: api.buckets,
       countField: 'bucketCount',
@@ -308,18 +325,6 @@ export const RateLimitsView = {
     const grant = reactive({ key: null, tokens: '' });
     const cancelGrant = () => Object.assign(grant, { key: null, tokens: '' });
     watch(() => (P.d.open ? P.d.cur?.prefix : ''), cancelGrant);
-
-    const summary = computed(() =>
-      P.policies.reduce(
-        (acc, p) => {
-          acc.keys += p.bucketCount;
-          acc.throttled += p.throttledCount;
-          if (p.bucketCount > 0) acc.lowest = Math.min(acc.lowest, avgFill(p));
-          return acc;
-        },
-        { keys: 0, throttled: 0, lowest: Infinity },
-      ),
-    );
 
     // The policy names the queues that hold its throttled jobs, the most first.
     function openThrottled(p) {
@@ -349,7 +354,6 @@ export const RateLimitsView = {
     const ctx = {
       P,
       grant,
-      summary,
       RL_COLS,
       RL_KEY_COLS,
       effMax,
@@ -377,12 +381,7 @@ export const RateLimitsView = {
   },
   template: /* html */ `
     <load-error :view="P.view"/>
-    <div class="queue-summary" :class="P.summary">
-      <qs :v="P.policies.length" :l="pluralize(P.policies.length, 'policy', 'policies')"/>
-      <qs :v="formatCompact(summary.keys)" :l="pluralize(summary.keys, 'key tracked', 'keys tracked')"/>
-      <qs :v="formatCompact(summary.throttled)" l="throttled" :c="{ warn: summary.throttled > 0 }"/>
-      <qs :v="Number.isFinite(summary.lowest) ? summary.lowest + '%' : EMPTY" l="lowest fill"/>
-    </div>
+    <policy-switch/>
     <div class="toolbar" v-show="P.view.ready">
       <refresh-control :view="P.view"/>
       <arm-button :arm="P.arm" k="prune" on="btn-warning" off="btn-outline-secondary" :disabled="P.busy.has('prune')"
@@ -392,15 +391,14 @@ export const RateLimitsView = {
       <table class="table table-hover table-sm sticky-head table-fixed">
         <t-head :cols="RL_COLS" :sort="P.sort"/>
         <tbody>
-          <tr v-for="p in P.sort.rows" :key="p.prefix" class="detail-row" tabindex="0" :class="{ 'policy-warn': p.throttledCount > 0, 'table-active': P.d.is(p) }"
-            @click="isRowClick($event) && P.d.view(p)" @keydown.enter.self.prevent="P.d.toggle(p)" @keydown.space.self.prevent="P.d.toggle(p)">
+          <tr v-for="p in P.sort.rows" :key="p.prefix" class="detail-row" v-row-open="[P.d, p]" :class="{ 'policy-warn': p.throttledCount > 0, 'table-active': P.d.is(p) }">
             <td class="text-break">{{ p.prefix }} <span v-if="overridden(p)" :class="tone('info')" class="badge ms-1">override</span></td>
             <td>{{ rate(p) }}</td>
             <td>{{ fmtNum(effMax(p)) }}</td>
             <td>{{ p.bucketCount }}</td>
             <td><rl-throttled :p="p"/></td>
             <td><rl-fill :p="p"/></td>
-            <td class="cell-actions"><action-menu row v-slot="{ close }"><rl-menu :p="p" :close="close"/></action-menu></td>
+            <td class="cell-actions"><action-menu row :detail="() => P.d.view(p)" v-slot="{ close }"><rl-menu :p="p" :close="close"/></action-menu></td>
           </tr>
         </tbody>
         <skeleton-rows :view="P.view" :span="RL_COLS.length" :empty="!P.policies.length">No rate-limit policies declared.</skeleton-rows>
@@ -478,16 +476,17 @@ const CC_SORT_KEYS = {
 };
 
 const CC_COLS = [
-  { key: 'prefix', label: 'Prefix', weight: 40, sort: 'prefix' },
+  { key: 'prefix', label: 'Prefix', weight: 36, sort: 'prefix' },
   { key: 'limit', label: 'Limit', weight: 12, sort: 'limit' },
   { key: 'keys', label: 'Keys', weight: 10, sort: 'keys' },
-  { key: 'inFlight', label: 'In flight', weight: 12, sort: 'inFlight' },
-  { key: 'busiest', label: 'Busiest key', weight: 26, sort: 'busiest' },
+  { key: 'inFlight', label: 'In-flight', weight: 12, sort: 'inFlight' },
+  { key: 'busiest', label: 'Busiest key', weight: 22, sort: 'busiest' },
+  { key: 'actions', label: 'Actions', weight: 8, cls: 'cell-actions' },
 ];
 
 const CC_KEY_COLS = [
   { key: 'key', label: 'Key', weight: 46 },
-  { key: 'inFlight', label: 'In flight', weight: 22 },
+  { key: 'inFlight', label: 'In-flight', weight: 22 },
   { key: 'fill', label: 'Fill', weight: 32 },
 ];
 
@@ -503,12 +502,12 @@ const Busiest = {
 };
 
 export const ConcurrencyView = {
-  components: { Busiest, KeyList, OverrideEditor },
+  components: { PolicySwitch, Busiest, KeyList, OverrideEditor },
   setup() {
     const P = usePolicies({
       noun: 'concurrency policies',
       key: 'arb.concurrencyRefresh',
-      summaryKey: 'arb.summary.concurrency',
+      sortBy: 'busiest',
       fetch: api.concurrency,
       fetchItems: api.concurrencyKeys,
       countField: 'keyCount',
@@ -516,20 +515,8 @@ export const ConcurrencyView = {
       fields: CC_FIELDS,
       update: api.updateConcurrency,
     });
-    const summary = computed(() =>
-      P.policies.reduce(
-        (acc, p) => {
-          acc.keys += p.keyCount;
-          acc.inFlight += p.totalInFlight;
-          acc.saturated += saturated(p) ? 1 : 0;
-          return acc;
-        },
-        { keys: 0, inFlight: 0, saturated: 0 },
-      ),
-    );
     return {
       P,
-      summary,
       CC_COLS,
       CC_KEY_COLS,
       effLimit,
@@ -540,12 +527,7 @@ export const ConcurrencyView = {
   },
   template: /* html */ `
     <load-error :view="P.view"/>
-    <div class="queue-summary" :class="P.summary">
-      <qs :v="P.policies.length" :l="pluralize(P.policies.length, 'policy', 'policies')"/>
-      <qs :v="formatCompact(summary.keys)" :l="pluralize(summary.keys, 'key tracked', 'keys tracked')"/>
-      <qs :v="formatCompact(summary.inFlight)" l="in flight"/>
-      <qs :v="summary.saturated" :l="pluralize(summary.saturated, 'policy at limit', 'policies at limit')" :c="{ warn: summary.saturated > 0 }"/>
-    </div>
+    <policy-switch/>
     <div class="toolbar" v-show="P.view.ready">
       <refresh-control :view="P.view"/>
       <arm-button :arm="P.arm" k="reconcile" on="btn-warning" off="btn-outline-secondary" :disabled="P.busy.has('reconcile')"
@@ -557,13 +539,17 @@ export const ConcurrencyView = {
       <table class="table table-hover table-sm sticky-head table-fixed">
         <t-head :cols="CC_COLS" :sort="P.sort"/>
         <tbody>
-          <tr v-for="p in P.sort.rows" :key="p.prefix" class="detail-row" tabindex="0" :class="{ 'policy-bad': saturated(p), 'table-active': P.d.is(p) }"
-            @click="isRowClick($event) && P.d.view(p)" @keydown.enter.self.prevent="P.d.toggle(p)" @keydown.space.self.prevent="P.d.toggle(p)">
+          <tr v-for="p in P.sort.rows" :key="p.prefix" class="detail-row" v-row-open="[P.d, p]" :class="{ 'policy-bad': saturated(p), 'table-active': P.d.is(p) }">
             <td class="text-break">{{ p.prefix }} <span v-if="p.overrideLimit != null" :class="tone('info')" class="badge ms-1">override</span></td>
             <td>{{ effLimit(p) }}</td>
             <td>{{ p.keyCount }}</td>
             <td>{{ p.totalInFlight }}</td>
             <td><busiest :p="p"/></td>
+            <td class="cell-actions">
+              <action-menu row :detail="() => P.d.view(p)" v-slot="{ close }">
+                <button v-if="!P.editing" type="button" class="dropdown-item" @click="P.openEdit(p); close()">Edit</button>
+              </action-menu>
+            </td>
           </tr>
         </tbody>
         <skeleton-rows :view="P.view" :span="CC_COLS.length" :empty="!P.policies.length">No concurrency policies declared.</skeleton-rows>
@@ -583,7 +569,7 @@ export const ConcurrencyView = {
         <dl class="row">
           <kv l="Limit per key">{{ effLimit(P.d.cur) }}</kv>
           <kv l="Keys tracked">{{ formatCompact(P.d.cur.keyCount) }}</kv>
-          <kv l="In flight">{{ formatCompact(P.d.cur.totalInFlight) }}</kv>
+          <kv l="In-flight">{{ formatCompact(P.d.cur.totalInFlight) }}</kv>
           <kv l="Busiest key"><busiest :p="P.d.cur"/></kv>
           <key-list :ctx="P" :cols="CC_KEY_COLS" empty="No active keys for this prefix.">
             <tr v-for="k in P.items" :key="k.key">

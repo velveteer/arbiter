@@ -2,7 +2,9 @@
 
 `LISTEN/NOTIFY` wakes workers at once for new jobs, pause and resume,
 force-cancel, and manual cron runs. `SimpleDb`, `HasqlDb`, and custom
-`MonadArbiter` instances supply the listener.
+`MonadArbiter` instances supply the listener. Orville needs
+`Arbiter.LibPQ.newLibPQListener` in its `OrvilleEnv`. See
+[arbiter-orville](../backends/orville.md).
 
 Without a listener, workers poll every `pollInterval`. Control paths fall back
 to:

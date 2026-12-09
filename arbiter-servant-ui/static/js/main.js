@@ -10,14 +10,18 @@ import { QueueDetail } from './views/queue.js';
 import { RateLimitsView, ConcurrencyView } from './views/policies.js';
 import { CronView } from './views/cron.js';
 import { WorkersView } from './views/workers.js';
-import { EventsView } from './views/events.js';
 
-const NAV = [['queues', 'Queues'], ...Object.entries(SYSTEM_VIEWS)];
-// A server that streams no events has no events view.
-const navItems = computed(() => (app.sseDisabled ? NAV.filter(([v]) => v !== 'events') : NAV));
+// Each nav entry's route key, its label, and the views it covers. Rate limits and
+// concurrency share one entry, with a switch at the top of each.
+const NAV = [
+  ['queues', 'Queues', ['queues']],
+  ['ratelimits', 'Policies', ['ratelimits', 'concurrency']],
+  ['cron', SYSTEM_VIEWS.cron, ['cron']],
+  ['workers', SYSTEM_VIEWS.workers, ['workers']],
+];
 // Resolved against this module, so it shares the module's versioned path.
 const MARK = new URL('../arbiter-mark.svg', import.meta.url).href;
-const SYSTEM = { ratelimits: RateLimitsView, concurrency: ConcurrencyView, cron: CronView, workers: WorkersView, events: EventsView };
+const SYSTEM = { ratelimits: RateLimitsView, concurrency: ConcurrencyView, cron: CronView, workers: WorkersView };
 
 const App = {
   setup() {
@@ -28,7 +32,7 @@ const App = {
     useScrollActive(nav, () => route.view);
     const open = (view) => navigate(view === 'queues' ? listUrl() : viewUrl(view));
     const themeLabel = computed(() => (app.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'));
-    return { app, route, nav, navItems, MARK, SYSTEM, open, toggleTheme, themeLabel };
+    return { app, route, nav, navItems: NAV, MARK, SYSTEM, open, toggleTheme, themeLabel };
   },
   template: /* html */ `
     <div class="top-loader" v-if="app.showLoader" role="status" aria-label="Loading"></div>
@@ -38,7 +42,8 @@ const App = {
           <img class="brand-mark" :src="MARK" alt="">
         </a>
         <nav ref="nav" v-scroll-edges class="nav-primary" aria-label="Primary">
-          <button v-for="[v, label] in navItems" :key="v" type="button" class="nav-primary-link" :class="{ active: route.view === v }" @click="open(v)">{{ label }}</button>
+          <button v-for="[v, label, covers] in navItems" :key="v" type="button" class="nav-primary-link" :class="{ active: covers.includes(route.view) }"
+            :aria-current="covers.includes(route.view) ? 'page' : null" @click="open(v)">{{ label }}</button>
         </nav>
         <div class="nav-controls d-flex align-items-center gap-3 ms-auto">
           <span class="status-pip" role="status" :class="app.healthState" :title="app.healthTitle" :aria-label="app.healthTitle">
@@ -78,5 +83,6 @@ vue.component('queue-list', QueueList);
 vue.component('queue-detail', QueueDetail);
 vue.directive('scroll-edges', ui.scrollEdges);
 vue.directive('select-on-mount', ui.selectOnMount);
+vue.directive('row-open', ui.rowOpen);
 vue.mount('#app');
 boot();

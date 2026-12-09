@@ -150,9 +150,9 @@ import Arbiter.Core.RateLimit.Spec
   )
 import Arbiter.Core.SchemaTables (sharedArbiterTables)
 import Arbiter.Core.Sql.Workers (workerStaleSQL)
-import Arbiter.Core.SqlLiterals (maxIdentifierBytes)
+import Arbiter.Core.SqlLiterals (maxIdentifierBytes, quoteIdentifier)
 import Arbiter.Core.Worker (arbiterWorkersTable, createWorkersTableSQL)
-import Control.Exception (bracket, catch, throwIO, try)
+import Control.Exception (bracket, bracket_, catch, throwIO, try)
 import Control.Monad (filterM, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -174,6 +174,7 @@ import Database.PostgreSQL.Simple.Migration
   ( MigrationCommand (..)
   , MigrationOptions (..)
   , MigrationResult (..)
+  , TransactionControl (..)
   , Verbosity (..)
   , defaultOptions
   , runMigrations
@@ -199,6 +200,12 @@ data MigrationConfig = MigrationConfig
   , migrationLockTimeout :: Maybe NominalDiffTime
   -- ^ Seconds to wait for the schema's migration lock, then return 'MigrationError'.
   -- 'Nothing' (default) waits indefinitely.
+  , ddlLockTimeout :: Maybe NominalDiffTime
+  -- ^ Seconds each migration statement waits for a table lock, then the run returns
+  -- 'MigrationError'. With a timeout set, each script commits on its own. The scripts
+  -- before a timed-out one stay applied, and the next run resumes from it. 'Nothing'
+  -- (default) runs every script in one transaction and leaves the session's
+  -- @lock_timeout@ as it is.
   , retiredQueues :: [TableName]
   -- ^ Queues removed from the registry. Each run drops them as 'dropQueue' does. A
   -- queue the drop refuses stays until a later run. A name also in the registry
@@ -206,7 +213,7 @@ data MigrationConfig = MigrationConfig
   }
   deriving stock (Eq, Show)
 
--- | Notify triggers on, event streaming off, unlogged rate-limit buckets, no lock timeout.
+-- | Notify triggers on, event streaming off, unlogged rate-limit buckets, no lock timeouts.
 defaultMigrationConfig :: MigrationConfig
 defaultMigrationConfig =
   MigrationConfig
@@ -214,6 +221,7 @@ defaultMigrationConfig =
     , enableEventStreaming = False
     , rateLimitDurability = Unlogged
     , migrationLockTimeout = Nothing
+    , ddlLockTimeout = Nothing
     , retiredQueues = []
     }
 
@@ -444,23 +452,80 @@ migrateSchema conn schemaName tableAdmissions config seeds = do
         defaultOptions
           { optVerbose = Quiet
           , optTableName = encodeUtf8 (migrationTable schemaName)
+          , optTransactionControl = maybe TransactionPerRun (const TransactionPerStep) (ddlLockTimeout config)
           }
 
-  void (runMigrations conn options [MigrationInitialization])
-  migrationResult <- runMigrations conn options migrations
-  case migrationResult of
-    -- A reconcile throws on a conflicting prefix or a failed ALTER. Async exceptions propagate.
-    MigrationSuccess ->
-      either (MigrationError . T.unpack . displayEx) (const MigrationSuccess) <$> tryAny reconcile
-    other -> pure other
+  withDDLLockTimeout conn (ddlLockTimeout config) $ do
+    void (runMigrations conn options [MigrationInitialization])
+    migrationResult <- runMigrations conn options migrations
+    case migrationResult of
+      -- A reconcile throws on a conflicting prefix or a failed ALTER. Async exceptions propagate.
+      MigrationSuccess ->
+        either (MigrationError . T.unpack . displayEx) (const MigrationSuccess) <$> tryAny reconcile
+      other -> pure other
   where
     reconcile = do
+      PG.withTransaction conn $ traverse_ (uncurry (reconcileTriggerFunctions conn schemaName)) tableAdmissions
       registerQueues conn schemaName (map fst tableAdmissions)
       reconcileRateLimitPolicies conn schemaName (seedRateLimitPolicies seeds)
       reconcileConcurrencyPolicies conn schemaName (seedConcurrencyPolicies seeds)
       reconcileRateLimitDurability conn schemaName (rateLimitDurability config)
       reconcileOptionalTriggers conn schemaName (map fst tableAdmissions) config
       traverse_ (void . dropQueueOn conn schemaName RefuseInUse) (retiredQueues config)
+
+-- | Run with a session @lock_timeout@ for the migration's statements, restored after.
+-- A statement that times out on a lock returns 'MigrationError'.
+withDDLLockTimeout
+  :: PG.Connection
+  -> Maybe NominalDiffTime
+  -> IO (MigrationResult String)
+  -> IO (MigrationResult String)
+withDDLLockTimeout _ Nothing act = act
+withDDLLockTimeout conn timeout@(Just _) act =
+  bracket_ (setSession (lockTimeoutSetting timeout)) (execute_ conn "RESET lock_timeout") act `catch` lockTimedOut
+  where
+    setSession (name, value) = void (query conn "SELECT set_config(?, ?, FALSE)" (name, value) :: IO [Only Text])
+    lockTimedOut sqlError
+      | PG.sqlState sqlError == lockNotAvailable =
+          pure . MigrationError $
+            "Timed out waiting on a table lock. Rerun to resume: " <> T.unpack (decodeUtf8 (PG.sqlErrorMsg sqlError))
+      | otherwise = throwIO sqlError
+
+-- | Replace a queue's trigger functions with the current versions.
+reconcileTriggerFunctions :: PG.Connection -> SchemaName -> TableName -> TableAdmission -> IO ()
+reconcileTriggerFunctions conn schemaName table admission =
+  traverse_ (replaceOlderFunctions conn . (\sql -> sql schemaName table)) $
+    [createGroupsTriggerFunctionsSQL]
+      <> [createConcurrencyTriggerFunctionsSQL | tableConcurrency admission]
+      <> [createRateLimitBucketTriggerFunctionsSQL | tableRateLimit admission]
+
+-- | The version stamped on the trigger functions this release installs. Raise it
+-- with any change to a trigger function generator.
+triggerFunctionsVersion :: Int
+triggerFunctionsVersion = 1
+
+-- | The comment marking a trigger function's version.
+triggerFunctionsMarker :: Int -> Text
+triggerFunctionsMarker version = "arbiter-trigger-functions:v" <> T.pack (show version)
+
+-- | Install rendered trigger functions and stamp each with 'triggerFunctionsVersion',
+-- unless every one already carries that version or a newer one.
+replaceOlderFunctions :: PG.Connection -> Text -> IO ()
+replaceOlderFunctions conn functionsSQL = do
+  current <-
+    exists
+      conn
+      "SELECT COALESCE(bool_and(COALESCE(substring(obj_description(to_regprocedure(fn || '()'), 'pg_proc') \
+      \FROM '^arbiter-trigger-functions:v([0-9]+)$')::int, 0) >= ?), FALSE) FROM unnest(?::text[]) fn"
+      (triggerFunctionsVersion, PGArray functionNames)
+  unless current $ do
+    executeSQL conn functionsSQL
+    traverse_ (executeSQL conn . stamp) functionNames
+  where
+    createPrefix = "CREATE OR REPLACE FUNCTION "
+    functionNames =
+      map (T.takeWhile (/= '(') . T.drop (T.length createPrefix) . snd) (T.breakOnAll createPrefix functionsSQL)
+    stamp name = "COMMENT ON FUNCTION " <> name <> "() IS '" <> triggerFunctionsMarker triggerFunctionsVersion <> "'"
 
 -- | Add an @arbiter_queues@ row for each migrated queue. Maintenance sweeps every
 -- queue listed there, including queues outside the pool's registry. Existing rows
@@ -623,7 +688,7 @@ lockNotAvailable = "55P03"
 
 -- | The schema's migration history table.
 migrationTable :: SchemaName -> Text
-migrationTable schemaName = schemaName <> ".schema_migrations"
+migrationTable schemaName = quoteIdentifier schemaName <> ".schema_migrations"
 
 -- | Create the schema. A failed CREATE is fine when the schema exists.
 ensureSchema :: PG.Connection -> SchemaName -> IO ()

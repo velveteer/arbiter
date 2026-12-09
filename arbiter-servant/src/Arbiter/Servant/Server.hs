@@ -954,7 +954,7 @@ withHeldJob tableName config jobId lease finalize =
 -- | Maintenance API handler.
 maintenanceServer
   :: forall m
-   . (HL.RegistryAdmissionPolicies (RegistryOf m), MonadArbiter m, RegistryTables (RegistryOf m))
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> MaintenanceAPI (AsServerT Handler)
 maintenanceServer config = MaintenanceAPI {runMaintenance = maintenanceHandler config}
@@ -964,7 +964,7 @@ maintenanceServer config = MaintenanceAPI {runMaintenance = maintenanceHandler c
 -- skipped and absent from the response.
 maintenanceHandler
   :: forall m
-   . (HL.RegistryAdmissionPolicies (RegistryOf m), MonadArbiter m, RegistryTables (RegistryOf m))
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Handler MaintenanceResponse
 maintenanceHandler config = liftIO $ do
@@ -1039,7 +1039,8 @@ eventsServer config = Tagged $ \_req sendResponse -> do
       let deliver = atomically . writeTChan events . notificationData
       -- The registration wraps the whole response. The hub is released when the
       -- streaming body never runs.
-      withChannels listener (toHubLog (serverLogConfig config)) [(eventStreamingChannel, deliver)] $ \ready ->
+      let channel = eventStreamingChannel (serverSchema config)
+      withChannels listener (toHubLog (serverLogConfig config)) [(channel, deliver)] $ \ready ->
         sendResponse $ responseStream status200 sseHeaders $ \write flush ->
           -- A failed write (client gone) ends the stream. The keepalive comment
           -- every 15s is how a gone client is noticed.
@@ -1064,9 +1065,9 @@ eventsServer config = Tagged $ \_req sendResponse -> do
 sseKeepaliveMicros :: Int
 sseKeepaliveMicros = 15_000_000
 
--- | The event-streaming channel as the hub names it.
-eventStreamingChannel :: ByteString
-eventStreamingChannel = encodeUtf8 Schema.eventStreamingChannel
+-- | The schema's event-streaming channel as the hub names it.
+eventStreamingChannel :: Text -> ByteString
+eventStreamingChannel = encodeUtf8 . Schema.eventStreamingChannel
 
 -- | Cron API handlers.
 cronServer
@@ -1514,7 +1515,7 @@ pruneConcurrencyKeysHandler config =
 -- | Server for the shared top-level routes.
 sharedServer
   :: forall m
-   . (HL.RegistryAdmissionPolicies (RegistryOf m), MonadArbiter m, RegistryTables (RegistryOf m))
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> ServerT SharedAPI Handler
 sharedServer config =
@@ -1536,7 +1537,7 @@ class BuildServer registry (reg :: JobPayloadRegistry) where
 
 -- The empty registry builds the shared top-level routes alone.
 instance
-  (HL.RegistryAdmissionPolicies registry, RegistryTables registry)
+  (RegistryTables registry)
   => BuildServer registry '[]
   where
   buildServer = sharedServer

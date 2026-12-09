@@ -10,7 +10,7 @@ module Arbiter.Test.Worker.Lifecycle
 import Arbiter.Core.Codec (Col (..), pval)
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Exceptions (throwBranchCancel, throwRetryable, throwTreeCancel)
-import Arbiter.Core.HighLevel (QueueOperation, RegistryAdmissionPolicies)
+import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Schema qualified as Schema
@@ -34,8 +34,9 @@ import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, ResultOf, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (RegistryTables)
-import Arbiter.Core.Sql.Tree (jobLockKey)
 import Arbiter.Core.Queues qualified as Q
+import Arbiter.Core.RateLimit.Schema qualified as RL
+import Arbiter.Core.Sql.Tree (jobLockKey)
 import Arbiter.Core.Worker qualified as WR
 import Arbiter.Worker
   ( MaintenancePace (..)
@@ -114,7 +115,6 @@ lifecycleSpec
   :: forall payload m env
    . ( Eq payload
      , QueueOperation m payload
-     , RegistryAdmissionPolicies (RegistryOf m)
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ Maybe [Text]
      , Show payload
@@ -181,6 +181,30 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         failed `shouldBe` []
         remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> otherDLQ)) ()
         remaining `shouldBe` [Only (0 :: Int64)]
+
+      it "prunes rate-limit buckets the caller's registry does not declare" $ \env -> do
+        let policies = RL.arbiterRateLimitPoliciesTable schema
+            buckets = RL.arbiterRateLimitsTable schema
+            dropPolicy = runM env (runCommand ("DELETE FROM " <> policies <> " WHERE prefix_id = 'undeclared'"))
+        flip finally dropPolicy $ do
+          runM env $ do
+            runCommand
+              ( "INSERT INTO "
+                  <> policies
+                  <> " (prefix_id, default_max_tokens, default_refill_amount, default_interval)"
+                  <> " VALUES ('undeclared', 5, 1, 1) ON CONFLICT DO NOTHING"
+              )
+            runCommand
+              ( "INSERT INTO "
+                  <> buckets
+                  <> " (rate_limit_key, policy_prefix, tokens, last_refill)"
+                  <> " VALUES ('undeclared:a', 'undeclared', 5, NOW() - interval '1 hour')"
+              )
+
+          failed <- runM env (runMaintenancePass silentLogConfig (\_ _ -> pure ()) everyPass 5)
+          failed `shouldBe` []
+          remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> buckets)) ()
+          remaining `shouldBe` [Only (0 :: Int64)]
 
     describe "Reaper op bounding" $ do
       it "completes an op longer than the timeout when each statement is within it" $ \env -> do
@@ -425,6 +449,21 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           waitUntil 5_000 $ not <$> Dir.doesFileExist livenessPath
           cleaned <- Dir.doesFileExist livenessPath
           cleaned `shouldBe` False
+
+      it "runs a config again after a graceful shutdown" $ \env -> do
+        processedRef <- newIORef (0 :: Int)
+        let handler :: JobRead payload -> m ()
+            handler _ = liftIO (bumpRef processedRef)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        let cfg = config {pollInterval = 0.1}
+            runUntil processed = do
+              void $ runM env (HL.insertJob (defaultJob (mkSimple ("rerun-" <> T.pack (show processed)))))
+              withLinkedAsync (runM env $ runWorkerPool cfg) $ \worker -> do
+                waitUntil 10_000 $ (== processed) <$> readIORef processedRef
+                shutdownWorkerPool cfg
+                void (Async.waitCatch worker)
+        runUntil 1
+        runUntil 2
 
     describe "Batched Job Mode" $ do
       it "ackAll skips a job reclaimed mid-batch" $ \env -> do
@@ -716,15 +755,12 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                       :| [defaultJob (mkSimple "dlq-child-b")]
                   )
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
-
-        let cfg =
-              config
-                { workerCount = 3
-                , pollInterval = 0.1
-                }
+        let newConfig = do
+              config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+              pure config {workerCount = 3, pollInterval = 0.1}
 
         -- Phase 1: Run workers - children succeed, reducer fails → DLQ
+        cfg <- newConfig
         withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
           waitUntil 10_000 $ do
             dlqJobs <- runM env $ HL.listDLQJobs @payload 10 0
@@ -741,7 +777,8 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           Nothing -> expectationFailure "retryFromDLQ returned Nothing"
           Just retried -> payload retried `shouldBe` mkSimple "dlq-reducer"
 
-        withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
+        retryCfg <- newConfig
+        withLinkedAsync (runM env $ runWorkerPool retryCfg) $ \_ ->
           waitUntil 10_000 $ not . null <$> readIORef finalResultRef
 
         -- The retried reducer should have received the preserved child results
@@ -776,14 +813,11 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                   )
 
         -- Phase 1: Worker runs - child-ok succeeds, child-fail DLQs, reducer wakes, reducer DLQs
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+        let newConfig = do
+              config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+              pure config {workerCount = 3, pollInterval = 0.1}
 
-        let cfg =
-              config
-                { workerCount = 3
-                , pollInterval = 0.1
-                }
-
+        cfg <- newConfig
         withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
           waitUntil 15_000 $ do
             dlqJobs <- runM env $ HL.listDLQJobs @payload 10 0
@@ -806,7 +840,8 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
         -- Phase 3: Run workers again - child-fail still fails, goes back to DLQ,
         -- but reducer wakes with partial results from snapshot
-        withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
+        retryCfg <- newConfig
+        withLinkedAsync (runM env $ runWorkerPool retryCfg) $ \_ ->
           waitUntil 15_000 $ not . null <$> readIORef finalResultRef
 
         -- The retried reducer (second attempt) should have received at least child-ok's result

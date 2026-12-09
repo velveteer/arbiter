@@ -79,6 +79,7 @@ function dateString(iso, fallback, fmt) {
   return Number.isNaN(d.getTime()) ? iso : fmt(d);
 }
 
+// An absolute time names its zone, since the server and the reader can sit in different ones.
 const timeFmt = new Intl.DateTimeFormat(undefined, {
   year: 'numeric',
   month: 'numeric',
@@ -86,6 +87,7 @@ const timeFmt = new Intl.DateTimeFormat(undefined, {
   hour: 'numeric',
   minute: '2-digit',
   second: '2-digit',
+  timeZoneName: 'short',
 });
 const clockFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
@@ -261,6 +263,9 @@ const STATUS_BADGES = {
   blocked: 'blocked-badge',
 };
 
+// A status as the dashboard writes it: in_flight reads in-flight.
+export const statusLabel = (status) => (status ? status.replaceAll('_', '-') : '');
+
 export function statusBadgeClass(status) {
   return STATUS_BADGES[status] || tone('secondary');
 }
@@ -314,20 +319,12 @@ export function zeroClass(n) {
   return n ? '' : 'is-zero';
 }
 
-// Tree indent: one band per ancestor. The band colors repeat by depth. Empty at the root.
-const TREE_BAND_PX = 12;
-const TREE_BAND_FADE_PX = 6;
-const TREE_BAND_TOKENS = ['--arb-teal-dim', '--arb-purple', '--arb-gold'];
-const TREE_BAND_MIX_PCT = 35;
+// The guide columns a tree row's indent takes. Past cap the indent stops growing.
+export const treeUnits = (depth, cap) => Math.min(depth, cap);
 
-export function treeIndentStyle(depth) {
-  if (!depth) return '';
-  const stops = Array.from({ length: depth }, (_, level) => {
-    const token = TREE_BAND_TOKENS[level % TREE_BAND_TOKENS.length];
-    const from = level * TREE_BAND_PX;
-    return `color-mix(in srgb, var(${token}) ${TREE_BAND_MIX_PCT}%, transparent) ${from}px ${from + TREE_BAND_PX}px`;
-  });
-  const indent = depth * TREE_BAND_PX + TREE_BAND_FADE_PX;
-  stops.push(`transparent ${indent}px`);
-  return `background: linear-gradient(to right, ${stops.join(', ')}); padding-left: calc(var(--bs-table-cell-padding-x, 0.5rem) + ${indent}px)`;
-}
+// A tree cell's indent, read by .tree-cell in dashboard.css.
+export const treeStyle = (depth, cap) => ({ '--tree-n': treeUnits(depth, cap) });
+
+// The guide flags a row's children inherit. A row's guides hold one flag per ancestor
+// below the root: whether that ancestor has a later sibling.
+export const childGuides = (depth, guides, last) => (depth === 0 ? [] : [...guides, !last]);

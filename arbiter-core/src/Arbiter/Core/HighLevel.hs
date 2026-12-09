@@ -120,26 +120,17 @@ module Arbiter.Core.HighLevel
   , suspendJob
   , resumeJob
 
-    -- * Child results and parent state
+    -- * Child results
   , insertResult
   , insertResultUnsafe
   , getResultsByParent
   , getDLQChildErrorsByParent
-  , Ops.ChildResultsRaw (..)
-  , readChildResultsRaw
-  , Ops.mergeRawChildResults
-  , persistParentState
-  , getParentStateSnapshot
 
     -- * Groups table operations
   , refreshAllGroupsFully
 
     -- * Worker registry operations
-  , registerWorker
-  , heartbeatWorker
   , setWorkerPaused
-  , markWorkerShuttingDown
-  , deregisterWorker
   , listWorkers
   , sweepStaleWorkers
   , WorkerRow (..)
@@ -177,7 +168,7 @@ module Arbiter.Core.HighLevel
 import Control.Monad (void, when)
 import Data.Aeson (Value)
 import Data.Foldable (toList)
-import Data.Int (Int32, Int64)
+import Data.Int (Int64)
 import Data.List (genericLength)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
@@ -1275,41 +1266,6 @@ getDLQChildErrorsByParent parentJobId =
   onQueue @payload $ \schemaName tableName ->
     Ops.getDLQChildErrorsByParent schemaName tableName parentJobId
 
--- | Read all child data for a rollup finalizer.
-readChildResultsRaw
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ Parent job id
-  -> m Ops.ChildResultsRaw
-readChildResultsRaw parentJobId =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.readChildResultsRaw schemaName tableName parentJobId
-
--- | Snapshot results into @parent_state@ before DLQ move.
-persistParentState
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ Job id
-  -> Value
-  -- ^ Snapshot to store
-  -> m Int64
-persistParentState jobId state =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.persistParentState schemaName tableName jobId state
-
--- | Read raw @parent_state@ snapshot from the DB.
-getParentStateSnapshot
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ Job id
-  -> m (Maybe Value)
-getParentStateSnapshot jobId =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.getParentStateSnapshot schemaName tableName jobId
-
 -- | Refresh every registered queue's groups table to the end. Returns the rows rewritten
 -- and the queues that failed, with their errors.
 refreshAllGroupsFully
@@ -1318,42 +1274,9 @@ refreshAllGroupsFully
   => m (Int64, [(Text, Text)])
 refreshAllGroupsFully = onRegistry Ops.refreshAllGroupsFully
 
--- | Register or refresh a worker and return its effective pause state (worker or
--- queue). 'Nothing' when the upsert returns no row.
-registerWorker
-  :: (MonadArbiter m)
-  => UUID
-  -- ^ Worker id
-  -> Text
-  -- ^ Queue name
-  -> Maybe Text
-  -- ^ Host name
-  -> Maybe Int32
-  -- ^ Worker thread count
-  -> NominalDiffTime
-  -- ^ Heartbeat age after which the worker counts as stale
-  -> Maybe Value
-  -- ^ Free-form metadata
-  -> m (Maybe Bool)
-registerWorker workerId queue host threads staleThreshold metadata =
-  onSchema $ \schemaName -> Ops.registerWorker schemaName workerId queue host threads staleThreshold metadata
-
--- | Record a heartbeat and return the worker's effective pause state (worker or queue).
--- 'Nothing' when the worker has no registry row.
-heartbeatWorker :: (MonadArbiter m) => UUID -> m (Maybe Bool)
-heartbeatWorker workerId = onSchema $ \schemaName -> Ops.heartbeatWorker schemaName workerId
-
 -- | Set a worker's pause flag and notify the worker.
 setWorkerPaused :: (MonadArbiter m) => UUID -> Bool -> m Int64
 setWorkerPaused workerId paused = onSchema $ \schemaName -> Ops.setWorkerPaused schemaName workerId paused
-
--- | Mark a worker as gracefully draining.
-markWorkerShuttingDown :: (MonadArbiter m) => UUID -> m Int64
-markWorkerShuttingDown workerId = onSchema $ \schemaName -> Ops.markWorkerShuttingDown schemaName workerId
-
--- | Remove a worker registry row.
-deregisterWorker :: (MonadArbiter m) => UUID -> m Int64
-deregisterWorker workerId = onSchema $ \schemaName -> Ops.deregisterWorker schemaName workerId
 
 -- | List workers, optionally filtered by queue and heartbeat age.
 listWorkers :: (MonadArbiter m) => Maybe Text -> Maybe NominalDiffTime -> m [WorkerRow]

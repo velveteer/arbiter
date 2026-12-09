@@ -1,3 +1,4 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# OPTIONS_GHC -Wno-x-partial -Wno-incomplete-uni-patterns #-}
@@ -2846,8 +2847,8 @@ operationsSpec mkMessage mkResult runM = do
       -- The parent is resumed
       Just parentResumed <- getJob env (primaryKey parent)
       suspended parentResumed `shouldBe` False
-      raw <- runM env (HL.readChildResultsRaw @payload (primaryKey parent))
-      Map.keys (HL.rawChildErrors raw) `shouldBe` [primaryKey (head claimedChild)]
+      raw <- runM env (onPayloadQueue @payload (\s t -> Ops.readChildResultsRaw s t (primaryKey parent)))
+      Map.keys (Ops.rawChildErrors raw) `shouldBe` [primaryKey (head claimedChild)]
 
     it "moveToDLQ snapshots the rollup's own child results before the cascade" $ \env -> do
       Right (parent :| _) <-
@@ -2866,9 +2867,9 @@ operationsSpec mkMessage mkResult runM = do
 
       [dlq] <- dlqAll env
       Just requeued <- runM env (HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey dlq))
-      raw <- runM env (HL.readChildResultsRaw @payload (primaryKey requeued))
-      Map.keys (HL.rawResults raw) `shouldBe` []
-      Map.keys (HL.mergeRawChildResults raw) `shouldBe` [primaryKey child]
+      raw <- runM env (onPayloadQueue @payload (\s t -> Ops.readChildResultsRaw s t (primaryKey requeued)))
+      Map.keys (Ops.rawResults raw) `shouldBe` []
+      Map.keys (Ops.mergeRawChildResults raw) `shouldBe` [primaryKey child]
 
     it "multi-level: grandparent wakes when all descendants complete" $ \env -> do
       -- Build: Grandparent → Parent → [Child1, Child2] using nested finalizers
@@ -4071,7 +4072,8 @@ operationsSpec mkMessage mkResult runM = do
       resultMap <- runM env $ HL.getResultsByParent @payload (primaryKey parent)
       Map.size resultMap `shouldBe` 2
       let merged = Map.map Right resultMap :: Map.Map Int64 (Either Text Aeson.Value)
-      void $ runM env $ HL.persistParentState @payload (primaryKey parent) (Aeson.toJSON merged)
+      void . runM env . onPayloadQueue @payload $ \s t ->
+        Ops.persistParentState s t (primaryKey parent) (Aeson.toJSON merged)
       void $ runM env $ HL.moveToDLQ "round-1" parentJob
       dlqJobs1 <- dlqAll env
       Just dlq1 <- pure (dlqNamed "DblDLQParent" dlqJobs1)
@@ -4079,7 +4081,7 @@ operationsSpec mkMessage mkResult runM = do
 
       -- The snapshot content survived the first round-trip
       isRollup retried1 `shouldBe` True
-      snap1 <- runM env $ HL.getParentStateSnapshot @payload (primaryKey retried1)
+      snap1 <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (primaryKey retried1))
       snap1 `shouldBe` Just (Aeson.toJSON merged)
 
       -- Second DLQ round-trip. The results table is empty and the worker skips
@@ -4089,7 +4091,7 @@ operationsSpec mkMessage mkResult runM = do
       resultMap2 <- runM env $ HL.getResultsByParent @payload (primaryKey parentJob2)
       Map.size resultMap2 `shouldBe` 0
       -- parent_state is already populated from retryFromDLQ
-      snap2a <- runM env $ HL.getParentStateSnapshot @payload (primaryKey parentJob2)
+      snap2a <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (primaryKey parentJob2))
       snap2a `shouldBe` Just (Aeson.toJSON merged)
       void $ runM env $ HL.moveToDLQ "round-2" parentJob2
       dlqJobs2 <- dlqAll env
@@ -4098,7 +4100,7 @@ operationsSpec mkMessage mkResult runM = do
 
       -- The snapshot content survived the second round-trip
       isRollup retried2 `shouldBe` True
-      snap2b <- runM env $ HL.getParentStateSnapshot @payload (primaryKey retried2)
+      snap2b <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (primaryKey retried2))
       snap2b `shouldBe` Just (Aeson.toJSON merged)
 
   describe "Nested rollup with <~~ operator" $ do
@@ -4426,7 +4428,8 @@ operationsSpec mkMessage mkResult runM = do
       resultMap <- runM env $ HL.getResultsByParent @payload (primaryKey parent)
       Map.size resultMap `shouldBe` 2
       let mergedSnap = Map.map Right resultMap :: Map.Map Int64 (Either Text Aeson.Value)
-      void $ runM env $ HL.persistParentState @payload (primaryKey parent) (Aeson.toJSON mergedSnap)
+      void . runM env . onPayloadQueue @payload $ \s t ->
+        Ops.persistParentState s t (primaryKey parent) (Aeson.toJSON mergedSnap)
       void $ runM env $ HL.moveToDLQ "test-failure" parentJob
 
       -- The results table rows are gone
@@ -4458,7 +4461,8 @@ operationsSpec mkMessage mkResult runM = do
       -- Persist results and move to DLQ
       resultMap <- runM env $ HL.getResultsByParent @payload (primaryKey parent)
       let mergedSnap = Map.map Right resultMap :: Map.Map Int64 (Either Text Aeson.Value)
-      void $ runM env $ HL.persistParentState @payload (primaryKey parent) (Aeson.toJSON mergedSnap)
+      void . runM env . onPayloadQueue @payload $ \s t ->
+        Ops.persistParentState s t (primaryKey parent) (Aeson.toJSON mergedSnap)
       void $ runM env $ HL.moveToDLQ "test-err" parentJob
 
       -- Retry from the DLQ. The snapshot is preserved in the parent_state column.
@@ -4466,7 +4470,7 @@ operationsSpec mkMessage mkResult runM = do
       Just dlqJob <- pure (dlqNamed "DLQRetryParent" dlqJobs)
       Just retried <- runM env $ HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey dlqJob)
       isRollup retried `shouldBe` True
-      snap <- runM env $ HL.getParentStateSnapshot @payload (primaryKey retried)
+      snap <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (primaryKey retried))
       snap `shouldBe` Just (Aeson.toJSON mergedSnap)
 
   describe "Cascade DLQ for rollup trees" $ do
@@ -4704,7 +4708,7 @@ operationsSpec mkMessage mkResult runM = do
       assertSuspended env (primaryKey retriedGP)
 
       -- The mid-parent keeps its snapshot with child1's result
-      snap <- runM env $ HL.getParentStateSnapshot @payload (primaryKey midParent)
+      snap <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (primaryKey midParent))
       let expectedSnap = Aeson.toJSON (Map.singleton (primaryKey child1) (Right (Aeson.String "child1-result") :: Either Text Aeson.Value))
       snap `shouldBe` Just expectedSnap
 
@@ -5174,3 +5178,11 @@ operationsSpec mkMessage mkResult runM = do
       leaves <- claimJobs env 10
       length leaves `shouldBe` 2
       map payload leaves `shouldMatchList` [mkMessage "4LDLQLeafA", mkMessage "4LDLQLeafB"]
+
+-- | Run an operation on the payload's queue that HighLevel does not export.
+onPayloadQueue
+  :: forall payload m a
+   . (KnownSymbol (TableForPayload payload (RegistryOf m)), MonadArbiter m)
+  => (Text -> Text -> m a)
+  -> m a
+onPayloadQueue operation = getSchema >>= \schemaName -> operation schemaName (HL.queueTable @payload @m)

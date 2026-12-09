@@ -59,6 +59,8 @@ import Arbiter.Core.CronSchedule
 import Arbiter.Core.Exceptions hiding
   ( displayEx
   , namedJobIds
+  , orThrowInternal
+  , orThrowParsing
   , throwInternal
   , throwJobGone
   , throwJobGoneIds
@@ -92,6 +94,8 @@ import Arbiter.Core.MonadArbiter hiding
   , countOr0
   , countOr0Prepared
   , mkQuery
+  , queryAny
+  , queryMaybe
   , runCodec
   , storedBytes
   )

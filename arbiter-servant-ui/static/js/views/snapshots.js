@@ -1,5 +1,5 @@
 // The DLQ and the archive: tables of job snapshots, one component over two configs.
-import { reactive, shallowRef, computed, provide, inject } from '../../vendor/vue.esm-browser.prod.js';
+import { ref, reactive, shallowRef, computed, provide, inject } from '../../vendor/vue.esm-browser.prod.js';
 import { api } from '../api.js';
 import { formatJson, parsePayload, pluralize } from '../format.js';
 import { toast } from '../store.js';
@@ -24,7 +24,7 @@ const DLQ = {
     { key: 'payload', label: 'Payload', weight: 13 },
     { key: 'failed', label: 'Failed', weight: 12, sort: 'failed_at' },
     { key: 'attempts', label: 'Attempts', weight: 8, narrow: false, sort: 'attempts' },
-    { key: 'error', label: 'Last Error', weight: 13, narrow: false },
+    { key: 'error', label: 'Last error', weight: 13, narrow: false },
     { key: 'gates', label: 'Gates', weight: 13, autoHide: true, narrow: false },
     { key: 'actions', label: 'Actions', weight: 6, cls: 'cell-actions' },
   ],
@@ -33,8 +33,8 @@ const DLQ = {
   sorts: ['id', 'failed_at', 'job_id', 'priority', 'attempts', 'inserted_at', 'group_key', 'parent_id', 'last_attempted_at'],
   pageKey: 'arb.dlqPageSize',
   refreshKey: 'arb.dlqRefresh',
+  refreshMode: '30s',
   list: api.dlq,
-  events: (batch, queue) => batch.filter((e) => e.table === queue && e.dlq).length,
   send: api.retryDlq,
   // A retry restores the entry's whole DLQ tree.
   sendsTree: true,
@@ -48,7 +48,7 @@ const DLQ = {
   delConfirm: 'Confirm delete permanently',
   delDone: 'Deleted',
   bulkSend: { label: 'Retry selected', confirm: 'Confirm retry ' },
-  bulkDel: { label: 'Delete selected', confirm: 'Confirm delete ', suffix: ' permanently' },
+  bulkDelNote: 'A deleted DLQ entry is gone for good. It cannot be retried.',
   empty: 'No DLQ entries.',
 };
 
@@ -79,6 +79,8 @@ const ARCHIVE = {
   sorts: ['id', 'completed_at', 'inserted_at', 'job_id', 'attempts', 'group_key', 'parent_id'],
   pageKey: 'arb.archivePageSize',
   refreshKey: 'arb.archiveRefresh',
+  // An archive holds months of rows and streams no events, so it loads on demand.
+  refreshMode: 'paused',
   list: api.archive,
   send: api.requeueArchive,
   sendLabel: 'Re-enqueue',
@@ -87,11 +89,11 @@ const ARCHIVE = {
   editLabel: 'Edit and re-enqueue',
   del: api.deleteArchive,
   delMany: api.deleteArchiveMany,
-  delLabel: 'Purge',
-  delConfirm: 'Confirm purge',
-  delDone: 'Purged',
+  delLabel: 'Delete',
+  delConfirm: 'Confirm delete permanently',
+  delDone: 'Deleted',
   bulkSend: { label: 'Re-enqueue selected', confirm: 'Confirm re-enqueue ' },
-  bulkDel: { label: 'Purge selected', confirm: 'Confirm purge ', suffix: '' },
+  bulkDelNote: 'A deleted archived job is gone for good. It cannot be re-enqueued.',
   empty: 'No archived jobs.',
 };
 
@@ -117,15 +119,16 @@ function snapshotTab(cfg) {
       const rows = shallowRef(/** @type {any[]} */ ([]));
       const id = (row) => row[cfg.id];
       const edit = reactive(blankEdit());
+      const confirmDelete = ref(false);
       const arm = useArm();
       const busy = useBusy();
       const cols = useColumns(cfg.cols, cfg.colsKey);
       const view = useView({
         noun: cfg.many,
         key: cfg.refreshKey,
+        mode: cfg.refreshMode,
         load,
         empty: () => rows.value.length === 0,
-        events: cfg.events && ((batch) => cfg.events(batch, queue)),
       });
       const t = useTable({
         view,
@@ -184,6 +187,7 @@ function snapshotTab(cfg) {
           id(row),
           async () => {
             await cfg.del(queue, id(row));
+            toast(`${cfg.delDone} ${cfg.one} ${id(row)}`, 'success');
             d.closeIf(id(row));
             await view.reload();
           },
@@ -264,6 +268,7 @@ function snapshotTab(cfg) {
         arm,
         busy,
         edit,
+        confirmDelete,
         editInvalid,
         id,
         send,
@@ -293,13 +298,11 @@ function snapshotTab(cfg) {
         <filter-builder :t="t"/>
         <columns-menu :cols="cols"/>
       </div>
-      <pending-note :view="view"/>
 
       <bulk-bar :t="t">
         <arm-button :arm="arm" k="bulkSend" on="btn-success" off="btn-outline-success" :disabled="t.busy" :label="cfg.bulkSend.label"
           :confirm="cfg.bulkSend.confirm + t.sel.size" @fire="sendMany"/>
-        <arm-button :arm="arm" k="bulkDelete" on="btn-danger" off="btn-outline-danger" :disabled="t.busy" :label="cfg.bulkDel.label"
-          :confirm="cfg.bulkDel.confirm + t.sel.size + cfg.bulkDel.suffix" @fire="delMany"/>
+        <button type="button" class="btn btn-outline-danger btn-sm" :disabled="t.busy" @click="confirmDelete = true">Delete selected</button>
       </bulk-bar>
 
       <pager :t="t" :view="view" :one="cfg.one" :many="cfg.many"/>
@@ -307,8 +310,7 @@ function snapshotTab(cfg) {
         <table class="table table-striped table-hover table-sm sticky-head table-fixed">
           <t-head :cols="cols.shown" :sort="t.sort" :table="t"/>
           <tbody>
-            <tr v-for="row in rows" :key="id(row)" class="detail-row" tabindex="0" :class="{ 'table-active': t.sel.has(id(row)) }"
-              @click="isRowClick($event) && d.view(row)" @keydown.enter.self.prevent="d.toggle(row)" @keydown.space.self.prevent="d.toggle(row)">
+            <tr v-for="row in rows" :key="id(row)" class="detail-row" v-row-open="[d, row]" :class="{ 'table-active': t.sel.has(id(row)) }">
               <td v-if="cols.on.select" class="select-cell"><input class="form-check-input m-0" type="checkbox" aria-label="Select entry"
                 :checked="t.sel.has(id(row))" @change="t.toggle(id(row))"></td>
               <td v-if="cols.on.id" class="text-truncate">{{ id(row) }}</td>
@@ -322,7 +324,7 @@ function snapshotTab(cfg) {
               <td v-if="cols.on.payload" class="text-truncate" :title="jsonText(row.jobSnapshot?.payload)">{{ truncatePayload(row.jobSnapshot?.payload) }}</td>
               <td v-if="cols.on.failed" class="text-truncate" :title="formatTime(row.failedAt, EMPTY)">{{ formatAge(row.failedAt) }}</td>
               <td v-if="cols.on.result" class="text-center">
-                <span v-if="row.result != null" style="color: var(--arb-teal-on-bg);" title="Has a stored result">&#x2713;</span>
+                <span v-if="row.result != null" class="has-result" title="Has a stored result">&#x2713;</span>
                 <span v-else class="text-muted">{{ EMPTY }}</span>
               </td>
               <td v-if="cols.on.inserted" class="text-truncate" :title="formatTime(row.jobSnapshot?.insertedAt, EMPTY)">{{ formatAge(row.jobSnapshot?.insertedAt) }}</td>
@@ -358,23 +360,27 @@ function snapshotTab(cfg) {
         <div v-else-if="d.cur" class="offcanvas-body" tabindex="0">
           <dl class="row">
             <kv :l="cfg.idLabel">{{ id(d.cur) }}</kv>
-            <kv v-if="d.cur.failedAt" l="Failed At">{{ formatTime(d.cur.failedAt, EMPTY) }}</kv>
-            <kv v-if="d.cur.completedAt" l="Inserted At">{{ formatTime(d.cur.jobSnapshot?.insertedAt, EMPTY) }}</kv>
-            <kv v-if="d.cur.completedAt" l="Completed At">{{ formatTime(d.cur.completedAt, EMPTY) }}</kv>
-            <kv l="Original Job ID">{{ d.cur.jobSnapshot?.primaryKey }}</kv>
+            <kv l="Inserted at">{{ formatTime(d.cur.jobSnapshot?.insertedAt, EMPTY) }}</kv>
+            <kv v-if="d.cur.failedAt" l="Failed at">{{ formatTime(d.cur.failedAt, EMPTY) }}</kv>
+            <kv v-if="d.cur.completedAt" l="Completed at">{{ formatTime(d.cur.completedAt, EMPTY) }}</kv>
+            <kv l="Original job ID">{{ d.cur.jobSnapshot?.primaryKey }}</kv>
             <kv l="Parent ID">{{ d.cur.jobSnapshot?.parentId || EMPTY }}</kv>
-            <kv l="Group Key">{{ d.cur.jobSnapshot?.groupKey || EMPTY }}</kv>
+            <kv l="Group key">{{ d.cur.jobSnapshot?.groupKey || EMPTY }}</kv>
             <kv l="Attempts">{{ d.cur.jobSnapshot?.attempts }}</kv>
-            <kv v-if="cfg.tab === 'dlq'" l="Last Error" wide>
+            <kv v-if="cfg.tab === 'dlq'" l="Last error" wide>
               <copy-block v-if="d.cur.jobSnapshot?.lastError" :text="d.cur.jobSnapshot.lastError"/>
               <template v-else>{{ EMPTY }}</template>
             </kv>
             <kv l="Payload" wide><copy-block :text="formatJson(d.cur.jobSnapshot?.payload)"/></kv>
-            <kv v-if="d.cur.jobSnapshot?.parentState != null" l="Child Results" wide><copy-block :text="formatJson(d.cur.jobSnapshot.parentState)"/></kv>
+            <kv v-if="d.cur.jobSnapshot?.parentState != null" l="Child results" wide><copy-block :text="formatJson(d.cur.jobSnapshot.parentState)"/></kv>
             <kv v-if="d.cur.result != null" l="Result" wide><copy-block :text="formatJson(d.cur.result)"/></kv>
           </dl>
         </div>
-      </drawer>`,
+      </drawer>
+
+      <confirm-action v-model:open="confirmDelete" :title="'Delete selected ' + cfg.many" :subject="queue" :busy="t.busy" dismiss="Keep them"
+        :action="'Delete ' + t.sel.size + ' ' + pluralize(t.sel.size, cfg.one, cfg.many)"
+        :note="'This deletes ' + t.sel.size + ' ' + pluralize(t.sel.size, cfg.one, cfg.many) + '. ' + cfg.bulkDelNote" @confirm="delMany"/>`,
   };
 }
 

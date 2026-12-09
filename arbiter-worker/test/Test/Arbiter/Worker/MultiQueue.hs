@@ -8,16 +8,19 @@ import Arbiter.Core.MonadArbiter (JobHandler, MonadArbiter (..))
 import Arbiter.Core.QueueRegistry (Queue)
 import Control.Exception (Exception)
 import Control.Monad.IO.Class (MonadIO)
-import Test.Hspec (Spec, describe, it, shouldBe, shouldThrow)
+import Data.Either (isRight)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy, shouldThrow)
 import UnliftIO (MonadUnliftIO, throwIO)
 
 import Arbiter.Worker
-  ( WorkerPoolSelectionException (..)
+  ( WorkerConfig (..)
+  , WorkerPoolSelectionException (..)
   , WorkerState (ShuttingDown)
   , getWorkerState
   , namedWorkerPool
   , runSelectedWorkerPools
   , transactionalWorkerConfig
+  , validateWorkerConfig
   )
 import Test.Arbiter.Worker.Fixtures (TaskPayload)
 
@@ -43,7 +46,7 @@ instance MonadArbiter FailingDb where
   getListener = pure Nothing
 
 spec :: Spec
-spec =
+spec = do
   describe "multi-pool lifecycle" $ do
     it "rejects selected queues without a configured pool" $ do
       let handler :: JobHandler FailingDb TaskPayload ()
@@ -61,3 +64,11 @@ spec =
       runFailingDb (runSelectedWorkerPools ["failing_queue"] pools)
         `shouldThrow` (== PoolFailure)
       getWorkerState peer >>= (`shouldBe` ShuttingDown)
+
+  describe "worker config" $ do
+    it "accepts a poll interval above the stale threshold" $ do
+      config <- failingConfig
+      validateWorkerConfig config {pollInterval = 600, workerStaleThreshold = 300} `shouldSatisfy` isRight
+  where
+    failingConfig :: IO (WorkerConfig FailingDb TaskPayload)
+    failingConfig = transactionalWorkerConfig 1 (\_ -> pure ())

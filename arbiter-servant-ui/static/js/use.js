@@ -4,7 +4,7 @@ import { api } from './api.js';
 import { TIMING } from './config.js';
 import { formatTime, mapLimit, pluralize, shortId, toIsoInstant } from './format.js';
 import { route, params, replaceParams, guardLeave } from './router.js';
-import { app, on, claimLoader, toast, load, save, forget } from './store.js';
+import { app, claimLoader, toast, load, save, forget } from './store.js';
 /** @import { Query } from '../../types/client' */
 
 // Keep the active item of a strip in view when the source changes.
@@ -14,32 +14,11 @@ export function useScrollActive(el, source) {
   watch(source, show, { flush: 'post' });
 }
 
-function useBus(name, fn) {
-  onBeforeUnmount(on(name, fn));
-}
-
 // A ref kept in localStorage.
 export function useStored(key, fallback) {
   const r = ref(load(key, fallback));
   watch(r, (v) => save(key, v));
   return r;
-}
-
-// A roll-up strip's class. A view that had a roll-up last time holds its slot
-// from the first frame. The numbers then land in place and do not push rows down.
-export function useSummary(key, view, has) {
-  const expected = load(key, 0);
-  watch(
-    () => (view.loaded && !view.errored ? Number(!!has()) : null),
-    (seen) => {
-      if (seen !== null) save(key, seen);
-    },
-    { immediate: true },
-  );
-  return computed(() => {
-    if (!view.loaded) return expected ? 'is-pending' : 'd-none';
-    return has() ? '' : 'd-none';
-  });
 }
 
 // One clock for every countdown on screen. It ticks while a countdown shows.
@@ -194,10 +173,10 @@ export async function submitForm(form, fn, message = (e) => e.message) {
 // A view's load lifecycle. See the opts type for each callback.
 /**
  * @param {{ noun: string, load: (stale: () => boolean) => Promise<void>, empty?: () => boolean,
- *   key?: string, mode?: string, events?: (batch: any[]) => number }} opts
- * empty() says if a failure takes the view or stays a toast. events(batch) counts unreloaded stream events.
+ *   key?: string, mode?: string }} opts
+ * empty() says if a failure takes the view or stays a toast.
  */
-export function useView({ noun, load: body, empty = () => true, key, mode = '5s', events }) {
+export function useView({ noun, load: body, empty = () => true, key, mode = '10s' }) {
   let seq = 0;
   let inFlight = 0;
   let release = null;
@@ -218,7 +197,6 @@ export function useView({ noun, load: body, empty = () => true, key, mode = '5s'
     error: '',
     spinning: false,
     active: false,
-    pending: 0,
     mode: storedMode(key, mode),
     // A revisited view's rows predate the hide, so its failed reload takes the view.
     fresh: false,
@@ -276,7 +254,6 @@ export function useView({ noun, load: body, empty = () => true, key, mode = '5s'
     if (v.loaded) spin(true);
     else startFirstLoad();
     const mine = ++seq;
-    const pendingAtStart = v.pending;
     const stale = () => mine !== seq;
     inFlight++;
     v.loading = true;
@@ -285,7 +262,6 @@ export function useView({ noun, load: body, empty = () => true, key, mode = '5s'
       if (stale()) return;
       v.errored = false;
       v.fresh = true;
-      v.pending = Math.max(0, v.pending - pendingAtStart);
     } catch (e) {
       if (stale()) return;
       const first = !v.errored;
@@ -348,13 +324,6 @@ export function useView({ noun, load: body, empty = () => true, key, mode = '5s'
   const onVisible = () => {
     if (!document.hidden && v.active && !v.loading && TIMING.refreshModes[v.mode]) refresh();
   };
-  useBus('reconnect', () => {
-    if (v.active) refresh();
-  });
-  if (events)
-    useBus('sse', (batch) => {
-      v.pending += events(batch);
-    });
   document.addEventListener('visibilitychange', onVisible);
   onMounted(show);
   onActivated(show);

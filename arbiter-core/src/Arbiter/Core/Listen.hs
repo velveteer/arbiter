@@ -48,8 +48,9 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (NominalDiffTime)
 import GHC.Clock (getMonotonicTime)
-import GHC.Conc (threadWaitReadSTM)
+import GHC.Conc (registerDelay, threadWaitReadSTM)
 import System.Posix.Types (Fd)
+import System.Timeout (timeout)
 import UnliftIO (MonadUnliftIO, withRunInIO)
 import UnliftIO.Async qualified as Async
 import UnliftIO.Exception (tryAny)
@@ -258,22 +259,53 @@ connectionLoop :: RunningHub -> ListenConn -> IO () -> IO ()
 connectionLoop hub conn onReady = do
   desired <- reconcile hub conn
   onReady
-  loop desired
+  lastActive <- getMonotonicTime >>= newIORef
+  registerDelay pingIdleMicros >>= loop lastActive desired
   where
-    loop desired = do
+    loop lastActive desired idle = do
       mNotify <- listenNotifies conn
       case mNotify of
-        Just notification -> dispatch hub notification >> loop desired
+        Just notification -> dispatch hub notification >> loop lastActive desired idle
         Nothing -> do
           socketFd <- listenSocket conn >>= maybe (throwInternal "connection has no socket") pure
-          changed <-
+          wake <-
             bracket (threadWaitReadSTM socketFd) snd $ \(waitRead, _) ->
               atomically $
-                (False <$ waitRead)
-                  `orElse` (readTVar (hubHandlers hub) >>= \handlers -> True <$ check (Map.keysSet handlers /= desired))
-          consumed <- listenConsumeInput conn
-          unless consumed $ throwInternal "consumeInput failed"
-          if changed then reconcile hub conn >>= loop else loop desired
+                (Readable <$ waitRead)
+                  `orElse` (Changed <$ (readTVar (hubHandlers hub) >>= check . (/= desired) . Map.keysSet))
+                  `orElse` (Idle <$ (readTVar idle >>= check))
+          case wake of
+            Idle -> nextIdle lastActive >>= loop lastActive desired
+            Readable -> consume lastActive >> loop lastActive desired idle
+            Changed -> consume lastActive >> reconcile hub conn >>= \changed -> loop lastActive changed idle
+    consume lastActive = do
+      consumed <- listenConsumeInput conn
+      unless consumed $ throwInternal "consumeInput failed"
+      getMonotonicTime >>= writeIORef lastActive
+    nextIdle lastActive = do
+      quiet <- (-) <$> getMonotonicTime <*> readIORef lastActive
+      let remaining = pingIdleMicros - floor (quiet * microsPerSecond)
+      if remaining > 0
+        then registerDelay remaining
+        else ping conn >> getMonotonicTime >>= writeIORef lastActive >> registerDelay pingIdleMicros
+
+-- | What ended the hub's wait on its connection.
+data Wake = Readable | Changed | Idle
+
+-- | Quiet time after which the hub pings its connection, in microseconds.
+pingIdleMicros :: Int
+pingIdleMicros = 30 * microsPerSecond
+
+-- | How long a ping may run before the hub drops the connection, in microseconds.
+pingTimeoutMicros :: Int
+pingTimeoutMicros = 10 * microsPerSecond
+
+-- | Run a command that changes none of the hub's subscriptions. A failure or a
+-- timeout fails the connection, and the hub reconnects.
+ping :: ListenConn -> IO ()
+ping conn =
+  timeout pingTimeoutMicros (listenExec conn "UNLISTEN arbiter_listener_ping")
+    >>= maybe (throwInternal "ping timed out") (either (throwInternal . ("ping " <>)) pure)
 
 -- | Synchronize wire subscriptions with registered channels.
 reconcile :: RunningHub -> ListenConn -> IO (Set ByteString)

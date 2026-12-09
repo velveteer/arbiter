@@ -12,9 +12,8 @@ job2 = Arb.defaultJob payload & Arb.setDedupKey (Just $ ReplaceDuplicate "order-
 
 Keys are scoped to one queue. A job in the DLQ or the archive is not a duplicate.
 
-`ReplaceDuplicate` copies payload, priority, group key, attempt limit, admission
-keys, and retention from the new job. It clears the attempt count, last error,
-and claim.
+`ReplaceDuplicate` overwrites the job with the new job's settings. It clears
+the attempt count, last error, and claim.
 
 A replacement is refused when the queued job is in flight, has a force-cancel
 flag, has a different parent, or has children in the queue or DLQ. The queued

@@ -21,11 +21,6 @@ source-repository head
   location: https://github.com/velveteer/arbiter.git
   subdir:   arbiter-bench
 
-flag hasql2
-  description: Build against hasql 2, whose transport is a pqi adapter.
-  default:     True
-  manual:      True
-
 common shared-properties
   default-language: GHC2024
   ghc-options:
@@ -55,22 +50,16 @@ benchmark benchmarks
     , async                 >=2.2  && <2.3
     , base                  >=4.20 && <5
     , bytestring            >=0.10.12 && <0.13
+    , hasql                 >=2.0  && <2.3
     , hs-opentelemetry-api  >=1.0  && <1.1
     , hs-opentelemetry-sdk  >=1.0  && <1.1
     , orville-postgresql    >=1.0  && <1.2
     , postgresql-simple     >=0.6  && <0.8
+    , pqi-ffi               >=1.0  && <1.1
+    , pqi-native            >=1.0  && <1.1
     , tagged                >=0.8  && <0.9
     , tasty                 >=1.4  && <1.6
     , tasty-bench           >=0.3  && <0.6
     , text                  >=1.2  && <2.2
     , time                  >=1.12 && <1.17
     , transformers          >=0.5  && <0.7
-
-  if flag(hasql2)
-    build-depends:
-      , hasql       >=2.0 && <2.3
-      , pqi-ffi     >=1.0 && <1.1
-      , pqi-native  >=1.0 && <1.1
-
-  else
-    build-depends: hasql >=1.10 && <1.11

@@ -155,6 +155,4 @@ export const api = {
   reconcileConcurrency: () => post('/concurrency/reconcile'),
   /** @returns {Promise<Res<'/api/concurrency/prune', 'post'>>} */
   pruneConcurrencyKeys: () => post('/concurrency/prune'),
-
-  events: () => new EventSource(BASE + '/events/stream'),
 };

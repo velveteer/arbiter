@@ -12,22 +12,19 @@ module Arbiter.Worker.Reaper
   , runReaperOp
   ) where
 
-import Arbiter.Core.Concurrency.Spec (registryConcurrencyPolicies)
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf)
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.Threads (micros)
 import Arbiter.Core.QueueRegistry (RegistryTables (..))
-import Arbiter.Core.RateLimit.Spec (registryRateLimitPolicies)
+import Arbiter.Core.Threads (micros)
 import Control.Monad (forever, void, when)
 import Data.Either (fromRight)
 import Data.Foldable (fold, traverse_)
 import Data.Int (Int64)
 import Data.Maybe (catMaybes)
 import Data.Proxy (Proxy (..))
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
 import UnliftIO (MonadUnliftIO, SomeException)
@@ -41,8 +38,7 @@ import Arbiter.Worker.Logger.Internal (runHook, tryWarnEither)
 -- across all worker pools.
 reaperLoop
   :: forall m
-   . ( Arb.RegistryAdmissionPolicies (RegistryOf m)
-     , MonadArbiter m
+   . ( MonadArbiter m
      , RegistryTables (RegistryOf m)
      )
   => LogConfig
@@ -77,8 +73,7 @@ data MaintenancePace = MaintenancePace
 -- read, no operation runs and every operation is returned.
 runMaintenancePass
   :: forall m
-   . ( Arb.RegistryAdmissionPolicies (RegistryOf m)
-     , MonadArbiter m
+   . ( MonadArbiter m
      , RegistryTables (RegistryOf m)
      )
   => LogConfig
@@ -89,15 +84,16 @@ runMaintenancePass
   -> m [MaintenanceOp]
 runMaintenancePass logCfg report pace stmtTimeout = do
   schema <- Arb.getSchema
-  tryWarnEither logCfg "Reaper queue discovery failed, pass skipped" (Ops.schemaQueues schema (registryTableNames (Proxy @(RegistryOf m))))
+  tryWarnEither
+    logCfg
+    "Reaper queue discovery failed, pass skipped"
+    (Ops.schemaQueues schema (registryTableNames (Proxy @(RegistryOf m))))
     >>= either (const (pure [minBound .. maxBound])) (maintainQueues logCfg report pace stmtTimeout schema)
 
 -- | 'runMaintenancePass' over the given queues.
 maintainQueues
   :: forall m
-   . ( Arb.RegistryAdmissionPolicies (RegistryOf m)
-     , MonadArbiter m
-     )
+   . (MonadArbiter m)
   => LogConfig
   -> (MaintenanceOp -> Int64 -> m ())
   -> MaintenancePace
@@ -109,8 +105,6 @@ maintainQueues logCfg report pace stmtTimeout schema queues = do
   let reaped operation count = runHook logCfg "onMaintenance" $ report operation count
       window = paceWindow pace
       sparseWindow = paceSparseWindow pace
-      hasConcurrency = not (Set.null (registryConcurrencyPolicies @(RegistryOf m)))
-      hasRateLimit = not (Set.null (registryRateLimitPolicies @(RegistryOf m)))
       gated :: MaintenanceOp -> (Maybe a -> m ()) -> NominalDiffTime -> m a -> m (Maybe MaintenanceOp)
       gated operation emit every work =
         tryReaperOp logCfg schema stmtTimeout (maintenanceOpName operation) every work >>= failedOp operation emit
@@ -143,22 +137,20 @@ maintainQueues logCfg report pace stmtTimeout schema queues = do
         window
         (logSwept Info "deleted" "orphaned cancelled job(s)")
         $ Ops.sweepCancelledJobs schema queues
+    , gatedCount PruneRateLimitBuckets sparseWindow (Ops.pruneRateLimitBuckets schema (paceBucketIdle pace))
+    , gatedCount ReconcileConcurrencyStale window (Ops.reconcileConcurrencyCountsIfStale schema queues)
+    , gatedCount ReconcilePruneConcurrency sparseWindow (Ops.reconcileAndPruneConcurrency schema queues)
+    , sweep
+        PurgeArchives
+        window
+        (logSwept Info "purged" "archived job(s)")
+        $ Ops.purgeArchives schema queues
+    , sweep
+        PurgeDLQ
+        window
+        (logSwept Info "purged" "DLQ job(s)")
+        $ Ops.purgeDLQ schema queues
     ]
-      <> [gatedCount PruneRateLimitBuckets sparseWindow (Arb.pruneRateLimitBuckets @m (paceBucketIdle pace)) | hasRateLimit]
-      <> [gatedCount ReconcileConcurrencyStale window (Ops.reconcileConcurrencyCountsIfStale schema queues) | hasConcurrency]
-      <> [gatedCount ReconcilePruneConcurrency sparseWindow (Ops.reconcileAndPruneConcurrency schema queues) | hasConcurrency]
-      <> [ sweep
-             PurgeArchives
-             window
-             (logSwept Info "purged" "archived job(s)")
-             $ Ops.purgeArchives schema queues
-         ]
-      <> [ sweep
-             PurgeDLQ
-             window
-             (logSwept Info "purged" "DLQ job(s)")
-             $ Ops.purgeDLQ schema queues
-         ]
 
 -- | Name a failed operation. Report a completed one through @emit@.
 failedOp

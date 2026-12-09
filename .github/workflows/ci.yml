@@ -37,16 +37,20 @@ jobs:
         run: npm run format:check
 
   build:
-    name: GHC ${{ matrix.ghc }}
+    name: GHC ${{ matrix.ghc }}${{ matrix.postgres != '17' && format(' / PostgreSQL {0}', matrix.postgres) || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         ghc: ['9.10', '9.12', '9.14']
+        postgres: ['17']
+        include:
+          - ghc: '9.14'
+            postgres: '19'
 
     services:
       postgres:
-        image: postgres:17
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_PASSWORD: master
         options: >-
