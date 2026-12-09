@@ -65,6 +65,9 @@ config <- Worker.transactionalWorkerConfig 4 handler
 | `throwTreeCancel` | the root and every descendant |
 | `throwBranchCancel` | the current job's parent and every descendant of that parent |
 
+With no parent, `throwBranchCancel` cancels the job's own subtree. A
+grandparent resumes as if the branch completed.
+
 ## Spawning Children at Runtime
 
 `spawn` inserts children under the running job and suspends it, in one

@@ -13,7 +13,7 @@ ArbH.runHasqlDb env $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example
 `toHasqlConnect` takes the transport adapter and the connection string.
 `pqi-ffi` wraps libpq. `pqi-native` is pure Haskell.
 
-For hasql 1.x, turn off the `hasql2` flag in `cabal.project`. Then
+For hasql 1.10, turn off the `hasql2` flag in `cabal.project`. Then
 `toHasqlConnect` takes only the connection string:
 
 ```text
@@ -24,7 +24,6 @@ package arbiter-hasql
 Share a transaction with external hasql work:
 
 ```haskell
--- Session.script (hasql >= 1.10) or Session.sql (hasql < 1.10)
 _ <- Hasql.use conn (Session.script "BEGIN")
 ArbH.inTransaction @AppRegistry conn "arbiter" $
   Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))

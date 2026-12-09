@@ -72,8 +72,7 @@ Durability is set per migrated schema.
 
 ## HTTP 429 Responses
 
-**One key is throttled.** Empty its bucket, set the lease to `Retry-After`,
-and nack:
+**One key is throttled.** Empty its bucket and nack for `Retry-After`:
 
 ```haskell
 import Arbiter.RateLimit (addRateLimitTokens)
@@ -85,8 +84,7 @@ sendEmail job cbs = do
     TooManyRequests retryAfter -> do
       -- Empty the bucket. Any amount at or above the burst works. Tokens stop at zero.
       traverse_ (\key -> addRateLimitTokens key (-1000)) (Arb.jobRateLimitKey (Arb.payloadKeys job))
-      void $ Arb.setVisibilityTimeout retryAfter job
-      Worker.nack cbs job
+      Worker.nackAfter cbs job retryAfter
     Sent -> Worker.ack cbs job
 ```
 

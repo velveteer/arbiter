@@ -26,9 +26,11 @@ Every claimed job fires `onJobClaimed`, then one row of:
 | Outcome | Hooks |
 | --- | --- |
 | The handler returns | `onJobSuccess` |
+| The handler spawns children | `onJobSuccess` |
 | The handler fails with attempts left | `onJobFailure`, then `onJobRetry` with the backoff |
 | The handler fails permanently or spends its last attempt | `onJobFailure`, then `onJobFailedAndMovedToDLQ` |
 | The handler cancels a tree or a branch | `onJobCancelled` |
+| An operator force-cancels the running job | `onJobCancelled` |
 | The job went away mid-flight | `onJobUnavailable` |
 | The handler nacks the job | none |
 
@@ -55,7 +57,8 @@ the callback's savepoint is released. If the outer transaction rolls back, the
 job is redelivered and the hook may fire again. See
 [Batched Handlers](batched-handlers.md).
 
-Reaper activity reports through `onMaintenance` on `WorkerConfig`.
+Reaper activity reports through `onMaintenance` on `WorkerConfig`. See
+[Maintenance](maintenance.md).
 
 ## Hooks in Another Monad
 

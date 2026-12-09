@@ -72,7 +72,7 @@ Per-queue endpoints under `/api/queues/:queue/`:
 | `POST` | `jobs` | Insert a job |
 | `POST` | `jobs/batch` | Insert multiple jobs |
 | `GET` | `jobs/:id` | Get a job by ID |
-| `DELETE` | `jobs/:id` | Cancel a job and delete its children |
+| `DELETE` | `jobs/:id` | Delete a job and its descendants, including in-flight ones |
 | `POST` | `jobs/:id/force-cancel` | Cancel a job, delete its children, and interrupt the running handler |
 | `POST` | `jobs/:id/promote` | Make a delayed job immediately visible |
 | `POST` | `jobs/:id/reschedule` | Set when a job becomes visible |
@@ -83,8 +83,8 @@ Per-queue endpoints under `/api/queues/:queue/`:
 | `POST` | `jobs/:id/extend` | Extend a held lease |
 | `POST` | `jobs/:id/suspend` | Suspend a job |
 | `POST` | `jobs/:id/resume` | Resume a suspended job |
-| `POST` | `jobs/:id/pause-children` | Pause all visible children of a job |
-| `POST` | `jobs/:id/resume-children` | Resume all suspended children |
+| `POST` | `jobs/:id/pause-children` | Suspend every visible descendant of a job |
+| `POST` | `jobs/:id/resume-children` | Resume every suspended descendant |
 | `GET` | `dlq` | List DLQ entries. `payload` and `error` search the payload and the last error |
 | `POST` | `dlq/:id/retry` | Retry a job from the DLQ, optionally with a new payload |
 | `DELETE` | `dlq/:id` | Delete one DLQ entry |

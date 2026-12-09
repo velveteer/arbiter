@@ -9,7 +9,10 @@ nothing.
 | stdout, stderr | |
 | fast-logger `LoggerSet` | |
 | callback | receives the level, message, and context as `[Pair]` |
+| `LogTee` | writes to two destinations in order |
+| `LogDiscard` | drops every message |
 
-Handler and pool logs carry the job context.
+Handler and pool logs carry the job context. `additionalContext` adds pairs to
+every message.
 
 `LogConfig` and destinations: [`Arbiter.Worker.Logger` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Logger.html).
