@@ -450,6 +450,21 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           cleaned <- Dir.doesFileExist livenessPath
           cleaned `shouldBe` False
 
+      it "runs a config again after a graceful shutdown" $ \env -> do
+        processedRef <- newIORef (0 :: Int)
+        let handler :: JobRead payload -> m ()
+            handler _ = liftIO (bumpRef processedRef)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        let cfg = config {pollInterval = 0.1}
+            runUntil processed = do
+              void $ runM env (HL.insertJob (defaultJob (mkSimple ("rerun-" <> T.pack (show processed)))))
+              withLinkedAsync (runM env $ runWorkerPool cfg) $ \worker -> do
+                waitUntil 10_000 $ (== processed) <$> readIORef processedRef
+                shutdownWorkerPool cfg
+                void (Async.waitCatch worker)
+        runUntil 1
+        runUntil 2
+
     describe "Batched Job Mode" $ do
       it "ackAll skips a job reclaimed mid-batch" $ \env -> do
         successRef <- newIORef ([] :: [payload])

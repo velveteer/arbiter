@@ -14,13 +14,11 @@ import UnliftIO (MonadUnliftIO, throwIO)
 
 import Arbiter.Worker
   ( WorkerConfig (..)
-  , WorkerConfigException (..)
   , WorkerPoolSelectionException (..)
   , WorkerState (ShuttingDown)
   , getWorkerState
   , namedWorkerPool
   , runSelectedWorkerPools
-  , runWorkerPool
   , transactionalWorkerConfig
   , validateWorkerConfig
   )
@@ -68,11 +66,6 @@ spec = do
       getWorkerState peer >>= (`shouldBe` ShuttingDown)
 
   describe "worker config" $ do
-    it "refuses a config that already ran" $ do
-      config <- failingConfig
-      runFailingDb (runWorkerPool config) `shouldThrow` (== PoolFailure)
-      runFailingDb (runWorkerPool config) `shouldThrow` (\WorkerConfigException {} -> True)
-
     it "accepts a poll interval above the stale threshold" $ do
       config <- failingConfig
       validateWorkerConfig config {pollInterval = 600, workerStaleThreshold = 300} `shouldSatisfy` isRight
