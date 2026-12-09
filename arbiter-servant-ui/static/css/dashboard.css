@@ -2168,15 +2168,184 @@ a.gate-badge.is-empty {
   }
 }
 
-/* ---- Child rows (inline expand) ---- */
-.child-row {
-  border-left: 2px solid var(--arb-teal-dim);
+/* ---- Trees (jobs table and drawer) ---- */
+/* A tree cell indents by --tree-n guide columns. The guides sit in the indent, edge to edge. */
+.tree-cell {
+  --tree-w: 1rem;
+  --tree-left: 0px;
+  --tree-line: color-mix(in srgb, var(--arb-teal-dim) 55%, transparent);
+  position: relative;
 }
 
-.expand-arrow {
-  font-size: 0.65rem;
+.table td.tree-cell {
+  --tree-left: 0.25rem;
+  padding-left: calc(var(--tree-left) + var(--tree-n, 0) * var(--tree-w));
+}
+
+.tree-guides {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--tree-left);
+  display: flex;
+  pointer-events: none;
+}
+
+.tree-guides.is-clipped {
+  border-left: 1px dashed var(--tree-line);
+}
+
+.tree-guide {
+  position: relative;
+  flex: none;
+  width: var(--tree-w);
+}
+
+.tree-guide.is-on::before,
+.tree-elbow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  border-left: 1px solid var(--tree-line);
+}
+
+.tree-elbow.is-last::before {
+  bottom: 50%;
+}
+
+.tree-elbow::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  right: 0;
+  border-top: 1px solid var(--tree-line);
+}
+
+/* The caret and the id center on each other. The caret is one guide column wide, so a
+   child's elbow lines up under its parent's caret. */
+.tree-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.tree-toggle,
+.tree-toggle-spacer {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--tree-w);
+  height: 1.3rem;
+}
+
+.tree-toggle {
+  padding: 0;
+  border: 0;
+  border-radius: 0.2rem;
+  background: none;
   color: var(--arb-teal-on-bg);
+}
+
+.tree-toggle:hover {
+  background: var(--arb-hover);
+}
+
+.tree-toggle svg {
+  display: block;
+  width: 0.8rem;
+  height: 0.8rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   transition: transform 0.15s;
+}
+
+.tree-toggle.is-open svg {
+  transform: rotate(90deg);
+}
+
+.tree-toggle.is-loading svg {
+  opacity: 0.4;
+}
+
+/* In tree view a root and its open subtree share one stripe band. */
+.tree-table > tbody > tr.tree-band > * {
+  --bs-table-color-type: var(--bs-table-striped-color);
+  --bs-table-bg-type: var(--bs-table-striped-bg);
+}
+
+/* ---- Job drawer tabs and tree ---- */
+.drawer-tabs {
+  margin-bottom: 0.75rem;
+}
+
+.drawer-tabs .nav-link {
+  padding: 0.3rem 0.75rem;
+  font-size: 0.85rem;
+}
+
+.job-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 1.9rem;
+  padding-left: calc(var(--tree-n, 0) * var(--tree-w));
+  padding-right: 0.35rem;
+  border-radius: 0.25rem;
+  cursor: pointer;
+}
+
+.job-tree-row:hover {
+  background: var(--arb-hover);
+}
+
+.job-tree-row.is-current {
+  background: color-mix(in srgb, var(--arb-teal-dim) 14%, transparent);
+  box-shadow: inset 2px 0 0 var(--arb-teal-on-bg);
+}
+
+.job-tree-row.is-more {
+  cursor: default;
+}
+
+.job-tree-row.is-more:hover {
+  background: none;
+}
+
+.job-tree-row:focus-visible {
+  outline: 2px solid var(--arb-focus-outline);
+  outline-offset: -2px;
+}
+
+.job-tree-id {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.job-tree-row.is-current .job-tree-id {
+  font-weight: 600;
+}
+
+.job-tree-kind {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--arb-text-muted);
+  font-size: 0.85em;
+}
+
+.job-tree-count {
+  flex: none;
+  color: var(--arb-text-muted);
+  font-size: 0.8em;
+  font-variant-numeric: tabular-nums;
 }
 
 th.sortable {

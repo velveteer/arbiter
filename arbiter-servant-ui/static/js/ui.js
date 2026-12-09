@@ -814,6 +814,24 @@ export const EditActions = {
 };
 
 // A label and its value in a drawer's definition list.
+// A tree row's guide lines: a column per ancestor below the root, then the elbow into
+// the row. Past cap the oldest columns drop and a dashed edge marks the cut.
+export const TreeGuides = {
+  props: { guides: Array, last: Boolean, cap: Number },
+  setup(props) {
+    const keep = computed(() => Math.min(props.guides.length + 1, props.cap) - 1);
+    return {
+      shown: computed(() => (keep.value > 0 ? props.guides.slice(props.guides.length - keep.value) : [])),
+      clipped: computed(() => keep.value < props.guides.length),
+    };
+  },
+  template: /* html */ `
+    <span class="tree-guides" :class="{ 'is-clipped': clipped }" aria-hidden="true">
+      <span v-for="(on, i) in shown" :key="i" class="tree-guide" :class="{ 'is-on': on }"></span>
+      <span class="tree-guide tree-elbow" :class="{ 'is-last': last }"></span>
+    </span>`,
+};
+
 export const Kv = {
   props: { l: String, wide: Boolean },
   template: /* html */ `<dt :class="wide ? 'col-12' : 'col-sm-5'">{{ l }}</dt><dd :class="wide ? 'col-12' : 'col-sm-7'"><slot></slot></dd>`,

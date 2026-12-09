@@ -9,6 +9,7 @@ import {
   SECONDS_PER_HOUR,
   SECONDS_PER_DAY,
   MS_PER_SECOND,
+  childGuides,
   formatCountdown,
   formatDuration,
   formatTime,
@@ -17,10 +18,12 @@ import {
   parsePayload,
   pluralize,
   toIsoInstant,
+  treeUnits,
   toLocalInput,
 } from '../format.js';
 import { plainClick, queueUrl } from '../router.js';
 import { toast } from '../store.js';
+import { JobTree } from './jobtree.js';
 import { ancestors, fillAncestors, submitForm, useArm, useBusy, useColumns, useDetail, useStored, useTable, useView } from '../use.js';
 /** @import { Res, Schema } from '../../../types/client' */
 /** @typedef {Res<'/api/queues/queue/jobs'>['items'][number]} Job */
@@ -47,6 +50,13 @@ const SORTS = ['id', 'priority', 'attempts', 'inserted_at', 'not_visible_until',
 
 // The filters that keep the tree. Any other filter renders flat.
 const TREE_FILTERS = ['group_key', 'parent_id', 'job_id', 'kind'];
+// The sorts that keep the tree. Any other sort orders every job across trees and renders flat.
+const TREE_SORTS = ['', 'id', 'inserted_at'];
+
+// The levels of indent the table draws. A deeper row stays at the cap.
+const TREE_CAP = 4;
+// The ID column's added weight per level of indent, about one guide column wide.
+const ID_WEIGHT_PER_LEVEL = 1.2;
 
 // Statuses a reschedule is refused for.
 /** @type {Schema<'JobStatus'>[]} */
@@ -126,7 +136,7 @@ const JobMenu = {
 };
 
 export const JobsTab = {
-  components: { JobMenu },
+  components: { JobMenu, JobTree },
   props: { queue: String },
   setup(props) {
     const queue = props.queue;
@@ -136,8 +146,7 @@ export const JobsTab = {
     const expanded = shallowReactive(/** @type {Record<string, Level>} */ ({}));
     const expandSeq = {};
     // The expansion seq of each children fetch in flight.
-    const opening = {};
-    const viewMode = ref('tree');
+    const opening = shallowReactive(/** @type {Record<string, number>} */ ({}));
     const notVisibleFormat = useStored('arb.notVisibleFormat', 'countdown');
     const detail = reactive({ error: '', note: '', id: null, gone: false });
     const reschedule = reactive({ open: false, job: /** @type {Job | null} */ (null), at: '', error: '', saving: false });
@@ -153,8 +162,8 @@ export const JobsTab = {
     };
 
     // A filter outside TREE_FILTERS renders flat. A child it matches can have no visible parent to nest under.
-    const flatOnly = computed(() => Object.entries(t.q).some(([k, v]) => v && !TREE_FILTERS.includes(k)));
-    const mode = computed(() => (flatOnly.value ? 'flat' : viewMode.value));
+    const flat = computed(() => Object.entries(t.q).some(([k, v]) => v && !TREE_FILTERS.includes(k)) || !TREE_SORTS.includes(t.sort.by));
+    const mode = computed(() => (flat.value ? 'flat' : 'tree'));
 
     // Roots, each followed by its open expansion, and a "showing N of M" row where cut.
     const rows = computed(() => {
@@ -166,21 +175,53 @@ export const JobsTab = {
       // In tree view a child is reached by expanding its parent.
       const reached = (job) =>
         !!job.parentId && !t.q.parent_id && ((mode.value === 'tree' && rootKeys.has(String(job.parentId))) || nested.has(String(job.primaryKey)));
-      const walk = (list, depth, level) => {
-        for (const job of list) {
-          if (depth === 0 && reached(job)) continue;
+      // A root and its open subtree share one stripe band.
+      let band = 0;
+      const walk = (list, depth, level, guides) => {
+        list.forEach((job, i) => {
+          if (depth === 0 && reached(job)) return;
+          if (depth === 0) band ^= 1;
           const key = job.primaryKey;
-          out.push({ ...job, _depth: depth, _childCount: level.childCounts[key] || 0, _dlqChildCount: level.dlqChildCounts[key] || 0 });
           const e = expanded[key];
-          if (!e) continue;
-          walk(e.items, depth + 1, e);
-          if (e.items.length > 0 && e.total > e.items.length) {
-            out.push({ _more: true, _depth: depth + 1, _parent: key, _shown: e.items.length, _total: e.total, primaryKey: 'more-' + key });
+          const more = !!e && e.items.length > 0 && e.total > e.items.length;
+          const last = depth > 0 && i === list.length - 1 && !level._more;
+          out.push({
+            ...job,
+            _depth: depth,
+            _guides: guides,
+            _last: last,
+            _band: band,
+            _childCount: level.childCounts[key] || 0,
+            _dlqChildCount: level.dlqChildCounts[key] || 0,
+          });
+          if (!e) return;
+          const inner = childGuides(depth, guides, last);
+          walk(e.items, depth + 1, { ...e, _more: more }, inner);
+          if (more) {
+            out.push({
+              _more: true,
+              _depth: depth + 1,
+              _guides: inner,
+              _last: true,
+              _band: band,
+              _parent: key,
+              _shown: e.items.length,
+              _total: e.total,
+              primaryKey: 'more-' + key,
+            });
           }
-        }
+        });
       };
-      walk(roots, 0, root.value);
+      walk(roots, 0, root.value, []);
       return out;
+    });
+
+    // The ID column widens with the deepest open level. The guides never squeeze the id.
+    const anyParents = computed(() => mode.value === 'tree' && rows.value.some((j) => j._childCount > 0));
+    const headCols = computed(() => {
+      const deepest = rows.value.reduce((n, j) => Math.max(n, treeUnits(j._depth, TREE_CAP)), 0);
+      const extra = (deepest + (anyParents.value ? 1 : 0)) * ID_WEIGHT_PER_LEVEL;
+      return cols.shown.map((c) => (c.key === 'id' ? { ...c, weight: c.weight + extra } : c));
     });
     const selectable = computed(() => rows.value.filter((j) => !j._more));
 
@@ -190,7 +231,7 @@ export const JobsTab = {
       cols.measure({
         kind: js.every((j) => !j.kind),
         group: js.every((j) => !j.groupKey),
-        parent: js.every((j) => !j.parentId),
+        parent: js.every((j) => !j.parentId || j._depth > 0),
         children: js.every((j) => !j._childCount && !j._dlqChildCount),
         priority: js.every((j) => !j.priority),
         attempts: js.every((j) => !j.attempts),
@@ -218,6 +259,9 @@ export const JobsTab = {
     });
 
     const d = useDetail({ rows: () => selectable.value, id: (j) => j.primaryKey, show: (row) => showJob(row.primaryKey) });
+
+    // A flat list has no carets, so an open expansion there could not close.
+    watch(mode, (m) => m === 'flat' && collapse());
 
     const childPage = (id) => api.jobs(queue, { parent_id: id, limit: TIMING.childPageLimit, sort_by: t.sort.by, sort_dir: t.sort.dir });
 
@@ -290,7 +334,24 @@ export const JobsTab = {
       }
     }
 
+    // In tree view Right opens a row's children, and Left closes them or moves to the row's parent.
+    function treeKey(e, job) {
+      if (mode.value !== 'tree' || e.target !== e.currentTarget || job._more) return;
+      const id = job.primaryKey;
+      const open = !!expanded[id] || id in opening;
+      if (e.key === 'ArrowRight' && job._childCount && !open) toggleChildren(id);
+      else if (e.key === 'ArrowLeft' && open) toggleChildren(id);
+      else if (e.key === 'ArrowLeft' && job._depth > 0) e.currentTarget.parentElement?.querySelector(`tr[data-job="${job.parentId}"]`)?.focus();
+      else return;
+      e.preventDefault();
+    }
+
     // ---- Detail ----
+
+    // The drawer's tabs. Tree shows only for a job in a tree, and the choice holds as the drawer steps.
+    const drawerTab = useStored('arb.jobDrawerTab', 'details');
+    const inTree = computed(() => !!drawerRow.value && (!!drawerRow.value.parentId || !!drawerRow.value.isRollup || drawerRow.value._childCount > 0));
+    const showTree = computed(() => inTree.value && drawerTab.value === 'tree');
 
     async function showJob(id) {
       const live = d.ticket();
@@ -483,11 +544,17 @@ export const JobsTab = {
       arm,
       busy,
       rows,
+      headCols,
+      anyParents,
       mode,
-      flatOnly,
       expanded,
+      opening,
       detail,
       drawerRow,
+      drawerTab,
+      inTree,
+      showTree,
+      TREE_CAP,
       reschedule,
       insert,
       insertInvalid,
@@ -500,6 +567,7 @@ export const JobsTab = {
       remove,
       bulk,
       toggleChildren,
+      treeKey,
       openReschedule,
       rescheduleIn,
       submitReschedule,
@@ -511,10 +579,6 @@ export const JobsTab = {
       canReschedule: (job) => !RESCHEDULE_REFUSED.includes(job.status),
       // A suspend is refused for a retried job whose lease or wait is still live.
       canSuspend: (job) => job.status !== 'suspended' && !(job.attempts > 0 && notYetVisible(job)),
-      toggleMode: () => {
-        viewMode.value = viewMode.value === 'tree' ? 'flat' : 'tree';
-        t.reset();
-      },
       setDelay: (secs) => Object.assign(reschedule, { at: toLocalInput(new Date(Date.now() + secs * MS_PER_SECOND)), error: '' }),
       workerUrl: (worker) => queueUrl(queue, 'jobs', { claimed_by: worker }),
       workerJobs(e, worker) {
@@ -536,8 +600,6 @@ export const JobsTab = {
         <option value="">All states</option>
         <option v-for="[s, label] in STATES" :key="s" :value="s">{{ label }}</option>
       </select>
-      <button class="btn btn-sm" :class="mode === 'tree' ? 'btn-primary' : 'btn-outline-primary'" @click="toggleMode" :aria-pressed="mode === 'tree'" :disabled="flatOnly"
-        :title="flatOnly ? 'This filter always renders flat' : mode === 'tree' ? 'Tree view: children hidden until expanded' : 'Flat view: all jobs shown'">{{ mode === 'tree' ? 'Tree' : 'Flat' }}</button>
       <columns-menu :cols="cols"/>
       <button class="btn btn-outline-success btn-sm" @click="openInsert">+ Insert</button>
     </div>
@@ -550,40 +612,48 @@ export const JobsTab = {
         :confirm="'Confirm move ' + t.sel.size + ' to DLQ'" @fire="bulk('move-to-dlq', 'Moved')"/>
     </bulk-bar>
 
-    <pager :t="t" :view="view" one="job"/>
+    <pager :t="t" :view="view" :one="mode === 'tree' && !t.filtered ? 'root job' : 'job'"/>
     <div v-scroll-edges class="table-responsive" :aria-busy="view.loading" v-show="view.ready">
-      <table class="table table-striped table-hover table-sm sticky-head table-fixed">
-        <t-head :cols="cols.shown" :sort="t.sort" :table="t">
+      <table class="table table-hover table-sm sticky-head table-fixed" :class="{ 'table-striped': mode !== 'tree', 'tree-table': mode === 'tree' }"
+        :role="mode === 'tree' ? 'treegrid' : null">
+        <t-head :cols="headCols" :sort="t.sort" :table="t">
           <template #visible>{{ notVisibleFormat === 'countdown' ? 'Visible in' : 'Visible at' }}</template>
         </t-head>
         <tbody>
-          <tr v-for="job in rows" :key="job.primaryKey + '-' + job._depth" v-row-open="job._more ? null : [d, job]"
-            :class="{ 'child-row': job._depth > 0, 'detail-row': !job._more, 'table-active': t.sel.has(job.primaryKey) }">
-            <td v-if="job._more" :colspan="cols.shown.length" class="text-center text-muted small fst-italic" :style="treeIndentStyle(job._depth)">
+          <tr v-for="job in rows" :key="job.primaryKey + '-' + job._depth" v-row-open="job._more ? null : [d, job]" :data-job="job._more ? null : job.primaryKey"
+            :class="{ 'tree-band': mode === 'tree' && job._band, 'detail-row': !job._more, 'table-active': t.sel.has(job.primaryKey) }"
+            :aria-level="mode === 'tree' && !job._more ? job._depth + 1 : null"
+            :aria-expanded="mode === 'tree' && job._childCount ? !!expanded[job.primaryKey] : null" @keydown="treeKey($event, job)">
+            <td v-if="job._more" :colspan="cols.shown.length" class="tree-cell text-muted small fst-italic" :style="treeStyle(job._depth, TREE_CAP)">
+              <tree-guides :guides="job._guides" last :cap="TREE_CAP"/>
               Showing {{ job._shown }} of {{ job._total }} children of #{{ job._parent }}.
               <a href="#" @click.prevent="t.only('parent_id', job._parent)">View all</a>
             </td>
             <template v-else>
               <td v-if="cols.on.select" class="select-cell"><input class="form-check-input m-0" type="checkbox" aria-label="Select job"
                 :checked="t.sel.has(job.primaryKey)" @change="t.toggle(job.primaryKey)"></td>
-              <td class="text-truncate" :style="treeIndentStyle(job._depth)">{{ job.primaryKey }}</td>
+              <td class="tree-cell text-truncate" :style="treeStyle(job._depth, TREE_CAP)" :title="job._depth > TREE_CAP ? 'Depth ' + job._depth : null">
+                <tree-guides v-if="job._depth" :guides="job._guides" :last="job._last" :cap="TREE_CAP"/>
+                <span class="tree-label">
+                  <button v-if="mode === 'tree' && job._childCount" type="button" class="tree-toggle" :class="{ 'is-open': expanded[job.primaryKey], 'is-loading': job.primaryKey in opening }"
+                    :aria-label="(expanded[job.primaryKey] ? 'Hide' : 'Show') + ' the children of job ' + job.primaryKey" tabindex="-1"
+                    @click="toggleChildren(job.primaryKey)"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 1.5 7 5 3.5 8.5"/></svg></button>
+                  <span v-else-if="anyParents" class="tree-toggle-spacer"></span>
+                  <span class="text-truncate">{{ job.primaryKey }}</span>
+                </span>
+              </td>
               <td v-if="cols.on.kind" class="text-truncate">{{ job.kind || EMPTY }}</td>
               <td v-if="cols.on.payload" class="text-truncate" :title="jsonText(job.payload)">{{ truncatePayload(job.payload) }}</td>
               <td v-if="cols.on.group" class="text-truncate">{{ job.groupKey || EMPTY }}</td>
               <td v-if="cols.on.parent">
-                <a v-if="job.parentId" href="#" class="text-decoration-none" @click.prevent="t.only('parent_id', job.parentId)">{{ job.parentId }}</a>
+                <a v-if="job.parentId && !job._depth" href="#" class="text-decoration-none" @click.prevent="t.only('parent_id', job.parentId)">{{ job.parentId }}</a>
                 <template v-else>{{ EMPTY }}</template>
               </td>
               <td v-if="cols.on.children">
                 <span v-if="job._childCount || job._dlqChildCount" class="d-inline-flex gap-1 flex-wrap align-items-center">
-                  <template v-if="job._childCount">
-                    <a v-if="mode === 'tree'" href="#" class="text-decoration-none d-inline-flex align-items-center gap-1" @click.prevent="toggleChildren(job.primaryKey)">
-                      <span class="expand-arrow">{{ expanded[job.primaryKey] ? '▼' : '▶' }}</span>
-                      <span :class="tone('info')" class="badge">{{ job._childCount }} {{ pluralize(job._childCount, 'child', 'children') }}</span>
-                    </a>
-                    <span v-else class="text-muted small">{{ job._childCount }} {{ pluralize(job._childCount, 'child', 'children') }}</span>
-                  </template>
-                  <span v-if="job._dlqChildCount" :class="tone('danger')" class="badge">{{ job._dlqChildCount }} in DLQ</span>
+                  <span v-if="job._childCount" :class="tone('info')" class="badge">{{ job._childCount }} {{ pluralize(job._childCount, 'child', 'children') }}</span>
+                  <a v-if="job._dlqChildCount" :class="tone('danger')" class="badge text-decoration-none" v-bind="queueLink(queue, 'dlq', { parent_id: job.primaryKey })"
+                    title="Show these children in the DLQ">{{ job._dlqChildCount }} in DLQ</a>
                 </span>
                 <template v-else>{{ EMPTY }}</template>
               </td>
@@ -624,7 +694,14 @@ export const JobsTab = {
         </div>
       </div>
       <div v-else-if="d.cur" class="offcanvas-body" tabindex="0">
-        <dl class="row">
+        <ul v-if="inTree" class="nav nav-tabs drawer-tabs" role="tablist" @keydown.left.prevent="drawerTab = 'details'" @keydown.right.prevent="drawerTab = 'tree'">
+          <li v-for="[key, label] in [['details', 'Details'], ['tree', 'Tree']]" :key="key" class="nav-item" role="presentation">
+            <button type="button" class="nav-link" role="tab" :class="{ active: (key === 'tree') === showTree }" :aria-selected="(key === 'tree') === showTree"
+              :tabindex="(key === 'tree') === showTree ? 0 : -1" @click="drawerTab = key">{{ label }}</button>
+          </li>
+        </ul>
+        <job-tree v-if="showTree" :job="drawerRow"/>
+        <dl v-else class="row">
           <kv l="Queue">{{ d.cur.queueName }}</kv>
           <kv l="Status">{{ statusLabel(d.cur.status) || EMPTY }}</kv>
           <kv l="Group key">{{ d.cur.groupKey || EMPTY }}</kv>
