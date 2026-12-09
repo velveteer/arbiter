@@ -2,9 +2,9 @@
 import { ref, shallowRef, computed } from '../../vendor/vue.esm-browser.prod.js';
 import { api } from '../api.js';
 import { TIMING } from '../config.js';
-import { BLOCKED_TITLE, READY_TITLE, WAITING_TITLE, pluralize, statusCount, waitingJobs, zeroClass } from '../format.js';
+import { BLOCKED_TITLE, READY_TITLE, WAITING_TITLE, formatCompact, pluralize, statusCount, waitingJobs, zeroClass } from '../format.js';
 import { toast } from '../store.js';
-import { useArm, useBusy, useSort, useStored, useSummary, useView } from '../use.js';
+import { useArm, useBusy, useSort, useStored, useView } from '../use.js';
 /** @import { Schema } from '../../../types/client' */
 
 // An absent age sorts below any present one.
@@ -21,6 +21,7 @@ const SORT_KEYS = {
   oldest: (r) => r.stats.oldestReadyAgeSeconds ?? -1,
   oldestInFlight: (r) => r.stats.oldestInFlightAgeSeconds ?? -1,
   workers: (r) => r.workersLive,
+  state: (r) => (r.paused ? 2 : r.workersPaused > 0 ? 1 : 0),
 };
 
 const COLS = [
@@ -36,7 +37,7 @@ const COLS = [
   { key: 'oldest', label: 'Oldest ready', sort: 'oldest', cls: 'num' },
   { key: 'oldestInFlight', label: 'Oldest running', sort: 'oldestInFlight', cls: 'num' },
   { key: 'workers', label: 'Workers', sort: 'workers', cls: 'num' },
-  { key: 'state', label: 'State' },
+  { key: 'state', label: 'State', sort: 'state' },
 ];
 
 // Card sort choices. The order that holds still while counts move comes first.
@@ -53,6 +54,7 @@ const CARD_SORTS = [
   ['oldest', 'Oldest ready'],
   ['oldestInFlight', 'Oldest running'],
   ['workers', 'Workers'],
+  ['state', 'Paused'],
 ];
 
 // Card stats that link to the jobs in that state. A throttled job warns.
@@ -120,25 +122,6 @@ export const QueueList = {
       return needle ? rows.value.filter((r) => r.queue.toLowerCase().includes(needle)) : rows.value;
     };
     const sort = useSort(matching, SORT_KEYS, 'queue', ['queue'], ['queue']);
-    const summaryClass = useSummary('arb.summary.queues', view, () => rows.value.length > 0);
-    const summary = computed(() =>
-      rows.value.reduce(
-        (acc, r) => {
-          const s = r.stats;
-          acc.ready += s.readyJobs;
-          acc.blocked += s.blockedJobs;
-          acc.inFlight += statusCount(s, 'in_flight');
-          acc.throttled += statusCount(s, 'throttled');
-          acc.dlq += s.dlqJobs;
-          acc.workersLive += r.workersLive;
-          acc.workersPaused += r.workersPaused;
-          acc.queuesPaused += r.paused ? 1 : 0;
-          return acc;
-        },
-        { ready: 0, blocked: 0, inFlight: 0, throttled: 0, dlq: 0, workersLive: 0, workersPaused: 0, queuesPaused: 0 },
-      ),
-    );
-
     // One pass of the work a pool's reaper does, for when no pool runs. An
     // operation that another caller already runs is skipped and not reported.
     const maintain = () =>
@@ -163,8 +146,6 @@ export const QueueList = {
       arm,
       view,
       sort,
-      summary,
-      summaryClass,
       maintain,
       COLS,
       CARD_SORTS,
@@ -174,20 +155,7 @@ export const QueueList = {
   },
   template: /* html */ `
     <load-error :view="view"/>
-    <div class="queue-summary" :class="summaryClass">
-      <qs :v="formatCompact(summary.ready + summary.blocked)" l="waiting" :title="WAITING_TITLE"/>
-      <qs :v="formatCompact(summary.ready)" l="ready" :title="READY_TITLE"/>
-      <qs :v="formatCompact(summary.blocked)" l="blocked" :title="BLOCKED_TITLE"/>
-      <qs :v="formatCompact(summary.inFlight)" l="in-flight"/>
-      <qs :v="formatCompact(summary.throttled)" l="throttled" :c="{ warn: summary.throttled > 0 }"/>
-      <qs :v="formatCompact(summary.dlq)" l="in DLQ" :c="{ bad: summary.dlq > 0 }"/>
-      <div class="qs-sep" aria-hidden="true"></div>
-      <qs :v="summary.workersLive" :l="pluralize(summary.workersLive, 'worker')"/>
-      <qs v-if="summary.workersPaused" :v="summary.workersPaused" l="paused" c="warn"/>
-      <qs v-if="summary.queuesPaused" :v="summary.queuesPaused" :l="pluralize(summary.queuesPaused, 'queue paused', 'queues paused')" c="warn"/>
-    </div>
-
-    <div class="queue-toolbar" :class="summaryClass">
+    <div class="queue-toolbar" v-show="view.ready && rows.length">
       <refresh-control :view="view"/>
       <div class="queue-search">
         <svg class="queue-search-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -197,9 +165,6 @@ export const QueueList = {
         <button type="button" class="queue-search-clear" v-if="search" @click="search = ''" title="Clear filter" aria-label="Clear filter">&#x2715;</button>
       </div>
       <div class="queue-toolbar-end">
-        <arm-button :arm="arm" k="maintenance" on="btn-warning" off="btn-outline-secondary" :disabled="busy.has('maintain')" @fire="maintain"
-          title="Run one reaper maintenance pass across every queue. A worker pool's reaper does this on its own."
-          :label="busy.has('maintain') ? ' Running…' : 'Run maintenance'" confirm="Confirm run"><span v-if="busy.has('maintain')" class="spin" aria-hidden="true">&#x21bb;</span></arm-button>
         <div class="queue-sort" v-if="mode === 'cards'">
           <label class="queue-sort-label" for="queue-sort-select">Sort</label>
           <select id="queue-sort-select" class="queue-sort-select" :value="sort.by" @change="sort.set($event.target.value)">
@@ -221,6 +186,15 @@ export const QueueList = {
               <rect x="1" y="2.2" width="14" height="2.4" rx="1.2"/><rect x="1" y="6.8" width="14" height="2.4" rx="1.2"/><rect x="1" y="11.4" width="14" height="2.4" rx="1.2"/>
             </svg>
           </button>
+        </div>
+        <div class="dropdown">
+          <drop-down :label="'\u22ef'" toggle-class="btn btn-outline-secondary btn-sm queue-more" title="More actions" aria-label="More actions" end stay>
+            <template #default="{ close }">
+              <arm-button :arm="arm" k="maintenance" cls="dropdown-item" on="fw-semibold" :disabled="busy.has('maintain')" @fire="maintain(); close()"
+                title="Run one reaper maintenance pass across every queue. A worker pool's reaper does this on its own."
+                :label="busy.has('maintain') ? 'Running maintenance…' : 'Run maintenance'" confirm="Confirm maintenance run"/>
+            </template>
+          </drop-down>
         </div>
       </div>
     </div>

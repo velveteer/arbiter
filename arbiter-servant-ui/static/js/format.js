@@ -79,6 +79,7 @@ function dateString(iso, fallback, fmt) {
   return Number.isNaN(d.getTime()) ? iso : fmt(d);
 }
 
+// An absolute time names its zone, since the server and the reader can sit in different ones.
 const timeFmt = new Intl.DateTimeFormat(undefined, {
   year: 'numeric',
   month: 'numeric',
@@ -86,6 +87,7 @@ const timeFmt = new Intl.DateTimeFormat(undefined, {
   hour: 'numeric',
   minute: '2-digit',
   second: '2-digit',
+  timeZoneName: 'short',
 });
 const clockFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
@@ -260,6 +262,9 @@ const STATUS_BADGES = {
   ready: tone('success'),
   blocked: 'blocked-badge',
 };
+
+// A status as the dashboard writes it: in_flight reads in-flight.
+export const statusLabel = (status) => (status ? status.replaceAll('_', '-') : '');
 
 export function statusBadgeClass(status) {
   return STATUS_BADGES[status] || tone('secondary');

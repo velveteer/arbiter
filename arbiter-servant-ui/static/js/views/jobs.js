@@ -61,6 +61,18 @@ const CLAIMED_STATUSES = ['in_flight', 'backoff', 'throttled', 'cancelled', 'exh
 
 const STATES = JOB_STATUSES.map((s) => [s, s === 'in_flight' ? 'In-flight' : s[0].toUpperCase() + s.slice(1)]);
 
+// What a single-job action reports when it lands.
+const ACTION_DONE = {
+  promote: (id) => `Promoted job ${id}`,
+  suspend: (id) => `Suspended job ${id}`,
+  resume: (id) => `Resumed job ${id}`,
+  'pause-children': (id) => `Suspended the descendants of job ${id}`,
+  'resume-children': (id) => `Resumed the descendants of job ${id}`,
+  cancel: (id) => `Cancelled job ${id}`,
+  'force-cancel': (id) => `Force-cancelled job ${id}`,
+  'move-to-dlq': (id) => `Moved job ${id} to the DLQ`,
+};
+
 // Quick reschedule choices, measured from now.
 const DELAYS = [
   { label: '+5m', secs: 5 * SECONDS_PER_MINUTE },
@@ -130,6 +142,7 @@ export const JobsTab = {
     const detail = reactive({ error: '', note: '', id: null, gone: false });
     const reschedule = reactive({ open: false, job: /** @type {Job | null} */ (null), at: '', error: '', saving: false });
     const insert = reactive(blankInsert());
+    const confirmCancel = ref(false);
     const arm = useArm();
     const busy = useBusy();
     const cols = useColumns(COLS, 'arb.jobCols');
@@ -191,10 +204,6 @@ export const JobsTab = {
       key: 'arb.jobsRefresh',
       load,
       empty: () => rows.value.length === 0,
-      events: (batch) => {
-        const types = CLAIMED_STATUSES.includes(t.q.status) ? ['job_updated', 'job_deleted'] : ['job_inserted', 'job_updated', 'job_deleted'];
-        return batch.filter((e) => e.table === queue && !e.dlq && types.includes(e.event)).length;
-      },
     });
 
     const t = useTable({
@@ -337,9 +346,10 @@ export const JobsTab = {
         job.primaryKey,
         async () => {
           await api.jobAction(queue, job.primaryKey, action);
+          toast(ACTION_DONE[action](job.primaryKey), 'success');
           await view.reload();
         },
-        'Failed',
+        `Failed to ${action.replaceAll('-', ' ')}`,
       );
     }
 
@@ -352,6 +362,7 @@ export const JobsTab = {
         id,
         async () => {
           await send(id, action);
+          toast(ACTION_DONE[action](id), 'success');
           d.closeIf(id);
           if (String(id) === t.q.parent_id) t.set('parent_id', '');
           else await view.reload();
@@ -480,6 +491,7 @@ export const JobsTab = {
       reschedule,
       insert,
       insertInvalid,
+      confirmCancel,
       DELAYS,
       STATES,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -519,7 +531,7 @@ export const JobsTab = {
     <div class="toolbar" v-show="view.ready">
       <refresh-control :view="view"/>
       <filter-builder :t="t"/>
-      <select class="form-select form-select-sm" style="width: auto;" title="Filter by job state" aria-label="Filter by job state"
+      <select class="form-select form-select-sm w-auto" title="Filter by job state" aria-label="Filter by job state"
         :value="t.q.status" @change="t.set('status', $event.target.value)">
         <option value="">All states</option>
         <option v-for="[s, label] in STATES" :key="s" :value="s">{{ label }}</option>
@@ -529,13 +541,11 @@ export const JobsTab = {
       <columns-menu :cols="cols"/>
       <button class="btn btn-outline-success btn-sm" @click="openInsert">+ Insert</button>
     </div>
-    <pending-note :view="view"/>
 
     <bulk-bar :t="t">
       <arm-button :arm="arm" k="bulkPromote" on="btn-primary" off="btn-outline-primary" :disabled="t.busy" label="Promote selected"
         :confirm="'Confirm promote ' + t.sel.size" @fire="bulk('promote', 'Promoted')"/>
-      <arm-button :arm="arm" k="bulkCancel" on="btn-warning" off="btn-outline-warning" :disabled="t.busy" label="Cancel selected"
-        :confirm="'Confirm cancel ' + t.sel.size + ' (with descendants)'" @fire="bulk('cancel', 'Cancelled')"/>
+      <button type="button" class="btn btn-outline-warning btn-sm" :disabled="t.busy" @click="confirmCancel = true">Cancel selected</button>
       <arm-button :arm="arm" k="bulkDlq" on="btn-danger" off="btn-outline-danger" :disabled="t.busy" label="Move selected to DLQ"
         :confirm="'Confirm move ' + t.sel.size + ' to DLQ'" @fire="bulk('move-to-dlq', 'Moved')"/>
     </bulk-bar>
@@ -544,15 +554,14 @@ export const JobsTab = {
     <div v-scroll-edges class="table-responsive" :aria-busy="view.loading" v-show="view.ready">
       <table class="table table-striped table-hover table-sm sticky-head table-fixed">
         <t-head :cols="cols.shown" :sort="t.sort" :table="t">
-          <template #visible>{{ notVisibleFormat === 'countdown' ? 'Visible In' : 'Visible At' }}</template>
+          <template #visible>{{ notVisibleFormat === 'countdown' ? 'Visible in' : 'Visible at' }}</template>
         </t-head>
         <tbody>
-          <tr v-for="job in rows" :key="job.primaryKey + '-' + job._depth" :tabindex="job._more ? null : 0" @click="!job._more && isRowClick($event) && d.view(job)"
-            @keydown.enter.self.prevent="!job._more && d.toggle(job)" @keydown.space.self.prevent="!job._more && d.toggle(job)"
+          <tr v-for="job in rows" :key="job.primaryKey + '-' + job._depth" v-row-open="job._more ? null : [d, job]"
             :class="{ 'child-row': job._depth > 0, 'detail-row': !job._more, 'table-active': t.sel.has(job.primaryKey) }">
             <td v-if="job._more" :colspan="cols.shown.length" class="text-center text-muted small fst-italic" :style="treeIndentStyle(job._depth)">
-              Showing {{ job._shown }} of {{ job._total }} children of #{{ job._parent }} &mdash;
-              <a href="#" @click.prevent="t.only('parent_id', job._parent)">view all</a>
+              Showing {{ job._shown }} of {{ job._total }} children of #{{ job._parent }}.
+              <a href="#" @click.prevent="t.only('parent_id', job._parent)">View all</a>
             </td>
             <template v-else>
               <td v-if="cols.on.select" class="select-cell"><input class="form-check-input m-0" type="checkbox" aria-label="Select job"
@@ -580,7 +589,7 @@ export const JobsTab = {
               </td>
               <td v-if="cols.on.priority">{{ job.priority }}</td>
               <td v-if="cols.on.attempts">{{ job.attempts }}</td>
-              <td v-if="cols.on.status"><span class="badge" :class="statusBadgeClass(job.status)">{{ job.status }}</span></td>
+              <td v-if="cols.on.status"><span class="badge" :class="statusBadgeClass(job.status)">{{ statusLabel(job.status) }}</span></td>
               <td v-if="cols.on.inserted" class="text-truncate" :title="formatTime(job.insertedAt, EMPTY)">{{ formatAge(job.insertedAt) }}</td>
               <td v-if="cols.on.visible" class="text-truncate font-monospace">
                 <span class="format-toggle-cell" :class="{ 'has-no-value': !job.notVisibleUntil }" tabindex="0" role="button" :title="visibleTitle(job.notVisibleUntil)"
@@ -598,7 +607,7 @@ export const JobsTab = {
     </div>
     <pager :t="t" :view="view" bottom/>
 
-    <drawer :d="d" :title="d.cur ? 'Job ' + d.cur.primaryKey : detail.id != null ? 'Job ' + detail.id : 'Job'" :status="d.cur?.status || (detail.gone ? 'gone' : '')"
+    <drawer :d="d" :title="d.cur ? 'Job ' + d.cur.primaryKey : detail.id != null ? 'Job ' + detail.id : 'Job'" :status="statusLabel(d.cur?.status) || (detail.gone ? 'gone' : '')"
       :status-class="statusBadgeClass(d.cur?.status)">
       <template #actions>
         <action-menu v-if="drawerRow" :disabled="busy.has(drawerRow.primaryKey)" v-slot="{ close }"><job-menu :job="drawerRow" :close="close"/></action-menu>
@@ -617,37 +626,37 @@ export const JobsTab = {
       <div v-else-if="d.cur" class="offcanvas-body" tabindex="0">
         <dl class="row">
           <kv l="Queue">{{ d.cur.queueName }}</kv>
-          <kv l="Status">{{ d.cur.status ?? EMPTY }}</kv>
-          <kv l="Group Key">{{ d.cur.groupKey || EMPTY }}</kv>
+          <kv l="Status">{{ statusLabel(d.cur.status) || EMPTY }}</kv>
+          <kv l="Group key">{{ d.cur.groupKey || EMPTY }}</kv>
           <kv l="Parent ID">{{ d.cur.parentId || EMPTY }}</kv>
           <kv l="Suspended">{{ d.cur.suspended ? 'Yes' : 'No' }}</kv>
           <kv l="Priority">{{ d.cur.priority }}</kv>
           <kv l="Attempts">{{ d.cur.attempts }}</kv>
-          <kv l="Max Attempts">{{ d.cur.maxAttempts ?? EMPTY }}</kv>
-          <kv l="Dedup Key">{{ d.cur.dedupKey ? d.cur.dedupKey.key + ' (' + d.cur.dedupKey.strategy + ')' : EMPTY }}</kv>
-          <kv v-for="[g, label, v] in [[d.cur.rateLimit, 'Rate Limit', 'ratelimits'], [d.cur.concurrency, 'Concurrency', 'concurrency']]" :key="v" :l="label">
+          <kv l="Max attempts">{{ d.cur.maxAttempts ?? EMPTY }}</kv>
+          <kv l="Dedup key">{{ d.cur.dedupKey ? d.cur.dedupKey.key + ' (' + d.cur.dedupKey.strategy + ')' : EMPTY }}</kv>
+          <kv v-for="[g, label, v] in [[d.cur.rateLimit, 'Rate limit', 'ratelimits'], [d.cur.concurrency, 'Concurrency', 'concurrency']]" :key="v" :l="label">
             <a v-if="g" v-bind="policyLink(v, g.prefix)" class="font-monospace small" title="Open policy">{{ gateLabel(g) }}</a>
             <template v-else>{{ EMPTY }}</template>
           </kv>
-          <kv l="Inserted At">{{ formatTime(d.cur.insertedAt, EMPTY) }}</kv>
-          <kv l="Updated At">{{ formatTime(d.cur.updatedAt, EMPTY) }}</kv>
-          <kv l="Last Attempt">{{ formatTime(d.cur.lastAttemptedAt, EMPTY) }}</kv>
-          <kv l="Visible At">{{ formatTime(d.cur.notVisibleUntil, EMPTY) }}</kv>
-          <kv l="Claimed By">
+          <kv l="Inserted at">{{ formatTime(d.cur.insertedAt, EMPTY) }}</kv>
+          <kv l="Updated at">{{ formatTime(d.cur.updatedAt, EMPTY) }}</kv>
+          <kv l="Last attempt">{{ formatTime(d.cur.lastAttemptedAt, EMPTY) }}</kv>
+          <kv l="Visible at">{{ formatTime(d.cur.notVisibleUntil, EMPTY) }}</kv>
+          <kv l="Claimed by">
             <span v-if="d.cur.claimedBy" class="d-flex flex-column align-items-start gap-1">
               <code class="small">{{ d.cur.claimedBy }}</code>
               <a class="drill-link" :href="workerUrl(d.cur.claimedBy)" @click="workerJobs($event, d.cur.claimedBy)" title="Every job this worker holds">siblings &rarr;</a>
             </span>
             <template v-else>{{ EMPTY }}</template>
           </kv>
-          <kv l="Claim Seq">{{ d.cur.claimSeq ?? EMPTY }}</kv>
-          <kv l="Archive For">{{ d.cur.archiveFor ? formatDuration(d.cur.archiveFor) : EMPTY }}</kv>
+          <kv l="Claim seq">{{ d.cur.claimSeq ?? EMPTY }}</kv>
+          <kv l="Archive for">{{ d.cur.archiveFor ? formatDuration(d.cur.archiveFor) : EMPTY }}</kv>
           <kv l="Trace">
             <copy-block v-if="d.cur.traceparent" class="font-monospace small" :text="d.cur.traceparent + (d.cur.tracestate ? '\\n' + d.cur.tracestate : '')"/>
             <template v-else>{{ EMPTY }}</template>
           </kv>
-          <kv v-if="d.cur.parentState != null" l="Child Results" wide><copy-block :text="formatJson(d.cur.parentState)"/></kv>
-          <kv l="Last Error" wide>
+          <kv v-if="d.cur.parentState != null" l="Child results" wide><copy-block :text="formatJson(d.cur.parentState)"/></kv>
+          <kv l="Last error" wide>
             <copy-block v-if="d.cur.lastError" :text="d.cur.lastError"/>
             <template v-else>{{ EMPTY }}</template>
           </kv>
@@ -659,21 +668,21 @@ export const JobsTab = {
     <modal v-model:open="insert.open" title="Insert job" :subject="queue" size="lg" :error="insert.error">
       <div class="row g-3">
         <div class="col-12">
-          <label class="form-label">Payload (JSON)</label>
-          <textarea class="form-control font-monospace" rows="4" v-model="insert.payload" :class="{ 'is-invalid': insertInvalid }"></textarea>
+          <label class="form-label" for="insertPayload">Payload (JSON)</label>
+          <textarea id="insertPayload" class="form-control font-monospace" rows="4" v-model="insert.payload" :class="{ 'is-invalid': insertInvalid }"></textarea>
           <small class="text-danger" v-if="insertInvalid">Invalid JSON</small>
         </div>
-        <div class="col-sm-6"><label class="form-label">Group Key</label><input type="text" class="form-control" v-model="insert.groupKey" placeholder="Optional"></div>
-        <div class="col-sm-6"><label class="form-label">Dedup Key</label><input type="text" class="form-control" v-model="insert.dedupKey" placeholder="Optional"></div>
+        <div class="col-sm-6"><label class="form-label" for="insertGroupKey">Group key</label><input id="insertGroupKey" type="text" class="form-control" v-model="insert.groupKey" placeholder="Optional"></div>
+        <div class="col-sm-6"><label class="form-label" for="insertDedupKey">Dedup key</label><input id="insertDedupKey" type="text" class="form-control" v-model="insert.dedupKey" placeholder="Optional"></div>
         <div class="col-sm-6" v-if="insert.dedupKey">
-          <label class="form-label">Strategy</label>
-          <select class="form-select" v-model="insert.dedupStrategy"><option value="ignore">Ignore</option><option value="replace">Replace</option></select>
+          <label class="form-label" for="insertDedupStrategy">Dedup strategy</label>
+          <select id="insertDedupStrategy" class="form-select" v-model="insert.dedupStrategy"><option value="ignore">Ignore</option><option value="replace">Replace</option></select>
         </div>
-        <div class="col-sm-6"><label class="form-label">Priority</label><input type="number" class="form-control" v-model="insert.priority"></div>
-        <div class="col-sm-6"><label class="form-label">Max Attempts</label><input type="number" min="1" class="form-control" v-model="insert.maxAttempts" placeholder="Default"></div>
+        <div class="col-sm-6"><label class="form-label" for="insertPriority">Priority</label><input id="insertPriority" type="number" class="form-control" v-model="insert.priority"></div>
+        <div class="col-sm-6"><label class="form-label" for="insertMaxAttempts">Max attempts</label><input id="insertMaxAttempts" type="number" min="1" class="form-control" v-model="insert.maxAttempts" placeholder="Default"></div>
         <div class="col-sm-6">
-          <label class="form-label">Scheduled For</label>
-          <input type="datetime-local" class="form-control" v-model="insert.notVisibleUntil" title="Optional: the job stays scheduled and is not claimable until this local time">
+          <label class="form-label" for="insertScheduledFor">Scheduled for</label>
+          <input id="insertScheduledFor" type="datetime-local" class="form-control" v-model="insert.notVisibleUntil" title="Optional: the job stays scheduled and is not claimable until this local time">
         </div>
       </div>
       <template #footer>
@@ -695,5 +704,10 @@ export const JobsTab = {
       <template #footer>
         <button type="button" class="btn btn-primary btn-sm" @click="submitReschedule" :disabled="reschedule.saving || !reschedule.at">{{ reschedule.saving ? 'Rescheduling…' : 'Reschedule' }}</button>
       </template>
-    </modal>`,
+    </modal>
+
+    <confirm-action v-model:open="confirmCancel" title="Cancel selected jobs" :subject="queue" :busy="t.busy" dismiss="Keep them"
+      :action="'Cancel ' + t.sel.size + ' ' + pluralize(t.sel.size, 'job')"
+      :note="'This deletes ' + t.sel.size + ' ' + pluralize(t.sel.size, 'job') + ' and every descendant they have. A cancelled job cannot be restored. Jobs in flight are deleted while their handlers keep running.'"
+      @confirm="bulk('cancel', 'Cancelled')"/>`,
 };

@@ -271,7 +271,7 @@ export const ArmButton = {
 
 // A dialog on a backdrop. Escape, the backdrop and Cancel close it.
 export const Modal = {
-  props: { open: Boolean, title: String, subject: String, size: String, error: String },
+  props: { open: Boolean, title: String, subject: String, size: String, error: String, dismiss: { type: String, default: 'Cancel' } },
   emits: ['update:open'],
   setup(props, { emit }) {
     const shown = ref(false);
@@ -345,7 +345,7 @@ export const Modal = {
               <div class="modal-body"><slot></slot></div>
               <div class="modal-footer">
                 <small class="alert alert-danger mb-0 inline-error me-auto" v-if="error">{{ error }}</small>
-                <button type="button" class="btn btn-secondary btn-sm" @click="close">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-sm" @click="close">{{ dismiss }}</button>
                 <slot name="footer"></slot>
               </div>
             </div>
@@ -384,6 +384,26 @@ export const ConfirmModal = {
         :placeholder="target" @keydown.enter.prevent="confirm">
       <template #footer>
         <button type="button" class="btn btn-warning btn-sm" :disabled="!valid || busy" @click="confirm">{{ action }}</button>
+      </template>
+    </modal>`,
+};
+
+// A permanent action's confirmation. The note states what it does and how many it touches.
+export const ConfirmAction = {
+  props: { open: Boolean, title: String, subject: String, note: String, action: String, dismiss: String, busy: Boolean },
+  emits: ['update:open', 'confirm'],
+  setup(_, { emit }) {
+    const confirm = () => {
+      emit('update:open', false);
+      emit('confirm');
+    };
+    return { confirm };
+  },
+  template: /* html */ `
+    <modal :open="open" @update:open="$emit('update:open', $event)" :title="title" :subject="subject" :dismiss="dismiss || 'Cancel'">
+      <p class="mb-0">{{ note }}</p>
+      <template #footer>
+        <button type="button" class="btn btn-danger btn-sm" :disabled="busy" @click="confirm">{{ action }}</button>
       </template>
     </modal>`,
 };
@@ -576,9 +596,8 @@ export const ActionMenu = {
 export const SortTh = {
   props: { sort: Object, k: String },
   computed: {
-    caret() {
-      if (this.sort.by !== this.k) return '↕';
-      return this.sort.dir === 'asc' ? '▲' : '▼';
+    dir() {
+      return this.sort.by === this.k ? this.sort.dir : '';
     },
     ariaSort() {
       if (this.sort.by !== this.k) return 'none';
@@ -587,7 +606,8 @@ export const SortTh = {
   },
   template: /* html */ `
     <th class="sortable" tabindex="0" :aria-sort="ariaSort" @click="sort.toggle(k)"
-      @keydown.enter.prevent="sort.toggle(k)" @keydown.space.prevent="sort.toggle(k)"><slot></slot><span class="sort-caret" aria-hidden="true">{{ caret }}</span></th>`,
+      @keydown.enter.prevent="sort.toggle(k)" @keydown.space.prevent="sort.toggle(k)"><slot></slot><svg class="sort-caret" :class="dir" viewBox="0 0 8 12" aria-hidden="true">
+        <path class="up" d="M4 0 8 5H0z"/><path class="down" d="M4 12 0 7h8z"/></svg></th>`,
 };
 
 // A header row over column defs: { key, label, weight?, sort?, title?, cls? }.
@@ -659,12 +679,6 @@ export const RefreshControl = {
         <button type="button" class="dropdown-item" :class="{ active: view.mode === 'paused' }" @click="view.setMode('paused')">Off</button>
       </drop-down>
     </div>`,
-};
-
-// The count of changes a paused view has not shown yet.
-export const PendingNote = {
-  props: { view: Object },
-  template: /* html */ `<div class="text-info small mb-2" v-if="view.ready && view.mode === 'paused' && view.pending > 0">{{ view.pending }} {{ pluralize(view.pending, 'change') }} pending</div>`,
 };
 
 // The pager for a useTable. The top one carries the count, page jump and page size.
@@ -767,7 +781,7 @@ export const GateBadges = {
   template: /* html */ `
     <span v-if="rate || conc" class="gate-badges">
       <a v-for="[g, kind, view, cls] in [[rate, 'Rate limit', 'ratelimits', 'is-rate'], [conc, 'Concurrency', 'concurrency', 'is-conc']]" :key="cls"
-        class="gate-badge" :class="[cls, { 'is-empty': !g }]" v-bind="g ? policyLink(view, g.prefix) : {}" :title="g ? kind + ' · ' + gateLabel(g) + ' — open policy' : ''">{{ g ? g.prefix : '' }}</a>
+        class="gate-badge" :class="[cls, { 'is-empty': !g }]" v-bind="g ? policyLink(view, g.prefix) : {}" :title="g ? kind + ' · ' + gateLabel(g) + '. Open the policy.' : ''">{{ g ? g.prefix : '' }}</a>
     </span>
     <span v-else>{{ EMPTY }}</span>`,
 };
@@ -803,12 +817,6 @@ export const EditActions = {
 export const Kv = {
   props: { l: String, wide: Boolean },
   template: /* html */ `<dt :class="wide ? 'col-12' : 'col-sm-5'">{{ l }}</dt><dd :class="wide ? 'col-12' : 'col-sm-7'"><slot></slot></dd>`,
-};
-
-// One value in a roll-up strip.
-export const Qs = {
-  props: { v: [String, Number], l: String, c: [String, Object] },
-  template: /* html */ `<div class="qs-item"><span class="qs-val" :class="c">{{ v }}</span><span class="qs-lbl">{{ l }}</span></div>`,
 };
 
 export const Toasts = {
@@ -873,6 +881,42 @@ export const scrollEdges = {
     if (child) edgeSizes.unobserve(child);
     edgeContent.delete(el);
     scrollers.delete(el);
+  },
+};
+
+// v-row-open="[d, row]" makes a table row open its useDetail drawer: a click that misses
+// the row's own controls, or Enter or Space on the focused row. A null value leaves the row inert.
+const rowBindings = new WeakMap();
+
+function onRowClick(e) {
+  const b = rowBindings.get(e.currentTarget);
+  if (b && isRowClick(e)) b[0].view(b[1]);
+}
+
+function onRowKey(e) {
+  const b = rowBindings.get(e.currentTarget);
+  if (!b || e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+  e.preventDefault();
+  b[0].toggle(b[1]);
+}
+
+function bindRow(el, { value }) {
+  rowBindings.set(el, value);
+  if (value) el.setAttribute('tabindex', '0');
+  else el.removeAttribute('tabindex');
+}
+
+export const rowOpen = {
+  mounted(el, binding) {
+    bindRow(el, binding);
+    el.addEventListener('click', onRowClick);
+    el.addEventListener('keydown', onRowKey);
+  },
+  updated: bindRow,
+  unmounted(el) {
+    el.removeEventListener('click', onRowClick);
+    el.removeEventListener('keydown', onRowKey);
+    rowBindings.delete(el);
   },
 };
 

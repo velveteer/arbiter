@@ -4,7 +4,7 @@ import { api } from '../api.js';
 import { CONFIG } from '../config.js';
 import { pct, statusCount } from '../format.js';
 import { route, navigate, plainClick, queueUrl, QUEUE_TABS, TAB_KEYS } from '../router.js';
-import { app } from '../store.js';
+import { app, toast } from '../store.js';
 import { provideKinds, useArm, useBusy, useColumns, useKinds, useScrollActive, useTable, useView } from '../use.js';
 /** @import { Schema } from '../../../types/client' */
 import { JobsTab } from './jobs.js';
@@ -15,9 +15,9 @@ import { WorkersView } from './workers.js';
 // ---- Stats ----
 
 const STATE_CARDS = [
-  { label: 'Total Jobs', status: '' },
+  { label: 'Total', status: '' },
   { label: 'Waiting', status: 'ready' },
-  { label: 'In-Flight', status: 'in_flight', title: 'Jobs currently leased by a worker' },
+  { label: 'In-flight', status: 'in_flight', title: 'Jobs currently leased by a worker' },
   { label: 'Scheduled', status: 'scheduled', title: 'Jobs delayed until a future time, not yet attempted' },
   { label: 'Backoff', status: 'backoff', title: 'Failed jobs waiting out a retry backoff delay' },
   { label: 'Throttled', status: 'throttled', title: 'Jobs parked by a rate limit until tokens refill', warn: true },
@@ -92,7 +92,7 @@ const StatsTab = {
         <div class="col-sm-6 col-lg-4">
           <div class="card text-center" :title="OLDEST_READY_TITLE">
             <div class="card-body">
-              <h3 class="card-title text-muted">Oldest Ready</h3>
+              <h3 class="card-title text-muted">Oldest ready</h3>
               <p class="display-6" :class="zeroClass(stats?.oldestReadyAgeSeconds)">{{ formatDuration(stats?.oldestReadyAgeSeconds) }}</p>
             </div>
           </div>
@@ -100,7 +100,7 @@ const StatsTab = {
         <div class="col-sm-6 col-lg-4">
           <div class="card text-center" :title="OLDEST_RUNNING_TITLE">
             <div class="card-body">
-              <h3 class="card-title text-muted">Oldest Running</h3>
+              <h3 class="card-title text-muted">Oldest running</h3>
               <p class="display-6" :class="zeroClass(stats?.oldestInFlightAgeSeconds)">{{ formatDuration(stats?.oldestInFlightAgeSeconds) }}</p>
             </div>
           </div>
@@ -109,7 +109,7 @@ const StatsTab = {
       <section v-if="kindRows.length" class="kind-breakdown" aria-labelledby="kindBreakdownLabel">
         <h2 class="stat-section-label" id="kindBreakdownLabel">By kind</h2>
         <div class="kind-list">
-          <div class="kind-list-head" aria-hidden="true"><span>Kind</span><span></span><span class="num">Depth</span><span class="num">DLQ</span></div>
+          <div class="kind-list-head" aria-hidden="true"><span>Kind</span><span></span><span class="num">Jobs</span><span class="num">DLQ</span></div>
           <div v-for="r in kindRows" :key="r.kind" class="kind-row">
             <span class="kind-name" :title="r.kind">{{ r.kind }}</span>
             <span class="kind-bar" aria-hidden="true"><span class="kind-bar-fill" :style="{ width: r.bar + '%' }"></span></span>
@@ -145,7 +145,6 @@ const GroupsTab = {
       noun: 'groups',
       key: 'arb.groupsRefresh',
       empty: () => groups.value.length === 0,
-      events: (batch) => batch.filter((e) => e.table === props.queue && !e.dlq).length,
       async load(stale) {
         const data = await api.groups(props.queue, t.params());
         if (stale()) return;
@@ -170,7 +169,6 @@ const GroupsTab = {
       <filter-builder :t="t"/>
       <columns-menu :cols="cols"/>
     </div>
-    <pending-note :view="view"/>
     <pager :t="t" :view="view" one="group"/>
     <div v-scroll-edges class="table-responsive" :aria-busy="view.loading" v-show="view.ready">
       <table class="table table-striped table-hover table-sm sticky-head groups-table table-fixed">
@@ -186,7 +184,7 @@ const GroupsTab = {
               <span v-if="g.headJobId != null" class="group-head">
                 <a class="text-decoration-none" v-bind="queueLink(queue, 'jobs', { job_id: g.headJobId })" :title="'Show job ' + g.headJobId">#{{ g.headJobId }}</a>
                 <span v-if="g.headBlocked" class="badge" :class="statusBadgeClass('blocked')" title="Ready, but a full concurrency key or an empty rate-limit bucket holds it back">blocked</span>
-                <span v-else-if="g.headStatus" class="badge" :class="statusBadgeClass(g.headStatus)">{{ g.headStatus }}</span>
+                <span v-else-if="g.headStatus" class="badge" :class="statusBadgeClass(g.headStatus)">{{ statusLabel(g.headStatus) }}</span>
               </span>
               <span v-else class="text-muted">{{ EMPTY }}</span>
             </td>
@@ -243,6 +241,7 @@ const PauseToggle = {
         'pause',
         async () => {
           await api.setQueuePaused(props.queue, pause);
+          toast(`${pause ? 'Paused' : 'Resumed'} ${props.queue}`, 'success');
           await view.reload();
         },
         `Failed to ${pause ? 'pause' : 'resume'} queue`,
