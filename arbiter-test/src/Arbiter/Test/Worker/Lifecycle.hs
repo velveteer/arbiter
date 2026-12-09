@@ -34,9 +34,9 @@ import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, ResultOf, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (RegistryTables)
-import Arbiter.Core.Sql.Tree (jobLockKey)
 import Arbiter.Core.Queues qualified as Q
 import Arbiter.Core.RateLimit.Schema qualified as RL
+import Arbiter.Core.Sql.Tree (jobLockKey)
 import Arbiter.Core.Worker qualified as WR
 import Arbiter.Worker
   ( MaintenancePace (..)

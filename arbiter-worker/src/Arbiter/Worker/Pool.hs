@@ -17,8 +17,8 @@ import Arbiter.Core.JobResult
 import Arbiter.Core.Listen qualified as Listen
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.Threads (micros)
 import Arbiter.Core.QueueRegistry (RegistryTables (..))
+import Arbiter.Core.Threads (micros)
 import Arbiter.Core.Trace (ConsumeShape, consumeSpanFor, toConsumeShape)
 import Control.Exception qualified as E
 import Control.Monad (forever, replicateM, unless, void)
@@ -120,7 +120,11 @@ runWorkerPool config = do
   mode <- poolMode config statements
   effectsFor <- poolEffects config statements consumeSpan
 
-  tryWarnWith (logConfig config) "Worker registry insert failed, starting paused" (Just True) (registerSelf config schemaName queueName)
+  tryWarnWith
+    (logConfig config)
+    "Worker registry insert failed, starting paused"
+    (Just True)
+    (registerSelf config schemaName queueName)
     >>= traverse_ (atomically . writePause config)
   tryWarn
     (logConfig config)

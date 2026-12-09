@@ -17,8 +17,8 @@ import Arbiter.Core.Job.Types qualified as Job
 import Control.Monad (void)
 import Data.Aeson (KeyValue (..), object)
 import Data.Aeson.Types (Pair)
-import Data.List.NonEmpty (NonEmpty (..), nonEmpty, toList)
 import Data.Either (fromRight)
+import Data.List.NonEmpty (NonEmpty (..), nonEmpty, toList)
 import Data.Text (Text)
 import UnliftIO (MonadUnliftIO, SomeException, tryAny)
 

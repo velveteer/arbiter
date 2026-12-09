@@ -97,7 +97,15 @@ import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import NeatInterpolation (text)
 
-import Arbiter.Core.SqlLiterals (addColumnSQL, defaultMaxAttemptsSQL, dollarQuote, intLiteral, maxIdentifierBytes, quoteIdentifier, textLiteral)
+import Arbiter.Core.SqlLiterals
+  ( addColumnSQL
+  , defaultMaxAttemptsSQL
+  , dollarQuote
+  , intLiteral
+  , maxIdentifierBytes
+  , quoteIdentifier
+  , textLiteral
+  )
 
 -- | PostgreSQL schema name, e.g. @"arbiter"@.
 type SchemaName = Text

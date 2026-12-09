@@ -17,8 +17,8 @@ import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf)
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.Threads (micros)
 import Arbiter.Core.QueueRegistry (RegistryTables (..))
+import Arbiter.Core.Threads (micros)
 import Control.Monad (forever, void, when)
 import Data.Either (fromRight)
 import Data.Foldable (fold, traverse_)
@@ -84,7 +84,10 @@ runMaintenancePass
   -> m [MaintenanceOp]
 runMaintenancePass logCfg report pace stmtTimeout = do
   schema <- Arb.getSchema
-  tryWarnEither logCfg "Reaper queue discovery failed, pass skipped" (Ops.schemaQueues schema (registryTableNames (Proxy @(RegistryOf m))))
+  tryWarnEither
+    logCfg
+    "Reaper queue discovery failed, pass skipped"
+    (Ops.schemaQueues schema (registryTableNames (Proxy @(RegistryOf m))))
     >>= either (const (pure [minBound .. maxBound])) (maintainQueues logCfg report pace stmtTimeout schema)
 
 -- | 'runMaintenancePass' over the given queues.
