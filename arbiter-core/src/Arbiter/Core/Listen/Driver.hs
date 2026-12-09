@@ -8,14 +8,20 @@ module Arbiter.Core.Listen.Driver
   , ConnStatus (..)
   , Polling (..)
   , execOutcome
+  , QueryDriver (..)
+  , interruptibleExec
   , withDriverListenConn
   ) where
 
 import Control.Concurrent (threadWaitRead, threadWaitWrite)
 import Control.Exception (bracket, onException)
+import Control.Monad (forever, unless, void)
+import Control.Monad.Except (runExceptT, throwError)
+import Control.Monad.Trans (lift)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (traverse_)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.Posix.Types (Fd)
@@ -65,6 +71,50 @@ execOutcome okStatus resultStatus = maybe (pure (Left "returned no result")) (fm
     judge st
       | st == okStatus = Right ()
       | otherwise = Left ("failed with " <> showText st)
+
+-- | The driver calls that send a command and read its results without blocking.
+data QueryDriver conn result = QueryDriver
+  { querySend :: conn -> ByteString -> IO Bool
+  -- ^ Send a command. 'False' when the send failed.
+  , queryConsumeInput :: conn -> IO Bool
+  -- ^ Read input from the socket. 'False' when the read failed.
+  , queryIsBusy :: conn -> IO Bool
+  -- ^ Whether reading the next result would block.
+  , queryGetResult :: conn -> IO (Maybe result)
+  -- ^ The next result. 'Nothing' once the command is done.
+  , querySocket :: conn -> IO (Maybe Fd)
+  -- ^ The connection's socket.
+  , queryErrorMessage :: conn -> IO (Maybe ByteString)
+  -- ^ The driver's last error message, if any.
+  }
+
+-- | Run a command, waiting on the socket between reads. An asynchronous exception
+-- interrupts the wait. The command's last result decides the outcome.
+interruptibleExec
+  :: QueryDriver conn result
+  -> (Maybe result -> IO (Either Text ()))
+  -> conn
+  -> ByteString
+  -> IO (Either Text ())
+interruptibleExec driver outcome conn sql = do
+  sent <- querySend driver conn sql
+  if sent
+    then lastResult >>= outcome
+    else Left . maybe "send failed" (T.pack . BSC.unpack) <$> queryErrorMessage driver conn
+  where
+    lastResult = do
+      latest <- newIORef Nothing
+      void . runExceptT . forever $ do
+        next <- lift (awaitResult >> queryGetResult driver conn)
+        maybe (throwError ()) (lift . writeIORef latest . Just) next
+      readIORef latest
+    awaitResult = void . runExceptT . forever $ do
+      busy <- lift (queryIsBusy driver conn)
+      unless busy (throwError ())
+      lift $ do
+        querySocket driver conn >>= maybe (throwInternal "connection has no socket") threadWaitRead
+        consumed <- queryConsumeInput driver conn
+        unless consumed (throwInternal "consumeInput failed")
 
 -- | Run an action on a connection of its own, opened from a connection string.
 withDriverListenConn

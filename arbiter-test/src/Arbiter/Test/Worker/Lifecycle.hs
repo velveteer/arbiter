@@ -716,15 +716,12 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                       :| [defaultJob (mkSimple "dlq-child-b")]
                   )
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
-
-        let cfg =
-              config
-                { workerCount = 3
-                , pollInterval = 0.1
-                }
+        let newConfig = do
+              config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+              pure config {workerCount = 3, pollInterval = 0.1}
 
         -- Phase 1: Run workers - children succeed, reducer fails → DLQ
+        cfg <- newConfig
         withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
           waitUntil 10_000 $ do
             dlqJobs <- runM env $ HL.listDLQJobs @payload 10 0
@@ -741,7 +738,8 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           Nothing -> expectationFailure "retryFromDLQ returned Nothing"
           Just retried -> payload retried `shouldBe` mkSimple "dlq-reducer"
 
-        withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
+        retryCfg <- newConfig
+        withLinkedAsync (runM env $ runWorkerPool retryCfg) $ \_ ->
           waitUntil 10_000 $ not . null <$> readIORef finalResultRef
 
         -- The retried reducer should have received the preserved child results
@@ -776,14 +774,11 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                   )
 
         -- Phase 1: Worker runs - child-ok succeeds, child-fail DLQs, reducer wakes, reducer DLQs
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+        let newConfig = do
+              config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+              pure config {workerCount = 3, pollInterval = 0.1}
 
-        let cfg =
-              config
-                { workerCount = 3
-                , pollInterval = 0.1
-                }
-
+        cfg <- newConfig
         withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
           waitUntil 15_000 $ do
             dlqJobs <- runM env $ HL.listDLQJobs @payload 10 0
@@ -806,7 +801,8 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
         -- Phase 3: Run workers again - child-fail still fails, goes back to DLQ,
         -- but reducer wakes with partial results from snapshot
-        withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
+        retryCfg <- newConfig
+        withLinkedAsync (runM env $ runWorkerPool retryCfg) $ \_ ->
           waitUntil 15_000 $ not . null <$> readIORef finalResultRef
 
         -- The retried reducer (second attempt) should have received at least child-ok's result

@@ -88,7 +88,8 @@ reaperPace config =
     }
 
 -- | Run a worker pool until 'shutdownWorkerPool', then drain within
--- 'gracefulShutdownTimeout'. Throws 'WorkerConfigException' for an invalid config.
+-- 'gracefulShutdownTimeout'. Throws 'WorkerConfigException' for an invalid config,
+-- or for one that already ran. A config runs once: build a new one for each run.
 runWorkerPool
   :: forall payload m
    . ( Arb.RegistryAdmissionPolicies (RegistryOf m)
@@ -100,6 +101,7 @@ runWorkerPool
   -> m ()
 runWorkerPool config = do
   throwIfInvalid config
+  claimRuntime config
   let workerCap = workerCount config
       queueName = Arb.queueTable @payload @m
       -- Built once for the pool.

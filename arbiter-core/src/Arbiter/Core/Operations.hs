@@ -303,6 +303,7 @@ import Arbiter.Core.Exceptions
   , JobRetryableException (..)
   , displayEx
   , orThrowParsing
+  , throwInternal
   , throwJobGoneIds
   , throwParsing
   , throwScopedFailure
@@ -534,7 +535,7 @@ insertJobSource schemaName tableName source = do
       raw : _ -> pure (Just raw {payload = JT.payload job})
       []
         | isJust (JT.dedupKey job) -> pure Nothing
-        | otherwise -> throwParsing "insertJob: No rows returned from INSERT"
+        | otherwise -> throwInternal "insertJob: No rows returned from INSERT"
 
 -- | Batch-insert direct tree leaves under one parent.
 insertJobTreeLeavesStamped

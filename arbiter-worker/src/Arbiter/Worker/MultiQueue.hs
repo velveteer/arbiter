@@ -39,15 +39,10 @@ import Arbiter.Worker.Config
   ( WorkerConfig (..)
   , workerStateVar
   )
-import Arbiter.Worker.EnabledQueues (getEnabledQueues, requestedQueues)
+import Arbiter.Worker.EnabledQueues (WorkerPoolSelectionException (..), getEnabledQueues, requestedQueues)
 import Arbiter.Worker.Logger (withIdentity, (.=))
 import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalid)
 import Arbiter.Worker.WorkerState (WorkerState (ShuttingDown))
-
--- | A requested queue has no configured pool, or selection is empty.
-newtype WorkerPoolSelectionException = WorkerPoolSelectionException Text
-  deriving stock (Eq, Show)
-  deriving anyclass (E.Exception)
 
 -- | A worker pool paired with its registry-derived queue name.
 data NamedWorkerPool m

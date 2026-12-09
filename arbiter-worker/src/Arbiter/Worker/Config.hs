@@ -46,12 +46,13 @@ module Arbiter.Worker.Config
   , heartbeatSignal
   , pulseHeartbeat
   , listenerReadyVar
+  , claimRuntime
   ) where
 
 import Arbiter.Core.Job.Types (JobRead, JobWrite, ObservabilityHooks, andThen, defaultObservabilityHooks)
 import Arbiter.Core.MonadArbiter (JobHandler, MonadArbiter, ResultOf)
 import Arbiter.Core.Operations (singleJobBatchSize)
-import Control.Exception (Exception)
+import Control.Exception (Exception, throwIO)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (Value, (.=))
@@ -125,6 +126,8 @@ data WorkerRuntime = WorkerRuntime
   , runtimePauseEpoch :: TVar Word64
   , runtimeHeartbeatSignal :: TMVar ()
   , runtimeListenerReadyVar :: TVar Bool
+  , runtimeClaimed :: TVar Bool
+  -- ^ Set by the first run. A config runs once.
   }
 
 -- | Configuration for a worker pool.
@@ -495,6 +498,7 @@ mkDefaultConfig workerCnt mode = do
   pauseTVar <- newTVarIO False
   pauseEpochTVar <- newTVarIO 0
   listenerReadyTVar <- newTVarIO False
+  claimedTVar <- newTVarIO False
   uuid <- liftIO UUID.nextRandom
   tmpDir <- liftIO getTemporaryDirectory
   host <- liftIO getHostName
@@ -519,6 +523,7 @@ mkDefaultConfig workerCnt mode = do
             , runtimePauseEpoch = pauseEpochTVar
             , runtimeHeartbeatSignal = heartbeatTMVar
             , runtimeListenerReadyVar = listenerReadyTVar
+            , runtimeClaimed = claimedTVar
             }
       , livenessFile = Just livenessPath
       , gracefulShutdownTimeout = Just defaultGracefulShutdownTimeout
@@ -573,6 +578,14 @@ getWorkerState config = STM.atomically $ readEffectiveState config
 -- | Whether this pool's LISTEN channels are subscribed (or there is no listener).
 getListenerReady :: (MonadIO m) => WorkerConfig n payload -> m Bool
 getListenerReady config = STM.readTVarIO (listenerReadyVar config)
+
+-- | Mark the config's runtime as used. Throws 'WorkerConfigException' when a run
+-- already used it.
+claimRuntime :: (MonadIO m) => WorkerConfig n payload -> m ()
+claimRuntime config = do
+  used <- STM.atomically $ STM.swapTVar (runtimeClaimed (workerRuntime config)) True
+  when used . liftIO . throwIO $
+    WorkerConfigException "This WorkerConfig already ran. A config runs once: build a new one for each run."
 
 -- | Set the pause flag, superseding any reading a caller has in flight.
 writePause :: WorkerConfig n payload -> Bool -> STM.STM ()
