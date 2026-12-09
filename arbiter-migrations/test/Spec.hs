@@ -402,10 +402,51 @@ migrationLockTests connStr =
           held <- withMigrationLockHeld conn (migrate bounded)
           assertBool "expected a lock timeout" (timedOut held)
           migrate bounded >>= shouldMigrate
+    , testCase "migrates a mixed-case schema, and a second run applies nothing" $
+        withFreshSchema connStr mixedCaseSchema $ \conn -> do
+          migrateIn mixedCaseSchema defaultMigrationConfig >>= shouldMigrate
+          migrateIn mixedCaseSchema defaultMigrationConfig >>= shouldMigrate
+          history <-
+            PG.query_ conn (sql ("SELECT count(*) FROM " <> quoteIdentifier mixedCaseSchema <> ".schema_migrations"))
+          assertBool "expected history rows" (history > [PG.Only (0 :: Int64)])
+    , testCase "times out on a table lock under ddlLockTimeout, and the next run resumes" $
+        withFreshSchema connStr lockSchema $ \_ -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          held <- bracket (PG.connectPostgreSQL connStr) PG.close $ \holder ->
+            PG.withTransaction holder $ do
+              void . PG.execute_ holder . sql $
+                "LOCK TABLE " <> lockSchema <> ".schema_migrations IN ACCESS EXCLUSIVE MODE"
+              migrate ddlBounded
+          assertBool "expected a table lock timeout" (tableLockTimedOut held)
+          migrate ddlBounded >>= shouldMigrate
+    , testCase "replaces a stale trigger function on the next run" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          void . PG.execute_ conn . sql $
+            "CREATE OR REPLACE FUNCTION "
+              <> lockSchema
+              <> "."
+              <> groupsInsertFunction
+              <> "() RETURNS trigger AS $$ BEGIN RETURN NULL; END $$ LANGUAGE plpgsql"
+          migrate defaultMigrationConfig >>= shouldMigrate
+          bodies <-
+            PG.query
+              conn
+              "SELECT function.prosrc FROM pg_proc function \
+              \JOIN pg_namespace namespace ON namespace.oid = function.pronamespace \
+              \WHERE namespace.nspname = ? AND function.proname = ?"
+              (lockSchema, groupsInsertFunction)
+          assertBool "expected the current function body" (any (T.isInfixOf "group_key" . PG.fromOnly) bodies)
     ]
   where
-    migrate config =
-      runMigrationsTrackedForTables connStr lockSchema [("lock_probe_jobs", allTableAdmission)] config noAdmissionSeeds
+    migrate = migrateIn lockSchema
+    migrateIn schema config =
+      runMigrationsTrackedForTables connStr schema [("lock_probe_jobs", allTableAdmission)] config noAdmissionSeeds
+    mixedCaseSchema = "Arbiter_MixedCase_Test"
+    ddlBounded = defaultMigrationConfig {ddlLockTimeout = Just 0.25}
+    groupsInsertFunction = "maintain_lock_probe_jobs_groups_insert" :: Text
+    tableLockTimedOut (MigrationError message) = "Timed out waiting on a table lock" `isInfixOf` message
+    tableLockTimedOut MigrationSuccess = False
     bounded = defaultMigrationConfig {migrationLockTimeout = Just 0.25}
 
 dropSchema :: Text
@@ -672,8 +713,7 @@ timedOut MigrationSuccess = False
 eventTimeoutMicros :: Int
 eventTimeoutMicros = 1_000_000
 
--- | The next event for the reconciliation queue, within a second. Every schema in the
--- database shares the channel.
+-- | The next event for the reconciliation queue, within a second.
 nextEvent :: PG.Connection -> IO (Maybe ByteString)
 nextEvent lconn = timeout eventTimeoutMicros own
   where
@@ -688,7 +728,7 @@ withFreshSchema :: ByteString -> Text -> (PG.Connection -> IO a) -> IO a
 withFreshSchema connStr schemaName action =
   bracket (PG.connectPostgreSQL connStr) PG.close $ \conn -> do
     _ <- PG.execute_ conn "SET client_min_messages = WARNING"
-    _ <- PG.execute_ conn (sql ("DROP SCHEMA IF EXISTS " <> schemaName <> " CASCADE"))
+    _ <- PG.execute_ conn (sql ("DROP SCHEMA IF EXISTS " <> quoteIdentifier schemaName <> " CASCADE"))
     action conn
 
 sql :: Text -> Query
