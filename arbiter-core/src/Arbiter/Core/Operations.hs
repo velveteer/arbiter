@@ -749,12 +749,14 @@ reconcileConcurrencyCounts schemaName tableNames = withDbTransaction $ do
   held <- MA.executeQuery (Tmpl.lockConcurrencyCountsSQL schemaName)
   countOr0 (Tmpl.reconcileConcurrencyCountsSQL schemaName tableNames held)
 
--- | Rebuild the counts when a crash truncated the UNLOGGED table. Returns the
--- rows it repaired.
+-- | Rebuild the counts when a crash truncated the UNLOGGED table, skipped when no
+-- concurrency policy exists. Returns the rows it repaired.
 reconcileConcurrencyCountsIfStale :: (MonadArbiter m) => SchemaName -> [TableName] -> m Int64
 reconcileConcurrencyCountsIfStale _ [] = pure 0
 reconcileConcurrencyCountsIfStale schemaName tableNames = do
-  stale <- MA.queryAny (Tmpl.concurrencyCountsStaleSQL schemaName tableNames)
+  hasPolicies <- MA.queryAny (Tmpl.concurrencyHasAnyPolicySQL schemaName)
+  stale <-
+    if hasPolicies then MA.queryAny (Tmpl.concurrencyCountsStaleSQL schemaName tableNames) else pure False
   if stale then reconcileConcurrencyCounts schemaName tableNames else pure 0
 
 -- | Reconcile then prune, skipped when no concurrency key exists. Returns

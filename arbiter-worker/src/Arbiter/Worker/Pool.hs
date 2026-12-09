@@ -92,8 +92,7 @@ reaperPace config =
 -- or for one that already ran. A config runs once: build a new one for each run.
 runWorkerPool
   :: forall payload m
-   . ( Arb.RegistryAdmissionPolicies (RegistryOf m)
-     , EncodeJobResult (ResultOf m payload)
+   . ( EncodeJobResult (ResultOf m payload)
      , QueueOperation m payload
      , RegistryTables (RegistryOf m)
      )

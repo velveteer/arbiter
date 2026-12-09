@@ -10,7 +10,7 @@ module Arbiter.Test.Worker.Lifecycle
 import Arbiter.Core.Codec (Col (..), pval)
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Exceptions (throwBranchCancel, throwRetryable, throwTreeCancel)
-import Arbiter.Core.HighLevel (QueueOperation, RegistryAdmissionPolicies)
+import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Schema qualified as Schema
@@ -36,6 +36,7 @@ import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (RegistryTables)
 import Arbiter.Core.Sql.Tree (jobLockKey)
 import Arbiter.Core.Queues qualified as Q
+import Arbiter.Core.RateLimit.Schema qualified as RL
 import Arbiter.Core.Worker qualified as WR
 import Arbiter.Worker
   ( MaintenancePace (..)
@@ -114,7 +115,6 @@ lifecycleSpec
   :: forall payload m env
    . ( Eq payload
      , QueueOperation m payload
-     , RegistryAdmissionPolicies (RegistryOf m)
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ Maybe [Text]
      , Show payload
@@ -181,6 +181,30 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         failed `shouldBe` []
         remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> otherDLQ)) ()
         remaining `shouldBe` [Only (0 :: Int64)]
+
+      it "prunes rate-limit buckets the caller's registry does not declare" $ \env -> do
+        let policies = RL.arbiterRateLimitPoliciesTable schema
+            buckets = RL.arbiterRateLimitsTable schema
+            dropPolicy = runM env (runCommand ("DELETE FROM " <> policies <> " WHERE prefix_id = 'undeclared'"))
+        flip finally dropPolicy $ do
+          runM env $ do
+            runCommand
+              ( "INSERT INTO "
+                  <> policies
+                  <> " (prefix_id, default_max_tokens, default_refill_amount, default_interval)"
+                  <> " VALUES ('undeclared', 5, 1, 1) ON CONFLICT DO NOTHING"
+              )
+            runCommand
+              ( "INSERT INTO "
+                  <> buckets
+                  <> " (rate_limit_key, policy_prefix, tokens, last_refill)"
+                  <> " VALUES ('undeclared:a', 'undeclared', 5, NOW() - interval '1 hour')"
+              )
+
+          failed <- runM env (runMaintenancePass silentLogConfig (\_ _ -> pure ()) everyPass 5)
+          failed `shouldBe` []
+          remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> buckets)) ()
+          remaining `shouldBe` [Only (0 :: Int64)]
 
     describe "Reaper op bounding" $ do
       it "completes an op longer than the timeout when each statement is within it" $ \env -> do

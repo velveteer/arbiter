@@ -15,9 +15,6 @@ pass over every queue in the schema.
 | `PruneRateLimitBuckets` | `reaperSparseInterval` | delete idle rate-limit buckets |
 | `ReconcilePruneConcurrency` | `reaperSparseInterval` | recount concurrency keys and delete unused ones |
 
-The rate-limit and concurrency operations run only when the pool's registry
-declares that kind of policy.
-
 Each operation runs once per window across every pool and replica sharing the
 schema. A row in `arbiter_gates` decides which caller runs it.
 

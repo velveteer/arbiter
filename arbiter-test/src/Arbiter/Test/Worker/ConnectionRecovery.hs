@@ -5,7 +5,7 @@
 module Arbiter.Test.Worker.ConnectionRecovery (connectionRecoverySpec) where
 
 import Arbiter.Core.Codec (Col (CInt4), col)
-import Arbiter.Core.HighLevel (QueueOperation, RegistryAdmissionPolicies)
+import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
   ( defaultJob
@@ -42,7 +42,6 @@ connectionRecoverySpec
   :: forall payload m env
    . ( Eq payload
      , QueueOperation m payload
-     , RegistryAdmissionPolicies (RegistryOf m)
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ ()
      )

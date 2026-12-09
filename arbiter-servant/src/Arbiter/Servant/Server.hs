@@ -954,7 +954,7 @@ withHeldJob tableName config jobId lease finalize =
 -- | Maintenance API handler.
 maintenanceServer
   :: forall m
-   . (HL.RegistryAdmissionPolicies (RegistryOf m), MonadArbiter m, RegistryTables (RegistryOf m))
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> MaintenanceAPI (AsServerT Handler)
 maintenanceServer config = MaintenanceAPI {runMaintenance = maintenanceHandler config}
@@ -964,7 +964,7 @@ maintenanceServer config = MaintenanceAPI {runMaintenance = maintenanceHandler c
 -- skipped and absent from the response.
 maintenanceHandler
   :: forall m
-   . (HL.RegistryAdmissionPolicies (RegistryOf m), MonadArbiter m, RegistryTables (RegistryOf m))
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Handler MaintenanceResponse
 maintenanceHandler config = liftIO $ do
@@ -1515,7 +1515,7 @@ pruneConcurrencyKeysHandler config =
 -- | Server for the shared top-level routes.
 sharedServer
   :: forall m
-   . (HL.RegistryAdmissionPolicies (RegistryOf m), MonadArbiter m, RegistryTables (RegistryOf m))
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> ServerT SharedAPI Handler
 sharedServer config =
@@ -1537,7 +1537,7 @@ class BuildServer registry (reg :: JobPayloadRegistry) where
 
 -- The empty registry builds the shared top-level routes alone.
 instance
-  (HL.RegistryAdmissionPolicies registry, RegistryTables registry)
+  (RegistryTables registry)
   => BuildServer registry '[]
   where
   buildServer = sharedServer
