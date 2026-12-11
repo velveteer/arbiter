@@ -187,7 +187,13 @@ withSimpleDb
   -> ((forall a. SimpleDb registry m a -> m a) -> m b)
   -> m b
 withSimpleDb _proxy connStr schemaName config use =
-  Backend.withEnvWithConfig simpleDriver (connectPostgreSQL connStr) close schemaName config (\env -> use (runSimpleDb env))
+  Backend.withEnvWithConfig
+    simpleDriver
+    (connectPostgreSQL connStr)
+    close
+    schemaName
+    config
+    (\env -> use (runSimpleDb env))
 
 -- | Create a 'SimpleEnv' over a caller's own connection pool. Size it for workers with
 -- @Arbiter.Worker.poolConfigForWorkers@. While anything listens, the

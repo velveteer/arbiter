@@ -22,10 +22,10 @@ import Arbiter.Worker
   , WorkerPools (..)
   , WorkerState (ShuttingDown)
   , getWorkerState
-  , workerPoolNames
   , runSelectedWorkerPools
   , transactionalWorkerConfig
   , validateWorkerConfig
+  , workerPoolNames
   )
 import Test.Arbiter.Worker.Fixtures (TaskPayload)
 

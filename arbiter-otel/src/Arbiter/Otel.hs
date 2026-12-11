@@ -46,9 +46,9 @@ module Arbiter.Otel
 import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.Job.Types (HasKind)
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, getSchema)
+import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload, registryQueueKinds)
 import Arbiter.Core.Threads (labelArbiterThread)
-import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Worker (WorkerPools, foldMapWorkerPools, mapWorkerPools)
 import Arbiter.Worker qualified as Worker
 import Arbiter.Worker.Config (WorkerConfig (..), withHooks, withMaintenance)

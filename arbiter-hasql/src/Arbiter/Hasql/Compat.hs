@@ -21,18 +21,7 @@ module Arbiter.Hasql.Compat
 
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (orThrowInternal, throwInternal)
-import Arbiter.Core.Listen (ListenConn (..))
-import Data.Bifunctor (first)
-import Data.ByteString (ByteString)
-import Data.Either (fromRight)
-import Data.Text (Text)
-import Data.Text.Encoding qualified as TE
-import Data.Text.Encoding.Error qualified as TE
-import Hasql.Connection qualified as Hasql
-import Hasql.Connection.Settings qualified as Settings
-import Hasql.Session qualified as Session
-
-import Arbiter.Core.Listen (Notification (..))
+import Arbiter.Core.Listen (ListenConn (..), Notification (..))
 import Arbiter.Core.Listen.Driver
   ( ConnStatus (..)
   , ConnectDriver (..)
@@ -42,7 +31,15 @@ import Arbiter.Core.Listen.Driver
   , interruptibleExec
   , withDriverListenConn
   )
-import Data.Either (isRight)
+import Data.Bifunctor (first)
+import Data.ByteString (ByteString)
+import Data.Either (fromRight, isRight)
+import Data.Text (Text)
+import Data.Text.Encoding qualified as TE
+import Data.Text.Encoding.Error qualified as TE
+import Hasql.Connection qualified as Hasql
+import Hasql.Connection.Settings qualified as Settings
+import Hasql.Session qualified as Session
 import Pqi qualified as PQ
 
 -- | Run a bare SQL command, such as @BEGIN@ or @COMMIT@.

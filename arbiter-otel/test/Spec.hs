@@ -21,6 +21,7 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Arbiter.Core.Trace
@@ -48,7 +49,6 @@ import Arbiter.Worker
   , runWorkerPool
   , transactionalWorkerConfig
   )
-import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Control.Exception (bracket)
 import Control.Monad (join, void)
 import Control.Monad.IO.Class (liftIO)

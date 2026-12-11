@@ -12,6 +12,7 @@ module Test.Arbiter.Hasql.Worker
   , lifecycleSpec
   ) where
 
+import Arbiter.Core.Backend (destroyEnv)
 import Arbiter.Core.Listen (withChannels)
 import Arbiter.Core.MonadArbiter (JobHandler, getListener)
 import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
@@ -32,7 +33,6 @@ import System.Timeout (timeout)
 import Test.Hspec
 import UnliftIO.Async (async, cancel)
 
-import Arbiter.Core.Backend (destroyEnv)
 import Arbiter.Hasql.HasqlDb
   ( HasqlDb
   , HasqlEnv

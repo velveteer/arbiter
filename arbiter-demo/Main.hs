@@ -35,8 +35,8 @@ import Data.OpenApi (ToSchema)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
 import Data.Text.Encoding qualified as TE
+import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
 import GHC.Generics (Generic)
 import Hasql.Connection qualified as Hasql
 import Network.Wai.Handler.Warp

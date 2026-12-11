@@ -242,7 +242,13 @@ withHasqlDb
   -> ((forall a. HasqlDb registry m a -> m a) -> m b)
   -> m b
 withHasqlDb _proxy connect schemaName config use =
-  Backend.withEnvWithConfig hasqlDriver (acquireOrThrow connect) Hasql.release schemaName config (\env -> use (runHasqlDb (connectSettings connect env)))
+  Backend.withEnvWithConfig
+    hasqlDriver
+    (acquireOrThrow connect)
+    Hasql.release
+    schemaName
+    config
+    (\env -> use (runHasqlDb (connectSettings connect env)))
 
 -- | Create a 'HasqlEnv' over a caller's own connection pool. Size it for workers with
 -- @Arbiter.Worker.poolConfigForWorkers@. While anything listens, the

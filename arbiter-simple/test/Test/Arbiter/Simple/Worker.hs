@@ -12,6 +12,7 @@ module Test.Arbiter.Simple.Worker
   , lifecycleSpec
   ) where
 
+import Arbiter.Core.Backend (destroyEnv)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (defaultJob, setGroupKey)
 import Arbiter.Core.MonadArbiter (JobHandler)
@@ -34,7 +35,6 @@ import Data.Text (Text, pack)
 import Database.PostgreSQL.Simple (Connection)
 import Test.Hspec (Spec, afterAll_, beforeAll, describe, it, runIO, shouldBe)
 
-import Arbiter.Core.Backend (destroyEnv)
 import Arbiter.Simple
   ( SimpleDb
   , SimpleEnv

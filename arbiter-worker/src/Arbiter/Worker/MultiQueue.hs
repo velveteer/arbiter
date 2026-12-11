@@ -20,6 +20,7 @@ module Arbiter.Worker.MultiQueue
   , runWorkerPoolsIn
   , poolConfigForWorkers
   ) where
+
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.JobResult (EncodeJobResult)
@@ -32,8 +33,8 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
 import Data.Foldable (traverse_)
-import Data.Maybe (fromMaybe)
 import Data.Kind (Constraint, Type)
+import Data.Maybe (fromMaybe)
 import Data.Proxy (Proxy (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -87,7 +88,7 @@ class WorkerPools m pools | pools -> m where
     -> pools
     -> pools
   default mapWorkerPools
-    :: (Generic pools, GWorkerPools m (Rep pools))
+    :: (GWorkerPools m (Rep pools), Generic pools)
     => (forall payload. (PoolPayload m payload) => WorkerConfig m payload -> WorkerConfig m payload)
     -> pools
     -> pools
@@ -95,7 +96,7 @@ class WorkerPools m pools | pools -> m where
 
   -- | The pools as a list, in pool order.
   poolList :: pools -> [NamedWorkerPool m]
-  default poolList :: (Generic pools, GWorkerPools m (Rep pools)) => pools -> [NamedWorkerPool m]
+  default poolList :: (GWorkerPools m (Rep pools), Generic pools) => pools -> [NamedWorkerPool m]
   poolList = gPoolList . from
 
 -- | 'WorkerPools' over a record's generic representation.
@@ -106,7 +107,7 @@ class GWorkerPools m rep where
     -> rep x
   gPoolList :: rep x -> [NamedWorkerPool m]
 
-instance (GWorkerPools m fields, Distinct m (GPoolPayloads fields)) => GWorkerPools m (M1 D meta fields) where
+instance (Distinct m (GPoolPayloads fields), GWorkerPools m fields) => GWorkerPools m (M1 D meta fields) where
   gMapWorkerPools change (M1 fields) = M1 (gMapWorkerPools change fields)
   gPoolList (M1 fields) = gPoolList fields
 
@@ -133,34 +134,103 @@ instance (PoolPayload m payload) => WorkerPools m (WorkerConfig m payload) where
   mapWorkerPools change = change
   poolList cfg = [NamedWorkerPool (Arb.queueTable @payload @m) cfg]
 
-instance (WorkerPools m a, WorkerPools m b, Distinct m (PoolPayloads (a, b))) => WorkerPools m (a, b) where
+instance (Distinct m (PoolPayloads (a, b)), WorkerPools m a, WorkerPools m b) => WorkerPools m (a, b) where
   type PoolPayloads (a, b) = Append (PoolPayloads a) (PoolPayloads b)
   mapWorkerPools change (a, b) = (mapWorkerPools change a, mapWorkerPools change b)
   poolList (a, b) = poolList a <> poolList b
 
-instance (WorkerPools m a, WorkerPools m b, WorkerPools m c, Distinct m (PoolPayloads (a, b, c))) => WorkerPools m (a, b, c) where
+instance (Distinct m (PoolPayloads (a, b, c)), WorkerPools m a, WorkerPools m b, WorkerPools m c) => WorkerPools m (a, b, c) where
   type PoolPayloads (a, b, c) = Append (PoolPayloads a) (Append (PoolPayloads b) (PoolPayloads c))
   mapWorkerPools change (a, b, c) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c)
   poolList (a, b, c) = poolList a <> poolList b <> poolList c
 
-instance (WorkerPools m a, WorkerPools m b, WorkerPools m c, WorkerPools m d, Distinct m (PoolPayloads (a, b, c, d))) => WorkerPools m (a, b, c, d) where
-  type PoolPayloads (a, b, c, d) = Append (PoolPayloads a) (Append (PoolPayloads b) (Append (PoolPayloads c) (PoolPayloads d)))
+instance
+  (Distinct m (PoolPayloads (a, b, c, d)), WorkerPools m a, WorkerPools m b, WorkerPools m c, WorkerPools m d)
+  => WorkerPools m (a, b, c, d)
+  where
+  type
+    PoolPayloads (a, b, c, d) =
+      Append (PoolPayloads a) (Append (PoolPayloads b) (Append (PoolPayloads c) (PoolPayloads d)))
   mapWorkerPools change (a, b, c, d) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c, mapWorkerPools change d)
   poolList (a, b, c, d) = poolList a <> poolList b <> poolList c <> poolList d
 
-instance (WorkerPools m a, WorkerPools m b, WorkerPools m c, WorkerPools m d, WorkerPools m e, Distinct m (PoolPayloads (a, b, c, d, e))) => WorkerPools m (a, b, c, d, e) where
-  type PoolPayloads (a, b, c, d, e) = Append (PoolPayloads a) (Append (PoolPayloads b) (Append (PoolPayloads c) (Append (PoolPayloads d) (PoolPayloads e))))
-  mapWorkerPools change (a, b, c, d, e) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c, mapWorkerPools change d, mapWorkerPools change e)
+instance
+  ( Distinct m (PoolPayloads (a, b, c, d, e))
+  , WorkerPools m a
+  , WorkerPools m b
+  , WorkerPools m c
+  , WorkerPools m d
+  , WorkerPools m e
+  )
+  => WorkerPools m (a, b, c, d, e)
+  where
+  type
+    PoolPayloads (a, b, c, d, e) =
+      Append (PoolPayloads a) (Append (PoolPayloads b) (Append (PoolPayloads c) (Append (PoolPayloads d) (PoolPayloads e))))
+  mapWorkerPools change (a, b, c, d, e) =
+    ( mapWorkerPools change a
+    , mapWorkerPools change b
+    , mapWorkerPools change c
+    , mapWorkerPools change d
+    , mapWorkerPools change e
+    )
   poolList (a, b, c, d, e) = poolList a <> poolList b <> poolList c <> poolList d <> poolList e
 
-instance (WorkerPools m a, WorkerPools m b, WorkerPools m c, WorkerPools m d, WorkerPools m e, WorkerPools m f, Distinct m (PoolPayloads (a, b, c, d, e, f))) => WorkerPools m (a, b, c, d, e, f) where
-  type PoolPayloads (a, b, c, d, e, f) = Append (PoolPayloads a) (Append (PoolPayloads b) (Append (PoolPayloads c) (Append (PoolPayloads d) (Append (PoolPayloads e) (PoolPayloads f)))))
-  mapWorkerPools change (a, b, c, d, e, f) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c, mapWorkerPools change d, mapWorkerPools change e, mapWorkerPools change f)
+instance
+  ( Distinct m (PoolPayloads (a, b, c, d, e, f))
+  , WorkerPools m a
+  , WorkerPools m b
+  , WorkerPools m c
+  , WorkerPools m d
+  , WorkerPools m e
+  , WorkerPools m f
+  )
+  => WorkerPools m (a, b, c, d, e, f)
+  where
+  type
+    PoolPayloads (a, b, c, d, e, f) =
+      Append
+        (PoolPayloads a)
+        (Append (PoolPayloads b) (Append (PoolPayloads c) (Append (PoolPayloads d) (Append (PoolPayloads e) (PoolPayloads f)))))
+  mapWorkerPools change (a, b, c, d, e, f) =
+    ( mapWorkerPools change a
+    , mapWorkerPools change b
+    , mapWorkerPools change c
+    , mapWorkerPools change d
+    , mapWorkerPools change e
+    , mapWorkerPools change f
+    )
   poolList (a, b, c, d, e, f) = poolList a <> poolList b <> poolList c <> poolList d <> poolList e <> poolList f
 
-instance (WorkerPools m a, WorkerPools m b, WorkerPools m c, WorkerPools m d, WorkerPools m e, WorkerPools m f, WorkerPools m g, Distinct m (PoolPayloads (a, b, c, d, e, f, g))) => WorkerPools m (a, b, c, d, e, f, g) where
-  type PoolPayloads (a, b, c, d, e, f, g) = Append (PoolPayloads a) (Append (PoolPayloads b) (Append (PoolPayloads c) (Append (PoolPayloads d) (Append (PoolPayloads e) (Append (PoolPayloads f) (PoolPayloads g))))))
-  mapWorkerPools change (a, b, c, d, e, f, g) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c, mapWorkerPools change d, mapWorkerPools change e, mapWorkerPools change f, mapWorkerPools change g)
+instance
+  ( Distinct m (PoolPayloads (a, b, c, d, e, f, g))
+  , WorkerPools m a
+  , WorkerPools m b
+  , WorkerPools m c
+  , WorkerPools m d
+  , WorkerPools m e
+  , WorkerPools m f
+  , WorkerPools m g
+  )
+  => WorkerPools m (a, b, c, d, e, f, g)
+  where
+  type
+    PoolPayloads (a, b, c, d, e, f, g) =
+      Append
+        (PoolPayloads a)
+        ( Append
+            (PoolPayloads b)
+            (Append (PoolPayloads c) (Append (PoolPayloads d) (Append (PoolPayloads e) (Append (PoolPayloads f) (PoolPayloads g)))))
+        )
+  mapWorkerPools change (a, b, c, d, e, f, g) =
+    ( mapWorkerPools change a
+    , mapWorkerPools change b
+    , mapWorkerPools change c
+    , mapWorkerPools change d
+    , mapWorkerPools change e
+    , mapWorkerPools change f
+    , mapWorkerPools change g
+    )
   poolList (a, b, c, d, e, f, g) = poolList a <> poolList b <> poolList c <> poolList d <> poolList e <> poolList f <> poolList g
 
 -- | The payload lists end to end.
@@ -195,7 +265,7 @@ workerPoolNames = map workerPoolName . poolList
 -- | One pool with its queue name, for the runtime plumbing.
 data NamedWorkerPool m
   = forall payload.
-    (PoolPayload m payload) =>
+  (PoolPayload m payload) =>
   NamedWorkerPool
   { workerPoolName :: Text
   , _workerPoolConfig :: WorkerConfig m payload
