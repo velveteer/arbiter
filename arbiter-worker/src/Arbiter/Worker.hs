@@ -16,6 +16,7 @@ module Arbiter.Worker
 
     -- * Configuration
   , WorkerConfig (..)
+  , workerId
   , transactionalWorkerConfig
   , manualWorkerConfig
   , batchedWorkerConfig
@@ -98,6 +99,7 @@ import Arbiter.Worker.Config
   , validateWorkerConfig
   , withHooks
   , withMaintenance
+  , workerId
   )
 import Arbiter.Worker.Cron.Types
   ( BackfillPolicy (..)

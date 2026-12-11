@@ -3,16 +3,14 @@
 -- | OpenTelemetry for arbiter: traces, metrics and logs.
 --
 -- Spans and trace-context propagation are built in. This module is the SDK side.
--- 'runWorkerPools' installs the exporters and instruments the pools. The @With@ variants
--- take a handle the caller installed itself.
+-- Install a 'Telemetry' handle, then run instrumented pools with it:
 --
 -- @
 -- import Arbiter.Hasql qualified as ArbH
 -- import Arbiter.Otel qualified as Otel
--- import Arbiter.Worker qualified as Worker
 --
--- env <- ArbH.createHasqlEnv ...
--- ArbH.runHasqlDb env $ Otel.runWorkerPools [Worker.namedWorkerPool emailCfg]
+-- Otel.withTelemetryFromEnv $ \\tel ->
+--   Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb (Proxy \@AppRegistry) connect \"arbiter\") (emailCfg, imageCfg)
 -- @
 module Arbiter.Otel
   ( -- * Setup
@@ -27,15 +25,13 @@ module Arbiter.Otel
   , telemetryLogConfig
 
     -- * Instrumenting a pool
-  , instrumentPool
   , instrumentPools
   , instrumentConfig
 
     -- * Running pools
   , runWorkerPools
-  , runWorkerPoolsWith
+  , runWorkerPoolsIn
   , runSelectedWorkerPools
-  , runSelectedWorkerPoolsWith
 
     -- * Gauges
   , withGauges
@@ -52,10 +48,13 @@ import Arbiter.Core.Job.Types (HasKind)
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, getSchema)
 import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload, registryQueueKinds)
 import Arbiter.Core.Threads (labelArbiterThread)
-import Arbiter.Worker (NamedWorkerPool (..))
+import Arbiter.Core.PoolConfig (PoolConfig (..))
+import Arbiter.Worker (WorkerPools, foldMapWorkerPools, mapWorkerPools)
 import Arbiter.Worker qualified as Worker
 import Arbiter.Worker.Config (WorkerConfig (..), withHooks, withMaintenance)
-import Arbiter.Worker.Logger (LogConfig, LogLevel (..), defaultLogConfig, tryLog)
+import Arbiter.Worker.Logger (LogConfig, defaultLogConfig)
+import Data.Maybe (fromMaybe)
+import Data.Monoid (First (..))
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import GHC.TypeLits (KnownSymbol)
@@ -78,13 +77,8 @@ import Arbiter.Otel.Telemetry
 
 -- | Give a pool lifecycle metrics, maintenance metrics, and the telemetry log destination.
 -- The pool's registry queue name labels its metrics. Apply it once per pool.
-instrumentPool :: (MonadUnliftIO m) => Telemetry -> NamedWorkerPool m -> NamedWorkerPool m
-instrumentPool tel (NamedWorkerPool queue cfg) =
-  NamedWorkerPool {workerPoolName = queue, workerPoolConfig = labelledConfig tel queue cfg}
-
--- | 'instrumentPool' over a pool list.
-instrumentPools :: (MonadUnliftIO m) => Telemetry -> [NamedWorkerPool m] -> [NamedWorkerPool m]
-instrumentPools = map . instrumentPool
+instrumentPools :: (MonadUnliftIO m, WorkerPools m pools) => Telemetry -> pools -> pools
+instrumentPools tel = mapWorkerPools (instrumentConfig tel)
 
 -- | Run the registry's depth and health gauges alongside @action@. Nothing is scanned
 -- when the handle has metrics off.
@@ -101,65 +95,57 @@ withGauges tel baseLog action = do
     withGaugeLoop tel baseLog runDb schema (registryQueueKinds (Proxy @(RegistryOf m))) $
       \loop -> withAsync (labelArbiterThread "gauges" Nothing >> loop) (const (runDb action))
 
--- | 'Arbiter.Worker.runWorkerPools' with the SDK installed from the environment, the
--- pools instrumented and the gauges running. Take the handle yourself with
--- 'runWorkerPoolsWith' when something else needs it.
+-- | 'Arbiter.Worker.runWorkerPools' with the pools instrumented and the gauges running.
+-- The gauge loop takes one connection beyond @Arbiter.Worker.poolConfigForWorkers@.
 runWorkerPools
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => [NamedWorkerPool m]
+  :: forall m pools
+   . (MonadArbiter m, RegistryTables (RegistryOf m), WorkerPools m pools)
+  => Telemetry
+  -> pools
   -> m ()
-runWorkerPools pools =
-  let baseLog = poolsLogConfig pools
-   in withTelemetryHere baseLog $ \tel -> runWorkerPoolsWith tel baseLog pools
+runWorkerPools tel pools =
+  withGauges tel (poolsLogConfig pools) (Worker.runWorkerPools (instrumentPools tel pools))
 
--- | 'runWorkerPools' over an explicit queue list.
+-- | 'Arbiter.Worker.runSelectedWorkerPools' with the pools instrumented and the gauges
+-- running. The gauge loop takes one connection beyond
+-- @Arbiter.Worker.poolConfigForWorkers@.
 runSelectedWorkerPools
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => [Text]
-  -> [NamedWorkerPool m]
+  :: forall m pools
+   . (MonadArbiter m, RegistryTables (RegistryOf m), WorkerPools m pools)
+  => Telemetry
+  -> [Text]
+  -> pools
   -> m ()
-runSelectedWorkerPools enabled pools =
-  let baseLog = poolsLogConfig pools
-   in withTelemetryHere baseLog $ \tel -> runSelectedWorkerPoolsWith tel baseLog enabled pools
+runSelectedWorkerPools tel enabled pools =
+  withGauges tel (poolsLogConfig pools) (Worker.runSelectedWorkerPools enabled (instrumentPools tel pools))
+
+-- | 'Arbiter.Worker.runWorkerPoolsIn' with the pools instrumented and the gauges running.
+-- The bracket's pool has one more connection, for the gauge loop.
+runWorkerPoolsIn
+  :: forall m pools
+   . (MonadArbiter m, RegistryTables (RegistryOf m), WorkerPools m pools)
+  => Telemetry
+  -> Worker.DbBracket m
+  -> pools
+  -> IO ()
+runWorkerPoolsIn tel withDb pools =
+  Worker.runWorkerPoolsIn
+    ( \poolCfg body ->
+        withDb
+          poolCfg {poolSize = poolSize poolCfg + gaugeConnections}
+          (\run -> body (run . withGauges tel (poolsLogConfig pools)))
+    )
+    (instrumentPools tel pools)
+
+-- | Pool connections for the gauge loop, which runs its queries one at a time.
+gaugeConnections :: Int
+gaugeConnections = 1
 
 -- | The first pool's log config, used as the gauge loop's base.
-poolsLogConfig :: [NamedWorkerPool m] -> LogConfig
-poolsLogConfig (NamedWorkerPool _ cfg : _) = logConfig cfg
-poolsLogConfig [] = defaultLogConfig
+poolsLogConfig :: (WorkerPools m pools) => pools -> LogConfig
+poolsLogConfig = fromMaybe defaultLogConfig . getFirst . foldMapWorkerPools (First . Just . logConfig)
 
--- | 'runWorkerPools' over a handle the caller installed itself, with the gauge loop's
--- base log config.
-runWorkerPoolsWith
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => Telemetry
-  -> LogConfig
-  -> [NamedWorkerPool m]
-  -> m ()
-runWorkerPoolsWith tel baseLog pools =
-  withGauges tel baseLog (Worker.runWorkerPools (instrumentPools tel pools))
-
--- | 'runSelectedWorkerPools' over a handle the caller installed itself.
-runSelectedWorkerPoolsWith
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => Telemetry
-  -> LogConfig
-  -> [Text]
-  -> [NamedWorkerPool m]
-  -> m ()
-runSelectedWorkerPoolsWith tel baseLog enabled pools =
-  withGauges tel baseLog (Worker.runSelectedWorkerPools enabled (instrumentPools tel pools))
-
--- | Install the SDK around an action in the database monad, logging how it started.
-withTelemetryHere :: (MonadUnliftIO m) => LogConfig -> (Telemetry -> m a) -> m a
-withTelemetryHere baseLog use = withRunInIO $ \runDb ->
-  withTelemetryFromEnv $ \tel ->
-    runDb (tryLog (telemetryLogConfig tel baseLog) Info (telemetrySummary tel) >> use tel)
-
--- | 'instrumentPool' over a bare config, labelled by the payload's registry queue.
+-- | 'instrumentPools' for one config, labelled by the payload's registry queue.
 instrumentConfig
   :: forall m payload
    . (HasKind payload, KnownSymbol (TableForPayload payload (RegistryOf m)), MonadUnliftIO m)

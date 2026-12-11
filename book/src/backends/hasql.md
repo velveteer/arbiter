@@ -22,9 +22,12 @@ ArbH.inTransaction @AppRegistry conn "arbiter" $
 _ <- Hasql.use conn (Session.script "COMMIT")
 ```
 
-Behind a pooler without prepared statements, turn them off with
-`ArbH.setPreparedStatements False env`. For a pinned connection, use
-`ArbH.inTransactionWith (ArbH.setPreparedStatements False)`.
+Behind a pooler without prepared statements, such as PgBouncer in transaction
+mode, turn them off in the connection settings:
+`ArbH.withoutPreparedStatements (ArbH.toHasqlConnect Ffi.adapter connStr)`.
+Every env made from those settings, including `withHasqlDb`, honors it. For a
+custom pool use `ArbH.setPreparedStatements False env`, and for a pinned
+connection `ArbH.inTransactionWith (ArbH.setPreparedStatements False)`.
 
 With a custom pool, the environment reserves one connection for
 `LISTEN/NOTIFY`. Any adapter can open the pool:

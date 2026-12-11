@@ -10,11 +10,13 @@ module Arbiter.Core.Backend
   , Env (..)
   , Driver (..)
   , runDb
+  , pinnedEnv
   , inTransaction
 
     -- * Environment creation
   , createEnvWithConfig
   , createEnvWithPool
+  , withEnvWithConfig
   , destroyEnv
   , disableListener
   , useDedicatedListener
@@ -35,7 +37,7 @@ import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (traverse_)
 import Data.Pool (Pool, defaultPoolConfig, destroyAllResources, newPool, setNumStripes, withResource)
 import Data.Text (Text)
-import UnliftIO (MonadUnliftIO, mask, onException, withRunInIO)
+import UnliftIO (MonadUnliftIO, bracket, mask, onException, withRunInIO)
 
 import Arbiter.Core.Exceptions (throwInternal)
 import Arbiter.Core.Job.Schema (SchemaName)
@@ -105,16 +107,20 @@ instance (Monad m) => HasPoolState conn (Db conn cfg registry m) where
 runDb :: Env conn cfg registry -> Db conn cfg registry m a -> m a
 runDb env action = runReaderT (unDb action) env
 
+-- | An env with no pool and no listener, on one connection pinned as the caller's open
+-- transaction.
+pinnedEnv :: Driver conn cfg -> conn -> SchemaName -> Env conn cfg registry
+pinnedEnv drv conn schemaName =
+  Env
+    { schema = schemaName
+    , poolState = PoolState {connectionPool = Nothing, pinned = Just (conn, outermostDepth)}
+    , listener = Nothing
+    , driverConfig = initialConfig drv
+    }
+
 -- | Run a 'Db' action on one connection pinned as the caller's open transaction.
 inTransaction :: Driver conn cfg -> conn -> SchemaName -> Db conn cfg registry m a -> m a
-inTransaction drv conn schemaName =
-  runDb
-    Env
-      { schema = schemaName
-      , poolState = PoolState {connectionPool = Nothing, pinned = Just (conn, outermostDepth)}
-      , listener = Nothing
-      , driverConfig = initialConfig drv
-      }
+inTransaction drv conn schemaName = runDb (pinnedEnv drv conn schemaName)
 
 -- | Close the idle connections in the env's pool. Connections in use stay open and go
 -- back to the pool. The pool stays usable.
@@ -152,6 +158,19 @@ createEnvWithConfig drv connect release schemaName config = liftIO $ do
       $ setNumStripes (poolStripes config)
       $ defaultPoolConfig connect release (fromIntegral $ poolIdleTimeout config) (poolSize config)
   createEnvWithPool drv connPool schemaName
+
+-- | Run the body with an env over a new pool, then close the pool's connections.
+withEnvWithConfig
+  :: (MonadUnliftIO m)
+  => Driver conn cfg
+  -> IO conn
+  -> (conn -> IO ())
+  -> SchemaName
+  -> PoolConfig
+  -> (Env conn cfg registry -> m a)
+  -> m a
+withEnvWithConfig drv connect release schemaName config =
+  bracket (createEnvWithConfig drv connect release schemaName config) destroyEnv
 
 -- | Create an env over a caller's own connection pool. While anything listens, the
 -- listener holds one pool slot.

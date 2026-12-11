@@ -57,6 +57,7 @@ import Arbiter.Worker.Config
   , nack
   , shutdownWorkerPool
   , transactionalWorkerConfig
+  , workerId
   )
 import Arbiter.Worker.Cron (OverlapPolicy (AllowOverlap), cronJob)
 import Arbiter.Worker.Logger (silentLogConfig)

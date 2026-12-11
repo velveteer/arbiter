@@ -14,14 +14,30 @@ Pass the same pools to [`shutdownWorkerPools`](shutdown.md).
 
 ## Multiple Queues
 
-One config runs alone. Several run as a tuple, one pool per queue:
+One config runs alone. Several run as a tuple or a record, one pool per queue:
 
 ```haskell
 let workers = (emailConfig, imageConfig)
 ```
 
-Tuples run to seven pools and nest for more. A second pool for a queue is a
-type error.
+A record names each pool. Derive `WorkerPools` with `Generic`:
+
+```haskell
+data Workers = Workers
+  { email :: Worker.WorkerConfig App EmailPayload
+  , images :: Worker.WorkerConfig App ImagePayload
+  }
+  deriving stock (Generic)
+  deriving anyclass (Worker.WorkerPools App)
+
+workers <-
+  Workers
+    <$> Worker.transactionalWorkerConfig 5 processEmail
+    <*> Worker.manualWorkerConfig 2 processImage
+```
+
+Each pool serves its payload's queue from the registry. A second pool for a
+queue is a type error. Tuples run to seven pools and nest for more.
 
 When one pool exits, the others stop. `runWorkerPoolsIn` then throws the first
 failure.

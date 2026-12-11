@@ -4,7 +4,32 @@
 -- | Configuration types for the arbiter worker pool.
 module Arbiter.Worker.Config
   ( -- * Worker configuration
-    WorkerConfig (..)
+    WorkerConfig
+    ( workerCount
+    , handlerMode
+    , pollInterval
+    , visibilityTimeout
+    , jobHeartbeatInterval
+    , maxJobDuration
+    , workerHeartbeatInterval
+    , backoffStrategy
+    , jitter
+    , observabilityHooks
+    , onMaintenance
+    , livenessFile
+    , gracefulShutdownTimeout
+    , logConfig
+    , cronJobs
+    , retiredCronJobs
+    , reaperInterval
+    , reaperSparseInterval
+    , reaperBucketIdle
+    , reaperTimeout
+    , workerHost
+    , workerMetadata
+    , workerStaleThreshold
+    )
+  , workerId
   , transactionalWorkerConfig
   , manualWorkerConfig
   , batchedWorkerConfig
@@ -55,7 +80,7 @@ import Arbiter.Core.Operations (singleJobBatchSize)
 import Control.Exception (Exception)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
-import Data.Aeson (Value, (.=))
+import Data.Aeson (Value)
 import Data.Bifunctor (first)
 import Data.Foldable (toList)
 import Data.Int (Int64)
@@ -75,7 +100,7 @@ import UnliftIO.STM qualified as STM
 import Arbiter.Worker.BackoffStrategy (BackoffStrategy, Jitter (..), exponentialBackoff)
 import Arbiter.Worker.Cron.Types (CronJob)
 import Arbiter.Worker.Cron.Types qualified as Cron
-import Arbiter.Worker.Logger (LogConfig, defaultLogConfig, withIdentity)
+import Arbiter.Worker.Logger (LogConfig, defaultLogConfig)
 import Arbiter.Worker.WorkerState (WorkerState (..))
 
 -- | Which reaper op a maintenance report came from.
@@ -165,19 +190,17 @@ data WorkerConfig m payload = WorkerConfig
   -- ^ Called after a reaper op this pool won the gate for, with the rows it touched.
   -- Reaper work is schema-wide and carries no queue. Default: no-op.
   , workerRuntime :: WorkerRuntime
-  -- ^ Mutable lifecycle state allocated for this pool.
   , livenessFile :: Maybe FilePath
   -- ^ When set, each beat touches this file, for a file-based liveness probe.
   -- See 'workerHeartbeatInterval' for when a beat occurs.
-  -- Default: @arbiter-worker-\<uuid\>@ in the system temporary directory, from the UUID
-  -- the constructor generated. Overriding 'workerId' does not change it.
+  -- Default: @arbiter-worker-\<uuid\>@ in the system temporary directory, with the
+  -- pool's 'workerId'.
   , gracefulShutdownTimeout :: Maybe NominalDiffTime
   -- ^ Seconds a graceful shutdown waits on in-flight jobs before force-exiting.
   -- 'Nothing' waits indefinitely. Default: @Just 30@.
   , logConfig :: LogConfig
   -- ^ Structured JSON log destination, level, and additional context.
-  -- Default: @Info@ to stdout, with a @worker_id@ context pair from the UUID the
-  -- constructor generated. Overriding 'workerId' does not change it.
+  -- Default: @Info@ to stdout. A run adds a @worker_id@ context pair.
   , cronJobs :: [CronJob payload]
   -- ^ Cron schedules. A non-empty list gives the pool a scheduler thread, which reads
   -- the @cron_schedules@ table each tick for runtime overrides. Default: @[]@.
@@ -195,8 +218,7 @@ data WorkerConfig m payload = WorkerConfig
   -- ^ Idle age in seconds at which the reaper prunes a full rate-limit bucket. Default: 'defaultMaintenanceBucketIdle'.
   , reaperTimeout :: NominalDiffTime
   -- ^ Abort any single reaper statement that runs longer than this many seconds. Default: 'defaultMaintenanceTimeout'.
-  , workerId :: UUID
-  -- ^ This worker's registry id. Default: a fresh random UUID.
+  , configWorkerId :: UUID
   , workerHost :: Maybe Text
   -- ^ Hostname recorded in the worker registry. Default: this machine's hostname.
   , workerMetadata :: Maybe Value
@@ -339,7 +361,7 @@ fieldInvariants config =
     <*> positive "reaperSparseInterval" (reaperSparseInterval config)
     <*> positive "reaperBucketIdle" (reaperBucketIdle config)
     <*> positive "reaperTimeout" (reaperTimeout config)
-    <*> waived (workerId config)
+    <*> waived (configWorkerId config)
     <*> waived (workerHost config)
     <*> waived (workerMetadata config)
     <*> positive "workerStaleThreshold" (workerStaleThreshold config)
@@ -527,18 +549,22 @@ mkDefaultConfig workerCnt mode = do
             }
       , livenessFile = Just livenessPath
       , gracefulShutdownTimeout = Just defaultGracefulShutdownTimeout
-      , logConfig = withIdentity ("worker_id" .= uuid) defaultLogConfig
+      , logConfig = defaultLogConfig
       , cronJobs = []
       , retiredCronJobs = []
       , reaperInterval = defaultReaperInterval
       , reaperSparseInterval = defaultMaintenanceSparseInterval
       , reaperBucketIdle = defaultMaintenanceBucketIdle
       , reaperTimeout = defaultMaintenanceTimeout
-      , workerId = uuid
+      , configWorkerId = uuid
       , workerHost = Just (T.pack host)
       , workerMetadata = Nothing
       , workerStaleThreshold = defaultWorkerStaleThreshold
       }
+
+-- | This pool's worker registry id, a random UUID the config constructor generated.
+workerId :: WorkerConfig n payload -> UUID
+workerId = configWorkerId
 
 -- | Run\/shutdown state for a pool.
 workerStateVar :: WorkerConfig n payload -> TVar WorkerState

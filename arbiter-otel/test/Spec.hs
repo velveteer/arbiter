@@ -44,9 +44,11 @@ import Arbiter.Worker
   ( MaintenanceOp (..)
   , WorkerConfig (..)
   , defaultLogConfig
+  , poolConfigForWorkers
   , runWorkerPool
   , transactionalWorkerConfig
   )
+import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Control.Exception (bracket)
 import Control.Monad (join, void)
 import Control.Monad.IO.Class (liftIO)
@@ -54,7 +56,7 @@ import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
 import Data.Char (isAsciiLower)
 import Data.Foldable (toList, traverse_)
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (listToMaybe)
 import Data.Proxy (Proxy (..))
@@ -330,6 +332,17 @@ spec = do
             , ("arbiter.pg.table.dead_tuples", [("db.collection.name", queue)])
             , ("arbiter.pg.table.xid_age", [("db.collection.name", queue)])
             ]
+
+  describe "runWorkerPoolsIn" $
+    it "opens the pool one connection above the workers' size, for the gauges" $
+      Otel.withExternalTelemetry Otel.defaultExternalProviders $ \tel -> do
+        let noopHandler :: JobHandler (SimpleDb Reg IO) Greeting ()
+            noopHandler _conn _job = pure ()
+        cfg <- transactionalWorkerConfig 2 noopHandler :: IO (WorkerConfig (SimpleDb Reg IO) Greeting)
+        workersSize <- poolSize <$> poolConfigForWorkers cfg
+        opened <- newIORef Nothing
+        Otel.runWorkerPoolsIn tel (\poolCfg _body -> writeIORef opened (Just (poolSize poolCfg))) cfg
+        readIORef opened `shouldReturn` Just (workersSize + 1)
 
   describe "instrument export" $
     it "exports no token stats for a policy without buckets" $ do

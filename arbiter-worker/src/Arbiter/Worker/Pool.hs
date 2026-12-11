@@ -98,7 +98,8 @@ runWorkerPool
      )
   => WorkerConfig m payload
   -> m ()
-runWorkerPool config = do
+runWorkerPool cfg = do
+  let config = cfg {logConfig = withIdentity ("worker_id" .= workerId cfg) (logConfig cfg)}
   throwIfInvalid config
   resetRuntime config
   let workerCap = workerCount config

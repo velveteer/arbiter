@@ -17,7 +17,7 @@ module Arbiter.Hasql.HasqlDb
   , HasqlEnv
   , Db
   , Env (..)
-  , HasqlConfig (..)
+  , HasqlConfig
   , PoolState (..)
   , HasPoolState (..)
   , runHasqlDb
@@ -27,11 +27,12 @@ module Arbiter.Hasql.HasqlDb
     -- * Environment creation
   , HasqlConnect
   , toHasqlConnect
+  , withoutPreparedStatements
   , acquireConnect
   , createHasqlEnv
   , createHasqlEnvWithConfig
   , createHasqlEnvWithPool
-  , destroyHasqlEnv
+  , withHasqlDb
   , disableListener
   , useDedicatedListener
   , setPreparedStatements
@@ -52,7 +53,6 @@ import Arbiter.Core.Backend
   , PoolState (..)
   , createEnvWithConfig
   , createEnvWithPool
-  , destroyEnv
   , disableListener
   , runDb
   )
@@ -76,10 +76,12 @@ import Arbiter.Hasql.Compat
   ( HasqlConnect
   , HasqlSettings
   , acquireConnect
+  , connectPrepares
   , hasqlSettings
   , toHasqlConnect
   , withDedicatedListenConn
   , withHasqlListenConn
+  , withoutPreparedStatements
   )
 import Arbiter.Hasql.MonadArbiter
   ( hasqlExecuteQuery
@@ -100,7 +102,7 @@ type HasqlEnv = Env Hasql.Connection HasqlConfig
 -- | Driver settings for 'HasqlDb'.
 newtype HasqlConfig = HasqlConfig
   { preparedStatements :: Bool
-  -- ^ Prepare hot statements once per connection. Default: 'True'.
+  -- ^ Prepare hot statements once per connection. Set with 'setPreparedStatements'. Default: 'True'.
   }
 
 hasqlDriver :: Driver Hasql.Connection HasqlConfig
@@ -138,11 +140,6 @@ instance (MonadUnliftIO m) => MonadArbiter (HasqlDb registry m) where
   runHandlerWithConnection = hasqlRunHandlerWithConnection
   getListener = asks listener
 
--- | Close the idle connections in the env's pool. Connections in use stay open and go
--- back to the pool. The pool stays usable.
-destroyHasqlEnv :: (MonadIO m) => HasqlEnv registry -> m ()
-destroyHasqlEnv = destroyEnv
-
 -- | Run a 'HasqlDb' action in its env.
 runHasqlDb :: HasqlEnv registry -> HasqlDb registry m a -> m a
 runHasqlDb env = runDb env . unHasqlDb
@@ -165,23 +162,23 @@ inTransaction
   -> SchemaName
   -> HasqlDb registry m a
   -> m a
-inTransaction = inTransactionWith (initialConfig hasqlDriver)
+inTransaction = inTransactionWith id
 
--- | 'inTransaction' with explicit settings, such as prepared statements off.
+-- | 'inTransaction' with adjusted settings, such as @'setPreparedStatements' False@.
 inTransactionWith
   :: forall registry m a
-   . HasqlConfig
-  -- ^ Driver settings
+   . (HasqlEnv registry -> HasqlEnv registry)
+  -- ^ Settings adjustment
   -> Hasql.Connection
   -- ^ Connection with an open transaction
   -> SchemaName
   -> HasqlDb registry m a
   -> m a
-inTransactionWith config conn schemaName =
-  Backend.inTransaction hasqlDriver {initialConfig = config} conn schemaName . unHasqlDb
+inTransactionWith adjust conn schemaName =
+  runDb (adjust (Backend.pinnedEnv hasqlDriver conn schemaName)) . unHasqlDb
 
--- | Create a 'HasqlEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Size worker pools with
--- 'createHasqlEnvWithConfig' and @Arbiter.Worker.poolConfigForWorkers@.
+-- | Create a 'HasqlEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Run worker pools
+-- with 'withHasqlDb' and @Arbiter.Worker.runWorkerPoolsIn@, which size the pool.
 -- While anything listens, the listener holds one pool slot.
 createHasqlEnv
   :: forall registry m
@@ -216,16 +213,39 @@ createHasqlEnvWithConfig
   -> PoolConfig
   -- ^ Pool configuration
   -> m (HasqlEnv registry)
-createHasqlEnvWithConfig _proxy connect = createEnvWithConfig hasqlDriver (acquireOrThrow connect) Hasql.release
+createHasqlEnvWithConfig _proxy connect schemaName config =
+  connectSettings connect <$> createEnvWithConfig hasqlDriver (acquireOrThrow connect) Hasql.release schemaName config
 
 -- | Give the env a dedicated LISTEN connection that takes no pool slot.
 useDedicatedListener :: (MonadIO m) => HasqlConnect -> HasqlEnv registry -> m (HasqlEnv registry)
 useDedicatedListener = Backend.useDedicatedListener . withDedicatedListenConn
 
+connectSettings :: HasqlConnect -> HasqlEnv registry -> HasqlEnv registry
+connectSettings = setPreparedStatements . connectPrepares
+
 acquireOrThrow :: HasqlConnect -> IO Hasql.Connection
 acquireOrThrow connect = acquireConnect connect >>= either (throwIO . HasqlConnectionError) pure
 
--- | Create a 'HasqlEnv' over a caller's own connection pool. While anything listens, the
+-- | Run the body with a function that runs 'HasqlDb' actions over a new pool, then
+-- close the pool's connections. While anything listens, the listener holds one pool
+-- slot.
+withHasqlDb
+  :: forall registry m b
+   . (MonadUnliftIO m)
+  => Proxy registry
+  -- ^ Type-level job payload registry
+  -> HasqlConnect
+  -- ^ Connection settings
+  -> SchemaName
+  -> PoolConfig
+  -- ^ Pool configuration
+  -> ((forall a. HasqlDb registry m a -> m a) -> m b)
+  -> m b
+withHasqlDb _proxy connect schemaName config use =
+  Backend.withEnvWithConfig hasqlDriver (acquireOrThrow connect) Hasql.release schemaName config (\env -> use (runHasqlDb (connectSettings connect env)))
+
+-- | Create a 'HasqlEnv' over a caller's own connection pool. Size it for workers with
+-- @Arbiter.Worker.poolConfigForWorkers@. While anything listens, the
 -- listener holds one pool slot.
 createHasqlEnvWithPool
   :: forall registry m
@@ -238,7 +258,8 @@ createHasqlEnvWithPool
   -> m (HasqlEnv registry)
 createHasqlEnvWithPool _proxy = createEnvWithPool hasqlDriver
 
--- | Enable or disable prepared statements on the hot path. On by default. Needs direct
--- connections or a pooler that supports them.
+-- | Enable or disable prepared statements on the hot path, for an env made over a
+-- caller's pool or connection. Envs made from a 'HasqlConnect' take the setting from
+-- 'withoutPreparedStatements'.
 setPreparedStatements :: Bool -> HasqlEnv registry -> HasqlEnv registry
 setPreparedStatements flag env = env {driverConfig = HasqlConfig {preparedStatements = flag}}

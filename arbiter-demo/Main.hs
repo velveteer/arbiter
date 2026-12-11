@@ -8,13 +8,14 @@ import Arbiter.Concurrency qualified as Conc
 import Arbiter.Core qualified as Arb
 import Arbiter.Core.Enum qualified as Enum
 import Arbiter.Core.Threads qualified as Threads
+import Arbiter.Hasql qualified as ArbH
+import Arbiter.Hasql.Compat (runSQL)
 import Arbiter.Migrations qualified as Mig
 import Arbiter.Otel qualified as Otel
 import Arbiter.RateLimit qualified as RL
 import Arbiter.Servant qualified as Servant
 import Arbiter.Servant.OpenApi qualified as OpenApi
 import Arbiter.Servant.UI qualified as ServantUI
-import Arbiter.Simple qualified as ArbS
 import Arbiter.Worker qualified as Worker
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.Async (race_)
@@ -35,9 +36,9 @@ import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple qualified as PG
-import Database.PostgreSQL.Simple.Types qualified as PGT
+import Data.Text.Encoding qualified as TE
 import GHC.Generics (Generic)
+import Hasql.Connection qualified as Hasql
 import Network.Wai.Handler.Warp
   ( defaultSettings
   , runSettings
@@ -52,6 +53,7 @@ import Network.Wai.Middleware.RequestLogger (logStdout)
 import OpenTelemetry.Attributes qualified as Attr
 import OpenTelemetry.Instrumentation.Wai (newOpenTelemetryWaiMiddleware)
 import OpenTelemetry.Trace.Core qualified as Trace
+import Pqi.Ffi qualified as Ffi
 import Servant (Application, serve, (:<|>) (..))
 import Servant.Swagger.UI (SwaggerSchemaUI, swaggerSchemaUIServer)
 import System.Environment (lookupEnv)
@@ -102,7 +104,7 @@ type DemoAPI =
     :<|> ServantUI.AdminUI
 
 -- | The demo application. @mDevDir@ serves the dashboard from disk when set.
-demoApp :: Maybe FilePath -> Servant.ArbiterServerConfig (ArbS.SimpleDb DemoRegistry IO) -> Application
+demoApp :: Maybe FilePath -> Servant.ArbiterServerConfig (ArbH.HasqlDb DemoRegistry IO) -> Application
 demoApp mDevDir config =
   serve (Proxy @DemoAPI) $
     Servant.arbiterServer config
@@ -173,8 +175,9 @@ runDemo tel = do
   port <- envOr "PORT" defaultPort
   let schema = T.pack schemaStr
   putStrLn "Resetting schema..."
-  bracket (PG.connectPostgreSQL connStr) PG.close $ \conn ->
-    void $ PG.execute conn "DROP SCHEMA IF EXISTS ? CASCADE" (PG.Only (PGT.Identifier schema))
+  let connect = ArbH.toHasqlConnect Ffi.adapter connStr
+  bracket (ArbH.acquireConnect connect >>= either die pure) Hasql.release $ \conn ->
+    runSQL conn (TE.encodeUtf8 ("DROP SCHEMA IF EXISTS " <> quoteIdent schema <> " CASCADE"))
 
   putStrLn "Running migrations..."
   migrationResult <-
@@ -188,22 +191,24 @@ runDemo tel = do
     Mig.MigrationError err -> die $ "Migration failed: " <> err
 
   -- Producer env for seeding and the background load generator.
-  producerEnv <- ArbS.createSimpleEnv (Proxy @DemoRegistry) connStr schema
+  producerEnv <- ArbH.createHasqlEnv (Proxy @DemoRegistry) connect schema
 
   putStrLn "Seeding demo data..."
   seedDemoData producerEnv
 
   putStrLn ""
   putStrLn "Setting up server..."
-  serverConfig <- Servant.createArbiterServer (ArbS.runSimpleDb producerEnv)
+  serverConfig <- Servant.createArbiterServer (ArbH.runHasqlDb producerEnv)
   putStrLn "Server ready"
 
   putStrLn "Creating worker configs..."
-  demoWorkerCfg <- simpleWorker demoTuning [demoTicker]
-  emailWorkerCfg <- simpleWorker emailTuning [emailDigest]
-  notifWorkerCfg <- simpleWorker notifyTuning [notifBroadcast]
-  bulkWorkerCfg <- mkBulkWorker
-  pipelineWorkerCfg <- mkPipelineWorker
+  workers <-
+    DemoWorkers
+      <$> simpleWorker demoTuning [demoTicker]
+      <*> simpleWorker emailTuning [emailDigest]
+      <*> simpleWorker notifyTuning [notifBroadcast]
+      <*> mkBulkWorker
+      <*> mkPipelineWorker
   putStrLn "Workers configured"
 
   let policy =
@@ -230,13 +235,6 @@ runDemo tel = do
   putStrLn "Press Ctrl+C to stop"
   putStrLn ""
 
-  let workers =
-        [ Worker.namedWorkerPool demoWorkerCfg
-        , Worker.namedWorkerPool emailWorkerCfg
-        , Worker.namedWorkerPool notifWorkerCfg
-        , Worker.namedWorkerPool bulkWorkerCfg
-        , Worker.namedWorkerPool pipelineWorkerCfg
-        ]
   let handler = Signals.Catch $ Worker.shutdownWorkerPools workers
   void $ Signals.installHandler Signals.sigTERM handler Nothing
   void $ Signals.installHandler Signals.sigINT handler Nothing
@@ -268,19 +266,31 @@ runDemo tel = do
     putStrLn $ "Burst load: ~" <> show burstSize <> " jobs every ~" <> show burstSec <> "s into bulk_queue"
     void $ forkIO $ burstPulse producerEnv burstSec burstSize burstGroups
 
-  poolCfg <- Worker.poolConfigForWorkers workers
-  workerEnv <- ArbS.createSimpleEnvWithConfig (Proxy @DemoRegistry) connStr schema poolCfg
-
   putStrLn $ "Telemetry: " <> T.unpack (Otel.telemetrySummary tel)
   race_
-    (ArbS.runSimpleDb workerEnv $ Otel.runWorkerPoolsWith tel Worker.defaultLogConfig workers)
+    (Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb (Proxy @DemoRegistry) connect schema) workers)
     (runSettings (setPort port defaultSettings) app)
+
+-- | A double-quoted SQL identifier.
+quoteIdent :: Text -> Text
+quoteIdent ident = "\"" <> T.replace "\"" "\"\"" ident <> "\""
 
 -- ---------------------------------------------------------------------------
 -- Worker configs
 -- ---------------------------------------------------------------------------
 
-type DemoM = ArbS.SimpleDb DemoRegistry IO
+type DemoM = ArbH.HasqlDb DemoRegistry IO
+
+-- | One worker pool per demo queue.
+data DemoWorkers = DemoWorkers
+  { demoPool :: Worker.WorkerConfig DemoM DemoPayload
+  , emailPool :: Worker.WorkerConfig DemoM EmailPayload
+  , notificationPool :: Worker.WorkerConfig DemoM NotificationPayload
+  , bulkPool :: Worker.WorkerConfig DemoM BulkPayload
+  , pipelinePool :: Worker.WorkerConfig DemoM PipelinePayload
+  }
+  deriving stock (Generic)
+  deriving anyclass (Worker.WorkerPools DemoM)
 
 -- | Seconds in one minute.
 secondsPerMinute :: Int
@@ -392,8 +402,8 @@ chunkFindings name
 -- | Seed a varied initial dataset across every queue and every status the
 -- admin UI can show: ready, scheduled, suspended, backoff, in-flight (as
 -- workers claim jobs), and dead-letter.
-seedDemoData :: ArbS.SimpleEnv DemoRegistry -> IO ()
-seedDemoData env = ArbS.runSimpleDb env $ do
+seedDemoData :: ArbH.HasqlEnv DemoRegistry -> IO ()
+seedDemoData env = ArbH.runHasqlDb env $ do
   seedPipeline
   seedQueues
   liftIO $ putStrLn "  Seeded jobs across demo_queue, email_queue, notifications, and pipeline"
@@ -520,14 +530,14 @@ demoTasks =
   ]
 
 -- | Background load generator. A small pulse of jobs every @sec@ seconds.
-loadPulse :: ArbS.SimpleEnv DemoRegistry -> Int -> IO ()
+loadPulse :: ArbH.HasqlEnv DemoRegistry -> Int -> IO ()
 loadPulse env sec = traverse_ pulse (enumFrom (0 :: Int))
   where
     -- Archive one job in @every@.
     keepEvery every tick = if tick `mod` every == 0 then Just archiveRetention else Nothing
     pulse tick = do
       threadDelay (Threads.micros (fromIntegral sec))
-      ArbS.runSimpleDb env $ do
+      ArbH.runHasqlDb env $ do
         void $
           Arb.insertJob
             ( Arb.setArchiveFor (keepEvery demoArchiveEvery tick)
@@ -548,7 +558,7 @@ loadPulse env sec = traverse_ pulse (enumFrom (0 :: Int))
 -- | Burst load. Every @sec@ seconds (jittered by half), insert @size@ jobs as
 -- back-to-back multi-row inserts, with a four-times spike every fifth round.
 -- Half of each burst joins one of @groups@ group keys.
-burstPulse :: ArbS.SimpleEnv DemoRegistry -> Int -> Int -> Int -> IO ()
+burstPulse :: ArbH.HasqlEnv DemoRegistry -> Int -> Int -> Int -> IO ()
 burstPulse env sec size groups = traverse_ pulse (enumFrom (0 :: Int))
   where
     perStatement = 250
@@ -565,7 +575,7 @@ burstPulse env sec size groups = traverse_ pulse (enumFrom (0 :: Int))
             [ grouped index (Arb.defaultJob (BulkTask ("burst " <> Enum.showText tick <> " #" <> Enum.showText index)))
             | index <- [1 .. total]
             ]
-      ArbS.runSimpleDb env $ traverse_ (void . Arb.insertJobsBatch_) (chunksOf perStatement jobs)
+      ArbH.runHasqlDb env $ traverse_ (void . Arb.insertJobsBatch_) (chunksOf perStatement jobs)
 
 -- | Split into chunks of at most @chunkSize@.
 chunksOf :: Int -> [a] -> [[a]]
@@ -581,7 +591,7 @@ quickChunkSets =
   ]
 
 -- | Insert a small rollup every @sec@ seconds. Its root archives its merged result.
-pipelinePulse :: ArbS.SimpleEnv DemoRegistry -> Int -> IO ()
+pipelinePulse :: ArbH.HasqlEnv DemoRegistry -> Int -> IO ()
 pipelinePulse env sec = traverse_ pulse (enumFrom (0 :: Int))
   where
     pulse tick = do
@@ -590,7 +600,7 @@ pipelinePulse env sec = traverse_ pulse (enumFrom (0 :: Int))
       let chosen = quickChunkSets NE.!! pick
           root = Arb.setArchiveFor (Just archiveRetention) $ Arb.defaultJob (AggregateResults ("quick-report-" <> Enum.showText tick))
           leaves = Arb.leaf . Arb.defaultJob . ProcessChunk <$> chosen
-      ArbS.runSimpleDb env $ void $ Arb.insertJobTree (Arb.rollup root leaves)
+      ArbH.runHasqlDb env $ void $ Arb.insertJobTree (Arb.rollup root leaves)
 
 demoTracer :: (MonadIO m) => m Trace.Tracer
 demoTracer = do

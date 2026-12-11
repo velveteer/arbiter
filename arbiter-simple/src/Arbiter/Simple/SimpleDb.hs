@@ -25,7 +25,7 @@ module Arbiter.Simple.SimpleDb
   , createSimpleEnv
   , createSimpleEnvWithConfig
   , createSimpleEnvWithPool
-  , destroySimpleEnv
+  , withSimpleDb
   , disableListener
   , useDedicatedListener
   ) where
@@ -38,7 +38,6 @@ import Arbiter.Core.Backend
   , PoolState (..)
   , createEnvWithConfig
   , createEnvWithPool
-  , destroyEnv
   , disableListener
   , runDb
   )
@@ -104,11 +103,6 @@ instance (MonadUnliftIO m) => MonadArbiter (SimpleDb registry m) where
   runHandlerWithConnection = simpleRunHandlerWithConnection
   getListener = asks listener
 
--- | Close the idle connections in the env's pool. Connections in use stay open and go
--- back to the pool. The pool stays usable.
-destroySimpleEnv :: (MonadIO m) => SimpleEnv registry -> m ()
-destroySimpleEnv = destroyEnv
-
 -- | Run a 'SimpleDb' action in its env.
 runSimpleDb :: SimpleEnv registry -> SimpleDb registry m a -> m a
 runSimpleDb env = runDb env . unSimpleDb
@@ -133,8 +127,8 @@ inTransaction
   -> m a
 inTransaction conn schemaName = Backend.inTransaction simpleDriver conn schemaName . unSimpleDb
 
--- | Create a 'SimpleEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Size worker pools with
--- 'createSimpleEnvWithConfig' and @Arbiter.Worker.poolConfigForWorkers@.
+-- | Create a 'SimpleEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Run worker pools
+-- with 'withSimpleDb' and @Arbiter.Worker.runWorkerPoolsIn@, which size the pool.
 -- While anything listens, the listener holds one pool slot.
 createSimpleEnv
   :: forall registry m
@@ -172,7 +166,31 @@ createSimpleEnvWithConfig
   -> m (SimpleEnv registry)
 createSimpleEnvWithConfig _proxy connStr = createEnvWithConfig simpleDriver (connectPostgreSQL connStr) close
 
--- | Create a 'SimpleEnv' over a caller's own connection pool. While anything listens, the
+-- | Run the body with a function that runs 'SimpleDb' actions over a new pool, then
+-- close the pool's connections. While anything listens, the listener holds one pool
+-- slot.
+--
+-- @
+-- ArbS.withSimpleDb (Proxy \@MyRegistry) connStr \"arbiter\" defaultPoolConfig $ \\run ->
+--   run $ Arb.insertJob (Arb.defaultJob myPayload)
+-- @
+withSimpleDb
+  :: forall registry m b
+   . (MonadUnliftIO m)
+  => Proxy registry
+  -- ^ Type-level job payload registry
+  -> ByteString
+  -- ^ PostgreSQL connection string
+  -> SchemaName
+  -> PoolConfig
+  -- ^ Pool configuration
+  -> ((forall a. SimpleDb registry m a -> m a) -> m b)
+  -> m b
+withSimpleDb _proxy connStr schemaName config use =
+  Backend.withEnvWithConfig simpleDriver (connectPostgreSQL connStr) close schemaName config (\env -> use (runSimpleDb env))
+
+-- | Create a 'SimpleEnv' over a caller's own connection pool. Size it for workers with
+-- @Arbiter.Worker.poolConfigForWorkers@. While anything listens, the
 -- listener holds one pool slot.
 createSimpleEnvWithPool
   :: forall registry m

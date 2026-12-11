@@ -13,6 +13,8 @@ module Arbiter.Hasql.Compat
   , HasqlSettings
   , HasqlConnect
   , toHasqlConnect
+  , withoutPreparedStatements
+  , connectPrepares
   , acquireConnect
   , withDedicatedListenConn
   ) where
@@ -53,20 +55,31 @@ runSQL conn sql =
 lenientText :: ByteString -> Text
 lenientText = TE.decodeUtf8With TE.lenientDecode
 
--- | Connection settings: transport adapter (for example @Pqi.Ffi.adapter@) and connection string.
-data HasqlConnect = HasqlConnect PQ.Adapter ByteString
+-- | Connection settings: transport adapter (for example @Pqi.Ffi.adapter@), connection
+-- string, and whether hot statements are prepared.
+data HasqlConnect = HasqlConnect PQ.Adapter ByteString Bool
 
--- | Connection settings from a pqi adapter and a connection string.
+-- | Connection settings from a pqi adapter and a connection string, with prepared
+-- statements on.
 toHasqlConnect :: PQ.Adapter -> ByteString -> HasqlConnect
-toHasqlConnect = HasqlConnect
+toHasqlConnect adapter connStr = HasqlConnect adapter connStr True
+
+-- | Turn prepared statements off, for a pooler that does not support them, such as
+-- PgBouncer in transaction mode.
+withoutPreparedStatements :: HasqlConnect -> HasqlConnect
+withoutPreparedStatements (HasqlConnect adapter connStr _) = HasqlConnect adapter connStr False
+
+-- | Whether an env opened with these settings prepares hot statements.
+connectPrepares :: HasqlConnect -> Bool
+connectPrepares (HasqlConnect _ _ prepares) = prepares
 
 -- | Open a connection. A failure comes back as its description.
 acquireConnect :: HasqlConnect -> IO (Either String Hasql.Connection)
-acquireConnect (HasqlConnect adapter connStr) = first show <$> Hasql.acquire adapter (hasqlSettings connStr)
+acquireConnect (HasqlConnect adapter connStr _) = first show <$> Hasql.acquire adapter (hasqlSettings connStr)
 
 -- | Run the listener loop on a driver connection of its own.
 withDedicatedListenConn :: HasqlConnect -> (ListenConn -> IO a) -> IO a
-withDedicatedListenConn (HasqlConnect adapter connStr) = withDriverListenConn (pqiConnectDriver adapter) toListenConn connStr
+withDedicatedListenConn (HasqlConnect adapter connStr _) = withDriverListenConn (pqiConnectDriver adapter) toListenConn connStr
 
 -- | Whether the connection is in a transaction block, valid or aborted.
 connectionInTransaction :: Hasql.Connection -> IO Bool

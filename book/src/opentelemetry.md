@@ -13,7 +13,9 @@ main = Otel.withTelemetryFromEnv $ \tel ->
 
 `Otel.runWorkerPoolsIn`, `Otel.runWorkerPools` and `Otel.runSelectedWorkerPools`
 take the handle first and otherwise match the `Arbiter.Worker` functions. Each
-instruments the pools and runs the gauges. Install the handle once per process.
+instruments the pools and runs the gauges. The gauges take one pool connection,
+which `Otel.runWorkerPoolsIn` adds to the pool it opens. Size a pool you open
+yourself one above `poolConfigForWorkers`. Install the handle once per process.
 
 Standard `OTEL_*` variables configure the SDK. `OTEL_SDK_DISABLED=true` turns
 it off. Logs go to OTel and to the configured log destination, with the job

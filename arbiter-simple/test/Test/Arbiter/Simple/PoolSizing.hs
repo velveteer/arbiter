@@ -1,18 +1,21 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 
--- | poolConfigForWorkers sizes the pool to the enabled workers.
+-- | poolConfigForWorkers and runWorkerPoolsIn size the pool to the enabled workers.
 module Test.Arbiter.Simple.PoolSizing (spec) where
 
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (defaultJob)
 import Arbiter.Core.MonadArbiter (JobHandler)
-import Arbiter.Core.PoolConfig (poolSize)
+import Arbiter.Core.PoolConfig (PoolConfig, defaultPoolConfig, poolSize)
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Test.Fixtures (WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil)
 import Arbiter.Test.Setup (cleanupOnce, setupOnce)
-import Arbiter.Worker (namedWorkerPool, poolConfigForWorkers, runWorkerPools)
+import Arbiter.Worker
+  ( poolConfigForWorkers
+  , runWorkerPoolsIn
+  )
 import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config
   ( WorkerConfig (..)
@@ -26,7 +29,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import Data.Either (isLeft)
 import Data.Foldable (for_)
-import Data.IORef (newIORef, readIORef)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -35,10 +38,7 @@ import UnliftIO.Async (withAsync)
 
 import Arbiter.Simple
   ( SimpleDb
-  , createSimpleEnv
-  , createSimpleEnvWithConfig
-  , destroySimpleEnv
-  , runSimpleDb
+  , withSimpleDb
   )
 
 type SizingTestRegistry = '[Queue "arbiter_worker_sizing_test" WorkerTestPayload]
@@ -52,7 +52,11 @@ sizedWorkers = 3
 
 -- | Pool connections each handler thread needs.
 connectionsPerWorker :: Int
-connectionsPerWorker = 2
+connectionsPerWorker = 1
+
+-- | Pool connections each pool's background threads need.
+backgroundConnections :: Int
+backgroundConnections = 5
 
 -- | Pool connections the listener holds.
 listenerConnections :: Int
@@ -86,6 +90,17 @@ spec connStr = do
       config <- transactionalWorkerConfig 1 handler :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
       validateWorkerConfig config {cronJobs = [nightly], retiredCronJobs = ["nightly"]} `shouldSatisfy` isLeft
 
+    it "adds a connection for a pool with cron jobs" $ do
+      let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
+          handler _conn _job = pure ()
+      Right nightly <- pure (cronJob "nightly" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (SimpleTask "nightly")))
+      config <-
+        transactionalWorkerConfig sizedWorkers handler
+          :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
+      plain <- poolConfigForWorkers config
+      withCron <- poolConfigForWorkers config {cronJobs = [nightly]}
+      poolSize withCron `shouldBe` poolSize plain + 1
+
   beforeAll (setupOnce connStr testSchema testSchema True) $
     describe "pool sizing" $
       it "sizes the pool for the workers and processes jobs" $ do
@@ -94,17 +109,22 @@ spec connStr = do
         let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
             handler _conn _job = liftIO $ bumpRef ref
         config <- transactionalWorkerConfig sizedWorkers handler
-        let pools = [namedWorkerPool config {pollInterval = 0.2, jitter = NoJitter}]
-        poolCfg <- poolConfigForWorkers pools
-        poolSize poolCfg `shouldBe` connectionsPerWorker * sizedWorkers + listenerConnections
-        env <- createSimpleEnvWithConfig (Proxy @SizingTestRegistry) connStr testSchema poolCfg
-        withAsync (runSimpleDb env $ runWorkerPools pools) $ \_ -> do
-          producer <- createSimpleEnv (Proxy @SizingTestRegistry) connStr testSchema
-          for_ [1 :: Int .. 6] $ \jobIndex ->
-            runSimpleDb producer
-              $ void
-              $ HL.insertJob (defaultJob (SimpleTask (T.pack ("sizing " <> show jobIndex))))
-          waitUntil 10_000 $ (== 6) <$> readIORef ref
-          readIORef ref >>= (`shouldBe` 6)
-          destroySimpleEnv producer
-        destroySimpleEnv env
+        sizedRef <- newIORef (Nothing :: Maybe PoolConfig)
+        let pools = config {pollInterval = 0.2, jitter = NoJitter}
+            sizedWorkerRun =
+              runWorkerPoolsIn
+                ( \poolCfg body -> do
+                    writeIORef sizedRef (Just poolCfg)
+                    withSimpleDb (Proxy @SizingTestRegistry) connStr testSchema poolCfg body
+                )
+                pools
+        withAsync sizedWorkerRun $ \_ ->
+          withSimpleDb (Proxy @SizingTestRegistry) connStr testSchema defaultPoolConfig $ \run -> do
+            for_ [1 :: Int .. 6] $ \jobIndex ->
+              run
+                $ void
+                $ HL.insertJob (defaultJob (SimpleTask (T.pack ("sizing " <> show jobIndex))))
+            waitUntil 10_000 $ (== 6) <$> readIORef ref
+            readIORef ref >>= (`shouldBe` 6)
+        fmap poolSize <$> readIORef sizedRef
+          >>= (`shouldBe` Just (connectionsPerWorker * sizedWorkers + backgroundConnections + listenerConnections))

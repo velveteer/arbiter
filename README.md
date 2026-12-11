@@ -94,10 +94,7 @@ main :: IO ()
 main = do
   -- One pool of five worker threads, each handler in a transaction
   config <- Worker.transactionalWorkerConfig 5 processEmail
-  let workers = [Worker.namedWorkerPool config]
-  poolCfg <- Worker.poolConfigForWorkers workers
-  env <- ArbS.createSimpleEnvWithConfig (Proxy @AppRegistry) connStr "arbiter" poolCfg
-  ArbS.runSimpleDb env $ Worker.runWorkerPools workers
+  Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") config
 
 processEmail :: Arb.JobHandler (ArbS.SimpleDb AppRegistry IO) EmailPayload ()
 processEmail _conn job = case Arb.payload job of

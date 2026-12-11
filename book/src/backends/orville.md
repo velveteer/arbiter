@@ -33,22 +33,28 @@ For `LISTEN/NOTIFY`, build a `Listener` with `newLibPQListener` from
 `arbiter-libpq` and the pool's connection string, and put it in the
 `OrvilleEnv`. `Nothing` polls.
 
-Size the Orville pool with `poolConfigForWorkers`:
+`runWorkerPoolsIn` passes the pool size the workers need to a `DbBracket`,
+which opens the Orville pool and runs actions over it:
 
 ```haskell
 import Arbiter.LibPQ (newLibPQListener)
 import Arbiter.Orville qualified as ArbO
 
+withOrville :: ArbO.OrvilleEnv AppRegistry -> Worker.DbBracket (ArbO.OrvilleDb AppRegistry AppM)
+withOrville arbiterEnv poolCfg body = do
+  orvillePool <- O.createConnectionPool (ArbO.toOrvilleConnectionOptions connStr poolCfg)
+  let orvilleState = O.newOrvilleState O.defaultErrorDetailLevel orvillePool
+  body (runAppM orvilleState . ArbO.runOrvilleDb arbiterEnv)
+
 main :: IO ()
 main = do
-  poolCfg <- Worker.poolConfigForWorkers workers
-  orvillePool <- O.createConnectionPool (ArbO.toOrvilleConnectionOptions connStr poolCfg)
   listen <- newLibPQListener connStr
-  let orvilleState = O.newOrvilleState O.defaultErrorDetailLevel orvillePool
-      arbiterEnv = ArbO.OrvilleEnv {ArbO.schema = "arbiter", ArbO.listener = Just listen}
-  runAppM orvilleState . ArbO.runOrvilleDb arbiterEnv $
-    Worker.runWorkerPools workers
+  let arbiterEnv = ArbO.OrvilleEnv {ArbO.schema = "arbiter", ArbO.listener = Just listen}
+  Worker.runWorkerPoolsIn (withOrville arbiterEnv) workers
 ```
+
+To open the pool yourself, size it with `poolConfigForWorkers` and run
+`Worker.runWorkerPools workers` inside `runOrvilleDb`.
 
 `AppM` needs `MonadOrville` and `MonadUnliftIO`. An application that wants
 `AppM` itself to be the `MonadArbiter` instance can write one from the

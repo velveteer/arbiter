@@ -31,6 +31,7 @@ import Arbiter.Worker.Config
   , ackAll
   , batchedWorkerConfig
   , transactionalWorkerConfig
+  , workerId
   )
 import Arbiter.Worker.Heartbeat (PoolGuard, newHeartbeatGuard)
 import Arbiter.Worker.Heartbeat.Guard (Batch (..), guardBatch, leaseExpiredReason, reclaimedReason, runHeartbeatGuard)
