@@ -466,6 +466,21 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         runUntil 1
         runUntil 2
 
+      it "honors a shutdown requested between runs" $ \env -> do
+        processedRef <- newIORef (0 :: Int)
+        let handler :: JobRead payload -> m ()
+            handler _ = liftIO (bumpRef processedRef)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        let cfg = config {pollInterval = 0.1}
+        void $ runM env (HL.insertJob (defaultJob (mkSimple "between-runs")))
+        withLinkedAsync (runM env $ runWorkerPool cfg) $ \worker -> do
+          waitUntil 10_000 $ (== 1) <$> readIORef processedRef
+          shutdownWorkerPool cfg
+          void (Async.waitCatch worker)
+        shutdownWorkerPool cfg
+        rerun <- timeout 10_000_000 (runM env $ runWorkerPool cfg)
+        rerun `shouldBe` Just ()
+
     describe "Batched Job Mode" $ do
       it "ackAll skips a job reclaimed mid-batch" $ \env -> do
         successRef <- newIORef ([] :: [payload])

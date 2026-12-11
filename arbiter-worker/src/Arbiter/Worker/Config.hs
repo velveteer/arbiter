@@ -5,30 +5,30 @@
 module Arbiter.Worker.Config
   ( -- * Worker configuration
     WorkerConfig
-    ( workerCount
-    , handlerMode
-    , pollInterval
-    , visibilityTimeout
-    , jobHeartbeatInterval
-    , maxJobDuration
-    , workerHeartbeatInterval
-    , backoffStrategy
-    , jitter
-    , observabilityHooks
-    , onMaintenance
-    , livenessFile
-    , gracefulShutdownTimeout
-    , logConfig
-    , cronJobs
-    , retiredCronJobs
-    , reaperInterval
-    , reaperSparseInterval
-    , reaperBucketIdle
-    , reaperTimeout
-    , workerHost
-    , workerMetadata
-    , workerStaleThreshold
-    )
+      ( workerCount
+      , handlerMode
+      , pollInterval
+      , visibilityTimeout
+      , jobHeartbeatInterval
+      , maxJobDuration
+      , workerHeartbeatInterval
+      , backoffStrategy
+      , jitter
+      , observabilityHooks
+      , onMaintenance
+      , livenessFile
+      , gracefulShutdownTimeout
+      , logConfig
+      , cronJobs
+      , retiredCronJobs
+      , reaperInterval
+      , reaperSparseInterval
+      , reaperBucketIdle
+      , reaperTimeout
+      , workerHost
+      , workerMetadata
+      , workerStaleThreshold
+      )
   , workerId
   , transactionalWorkerConfig
   , manualWorkerConfig
@@ -151,8 +151,6 @@ data WorkerRuntime = WorkerRuntime
   , runtimePauseEpoch :: TVar Word64
   , runtimeHeartbeatSignal :: TMVar ()
   , runtimeListenerReadyVar :: TVar Bool
-  , runtimeStarted :: TVar Bool
-  -- ^ Set by the first run. Each later run resets the runtime.
   }
 
 -- | Configuration for a worker pool.
@@ -520,7 +518,6 @@ mkDefaultConfig workerCnt mode = do
   pauseTVar <- newTVarIO False
   pauseEpochTVar <- newTVarIO 0
   listenerReadyTVar <- newTVarIO False
-  startedTVar <- newTVarIO False
   uuid <- liftIO UUID.nextRandom
   tmpDir <- liftIO getTemporaryDirectory
   host <- liftIO getHostName
@@ -545,7 +542,6 @@ mkDefaultConfig workerCnt mode = do
             , runtimePauseEpoch = pauseEpochTVar
             , runtimeHeartbeatSignal = heartbeatTMVar
             , runtimeListenerReadyVar = listenerReadyTVar
-            , runtimeStarted = startedTVar
             }
       , livenessFile = Just livenessPath
       , gracefulShutdownTimeout = Just defaultGracefulShutdownTimeout
@@ -605,16 +601,14 @@ getWorkerState config = STM.atomically $ readEffectiveState config
 getListenerReady :: (MonadIO m) => WorkerConfig n payload -> m Bool
 getListenerReady config = STM.readTVarIO (listenerReadyVar config)
 
--- | Return the runtime a previous run left behind to its starting state. The first
--- run keeps it, including a shutdown requested before the run began.
+-- | Return the runtime to its starting state when a run ends. A shutdown requested
+-- between runs is kept for the next run.
 resetRuntime :: (MonadIO m) => WorkerConfig n payload -> m ()
 resetRuntime config = liftIO . STM.atomically $ do
-  started <- STM.swapTVar (runtimeStarted runtime) True
-  when started $ do
-    STM.writeTVar (runtimeStateVar runtime) Running
-    writePause config False
-    void $ STM.tryTakeTMVar (runtimeHeartbeatSignal runtime)
-    STM.writeTVar (runtimeListenerReadyVar runtime) False
+  STM.writeTVar (runtimeStateVar runtime) Running
+  writePause config False
+  void $ STM.tryTakeTMVar (runtimeHeartbeatSignal runtime)
+  STM.writeTVar (runtimeListenerReadyVar runtime) False
   where
     runtime = workerRuntime config
 
