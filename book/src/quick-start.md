@@ -63,37 +63,33 @@ CREATE SCHEMA IF NOT EXISTS arbiter;
 GRANT USAGE, CREATE ON SCHEMA arbiter TO your_app_user;
 ```
 
-Rerun the migrations after changing `enableNotifications`,
-`enableEventStreaming`, or `rateLimitDurability`. Do not edit the migration history.
-
-Replicas can migrate concurrently. `migrationLockTimeout` bounds the wait for
-the migration lock, unbounded by default. A transaction-mode pooler cannot
-serialize migration sessions.
+Rerun after changing `enableNotifications`, `enableEventStreaming`, or
+`rateLimitDurability`. Never edit the migration history. Replicas can migrate concurrently, except through a
+transaction-mode pooler. `migrationLockTimeout` bounds the lock wait.
 
 ### Removing a Queue
 
-Removing a queue from the registry leaves its tables and data in place. To drop
-it, name it in `retiredQueues`:
+Dropping a queue from the registry leaves its tables. Retire it to drop them:
 
 ```haskell
+-- Stop producing to old_email_queue first. Each migrate retries the drop
+-- until the queue is empty, unlocked and has no live worker.
 config = Mig.defaultMigrationConfig {Mig.retiredQueues = ["old_email_queue"]}
 ```
 
-Each migrate drops a retired queue's tables, trigger functions, schedules,
-worker rows and migration history in one transaction. A migrate skips the
-queue while a live worker serves it, while it or its DLQ holds jobs, or while
-another transaction holds a lock on one of its tables, and still succeeds. The
-next migrate tries the drop again. Stop producing to a queue before retiring
-it. A producer still inserting into it fails once the drop goes through. Once
-the queue is gone the entry does nothing. Remove it whenever convenient.
+Find and drop leftovers by hand:
 
-`orphanedQueues` lists the queues the schema records that a registry lacks.
-`dropQueue` drops one queue directly and returns why it refused.
-`forceDropQueue` also drops a queue that holds jobs or that workers serve, and
-releases its concurrency slots. It waits up to `migrationLockTimeout` for the
-migration lock and again for other transactions' locks on the queue's tables.
-Stop the queue's workers and producers first, or their next statement on it
-fails.
+```haskell
+orphans <- Mig.orphanedQueues (Proxy @AppRegistry) connStr "arbiter"
+for_ orphans $ \queue -> do
+  result <- Mig.dropQueue connStr "arbiter" Mig.defaultMigrationConfig queue
+  case result of
+    Mig.MigrationSuccess -> putStrLn ("dropped " <> show queue)
+    Mig.MigrationError why -> putStrLn ("kept " <> show queue <> ": " <> why)
+```
+
+`forceDropQueue` drops a queue that still holds jobs or has workers. Stop its
+workers and producers first.
 
 ## Inserting Jobs
 
@@ -143,10 +139,7 @@ main :: IO ()
 main = do
   -- One pool of five worker threads, each handler in a transaction
   config <- Worker.transactionalWorkerConfig 5 processEmail
-  let workers = [Worker.namedWorkerPool config]
-  poolCfg <- Worker.poolConfigForWorkers workers
-  env <- ArbS.createSimpleEnvWithConfig (Proxy @AppRegistry) connStr "arbiter" poolCfg
-  ArbS.runSimpleDb env $ Worker.runWorkerPools workers
+  Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") config
 
 processEmail :: Arb.JobHandler (ArbS.SimpleDb AppRegistry IO) EmailPayload ()
 processEmail conn job = do
@@ -163,6 +156,9 @@ processEmail conn job = do
         "INSERT INTO email_log (recipient, order_id) VALUES (?, ?)"
         (recipient, orderId)
 ```
+
+`runWorkerPoolsIn` opens a connection pool sized for the workers, runs them,
+and closes the pool when they stop.
 
 `transactionalWorkerConfig` commits the handler's writes and the ack together.
 An exception rolls back, then retries or moves to the DLQ.

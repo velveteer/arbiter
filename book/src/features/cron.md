@@ -38,41 +38,28 @@ let configWithCron =
 | `SkipOverlap` | At most one pending or running job per schedule. |
 | `AllowOverlap` | One job per tick. Ticks can overlap. |
 
-The builder receives a `TickKind` (`Live` for the current minute, `Replay` for
-a catch-up tick) and the tick time.
+The builder gets `Live` or `Replay` (a backfilled tick) and the tick time.
+A tick enqueues on the pool's queue, subject to the overlap policy.
 
-A schedule enqueues one job per tick on its pool's queue. Tree jobs
-[spawn children](job-trees.md#spawning-children-at-runtime) at runtime.
+| Setting | Behavior |
+| --- | --- |
+| `cronJobInTimezone` | DST-aware. `30 2 * * *` skips the spring day with no 02:30. `30 1 * * *` runs once on the fall day with two. `*/5 * * * *` runs through both 01:00 hours. |
+| `Backfill n` | Replays ticks missed in the last `n` seconds. `SkipOverlap` replays only the earliest. |
+| Failed insert | Logged. Skipped once a later tick fires. A `Backfill` schedule retries its newest failed tick. |
 
-**Time zones.** Expressions are UTC. `cronJobInTimezone` takes an
-[IANA name](https://www.iana.org/time-zones). `30 2 * * *` skips a spring
-transition day with no 02:30. `30 1 * * *` runs once on a fall transition day
-with two 01:30s. A `*` minute or hour field (`*/5 * * * *`, `0 * * * *`) runs
-through both 01:00 hours.
+The REST API and admin UI override expression, overlap and time zone. `null`
+restores the value from code. They also set the enabled state, which stays as
+set until changed again.
 
-**Backfill.** `Backfill n` replays ticks missed in the last `n` seconds after
-downtime or a scheduler pause. A `SkipOverlap` schedule replays only the
-earliest missed tick.
-If a tick fails to insert, the scheduler logs the failure and continues with
-later ticks. A failed tick is skipped once a later tick fires. For a `Backfill` schedule, a failed
-newest tick is retried on the next pass.
+## Removing a Schedule
 
-**Runtime overrides.** The REST API and admin UI set a schedule's expression,
-overlap policy, time zone, and enabled state. An override of `null` restores
-the value from code.
-
-**Removing a schedule.** Dropping a schedule from `cronJobs` stops it firing
-but leaves its row, and its overrides, in the schedule list. To delete the row,
-name it in `retiredCronJobs`:
+Removing it from `cronJobs` stops it firing but keeps its row and overrides.
+Retire it to delete the row on the next pool start:
 
 ```haskell
 config {Worker.cronJobs = [healthCheck], Worker.retiredCronJobs = ["nightly-report"]}
 ```
 
-Each pool start deletes the retired schedules that belong to its queue. Jobs a
-schedule already enqueued still run. A name in both lists fails validation.
-Once the row is gone the entry does nothing. Remove it whenever convenient. A
-running pool that still declares a retired schedule logs a warning and stops
-firing it until it restarts.
+Jobs it already enqueued still run.
 
 Schedule type: [`Arbiter.Worker.Cron` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Cron.html).

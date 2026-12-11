@@ -74,7 +74,8 @@ grandparent resumes as if the branch completed.
 transaction. The job wakes when every child has left the main queue.
 
 ```haskell
-batchHandler jobs cbs = for_ jobs $ \job -> do
+-- withDbTransaction holds the children until the batch commits
+batchHandler jobs cbs = Arb.withDbTransaction $ for_ jobs $ \job -> do
   (results, _) <- Worker.mergedChildResults job
   chunks <- discoverChunks (Arb.payload job) results
   case NE.nonEmpty chunks of
@@ -88,23 +89,16 @@ With `transactionalWorkerConfig`, call `Arb.spawnChildren` in the handler. The
 worker's ack suspends the job in the same transaction. Every round stores the
 handler's return value. Return `mempty` from a round that spawns.
 
-- **Hooks.** A spawn round fires `onJobSuccess`.
-- **Attempts.** A spawn refunds the attempt its claim spent. Rounds are
-  unbounded.
-- **Results.** Each spawn deletes the previous round's results.
-- **Crash before commit.** The job is reprocessed and spawns again. Give the
-  children dedup keys when a repeat insert is wrong.
-- **Child in the DLQ.** It wakes the finalizer. Its error is in that round's
-  `mergedChildResults`. The next spawn detaches it. A DLQ retry restores it as
-  a root.
-- **Dedup conflict on a child.** The handler aborts and commits nothing. The
-  abort names the spawning job. Batch siblings are nacked.
-- **Callback after a spawn.** Ignored, with a warning.
-- **Children start before the handler returns.** A batched `spawn` commits at
-  the call. Its children can be claimed, and the finalizer can wake, while the
-  handler is still running. Wrap the handler in `withDbTransaction` to hold them
-  until the batch commits. A transactional handler's children wait for its
-  commit.
+| | |
+| --- | --- |
+| Hooks | a spawn round fires `onJobSuccess` |
+| Attempts | refunded. Rounds are unbounded |
+| Results | each spawn deletes the previous round's |
+| Crash before commit | the job spawns again. Give children dedup keys if that is wrong |
+| Child in the DLQ | wakes the finalizer with the error in `mergedChildResults`. The next spawn detaches it |
+| Dedup conflict on a child | the spawn commits nothing and the job fails as retryable. Batch siblings are nacked |
+| Callback after a spawn | ignored, with a warning |
+| Batched `spawn` without `withDbTransaction` | commits at the call. Children can run before the handler returns |
 
 ## Chunked Data Migration
 

@@ -33,6 +33,8 @@ Every claimed job fires `onJobClaimed`, then one row of:
 | An operator force-cancels the running job | `onJobCancelled` |
 | The job went away mid-flight | `onJobUnavailable` |
 | The handler nacks the job | none |
+| A manual or batched handler returns without settling the job | none. Redelivered after its lease |
+| The job is still running at the shutdown timeout | none |
 
 `onJobHeartbeat` fires on each lease extension of a running job.
 
@@ -48,17 +50,10 @@ let instrumented = Worker.withHooks (myHooks <>) config
 
 ## Hook Restrictions
 
-A hook's return value is ignored. If a hook throws, the worker logs the
-exception at `Warning` and carries on.
-
-`onJobSuccess` reports a completed ack operation, not a durable outer
-transaction commit. In a batched handler's outer transaction, it fires when
-the callback's savepoint is released. If the outer transaction rolls back, the
-job is redelivered and the hook may fire again. See
-[Batched Handlers](batched-handlers.md).
-
-Reaper activity reports through `onMaintenance` on `WorkerConfig`. See
-[Maintenance](maintenance.md).
+A throwing hook is logged at `Warning` and ignored. `onJobSuccess` can fire
+for an ack whose outer transaction later rolls back. See
+[Batched Handlers](batched-handlers.md). Reaper activity goes to
+`onMaintenance` on `WorkerConfig`.
 
 ## Hooks in Another Monad
 

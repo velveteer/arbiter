@@ -33,18 +33,24 @@ schema. A row in `arbiter_gates` decides which caller runs it.
 
 ## Without a Worker Pool
 
-`runMaintenancePass` runs one pass. Call it on a timer:
+A producer-only service, or a sidecar, runs the pass on its own timer:
 
 ```haskell
-let pace =
+maintenance :: ArbS.SimpleEnv AppRegistry -> IO ()
+maintenance env = forever $ do
+  failed <-
+    ArbS.runSimpleDb env $
+      Worker.runMaintenancePass Worker.defaultLogConfig report pace Worker.defaultMaintenanceTimeout
+  unless (null failed) $ alert ("maintenance failed: " <> show failed)
+  threadDelay (300 * 1000000)
+  where
+    pace =
       Worker.MaintenancePace
         { Worker.paceWindow = 300
         , Worker.paceSparseWindow = Worker.defaultMaintenanceSparseInterval
         , Worker.paceBucketIdle = Worker.defaultMaintenanceBucketIdle
         }
-failed <-
-  ArbS.runSimpleDb env $
-    Worker.runMaintenancePass Worker.defaultLogConfig (\_ _ -> pure ()) pace Worker.defaultMaintenanceTimeout
+    report op rows = liftIO $ recordCounter "arbiter_maintenance_rows" (show op) rows
 ```
 
-The REST API runs the same pass at `POST maintenance`.
+Or call `POST /api/maintenance` from a cron job.

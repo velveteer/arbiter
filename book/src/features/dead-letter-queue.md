@@ -25,7 +25,8 @@ One retry restores the whole tree that contains the row, in one statement:
 
 - The root, every descendant in the DLQ, and their finalizers return to the
   main queue.
-- A retry of one fan-out child also restores its failed siblings.
+- A retry of one fan-out child restores its failed siblings only when their
+  parent is in the DLQ too. Under a live parent the child returns alone.
 - A restored finalizer is suspended while it has children in the DLQ or main
   queue. With no children it is ready and uses its stored snapshot.
 - A queued rollup parent is suspended when children are restored below it.
@@ -44,18 +45,15 @@ before the children were deleted.
 
 ## Bulk Retry
 
-`retryFromDLQBatch` retries several entries. `retryDLQFiltered` retries every
-entry the filters match when it starts, oldest first. With no filters it retries
-the whole DLQ. Each tree retries in its own transaction. A failure part way
-leaves the trees already retried in the main queue.
+After an outage, retry what it killed:
 
 ```haskell
--- Every entry whose last error mentions the outage
 count <- Arb.retryDLQFiltered @OrderPayload [Arb.FilterErrorText "connection refused"]
 ```
 
-Both return the number of entries whose retry restored a tree. An entry restored
-with an earlier entry's tree, or one whose parent is gone, is not counted.
+`[]` retries the whole DLQ, oldest first. `retryFromDLQBatch` takes ids and
+retries them in the given order. Each tree retries in its own transaction.
+`count` is the trees restored.
 
 ## Deletion
 
@@ -72,11 +70,8 @@ Arb.setQueueDLQRetention "orders" (Just (30 * 86400)) -- 30 days
 Arb.setQueueDLQRetention "orders" Nothing             -- keep entries
 ```
 
-The retention lives on the queue's `arbiter_queues` row. Every worker pool and
-REST server sharing the schema applies the same value. The reaper deletes entries
-that failed longer ago than the retention, up to 1000 per queue per pass. A purge
-resumes a parent left without children, as `deleteDLQJob` does. `getQueue`
-returns the current retention as `dlqRetention`.
+Every pool and server on the schema shares the value. The reaper purges up to
+1000 entries per queue per pass. `getQueue` returns it as `dlqRetention`.
 
 The [REST API and admin UI](../rest-api.md) expose list, retry, bulk retry, and
 delete.

@@ -1,18 +1,26 @@
 # Pausing Work
 
-A pause stops new claims. In-flight jobs run to completion.
+A pause stops new claims. In-flight jobs finish.
 
-| Scope | Function | Effect |
-| --- | --- | --- |
-| Queue | `setQueuePaused` | every pool stops claiming from the queue |
-| Pool | `setWorkerPaused` | one pool stops claiming |
-| Job | `suspendJob`, `resumeJob` | one job stays invisible until resumed |
-| Subtree | `pauseChildren`, `resumeChildren` | every claimable job below a job, at any depth |
+```haskell
+-- Hold the email queue during a vendor outage
+_ <- Arb.setQueuePaused "email_queue" True
+_ <- Arb.setQueuePaused "email_queue" False
 
-`pauseChildren` skips in-flight jobs and jobs in a delay or backoff.
-`resumeChildren` leaves a finalizer suspended while its children are queued.
+-- Pause one pool, by the id from Worker.workerId
+_ <- Arb.setWorkerPaused poolId True
 
-`LISTEN/NOTIFY` delivers a pause at once. Without a listener, each pool reads
-the pause state at its next worker heartbeat. Details: [Wakeups](wakeups.md).
+-- Hold one job, or every claimable job below a tree root
+_ <- Arb.suspendJob @EmailPayload jobId
+_ <- Arb.resumeJob @EmailPayload jobId
+_ <- Arb.pauseChildren @PipelinePayload rootId
+_ <- Arb.resumeChildren @PipelinePayload rootId
+```
 
-The [REST API and admin UI](../rest-api.md) expose the same controls.
+Each returns the number of rows changed. `pauseChildren` skips in-flight and
+delayed jobs. `resumeChildren` leaves a finalizer suspended while its children
+are queued.
+
+With [`LISTEN/NOTIFY`](wakeups.md) a pause lands at once. Without it, at the
+next worker heartbeat. The [REST API and admin UI](../rest-api.md) expose the
+same controls.

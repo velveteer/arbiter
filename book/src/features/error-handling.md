@@ -21,8 +21,10 @@ Arb.throwNackAfter 60                        -- reprocess in 60 seconds, no atte
 | `throwNackAfter` | refunded | invisible for the delay | none |
 
 Delays are in seconds and round up to whole seconds. The pool's backoff and
-jitter do not apply to them. A grouped job parked by either delay holds its
-group until it runs, as a backoff does.
+jitter do not apply to them. A grouped job parked by `throwRetryableAfter`
+holds its group until it runs, as a backoff does. `throwNackAfter` holds the
+group only when the job has an attempt spent from an earlier failure. On a first
+attempt the nack refunds it to 0 and the group's other jobs keep running.
 
 A batched handler uses `failRetry`, `failRetryAfter`, `failPermanent`,
 `cancelBranch`, `cancelTree`, `nack`, and `nackAfter` on `BatchCallbacks` per

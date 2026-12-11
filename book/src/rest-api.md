@@ -213,24 +213,25 @@ claim the job.
 
 ## Maintenance
 
-`POST maintenance` runs one pass over stale workers, exhausted and cancelled
-jobs, rate-limit buckets, concurrency counts, archive and DLQ retention, and
-group summaries. Each operation runs in one caller at a time.
+For deployments without worker pools, run the [reaper pass](worker/maintenance.md)
+from a scheduler:
+
+```bash
+*/5 * * * * curl -fsS -X POST http://arbiter:8080/api/maintenance
+```
 
 | Server setting | Meaning |
 | --- | --- |
-| `maintenanceInterval` | minimum gap between runs of one operation (default: none) |
+| `maintenanceInterval` | minimum gap between runs of one ordinary operation. Default 0 runs each on every call |
 | `maintenanceSparseInterval` | minimum gap between runs of the bucket prune and the concurrency reconcile-and-prune |
 | `maintenanceTimeout` | statement timeout |
 | `maintenanceBucketIdle` | idle time before a rate-limit bucket is removed |
 
-The response lists the affected row count per completed operation and the
-names of failed operations. Skipped operations appear in neither:
+Rows touched per operation, and the operations that failed. Skipped
+operations appear in neither:
 
 ```json
 {"ops": {"sweep-stale-workers": 2, "purge-archives": 140}, "failed": []}
 ```
 
-Worker pools run the same pass in their reaper. A pass covers every queue the
-migrations created in the schema, including queues outside the caller's
-registry. The endpoint supports deployments without worker pools.
+A pass covers every queue in the schema, not only the server's registry.

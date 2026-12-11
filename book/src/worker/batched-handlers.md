@@ -1,11 +1,11 @@
 # Batched Handlers
 
-`batchedWorkerConfig workers batchSize handler` passes up to
-`batchSize` jobs per call. A grouped batch holds one group. An ungrouped batch
-holds ready jobs.
+`batchedWorkerConfig workers batchSize handler` passes up to `batchSize` jobs
+per call. A grouped batch holds one group.
+
+Score a batch of images in one model call, ack them in one statement:
 
 ```haskell
--- batchedWorkerConfig <workerCount> <batchSize> handler
 config <- Worker.batchedWorkerConfig 10 5 batchHandler
 
 batchHandler
@@ -13,14 +13,12 @@ batchHandler
   -> Worker.BatchCallbacks (ArbS.SimpleDb AppRegistry IO) ImagePayload Score
   -> ArbS.SimpleDb AppRegistry IO ()
 batchHandler jobs cbs = do
-  -- bulkProcess :: [Arb.JobRead ImagePayload] -> IO [(Arb.JobRead ImagePayload, Score)]
-  scored <- liftIO $ bulkProcess (toList jobs)
-  -- Bulk-ack the whole batch in one transaction.
-  Worker.ackAllWith cbs scored
+  scores <- liftIO $ scoreImages (Arb.payload <$> toList jobs)
+  Worker.ackAllWith cbs (zip (toList jobs) scores)
 ```
 
-Each callback commits on its own. `withDbTransaction` commits a callback with
-application writes:
+Each callback commits on its own. To commit an ack with your own writes, wrap
+both in `withDbTransaction`:
 
 ```haskell
 batchHandler jobs cbs =
@@ -31,43 +29,28 @@ batchHandler jobs cbs =
       Worker.ackWith cbs job score
 ```
 
-`onJobSuccess` fires after the callback's transaction or savepoint completes.
-Inside an outer transaction, this is before the outer commit. Put once-only
-database effects in the ack's transaction rather than in the success hook.
-
-### If an outer transaction rolls back
-
-A settlement callback can return successfully and still have its database changes
-rolled back by a later failure:
+Inside an outer transaction a callback is a savepoint:
 
 ```haskell
 Arb.withDbTransaction $ do
-  Worker.ack cbs job   -- succeeds and releases its savepoint
-  updateSomethingElse  -- if this throws, the outer transaction rolls back
+  Worker.ack cbs job  -- savepoint released, onJobSuccess fires
+  updateLedger        -- throws: the ack rolls back
 ```
 
-In this case, let the exception escape the handler. Catching it to log and then
-rethrow is fine. Do not catch it and continue processing or settling those jobs.
-PostgreSQL restores the job, but the worker still considers it settled and no
-longer heartbeats it. Another worker can reclaim it after its lease expires.
-
-This restriction concerns an outer rollback **after a callback returned
-successfully**, not every exception thrown by a callback. It also applies to
-transactions opened directly through the driver. Success hooks already fired at
-savepoint release are not undone by the rollback and may fire on redelivery.
-They are not proof that the outer transaction committed.
+The worker counts the job as settled and stops renewing it. It is redelivered
+after its lease expires, and `onJobSuccess` can fire again. Let the exception
+escape the handler. A second settle of the same job is ignored with a
+warning. Put once-only effects in the transaction, not the hook.
 
 | Callback | Effect |
 | --- | --- |
 | `ack`, `ackAll` | complete, no result |
-| `ackWith`, `ackAllWith` | complete and store the queue [result](../features/results.md) |
+| `ackWith`, `ackAllWith` | complete and store the [result](../features/results.md) |
 | `failRetry`, `failRetryAfter`, `failPermanent`, `cancelBranch`, `cancelTree`, `nack`, `nackAfter` | see [Error Handling](../features/error-handling.md) |
-| `spawn` | insert children under the job and suspend it. See [runtime spawning](../features/job-trees.md#spawning-children-at-runtime) |
+| `spawn` | insert children and suspend the job. See [runtime spawning](../features/job-trees.md#spawning-children-at-runtime) |
 
-`hoistBatchCallbacks` calls the callbacks from another monad through a monad
-morphism. It must keep the worker's connection and schema so each callback
-joins the handler's transaction. [arbiter-orville](../backends/orville.md)
-provides `orvilleBatchedHandler`, which builds that morphism from the worker's
-own env.
+`hoistBatchCallbacks` runs the callbacks from another monad. The morphism must
+keep the worker's connection and schema. [arbiter-orville](../backends/orville.md)
+provides `orvilleBatchedHandler`.
 
 Callback signatures: [`BatchCallbacks` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html#t:BatchCallbacks).

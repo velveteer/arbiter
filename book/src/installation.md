@@ -2,7 +2,8 @@
 
 Add the repository to your project. Replace `arbiter-simple` with
 `arbiter-orville` or `arbiter-hasql` in the lists below to use that backend.
-Orville also needs `arbiter-libpq` for the listener, and Hasql also needs `pqi-ffi`.
+Orville also needs `arbiter-libpq` for the listener. Hasql needs a `pqi`
+adapter: `pqi-ffi` or `pqi-native`.
 
 **Cabal:** Add this source repository to `cabal.project`:
 

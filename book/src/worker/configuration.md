@@ -1,21 +1,29 @@
 # Worker Configuration
 
-`WorkerConfig` holds the handler, thread count, timings, and callbacks.
-Set fields before the pool starts.
+```haskell
+-- Opens a connection pool sized for the workers, closes it on exit
+Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
 
-`poolConfigForWorkers` sizes the database pool for a list of worker pools. Pass
-the same list to `poolConfigForWorkers`, `runWorkerPools`, and
-[`shutdownWorkerPools`](shutdown.md).
+-- Over a pool you own
+poolCfg <- Worker.poolConfigForWorkers workers
+env <- ArbS.createSimpleEnvWithConfig (Proxy @AppRegistry) connStr "arbiter" poolCfg
+ArbS.runSimpleDb env (Worker.runWorkerPools workers)
+```
+
+Pass the same pools to [`shutdownWorkerPools`](shutdown.md).
 
 ## Multiple Queues
 
-One pool per queue, named with `namedWorkerPool`:
+One config runs alone. Several run as a tuple, one pool per queue:
 
 ```haskell
-let workers = [Worker.namedWorkerPool emailConfig, Worker.namedWorkerPool imageConfig]
+let workers = (emailConfig, imageConfig)
 ```
 
-When one pool exits, the others stop. `runWorkerPools` then throws the first
+Tuples run to seven pools and nest for more. A second pool for a queue is a
+type error.
+
+When one pool exits, the others stop. `runWorkerPoolsIn` then throws the first
 failure.
 
 `ARBITER_ENABLED_QUEUES` selects pools by name. Unset, every pool starts. An
@@ -42,18 +50,8 @@ A manual or batched handler must ack, fail, or nack each job:
 
 A nack consumes no attempt. The job is redelivered after its lease expires.
 
-`withDbTransaction` around a callback commits the ack with the application
-writes. Inside an outer transaction the callback is a savepoint. `onJobSuccess`
-fires at the savepoint release, before the outer commit.
+`withDbTransaction` around a callback commits the ack with your writes. See
+[Batched Handlers](batched-handlers.md).
 
-## Timings
-
-| Field | Meaning |
-| --- | --- |
-| `visibilityTimeout` | the lease length: how long a claim holds a job |
-| `jobHeartbeatInterval` | how often the worker renews the hold |
-| `maxJobDuration` | longest a handler can run |
-
-Timing details: [Leases and Deadlines](deadlines.md).
-Reaper settings: [Maintenance](maintenance.md).
+Timings: [Leases and Deadlines](deadlines.md). Reaper: [Maintenance](maintenance.md).
 Field reference: [`WorkerConfig` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html).
