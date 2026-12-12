@@ -159,7 +159,7 @@ createEnvWithConfig drv connect release schemaName config = liftIO $ do
       $ defaultPoolConfig connect release (fromIntegral $ poolIdleTimeout config) (poolSize config)
   createEnvWithPool drv connPool schemaName
 
--- | Run the body with an env over a new pool, then close the pool's connections.
+-- | Run the body with an env over a new pool, then close the pool's idle connections.
 withEnvWithConfig
   :: (MonadUnliftIO m)
   => Driver conn cfg

@@ -44,8 +44,8 @@ _ <- Arb.deleteDLQJobsBatch @OrderPayload dlqIds
 Entries stay until retried or deleted. Purge them after 30 days:
 
 ```haskell
-Arb.setQueueDLQRetention "orders" (Just (30 * 86400))
-Arb.setQueueDLQRetention "orders" Nothing  -- keep entries forever
+Arb.setQueueDLQRetention "order_queue" (Just (30 * 86400))
+Arb.setQueueDLQRetention "order_queue" Nothing  -- keep entries forever
 ```
 
 The value is shared by every pool and server on the schema. The reaper purges

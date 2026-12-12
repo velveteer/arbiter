@@ -6,6 +6,10 @@ data SyncReport = SyncReport {rowsChanged :: Int, notes :: [Text]}
   deriving stock (Eq, Show, Generic)
   deriving anyclass (ToJSON, FromJSON)
 
+-- mergedChildResults combines children's reports with <>
+instance Semigroup SyncReport where
+  a <> b = SyncReport (rowsChanged a + rowsChanged b) (notes a <> notes b)
+
 type SyncRegistry = '[ QueueWithResult "sync_queue" SyncPayload (Maybe SyncReport) ]
 
 syncHandler :: Arb.JobHandler (ArbS.SimpleDb SyncRegistry IO) SyncPayload (Maybe SyncReport)
@@ -14,10 +18,10 @@ syncHandler _conn job = do
   pure $ if rowsChanged report == 0 then Nothing else Just report  -- Nothing stores nothing
 
 -- Manual and batched handlers
-Worker.ackWith cbs job report
+Worker.ackWith cbs job (Just report)
 
 -- A parent reads its children's results
-(total, dlqFailures) <- Worker.mergedChildResults job  -- Monoid sum
+(total, dlqFailures) <- Worker.mergedChildResults job  -- merged with <>
 (perChild, dlqFailures) <- Worker.childResults job     -- one Either per child
 ```
 

@@ -179,7 +179,8 @@ inTransactionWith adjust conn schemaName =
 
 -- | Create a 'HasqlEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Run worker pools
 -- with 'withHasqlDb' and @Arbiter.Worker.runWorkerPoolsIn@, which size the pool.
--- While anything listens, the listener holds one pool slot.
+-- While anything listens, the listener holds one pool slot. Close it with
+-- 'Arbiter.Core.Backend.destroyEnv'.
 createHasqlEnv
   :: forall registry m
    . (MonadIO m)
@@ -227,7 +228,7 @@ acquireOrThrow :: HasqlConnect -> IO Hasql.Connection
 acquireOrThrow connect = acquireConnect connect >>= either (throwIO . HasqlConnectionError) pure
 
 -- | Run the body with a function that runs 'HasqlDb' actions over a new pool, then
--- close the pool's connections. While anything listens, the listener holds one pool
+-- close the pool's idle connections. While anything listens, the listener holds one pool
 -- slot.
 withHasqlDb
   :: forall registry m b

@@ -8,7 +8,7 @@
 
 -- | Naming, sizing, and coordinated lifecycle for multiple worker pools.
 module Arbiter.Worker.MultiQueue
-  ( WorkerPools (PoolPayloads, mapWorkerPools)
+  ( WorkerPools (mapWorkerPools)
   , PoolPayload
   , foldMapWorkerPools
   , workerPoolNames
@@ -273,15 +273,14 @@ data NamedWorkerPool m
   }
 
 -- | Open a database pool of the given size and run the body with a function that runs
--- @m@ actions over it. @withSimpleDb@ and @withHasqlDb@, applied to their connection
--- settings, are brackets that close the pool when the body returns. A bracket for an
--- application monad can be a top-level definition:
+-- @m@ actions over it. @withSimpleDb@ and @withHasqlDb@, applied to their registry proxy,
+-- connection settings and schema, are brackets that close the pool when the body
+-- returns. A bracket for an application monad can be a top-level definition:
 --
 -- @
 -- withApp :: DbBracket AppM
--- withApp poolCfg body = do
---   pool <- openPool poolCfg
---   body (runAppM pool)
+-- withApp poolCfg body =
+--   bracket (openPool poolCfg) closePool $ \pool -> body (runAppM pool)
 -- @
 type DbBracket m = PoolConfig -> ((forall a. m a -> IO a) -> IO ()) -> IO ()
 
@@ -307,7 +306,9 @@ runWorkerPoolsIn withDb pools = do
 -- | Run the pools selected by @ARBITER_ENABLED_QUEUES@, or every configured
 -- pool when it is unset or blank. Throws 'WorkerPoolSelectionException' when
 -- @ARBITER_ENABLED_QUEUES@ has an unknown name or names no queues, for a selected
--- queue with no pool, or when no pool is selected.
+-- queue with no pool, or when no pool is selected, and
+-- 'Arbiter.Worker.Config.WorkerConfigException' for an invalid selected pool config,
+-- before any pool starts.
 runWorkerPools
   :: forall m pools
    . (MonadUnliftIO m, RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -327,7 +328,9 @@ shutdownPools pools =
 
 -- | Run only named pools. A pool that exits winds down its peers. After every peer has
 -- been joined, the failure of the first failed pool in list order is rethrown. Throws
--- 'WorkerPoolSelectionException' for a name with no pool, or when no pool is selected.
+-- 'WorkerPoolSelectionException' for a name with no pool, or when no pool is selected,
+-- and 'Arbiter.Worker.Config.WorkerConfigException' for an invalid selected pool config,
+-- before any pool starts.
 runSelectedWorkerPools
   :: forall m pools
    . (MonadUnliftIO m, RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -335,14 +338,16 @@ runSelectedWorkerPools
   -> pools
   -> m ()
 runSelectedWorkerPools enabled pools =
-  either (liftIO . E.throwIO) runPools (selectPools enabled (poolList pools))
+  either (liftIO . E.throwIO) pure (selectPools enabled (poolList pools)) >>= \selected -> do
+    traverse_ (\(NamedWorkerPool _ cfg) -> throwIfInvalid cfg) selected
+    runPools selected
 
 -- | Run already selected pools together, then reset each pool's runtime once every
 -- pool has ended.
 runPools :: forall m. (MonadUnliftIO m, RegistryTables (RegistryOf m)) => [NamedWorkerPool m] -> m ()
-runPools selected = evalContT $ do
+runPools selected = (`finally` traverse_ (\(NamedWorkerPool _ cfg) -> resetRuntime cfg) selected) . evalContT $ do
   asyncs <- traverse withPoolAsync selected
-  lift . (`finally` traverse_ (\(NamedWorkerPool _ cfg) -> resetRuntime cfg) selected) $ do
+  lift $ do
     _ <- Async.waitAnyCatch asyncs
     shutdownPools selected
     results <- traverse Async.waitCatch asyncs
@@ -372,8 +377,7 @@ listenerConnections :: Int
 listenerConnections = 1
 
 -- | A single-stripe connection pool sized for the selected pools' threads and the
--- listener. Selects as 'runWorkerPools' does, and throws its exceptions, plus
--- 'Arbiter.Worker.Config.WorkerConfigException' for an invalid selected pool config.
+-- listener. Selects as 'runWorkerPools' does, and throws its exceptions.
 poolConfigForWorkers
   :: forall m pools
    . (RegistryTables (RegistryOf m), WorkerPools m pools)

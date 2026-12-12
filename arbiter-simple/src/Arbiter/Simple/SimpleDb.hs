@@ -129,7 +129,8 @@ inTransaction conn schemaName = Backend.inTransaction simpleDriver conn schemaNa
 
 -- | Create a 'SimpleEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Run worker pools
 -- with 'withSimpleDb' and @Arbiter.Worker.runWorkerPoolsIn@, which size the pool.
--- While anything listens, the listener holds one pool slot.
+-- While anything listens, the listener holds one pool slot. Close it with
+-- 'Arbiter.Core.Backend.destroyEnv'.
 createSimpleEnv
   :: forall registry m
    . (MonadIO m)
@@ -167,12 +168,12 @@ createSimpleEnvWithConfig
 createSimpleEnvWithConfig _proxy connStr = createEnvWithConfig simpleDriver (connectPostgreSQL connStr) close
 
 -- | Run the body with a function that runs 'SimpleDb' actions over a new pool, then
--- close the pool's connections. While anything listens, the listener holds one pool
+-- close the pool's idle connections. While anything listens, the listener holds one pool
 -- slot.
 --
 -- @
--- ArbS.withSimpleDb (Proxy \@MyRegistry) connStr \"arbiter\" defaultPoolConfig $ \\run ->
---   run $ Arb.insertJob (Arb.defaultJob myPayload)
+-- ArbS.withSimpleDb (Proxy \@MyRegistry) connStr \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
+--   runDb $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 withSimpleDb
   :: forall registry m b

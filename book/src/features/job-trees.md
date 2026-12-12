@@ -19,10 +19,14 @@ for_ (NE.nonEmpty (chunksOf 1000 rowIds)) $ \chunks -> do
   -- Left on a dedup conflict at any node, and nothing commits
   result <- Arb.insertJobTree $
     Arb.defaultJob MigrationComplete <~~ fmap (Arb.defaultJob . MigrateChunk) chunks
-  either (liftIO . logConflict) (const (pure ())) result
+  case result of
+    Left conflict -> liftIO (logConflict conflict)
+    Right _ -> pure ()
 
 handler conn job = case Arb.payload job of
-  MigrateChunk ids -> Sum <$> migrateRows conn ids
+  MigrateChunk ids -> do
+    rowCount <- migrateRows conn ids
+    pure (Sum rowCount)
   -- Runs once every child is acked or dead-lettered
   MigrationComplete -> do
     (Sum total, _dlqFailures) <- Worker.mergedChildResults job
@@ -50,7 +54,9 @@ handler _conn job = case Arb.payload job of
     (results, dlqFailures) <- Worker.mergedChildResults job
     unless (null dlqFailures) $ Arb.throwPermanent (name <> ": has failed children")
     pure results
-  Aggregate -> fst <$> Worker.mergedChildResults job
+  Aggregate -> do
+    (results, _) <- Worker.mergedChildResults job
+    pure results
 ```
 
 ```haskell
@@ -68,8 +74,12 @@ handler _conn job = do
   (results, _) <- Worker.mergedChildResults job
   chunks <- discoverChunks (Arb.payload job) results
   case NE.nonEmpty chunks of
-    Nothing -> results <$ sendToS3 results
-    Just cs -> mempty <$ Arb.spawnChildren job (fmap (Arb.defaultJob . ProcessChunk) cs)
+    Nothing -> do
+      sendToS3 results
+      pure results
+    Just cs -> do
+      Arb.spawnChildren job (fmap (Arb.defaultJob . ProcessChunk) cs)
+      pure mempty
 ```
 
 ```haskell
@@ -78,7 +88,9 @@ batchHandler jobs cbs = Arb.withDbTransaction $ for_ jobs $ \job -> do
   (results, _) <- Worker.mergedChildResults job
   chunks <- discoverChunks (Arb.payload job) results
   case NE.nonEmpty chunks of
-    Nothing -> sendToS3 results *> Worker.ack cbs job
+    Nothing -> do
+      sendToS3 results
+      Worker.ack cbs job
     Just cs -> Worker.spawn cbs job (fmap (Arb.defaultJob . ProcessChunk) cs)
 ```
 

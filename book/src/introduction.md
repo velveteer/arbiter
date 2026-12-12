@@ -7,7 +7,7 @@ writes:
 PG.withTransaction conn $ do
   _ <- PG.execute conn "INSERT INTO orders (id, total) VALUES (?, ?)" (orderId, total)
   ArbS.inTransaction @AppRegistry conn "arbiter" $
-    Arb.insertJob (Arb.defaultJob (ChargeOrder orderId))
+    Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 ```
 
 - At-least-once delivery with leases, per-group ordering, a [dead-letter queue](features/dead-letter-queue.md) and [archiving](features/archiving.md)

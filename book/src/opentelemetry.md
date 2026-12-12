@@ -9,13 +9,16 @@ main = Otel.withTelemetryFromEnv $ \tel ->
   Otel.runWorkerPoolsIn tel (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
 
 -- Your app already owns the providers
-let providers =
+main :: IO ()
+main = Otel.withExternalTelemetry providers $ \tel ->
+  Otel.runWorkerPoolsIn tel (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
+  where
+    providers =
       Otel.defaultExternalProviders
         { Otel.externalMeterProvider = Just appMeterProvider
         , Otel.externalLoggerProvider = Just appLoggerProvider
         , Otel.externalGaugeRefresh = 30 -- match the meter provider's export interval
         }
-main = Otel.withExternalTelemetry providers $ \tel -> ...
 
 -- Your own pool runner
 Otel.withGauges tel logCfg (Worker.runWorkerPools (Otel.instrumentPools tel workers))

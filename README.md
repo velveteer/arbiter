@@ -83,15 +83,17 @@ case result of
 ```haskell
 import Arbiter.Core qualified as Arb
 import Arbiter.Simple qualified as ArbS
+import Control.Monad (void)
 
 ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" Arb.defaultPoolConfig $ \runDb ->
-  runDb . void $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
+  runDb $ void $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
 ```
 
 **Worker** - a separate process:
 
 ```haskell
 import Arbiter.Worker qualified as Worker
+import Control.Monad.IO.Class (liftIO)
 
 main :: IO ()
 main = do

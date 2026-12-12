@@ -38,7 +38,6 @@ module Arbiter.Worker
 
     -- * Worker state
   , WorkerState (..)
-  , WorkerRuntime
   , shutdownWorkerPool
   , getWorkerState
   , getListenerReady
@@ -82,7 +81,6 @@ import Arbiter.Worker.Config
   , ResultOf
   , WorkerConfig (..)
   , WorkerConfigException (..)
-  , WorkerRuntime
   , batchedWorkerConfig
   , defaultMaintenanceBucketIdle
   , defaultMaintenanceSparseInterval

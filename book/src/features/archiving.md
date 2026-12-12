@@ -10,7 +10,7 @@ invoice = Arb.defaultJob (SendInvoice orderId)
 resent <- Arb.reEnqueueFromArchive @InvoicePayload archiveId
 ```
 
-- The entry holds the handler's [result](results.md). The reaper deletes it when `archiveFor` runs out.
+- A root's entry holds the handler's [result](results.md). The reaper deletes it when `archiveFor` runs out.
 - A re-enqueued job keeps its payload and settings but has no parent. Retry a failed [tree](job-trees.md) from the [dead-letter queue](dead-letter-queue.md).
 - The [REST API and admin UI](../rest-api.md) list, re-enqueue and delete archived jobs.
 

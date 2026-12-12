@@ -1,6 +1,8 @@
 # Wakeups (LISTEN/NOTIFY)
 
 ```haskell
+import Pqi.Ffi qualified as Ffi
+
 -- Keep the listener off the pool. By default it borrows one pool connection.
 env <- ArbS.useDedicatedListener connStr =<< ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
 

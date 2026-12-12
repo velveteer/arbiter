@@ -93,6 +93,8 @@ workers and producers first.
 ```haskell
 import Arbiter.Core qualified as Arb
 import Arbiter.Simple qualified as ArbS
+import Control.Monad (void)
+import Data.Function ((&))
 import Data.Proxy (Proxy (..))
 
 -- Opens a pool, closes it when the block returns
@@ -104,12 +106,20 @@ ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" Arb.defaultPoolConfig $
   _ <- Arb.insertJob (Arb.defaultGroupedJob "user-42" $ SendReceipt "alice@example.com" 1001)
 
   -- Configure with setters
-  void . Arb.insertJob $
+  _ <- Arb.insertJob $
     Arb.defaultJob (SendWelcome "bob@example.com" "Bob")
       & Arb.setPriority 10
       & Arb.setMaxAttempts (Just 3)
       & Arb.setArchiveFor (Just Arb.dayRetention)
+
+  -- Both or neither. Nested calls are savepoints.
+  Arb.withDbTransaction $ do
+    _ <- Arb.insertJob (Arb.defaultJob $ SendWelcome "carol@example.com" "Carol")
+    void $ Arb.insertJob (Arb.defaultJob $ SendReceipt "carol@example.com" 1002)
 ```
+
+Enqueue in your own transaction: [arbiter-simple](backends/simple.md),
+[arbiter-hasql](backends/hasql.md), [arbiter-orville](backends/orville.md).
 
 `insertJob` returns `Nothing` when a [dedup key](features/deduplication.md)
 skips the insert.

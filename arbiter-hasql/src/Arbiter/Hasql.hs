@@ -10,7 +10,7 @@
 -- main :: IO ()
 -- main = do
 --   let connect = ArbH.toHasqlConnect Ffi.adapter connStr
---   ArbH.withHasqlDb (Proxy \@MyRegistry) connect "arbiter" Arb.defaultPoolConfig $ \\runDb ->
+--   ArbH.withHasqlDb (Proxy \@MyRegistry) connect \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
 --     runDb $ void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 --

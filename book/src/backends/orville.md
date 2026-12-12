@@ -27,18 +27,18 @@ main = do
 ```
 
 ```haskell
+import Arbiter.Orville.Worker (orvilleBatchedHandler, orvilleHooks)
+
 -- A single-job handler runs in AppM inside the worker's Orville transaction.
 -- runOrvilleDb adds only the schema. The insert uses AppM's connection and
 -- commits or rolls back with the job.
 processOrder :: ArbO.OrvilleEnv AppRegistry -> Arb.JobRead OrderPayload -> AppM ()
 processOrder arbiterEnv job = case Arb.payload job of
   ProcessOrder orderId -> do
-    shipOrder orderId
-    void . ArbO.runOrvilleDb arbiterEnv $ Arb.insertJob (Arb.defaultJob (SendReceipt orderId))
+    recipient <- shipOrder orderId
+    void $ ArbO.runOrvilleDb arbiterEnv $ Arb.insertJob (Arb.defaultJob (SendReceipt recipient orderId))
 
 -- Batched and manual handlers, and hooks, written in AppM and adapted
-import Arbiter.Orville.Worker (orvilleBatchedHandler, orvilleHooks)
-
 -- processEmail :: Arb.JobRead EmailPayload -> Worker.BatchCallbacks AppM EmailPayload () -> AppM ()
 config <- Worker.manualWorkerConfig 5 (orvilleBatchedHandler processEmail)
 let emailPool = config {Worker.observabilityHooks = orvilleHooks appHooks}

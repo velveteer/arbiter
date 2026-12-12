@@ -7,7 +7,7 @@ data EmailPayload
   | SendReceipt Text Int
   deriving stock (Generic)
 
-instance HasKind EmailPayload
+instance Arb.HasKind EmailPayload
 -- kindOf (SendReceipt "alice@example.com" 7) == Just "SendReceipt"
 -- kindsFor @EmailPayload                     == ["SendWelcome", "SendReceipt"]
 ```
@@ -24,7 +24,7 @@ emailKindText = T.toLower . T.pack . show
 
 data Notification = Notification {notificationKind :: EmailKind, notificationTo :: Text}
 
-instance HasKind Notification where
+instance Arb.HasKind Notification where
   kindOf = Just . emailKindText . notificationKind
   kindsFor = map emailKindText [minBound .. maxBound]
 ```
@@ -37,9 +37,9 @@ instance HasKind Notification where
 ```haskell
 data Envelope = Envelope {envelopeTraceId :: Text, envelopePayload :: EmailPayload}
 
-instance HasKind Envelope where
-  kindOf = Just . constructorKind . envelopePayload
-  kindsFor = constructorKinds @EmailPayload
+instance Arb.HasKind Envelope where
+  kindOf = Just . Arb.constructorKind . envelopePayload
+  kindsFor = Arb.constructorKinds @EmailPayload
 ```
 
 API details: [`Arbiter.Core.Job.Kind`](https://arbiterq.dev/arbiter-core/Arbiter-Core-Job-Kind.html).

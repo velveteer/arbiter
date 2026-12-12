@@ -19,7 +19,7 @@ chargeOrder conn job =
 handler conn job = do
   outcome <- liftIO $ chargeCard (Arb.primaryKey job) (Arb.payload job)
   case outcome of
-    Charged -> pure ()                           -- acked
+    Charged -> pure ()                             -- acked
     GatewayTimeout -> Arb.throwRetryable "timeout" -- rolled back, retried after backoff
     Declined -> Arb.throwPermanent "declined"      -- rolled back, dead-lettered
 ```

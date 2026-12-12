@@ -8,7 +8,7 @@
 --
 -- main :: IO ()
 -- main = do
---   ArbS.withSimpleDb (Proxy \@MyRegistry) connStr "arbiter" Arb.defaultPoolConfig $ \\runDb ->
+--   ArbS.withSimpleDb (Proxy \@MyRegistry) connStr \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
 --     runDb $ void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 --

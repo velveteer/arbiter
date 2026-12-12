@@ -52,7 +52,6 @@ module Arbiter.Worker.Config
 
     -- * Worker state
   , WorkerState (..)
-  , WorkerRuntime
   , shutdownWorkerPool
   , getWorkerState
   , getListenerReady

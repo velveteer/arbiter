@@ -7,22 +7,31 @@ module Test.Arbiter.Worker.MultiQueue (spec) where
 import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.QueueRegistry (Queue)
-import Control.Exception (Exception)
+import Control.Concurrent (threadDelay)
+import Control.Exception (Exception, bracket_)
 import Control.Monad.IO.Class (MonadIO)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.Either (isRight)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import GHC.Generics (Generic)
-import Test.Hspec (Spec, describe, it, shouldBe, shouldSatisfy, shouldThrow)
+import System.Environment (setEnv, unsetEnv)
+import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldSatisfy, shouldThrow)
 import UnliftIO (MonadUnliftIO, throwIO)
+import UnliftIO.Async (cancel, withAsync)
 
 import Arbiter.Worker
   ( WorkerConfig (..)
   , WorkerPoolSelectionException (..)
   , WorkerPools (..)
-  , WorkerState (Running)
+  , WorkerState (Running, ShuttingDown)
+  , getListenerReady
   , getWorkerState
+  , poolConfigForWorkers
   , runSelectedWorkerPools
+  , runWorkerPools
+  , runWorkerPoolsIn
+  , shutdownWorkerPools
   , transactionalWorkerConfig
   , validateWorkerConfig
   , workerPoolNames
@@ -65,6 +74,27 @@ instance MonadArbiter FailingDb where
   runHandlerWithConnection handler job = handler job
   getListener = pure Nothing
 
+-- | A database with no jobs. Its pools run until stopped.
+newtype IdleDb a = IdleDb {runIdleDb :: IO a}
+  deriving newtype (Applicative, Functor, Monad, MonadFail, MonadIO, MonadUnliftIO)
+
+instance MonadArbiter IdleDb where
+  type RegistryOf IdleDb = FailingRegistry
+  type Handler IdleDb job result = job -> IdleDb result
+
+  getSchema = pure "arbiter"
+  executeQuery _ = pure []
+  executeQueryPrepared _ = pure []
+  executeStatement _ = pure 0
+  withDbTransaction = id
+  runHandlerWithConnection handler job = handler job
+  getListener = pure Nothing
+
+-- | Run with @ARBITER_ENABLED_QUEUES@ set to the value.
+withEnabledQueues :: String -> IO a -> IO a
+withEnabledQueues value = bracket_ (setEnv "ARBITER_ENABLED_QUEUES" value) (unsetEnv "ARBITER_ENABLED_QUEUES")
+
+-- | The pool config a bracket receives from 'runWorkerPoolsIn'.
 spec :: Spec
 spec = do
   describe "multi-pool lifecycle" $ do
@@ -90,6 +120,60 @@ spec = do
       runFailingDb (runSelectedWorkerPools ["failing_queue", "peer_queue"] workers)
         `shouldThrow` (== PoolFailure)
       getWorkerState (peerPool workers) >>= (`shouldBe` Running)
+
+  describe "ARBITER_ENABLED_QUEUES" $ do
+    it "sizes the database pool for the selected pools only" $ do
+      first <- failingConfig
+      peer <- peerConfig
+      alone <- poolConfigForWorkers peer
+      withEnabledQueues "peer_queue" (poolConfigForWorkers (first, peer)) `shouldReturn` alone
+
+    it "selects every pool when blank" $ do
+      first <- failingConfig
+      peer <- peerConfig
+      every <- poolConfigForWorkers (first, peer)
+      withEnabledQueues "  " (poolConfigForWorkers (first, peer)) `shouldReturn` every
+
+    it "passes the selected size to the bracket" $ do
+      first <- failingConfig
+      peer <- peerConfig
+      alone <- poolConfigForWorkers peer
+      received <- newIORef Nothing
+      withEnabledQueues "peer_queue" $
+        runWorkerPoolsIn (\poolCfg _ -> writeIORef received (Just poolCfg)) (first, peer)
+      readIORef received `shouldReturn` Just alone
+
+    it "rejects an unknown queue name" $ do
+      first <- failingConfig
+      withEnabledQueues "peer_queue,nope" (runFailingDb (runWorkerPools first))
+        `shouldThrow` (== WorkerPoolSelectionException "Unknown queue names in ARBITER_ENABLED_QUEUES: nope")
+
+    it "rejects a value that names no queues" $ do
+      first <- failingConfig
+      withEnabledQueues " , " (poolConfigForWorkers first)
+        `shouldThrow` (== WorkerPoolSelectionException "ARBITER_ENABLED_QUEUES is set but names no queues")
+
+    it "rejects a selected queue with no pool" $ do
+      first <- failingConfig
+      withEnabledQueues "peer_queue" (poolConfigForWorkers first)
+        `shouldThrow` (== WorkerPoolSelectionException "No worker pool configured for: peer_queue")
+
+  describe "cancelled multi-pool run" $ do
+    it "leaves every pool ready to run again" $ do
+      first <- transactionalWorkerConfig 1 (\_ -> pure ()) :: IO (WorkerConfig IdleDb TaskPayload)
+      peer <- transactionalWorkerConfig 1 (\_ -> pure ()) :: IO (WorkerConfig IdleDb PeerPayload)
+      let pools = (first, peer)
+          runAndCancel = withAsync (runIdleDb (runSelectedWorkerPools ["failing_queue", "peer_queue"] pools)) $ \run -> do
+            threadDelay 200000
+            shutdownWorkerPools pools
+            getWorkerState peer `shouldReturn` ShuttingDown
+            cancel run
+            getWorkerState first `shouldReturn` Running
+            getWorkerState peer `shouldReturn` Running
+            getListenerReady first `shouldReturn` False
+            getListenerReady peer `shouldReturn` False
+      runAndCancel
+      runAndCancel
 
   describe "worker config" $ do
     it "accepts a poll interval above the stale threshold" $ do
