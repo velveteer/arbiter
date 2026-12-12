@@ -39,8 +39,9 @@ import Arbiter.Core.RateLimit.Schema qualified as RL
 import Arbiter.Core.Sql.Tree (jobLockKey)
 import Arbiter.Core.Worker qualified as WR
 import Arbiter.Worker
-  ( MaintenancePace (..)
+  ( MaintenanceConfig (..)
   , WorkerState (..)
+  , defaultMaintenanceConfig
   , mergedChildResults
   , runMaintenancePass
   )
@@ -125,7 +126,13 @@ lifecycleSpec
 lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mkHandler, runCommand, runM} =
   before mkEnv $ do
     describe "Maintenance pass" $ do
-      let everyPass = MaintenancePace {paceWindow = 0, paceSparseWindow = 0, paceBucketIdle = 0}
+      let everyPass =
+            defaultMaintenanceConfig
+              { maintenanceInterval = 0
+              , maintenanceSparseInterval = 0
+              , maintenanceBucketIdle = 0
+              , maintenanceTimeout = 5
+              }
           dlqPayloads env = map (payload . DLQ.jobSnapshot) <$> runM env (HL.listDLQJobs @payload 10 0)
           deadLetterAged env name = do
             Just inserted <- runM env (HL.insertJob (defaultJob (mkSimple name)))
@@ -146,7 +153,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         Just flaggedRow <- runM env (HL.getJobById @payload (primaryKey inserted))
         void $ runM env (HL.setVisibilityTimeout 0 flaggedRow)
 
-        failed <- runM env (runMaintenancePass silentLogConfig (\_ _ -> pure ()) everyPass 5)
+        failed <- runM env (runMaintenancePass silentLogConfig everyPass)
         failed `shouldBe` []
         runM env (HL.getJobById @payload (primaryKey inserted)) `shouldReturn` Nothing
 
@@ -156,14 +163,14 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         purgedRef <- newIORef (0 :: Int64)
         let report operation count = when (operation == PurgeDLQ) (liftIO (writeIORef purgedRef count))
 
-        failed <- runM env (runMaintenancePass silentLogConfig report everyPass 5)
+        failed <- runM env (runMaintenancePass silentLogConfig everyPass {onMaintenance = report})
         failed `shouldBe` []
         readIORef purgedRef `shouldReturn` 1
         dlqPayloads env `shouldReturn` []
 
       it "keeps DLQ jobs without a retention" $ \env -> do
         deadLetterAged env "dlq-kept"
-        failed <- runM env (runMaintenancePass silentLogConfig (\_ _ -> pure ()) everyPass 5)
+        failed <- runM env (runMaintenancePass silentLogConfig everyPass)
         failed `shouldBe` []
         dlqPayloads env `shouldReturn` [mkSimple "dlq-kept"]
 
@@ -178,7 +185,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           runCommand ("DELETE FROM " <> ownDLQ)
           HL.setQueueDLQRetention other (Just 3600)
 
-        failed <- runM env (runMaintenancePass silentLogConfig (\_ _ -> pure ()) everyPass 5)
+        failed <- runM env (runMaintenancePass silentLogConfig everyPass)
         failed `shouldBe` []
         remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> otherDLQ)) ()
         remaining `shouldBe` [Only (0 :: Int64)]
@@ -202,7 +209,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                   <> " VALUES ('undeclared:a', 'undeclared', 5, NOW() - interval '1 hour')"
               )
 
-          failed <- runM env (runMaintenancePass silentLogConfig (\_ _ -> pure ()) everyPass 5)
+          failed <- runM env (runMaintenancePass silentLogConfig everyPass)
           failed `shouldBe` []
           remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> buckets)) ()
           remaining `shouldBe` [Only (0 :: Int64)]

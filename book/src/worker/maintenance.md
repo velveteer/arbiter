@@ -23,15 +23,7 @@ touched. `Otel.runWorkerPools` records them as metrics.
 
 ```haskell
 -- One pass. A producer-only service calls it on its own timer.
-let pace =
-      Worker.MaintenancePace
-        { Worker.paceWindow = 300
-        , Worker.paceSparseWindow = Worker.defaultMaintenanceSparseInterval
-        , Worker.paceBucketIdle = Worker.defaultMaintenanceBucketIdle
-        }
-failed <-
-  runDb $
-    Worker.runMaintenancePass Worker.defaultLogConfig (\_ _ -> pure ()) pace Worker.defaultMaintenanceTimeout
+failed <- runDb (Worker.runMaintenancePass Worker.defaultLogConfig Worker.defaultMaintenanceConfig)
 ```
 
 Or call `POST /api/maintenance` from a cron job.

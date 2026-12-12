@@ -42,9 +42,6 @@ module Arbiter.Worker.Config
   , defaultMaintenanceConfig
   , withMaintenanceReport
   , validateMaintenanceConfig
-  , defaultMaintenanceSparseInterval
-  , defaultMaintenanceBucketIdle
-  , defaultMaintenanceTimeout
 
     -- * Batch callbacks
   , BatchCallbacks (..)
@@ -430,28 +427,30 @@ withHooks
   -> WorkerConfig m payload
 withHooks rework cfg = cfg {observabilityHooks = rework (observabilityHooks cfg)}
 
--- | The reaper settings of a run. A run of any number of pools has one reaper.
--- Each operation runs at most once per window across every run and replica on the
--- schema. When they set different windows, the shortest wins.
+-- | Maintenance settings for a run's reaper ('Arbiter.Worker.withMaintenance'), one
+-- 'Arbiter.Worker.runMaintenancePass', or the REST maintenance endpoint. Each operation
+-- runs at most once per window across every caller and replica on the schema. When
+-- callers set different windows, the shortest wins.
 data MaintenanceConfig m = MaintenanceConfig
   { maintenanceInterval :: NominalDiffTime
-  -- ^ Seconds between reaper passes, and the gap between runs of each ordinary
-  -- operation. Default: @300@.
+  -- ^ Seconds between a run's reaper passes, and the gap between runs of each
+  -- ordinary operation. Zero runs them on every pass, outside a run only.
+  -- Default: @300@.
   , maintenanceSparseInterval :: NominalDiffTime
   -- ^ Gap in seconds between runs of 'PruneRateLimitBuckets' and
-  -- 'ReconcilePruneConcurrency'. Default: 'defaultMaintenanceSparseInterval'.
+  -- 'ReconcilePruneConcurrency'. Default: @3600@.
   , maintenanceBucketIdle :: NominalDiffTime
-  -- ^ Idle age in seconds at which the reaper prunes a full rate-limit bucket.
-  -- Default: 'defaultMaintenanceBucketIdle'.
+  -- ^ Idle age in seconds at which a pass prunes a full rate-limit bucket.
+  -- Default: @300@.
   , maintenanceTimeout :: NominalDiffTime
-  -- ^ Abort any single reaper statement that runs longer than this many seconds.
-  -- Default: 'defaultMaintenanceTimeout'.
+  -- ^ Abort any single maintenance statement that runs longer than this many
+  -- seconds. Default: @300@.
   , onMaintenance :: MaintenanceOp -> Int64 -> m ()
-  -- ^ Called after an operation this run won the gate for, with the rows it touched.
-  -- Default: no-op.
+  -- ^ Called after an operation this caller won the gate for, with the rows it
+  -- touched. Default: no-op.
   }
 
--- | The default reaper settings.
+-- | The default maintenance settings.
 defaultMaintenanceConfig :: (Applicative m) => MaintenanceConfig m
 defaultMaintenanceConfig =
   MaintenanceConfig
@@ -471,7 +470,8 @@ withMaintenanceReport
 withMaintenanceReport report cfg =
   cfg {onMaintenance = \operation count -> report operation count `andThen` onMaintenance cfg operation count}
 
--- | Check that every window and the timeout are positive. Return all violations.
+-- | Check that every window and the timeout are positive, as a run's reaper needs.
+-- Return all violations.
 validateMaintenanceConfig :: MaintenanceConfig m -> Either Text ()
 validateMaintenanceConfig config =
   let Validation result =

@@ -52,11 +52,7 @@ module Arbiter.Worker
   , defaultMaintenanceConfig
   , withMaintenanceReport
   , validateMaintenanceConfig
-  , defaultMaintenanceSparseInterval
-  , defaultMaintenanceBucketIdle
-  , defaultMaintenanceTimeout
   , runMaintenancePass
-  , MaintenancePace (..)
   , MaintenanceOp (..)
   , maintenanceOpName
 
@@ -85,10 +81,7 @@ import Arbiter.Worker.Config
   , WorkerConfig (..)
   , WorkerConfigException (..)
   , batchedWorkerConfig
-  , defaultMaintenanceBucketIdle
   , defaultMaintenanceConfig
-  , defaultMaintenanceSparseInterval
-  , defaultMaintenanceTimeout
   , getListenerReady
   , getWorkerState
   , handlerBatchSize
@@ -127,6 +120,6 @@ import Arbiter.Worker.Logger
   , (.=)
   )
 import Arbiter.Worker.MultiQueue
-import Arbiter.Worker.Reaper (MaintenancePace (..), runMaintenancePass)
+import Arbiter.Worker.Reaper (runMaintenancePass)
 import Arbiter.Worker.Results (childResults, mergeChildResults, mergedChildResults, storeEncodedResult, storeJobResult)
 import Arbiter.Worker.WorkerState (WorkerState (..))

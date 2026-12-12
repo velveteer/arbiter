@@ -13,16 +13,16 @@ module Arbiter.Servant.Server
   , arbiterServerHoisted
   , arbiterApp
   , runArbiterAPI
-  , ArbiterServerConfig (..)
+  , ArbiterServerConfig
+      ( enableSSE
+      , statsCacheTtl
+      , serverMaintenance
+      , serverLogConfig
+      )
   , createArbiterServer
   , defaultStatsCacheTtl
-  , defaultMaintenanceInterval
-  , defaultMaintenanceBucketIdle
-  , defaultMaintenanceSparseInterval
-  , defaultMaintenanceTimeout
   , BuildServer (..)
   , ServesRegistry
-  , CacheCell
   ) where
 
 import Arbiter.Core.CronSchedule qualified as CS
@@ -40,12 +40,12 @@ import Arbiter.Core.Queues qualified as Queues
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..))
 import Arbiter.Core.Sql.Jobs (ArchiveSortColumn, DLQSortColumn, JobFilter (..), JobSortColumn, SortDir)
 import Arbiter.Core.Trace (withPublishSpan)
-import Arbiter.Worker (MaintenancePace (..), runMaintenancePass, storeEncodedResult)
+import Arbiter.Worker (runMaintenancePass, storeEncodedResult)
 import Arbiter.Worker.Config
-  ( defaultMaintenanceBucketIdle
-  , defaultMaintenanceSparseInterval
-  , defaultMaintenanceTimeout
+  ( MaintenanceConfig (..)
+  , defaultMaintenanceConfig
   , maintenanceOpName
+  , withMaintenanceReport
   )
 import Arbiter.Worker.Cron (nextRunFromExpression, updateCronScheduleChecked)
 import Arbiter.Worker.Logger
@@ -121,7 +121,7 @@ import Arbiter.Servant.API
 import Arbiter.Servant.Types
 
 -- | Configuration for the API server. @m@ is the backend monad every handler's
--- statements run in. 'createArbiterServer' fills the cache fields.
+-- statements run in. Build one with 'createArbiterServer', then set the exported fields.
 data ArbiterServerConfig m = ArbiterServerConfig
   { serverRun :: forall a. m a -> IO a
   -- ^ Backend runner, such as @runSimpleDb env@ or @runHasqlDb env@.
@@ -146,18 +146,10 @@ data ArbiterServerConfig m = ArbiterServerConfig
   -- reads the database on each request. Default: 'defaultStatsCacheTtl'.
   , healthCache :: CacheCell HealthResponse
   -- ^ Short-TTL cache for the readiness probe.
-  , maintenanceInterval :: NominalDiffTime
-  -- ^ Minimum gap between runs of one ordinary maintenance operation. Zero runs
-  -- each ordinary operation on every call. Default: 'defaultMaintenanceInterval'.
-  , maintenanceSparseInterval :: NominalDiffTime
-  -- ^ Minimum gap between runs of the bucket prune and the concurrency
-  -- reconcile-and-prune. Default: 'defaultMaintenanceSparseInterval'.
-  , maintenanceBucketIdle :: NominalDiffTime
-  -- ^ Idle age at which a pass prunes a full rate-limit bucket.
-  -- Default: 'defaultMaintenanceBucketIdle'.
-  , maintenanceTimeout :: NominalDiffTime
-  -- ^ Abort any single maintenance statement that runs longer than this.
-  -- Default: 'defaultMaintenanceTimeout'.
+  , serverMaintenance :: MaintenanceConfig m
+  -- ^ Settings for @POST \/api\/maintenance@. Default: 'defaultMaintenanceConfig'
+  -- with a zero 'maintenanceInterval', which runs each ordinary operation on every
+  -- call. Concurrent callers exclude each other on the gate.
   , serverLogConfig :: LogConfig
   -- ^ Where the server logs.
   -- Default: 'defaultLogConfig'.
@@ -290,10 +282,7 @@ createArbiterServer run = do
       , queueStatsCache = perQueueCache
       , statsCacheTtl = defaultStatsCacheTtl
       , healthCache = healthCell
-      , maintenanceInterval = defaultMaintenanceInterval
-      , maintenanceSparseInterval = defaultMaintenanceSparseInterval
-      , maintenanceBucketIdle = defaultMaintenanceBucketIdle
-      , maintenanceTimeout = defaultMaintenanceTimeout
+      , serverMaintenance = defaultMaintenanceConfig {maintenanceInterval = 0}
       , serverLogConfig = defaultLogConfig
       , deadLetterGates = gates
       }
@@ -970,15 +959,9 @@ maintenanceHandler
 maintenanceHandler config = liftIO $ do
   touched <- newIORef Map.empty
   let report operation rows = liftIO $ modifyIORef' touched (Map.insertWith (+) (maintenanceOpName operation) rows)
-      pace =
-        MaintenancePace
-          { paceWindow = maintenanceInterval config
-          , paceSparseWindow = maintenanceSparseInterval config
-          , paceBucketIdle = maintenanceBucketIdle config
-          }
   failed <-
     runDb config $
-      runMaintenancePass (serverLogConfig config) report pace (maintenanceTimeout config)
+      runMaintenancePass (serverLogConfig config) (withMaintenanceReport report (serverMaintenance config))
   ops <- readIORef touched
   pure MaintenanceResponse {maintenanceOps = ops, maintenanceFailed = map maintenanceOpName failed}
 
@@ -1265,11 +1248,6 @@ millisPerSecond = 1000
 defaultStatsCacheTtl :: NominalDiffTime
 defaultStatsCacheTtl = 0
 
--- | No minimum gap. Each call runs every ordinary operation. Concurrent callers
--- exclude each other on the gate.
-defaultMaintenanceInterval :: NominalDiffTime
-defaultMaintenanceInterval = 0
-
 -- | Keyed TTL cache. 'createArbiterServer' creates each cell.
 data CacheCell a = CacheCell
   { cacheEntries :: TVar (Word, Map.Map Text (UTCTime, a))
@@ -1433,7 +1411,7 @@ pruneRateLimitBucketsHandler
   -> Maybe Double
   -> Handler PruneResponse
 pruneRateLimitBucketsHandler config mIdle = do
-  let idle = maybe (maintenanceBucketIdle config) realToFrac mIdle
+  let idle = maybe (maintenanceBucketIdle (serverMaintenance config)) realToFrac mIdle
   when (idle < 0) $ throwError (badRequest "idle must be >= 0")
   invalidating (rateLimitPoliciesCache config) $
     PruneResponse <$> runDb config (HL.pruneRateLimitBuckets idle)

@@ -2,13 +2,12 @@
 {-# OPTIONS_HADDOCK not-home #-}
 
 -- | Internal to the arbiter packages. Not covered by the PVP.
--- 'runMaintenancePass' and 'MaintenancePace' are public through "Arbiter.Worker".
+-- 'runMaintenancePass' is public through "Arbiter.Worker".
 --
 -- Schema-wide maintenance coordinated across worker pools.
 module Arbiter.Worker.Reaper
   ( reaperLoop
   , runMaintenancePass
-  , MaintenancePace (..)
   , runReaperOp
   ) where
 
@@ -22,7 +21,6 @@ import Arbiter.Core.Threads (micros)
 import Control.Monad (forever, void, when)
 import Data.Either (fromRight)
 import Data.Foldable (fold, traverse_)
-import Data.Int (Int64)
 import Data.Maybe (catMaybes)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
@@ -46,28 +44,8 @@ reaperLoop
   -> m ()
 reaperLoop logCfg config =
   forever $ do
-    void $ runMaintenancePass logCfg (onMaintenance config) pace (maintenanceTimeout config)
+    void $ runMaintenancePass logCfg config
     threadDelay (micros (maintenanceInterval config))
-  where
-    pace =
-      MaintenancePace
-        { paceWindow = maintenanceInterval config
-        , paceSparseWindow = maintenanceSparseInterval config
-        , paceBucketIdle = maintenanceBucketIdle config
-        }
-
--- | Gaps between runs of each kind of work, and the bucket idle age. A zero gap
--- runs that work every pass.
-data MaintenancePace = MaintenancePace
-  { paceWindow :: NominalDiffTime
-  -- ^ Gap in seconds between runs of one ordinary operation.
-  , paceSparseWindow :: NominalDiffTime
-  -- ^ Gap in seconds between runs of 'PruneRateLimitBuckets' and
-  -- 'ReconcilePruneConcurrency'.
-  , paceBucketIdle :: NominalDiffTime
-  -- ^ Idle age in seconds at which a prune collects a full rate-limit bucket.
-  }
-  deriving stock (Eq, Show)
 
 -- | One pass of the maintenance the reaper runs, with each operation independently
 -- gated across all callers. An operation whose window has not elapsed is skipped.
@@ -75,41 +53,38 @@ data MaintenancePace = MaintenancePace
 -- caller's registry. Which caller wins a gate does not change the result.
 -- Returns the operations that threw. A failure for one queue is logged and not
 -- returned. A failure does not stop the pass. When the schema's queues cannot be
--- read, no operation runs and every operation is returned.
+-- read, no operation runs and every operation is returned. A zero window runs its
+-- operations on every pass.
 runMaintenancePass
   :: forall m
    . ( MonadArbiter m
      , RegistryTables (RegistryOf m)
      )
   => LogConfig
-  -> (MaintenanceOp -> Int64 -> m ())
-  -> MaintenancePace
-  -> NominalDiffTime
-  -- ^ Statement timeout
+  -> MaintenanceConfig m
   -> m [MaintenanceOp]
-runMaintenancePass logCfg report pace stmtTimeout = do
+runMaintenancePass logCfg config = do
   schema <- Arb.getSchema
   tryWarnEither
     logCfg
     "Reaper queue discovery failed, pass skipped"
     (Ops.schemaQueues schema (registryTableNames (Proxy @(RegistryOf m))))
-    >>= either (const (pure [minBound .. maxBound])) (maintainQueues logCfg report pace stmtTimeout schema)
+    >>= either (const (pure [minBound .. maxBound])) (maintainQueues logCfg config schema)
 
 -- | 'runMaintenancePass' over the given queues.
 maintainQueues
   :: forall m
    . (MonadArbiter m)
   => LogConfig
-  -> (MaintenanceOp -> Int64 -> m ())
-  -> MaintenancePace
-  -> NominalDiffTime
+  -> MaintenanceConfig m
   -> SchemaName
   -> [Text]
   -> m [MaintenanceOp]
-maintainQueues logCfg report pace stmtTimeout schema queues = do
-  let reaped operation count = runHook logCfg "onMaintenance" $ report operation count
-      window = paceWindow pace
-      sparseWindow = paceSparseWindow pace
+maintainQueues logCfg config schema queues = do
+  let reaped operation count = runHook logCfg "onMaintenance" $ onMaintenance config operation count
+      window = maintenanceInterval config
+      sparseWindow = maintenanceSparseInterval config
+      stmtTimeout = maintenanceTimeout config
       gated :: MaintenanceOp -> (Maybe a -> m ()) -> NominalDiffTime -> m a -> m (Maybe MaintenanceOp)
       gated operation emit every work =
         tryReaperOp logCfg schema stmtTimeout (maintenanceOpName operation) every work >>= failedOp operation emit
@@ -142,7 +117,7 @@ maintainQueues logCfg report pace stmtTimeout schema queues = do
         window
         (logSwept Info "deleted" "orphaned cancelled job(s)")
         $ Ops.sweepCancelledJobs schema queues
-    , gatedCount PruneRateLimitBuckets sparseWindow (Ops.pruneRateLimitBuckets schema (paceBucketIdle pace))
+    , gatedCount PruneRateLimitBuckets sparseWindow (Ops.pruneRateLimitBuckets schema (maintenanceBucketIdle config))
     , gatedCount ReconcileConcurrencyStale window (Ops.reconcileConcurrencyCountsIfStale schema queues)
     , gatedCount ReconcilePruneConcurrency sparseWindow (Ops.reconcileAndPruneConcurrency schema queues)
     , sweep

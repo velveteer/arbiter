@@ -33,12 +33,7 @@ module Arbiter.Servant
   , ArbiterServerConfig (..)
   , createArbiterServer
   , defaultStatsCacheTtl
-  , defaultMaintenanceInterval
-  , defaultMaintenanceBucketIdle
-  , defaultMaintenanceSparseInterval
-  , defaultMaintenanceTimeout
   , BuildServer (..)
-  , CacheCell
 
     -- * API types
   , ArbiterAPI
