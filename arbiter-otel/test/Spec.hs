@@ -21,6 +21,7 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Arbiter.Core.Trace
@@ -41,12 +42,15 @@ import Arbiter.Test.Config (getTestConnectionString)
 import Arbiter.Test.Poll (waitUntil)
 import Arbiter.Test.Setup (execute_, withConn)
 import Arbiter.Worker
-  ( MaintenanceOp (..)
+  ( MaintenanceConfig (..)
+  , MaintenanceOp (..)
   , WorkerConfig (..)
   , defaultLogConfig
-  , runWorkerPool
+  , poolConfigForWorkers
   , transactionalWorkerConfig
+  , workerPoolsMaintenance
   )
+import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Exception (bracket)
 import Control.Monad (join, void)
 import Control.Monad.IO.Class (liftIO)
@@ -54,7 +58,7 @@ import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
 import Data.Char (isAsciiLower)
 import Data.Foldable (toList, traverse_)
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (listToMaybe)
 import Data.Proxy (Proxy (..))
@@ -139,6 +143,10 @@ schema = "arbiter_otel_test"
 
 queue :: Text
 queue = "greetings"
+
+-- | A handler that does nothing.
+noopHandler :: JobHandler (SimpleDb Reg IO) Greeting ()
+noopHandler _conn _job = pure ()
 
 -- | A known-good W3C header.
 sampleTraceparent :: ByteString
@@ -298,8 +306,6 @@ spec = do
       Otel.withExternalTelemetry (everySecond meterProvider) $ \tel -> do
         job <- enqueue plainEnv (Greeting "measured")
         now <- getCurrentTime
-        let noopHandler :: JobHandler (SimpleDb Reg IO) Greeting ()
-            noopHandler _conn _job = pure ()
         -- Through the pool's own instrumentation.
         instrumented <- Otel.instrumentConfig tel <$> transactionalWorkerConfig 1 noopHandler
         let hooks = observabilityHooks instrumented
@@ -309,7 +315,7 @@ spec = do
           onJobFailedAndMovedToDLQ hooks job "boom"
           onJobCancelled hooks job "cancelled"
           onJobUnavailable hooks job "no longer available"
-        runSimpleDb plainEnv $ onMaintenance instrumented SweepExhaustedJobs 3
+        runSimpleDb plainEnv $ onMaintenance (workerPoolsMaintenance (Otel.instrumentPools tel instrumented)) SweepExhaustedJobs 3
 
         loop <- Otel.startGauges tel defaultLogConfig (runSimpleDb plainEnv) schema [(queue, kindsFor @Greeting)] 1
         withAsync loop $ \_ -> do
@@ -330,6 +336,21 @@ spec = do
             , ("arbiter.pg.table.dead_tuples", [("db.collection.name", queue)])
             , ("arbiter.pg.table.xid_age", [("db.collection.name", queue)])
             ]
+
+  describe "runWorkerPoolsIn" $
+    it "opens the pool one connection above the workers' size, for the gauges" $
+      Otel.withExternalTelemetry Otel.defaultExternalProviders $ \tel -> do
+        cfg <- transactionalWorkerConfig 2 noopHandler :: IO (WorkerConfig (SimpleDb Reg IO) Greeting)
+        workersSize <- poolSize <$> poolConfigForWorkers cfg
+        opened <- newIORef Nothing
+        Otel.runWorkerPoolsIn tel (\poolCfg _body -> writeIORef opened (Just (poolSize poolCfg))) cfg
+        readIORef opened `shouldReturn` Just (workersSize + 1)
+
+  describe "poolConfigForWorkers" $
+    it "sizes the pool one connection above the workers' size, for the gauges" $ do
+      cfg <- transactionalWorkerConfig 2 noopHandler :: IO (WorkerConfig (SimpleDb Reg IO) Greeting)
+      workersSize <- poolSize <$> poolConfigForWorkers cfg
+      (poolSize <$> Otel.poolConfigForWorkers cfg) `shouldReturn` workersSize + 1
 
   describe "instrument export" $
     it "exports no token stats for a policy without buckets" $ do
@@ -410,15 +431,13 @@ spec = do
       (recorded, provider) <- recordingTracerProvider
       setGlobalTracerProvider provider
       seen <- newIORef []
-      let handler :: JobHandler (SimpleDb Reg IO) Greeting ()
-          handler _conn _job = pure ()
-          hooks =
+      let hooks =
             defaultObservabilityHooks
               { onJobClaimed = \claimedJob _ -> liftIO $ do
                   ctx <- currentTraceContext
                   modifyIORef' seen ((payload claimedJob, traceparent <$> ctx) :)
               }
-      config <- transactionalWorkerConfig 1 handler
+      config <- transactionalWorkerConfig 1 noopHandler
       void $ enqueue plainEnv (Greeting "claim-hook")
       withAsync (runSimpleDb plainEnv (runWorkerPool config {observabilityHooks = hooks, pollInterval = 0.05})) $ \_ -> do
         waitUntil 20_000 $ any ((== Greeting "claim-hook") . fst) <$> readIORef seen

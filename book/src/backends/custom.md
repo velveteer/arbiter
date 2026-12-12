@@ -1,17 +1,16 @@
 # Writing a Backend
 
-A backend is a `MonadArbiter` instance. An [arbiter-orville](orville.md)
-application can define one on its own monad in place of `OrvilleDb`.
+```haskell
+-- An Orville app (with a MonadOrville AppM instance) making AppM its own backend
+instance Arb.MonadArbiter AppM where
+  type RegistryOf AppM = AppRegistry
+  type Handler AppM job result = job -> AppM result
+  getSchema = asks appSchema
+  executeQuery = ArbO.orvilleExecuteQuery
+  executeStatement = ArbO.orvilleExecuteStatement
+  withDbTransaction = ArbO.orvilleWithDbTransaction -- nested calls must be savepoints
+  runHandlerWithConnection = ArbO.orvilleRunHandlerWithConnection
+  getListener = asks appListener -- Nothing polls
+```
 
-| Member | |
-| --- | --- |
-| `RegistryOf` | the queue registry |
-| `Handler` | the handler type, with a connection argument if the library has one |
-| `getSchema` | the Arbiter schema |
-| `executeQuery`, `executeStatement` | run a `Query`: SQL with `?` placeholders, the same with `$n` for libpq, parameters, decoder |
-| `withDbTransaction` | transaction, or a savepoint when nested. See [worker configuration](../worker/configuration.md) |
-| `runHandlerWithConnection` | check out a connection and run a handler |
-| `getListener` | shared `LISTEN/NOTIFY` listener, or `Nothing` for polling. See [wakeups](../worker/wakeups.md) |
-| `executeQueryPrepared` | optional. Defaults to `executeQuery`. Claims use it. Prepared once per connection when overridden. See [benchmarks](index.md). |
-
-Method signatures: [`MonadArbiter` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-MonadArbiter.html).
+`Arbiter.Simple.MonadArbiter` and `Arbiter.Hasql.MonadArbiter` export the matching primitives. Override `executeQueryPrepared` to prepare hot-path queries (claims, acks) once per connection. Signatures: [`MonadArbiter` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-MonadArbiter.html).

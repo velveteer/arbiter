@@ -1,6 +1,10 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_HADDOCK not-home #-}
 
--- | Execution of one worker pool and its job lifecycle. Multi-queue
+-- | Internal to the arbiter packages. Not covered by the PVP.
+-- Pools run through 'Arbiter.Worker.runWorkerPools'.
+--
+-- Execution of one worker pool and its job lifecycle. Multi-queue
 -- orchestration lives in "Arbiter.Worker.MultiQueue".
 module Arbiter.Worker.Pool
   ( runWorkerPool
@@ -17,7 +21,6 @@ import Arbiter.Core.JobResult
 import Arbiter.Core.Listen qualified as Listen
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.QueueRegistry (RegistryTables (..))
 import Arbiter.Core.Threads (micros)
 import Arbiter.Core.Trace (ConsumeShape, consumeSpanFor, toConsumeShape)
 import Control.Exception qualified as E
@@ -64,7 +67,6 @@ import Arbiter.Worker.Heartbeat (PoolGuard, newHeartbeatGuard, runHeartbeatGuard
 import Arbiter.Worker.Logger
 import Arbiter.Worker.Logger.Internal (tryWarn, tryWarnWith)
 import Arbiter.Worker.Processing (workerLoop)
-import Arbiter.Worker.Reaper (MaintenancePace (..), reaperLoop)
 import Arbiter.Worker.Retry (spawnRetried)
 import Arbiter.Worker.Settlement (poolEffects, poolMode)
 import Arbiter.Worker.WorkQueue (WorkQueue, busyCount, inFlight, newWorkQueue, queuedCount)
@@ -78,105 +80,95 @@ throwIfInvalid = either (liftIO . E.throwIO . WorkerConfigException) pure . vali
 poolSpanShape :: WorkerConfig m payload -> ConsumeShape
 poolSpanShape = toConsumeShape . handlerBatchSize
 
--- | Reaper timing for a worker pool.
-reaperPace :: WorkerConfig m payload -> MaintenancePace
-reaperPace config =
-  MaintenancePace
-    { paceWindow = reaperInterval config
-    , paceSparseWindow = reaperSparseInterval config
-    , paceBucketIdle = reaperBucketIdle config
-    }
 
 -- | Run a worker pool until 'shutdownWorkerPool', then drain within
 -- 'gracefulShutdownTimeout'. Throws 'WorkerConfigException' for an invalid config.
--- A config can run again after its run returns.
+-- A config can run again after its run returns. Runs no reaper. A run through
+-- 'Arbiter.Worker.runWorkerPools' adds one.
 runWorkerPool
   :: forall payload m
    . ( EncodeJobResult (ResultOf m payload)
      , QueueOperation m payload
-     , RegistryTables (RegistryOf m)
      )
   => WorkerConfig m payload
   -> m ()
-runWorkerPool config = do
+runWorkerPool cfg = do
+  let config = cfg {logConfig = withIdentity ("worker_id" .= workerId cfg) (logConfig cfg)}
   throwIfInvalid config
-  resetRuntime config
-  let workerCap = workerCount config
-      queueName = Arb.queueTable @payload @m
-      -- Built once for the pool.
-      consumeSpan = consumeSpanFor queueName (poolSpanShape config)
+  (`finally` resetRuntime config) $ do
+    let workerCap = workerCount config
+        queueName = Arb.queueTable @payload @m
+        -- Built once for the pool.
+        consumeSpan = consumeSpanFor queueName (poolSpanShape config)
 
-  schemaName <- getSchema
-  workQueue <- newWorkQueue
-  guard <- newHeartbeatGuard config
-  let statements =
-        Ops.mkJobStatements @payload
-          schemaName
-          queueName
-          (handlerBatchSize config)
-          workerCap
-          (visibilityTimeout config)
-          (workerId config)
-  mode <- poolMode config statements
-  effectsFor <- poolEffects config statements consumeSpan
+    schemaName <- getSchema
+    workQueue <- newWorkQueue
+    guard <- newHeartbeatGuard config
+    let statements =
+          Ops.mkJobStatements @payload
+            schemaName
+            queueName
+            (handlerBatchSize config)
+            workerCap
+            (visibilityTimeout config)
+            (workerId config)
+    mode <- poolMode config statements
+    effectsFor <- poolEffects config statements consumeSpan
 
-  tryWarnWith
-    (logConfig config)
-    "Worker registry insert failed, starting paused"
-    (Just True)
-    (registerSelf config schemaName queueName)
-    >>= traverse_ (atomically . writePause config)
-  tryWarn
-    (logConfig config)
-    "Retiring cron schedules failed"
-    (Ops.retireCronSchedules schemaName queueName (retiredCronJobs config))
+    tryWarnWith
+      (logConfig config)
+      "Worker registry insert failed, starting paused"
+      (Just True)
+      (registerSelf config schemaName queueName)
+      >>= traverse_ (atomically . writePause config)
+    tryWarn
+      (logConfig config)
+      "Retiring cron schedules failed"
+      (Ops.retireCronSchedules schemaName queueName (retiredCronJobs config))
 
-  dispatcherNotifVar <- newTVarIO Nothing
-  cronRunVar <- newTVarIO False
-  let handlers = poolChannels config guard schemaName queueName dispatcherNotifVar cronRunVar
+    dispatcherNotifVar <- newTVarIO Nothing
+    cronRunVar <- newTVarIO False
+    let handlers = poolChannels config guard schemaName queueName dispatcherNotifVar cronRunVar
 
-  evalContT $ do
-    withLivenessFile config
-    mListener <- lift getListener
-    listenerReady <- case mListener of
-      Nothing -> do
-        lift $ tryLog (logConfig config) Info "No listen connection, running poll-only"
-        pure (pure True)
-      Just listener ->
-        ContT $
-          Listen.withChannels listener (toHubLog (logConfig config)) handlers
-    void . ContT $ Async.withAsync (publishListenerReady config listenerReady)
-    let spawn = spawnRetried (workerStateVar config) (logConfig config) queueName
-    heartbeat <-
-      spawn "Worker heartbeat" $
-        heartbeatLoop config schemaName queueName
-    jobGuard <-
-      spawn "Job heartbeat guard" $
-        void (runHeartbeatGuard guard)
-    dispatcher <-
-      spawn "Dispatcher" $
-        runDispatcher config workerCap statements workQueue dispatcherNotifVar
-    workers <-
-      replicateM workerCap
-        $ spawn "Worker thread"
-        $ workerLoop config guard mode effectsFor workQueue
-    crons <-
-      sequence
-        [ spawn "Cron scheduler" $
-            runCronScheduler (logConfig config) (workerStateVar config) cronRunVar schemaName queueName (cronJobs config)
-        | not (null (cronJobs config))
-        ]
-    reaper <-
-      spawn "Reaper" $
-        reaperLoop (logConfig config) (onMaintenance config) (reaperPace config) (reaperTimeout config)
+    evalContT $ do
+      withLivenessFile config
+      mListener <- lift getListener
+      listenerReady <- case mListener of
+        Nothing -> do
+          lift $ tryLog (logConfig config) Info "No listen connection, running poll-only"
+          pure (pure True)
+        Just listener ->
+          ContT $
+            Listen.withChannels listener (toHubLog (logConfig config)) handlers
+      void . ContT $ Async.withAsync (publishListenerReady config listenerReady)
+      let spawn = spawnRetried (workerStateVar config) (logConfig config) (Just queueName)
+      heartbeat <-
+        spawn "Worker heartbeat" $
+          heartbeatLoop config schemaName queueName
+      jobGuard <-
+        spawn "Job heartbeat guard" $
+          void (runHeartbeatGuard guard)
+      dispatcher <-
+        spawn "Dispatcher" $
+          runDispatcher config workerCap statements workQueue dispatcherNotifVar
+      workers <-
+        replicateM workerCap
+          $ spawn "Worker thread"
+          $ workerLoop config guard mode effectsFor workQueue
+      crons <-
+        sequence
+          [ spawn "Cron scheduler" $
+              runCronScheduler (logConfig config) (workerStateVar config) cronRunVar schemaName queueName (cronJobs config)
+          | not (null (cronJobs config))
+          ]
 
-    (_, res) <- waitAnyCatch (dispatcher : jobGuard : reaper : heartbeat : crons <> workers)
-    case res of
-      Left exception ->
-        lift $ tryLog (logConfig config) Error $ "Thread pool exception: " <> displayEx exception
-      Right _ -> pure ()
+      (_, res) <- waitAnyCatch (dispatcher : jobGuard : heartbeat : crons <> workers)
+      case res of
+        Left exception ->
+          lift $ tryLog (logConfig config) Error $ "Thread pool exception: " <> displayEx exception
+        Right _ -> pure ()
 
-    lift $ shutdownPool config schemaName workQueue (void (Async.waitCatchSTM dispatcher))
+      lift $ shutdownPool config schemaName workQueue (void (Async.waitCatchSTM dispatcher))
 
 -- | The pool's NOTIFY channel names and their handlers. The cron run channel is
 -- subscribed only when the pool has cron jobs.

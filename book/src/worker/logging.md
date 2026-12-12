@@ -1,18 +1,31 @@
 # Logging
 
-A pool writes structured JSON logs. `logConfig` sets the destination and level.
-`defaultLogConfig` writes `Info` and above to stdout. `silentLogConfig` writes
-nothing.
+```haskell
+-- Debug to stderr, tagged with the deploy
+config
+  { Worker.logConfig =
+      Worker.defaultLogConfig
+        { Worker.minLogLevel = Worker.Debug
+        , Worker.logDestination = Worker.LogStderr
+        , Worker.additionalContext = pure ["release" Worker..= gitSha]
+        }
+  }
 
-| Destination | |
-| --- | --- |
-| stdout, stderr | |
-| fast-logger `LoggerSet` | |
-| callback | receives the level, message, and context as `[Pair]` |
-| `LogTee` | writes to two destinations in order |
-| `LogDiscard` | drops every message |
+-- Into the application's logger
+config
+  { Worker.logConfig =
+      Worker.defaultLogConfig
+        { Worker.logDestination = Worker.LogCallback $ \level msg ctx ->
+            appLog (toAppLevel level) msg (Aeson.object ctx)
+        }
+  }
 
-Handler and pool logs carry the job context. `additionalContext` adds pairs to
-every message.
+-- Nothing
+config {Worker.logConfig = Worker.silentLogConfig}
 
-`LogConfig` and destinations: [`Arbiter.Worker.Logger` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Logger.html).
+-- Both stdout and the app logger
+Worker.LogTee Worker.LogStdout (Worker.LogCallback appCallback)
+```
+
+Every line carries `worker_id`, and `pool` under `runWorkerPools` or
+`runWorkerPoolsIn`, even with a replaced `logConfig`.

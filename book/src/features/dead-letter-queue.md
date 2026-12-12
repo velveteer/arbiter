@@ -1,84 +1,57 @@
 # Dead-Letter Queue
 
-A job moves to its queue's DLQ after its last attempt or after
-`throwPermanent`. Failure modes: [Error Handling](error-handling.md).
+A job lands here after its last attempt or a `throwPermanent`
+([Error Handling](error-handling.md)).
 
-`dlqPrimaryKey` is the DLQ row id, which `retryFromDLQ` and `deleteDLQJob`
-take. `jobSnapshot` is the failed job.
+Log what failed:
 
 ```haskell
 import Arbiter.Core.Job.DLQ qualified as DLQ
 
-entries <- Arb.listDLQJobs @OrderPayload 50 0
-traverse_
-  (\e -> logFailure (DLQ.dlqPrimaryKey e) (Arb.lastError (DLQ.jobSnapshot e)))
-  entries
+entries <- Arb.listDLQJobs @OrderPayload 50 0  -- limit, offset
+for_ entries $ \e ->
+  logFailure (DLQ.dlqPrimaryKey e) (Arb.lastError (DLQ.jobSnapshot e))
 ```
 
-## Retry
+Retry one entry once the bug is fixed:
 
 ```haskell
-requeued <- Arb.retryFromDLQ @OrderPayload dlqId
+requeued <- Arb.retryFromDLQ @OrderPayload dlqId  -- dlqId is DLQ.dlqPrimaryKey, not the job id
 ```
 
-One retry restores the whole tree that contains the row, in one statement:
-
-- The root, every descendant in the DLQ, and their finalizers return to the
-  main queue.
-- A retry of one fan-out child also restores its failed siblings.
-- A restored finalizer is suspended while it has children in the DLQ or main
-  queue. With no children it is ready and uses its stored snapshot.
-- A queued rollup parent is suspended when children are restored below it.
-- A child whose parent has left the main queue is not restored.
-
-A retried job keeps its id, payload, priority, group key, parent link, attempt
-limit, retention, and admission keys. Its attempt count and error are cleared.
-It is visible at once.
-
-`parentState` in a rollup finalizer snapshot holds the child results collected
-before the children were deleted.
-
-> [!IMPORTANT]
-> A retry drops the deduplication key. After a job enters the DLQ, a new insert
-> can reuse its [`IgnoreDuplicate`](deduplication.md) key.
-
-## Bulk Retry
-
-`retryFromDLQBatch` retries several entries. `retryDLQFiltered` retries every
-entry the filters match when it starts, oldest first. With no filters it retries
-the whole DLQ. Each tree retries in its own transaction. A failure part way
-leaves the trees already retried in the main queue.
+After an outage, retry what it killed:
 
 ```haskell
--- Every entry whose last error mentions the outage
 count <- Arb.retryDLQFiltered @OrderPayload [Arb.FilterErrorText "connection refused"]
 ```
 
-Both return the number of entries whose retry restored a tree. An entry restored
-with an earlier entry's tree, or one whose parent is gone, is not counted.
+Delete entries for good:
 
-## Deletion
+```haskell
+_ <- Arb.deleteDLQJob @OrderPayload dlqId
+_ <- Arb.deleteDLQJobsBatch @OrderPayload dlqIds
+```
 
-`deleteDLQJob` removes one entry. `deleteDLQJobsBatch` removes several. Both
-are permanent.
+- A retry restores the whole tree that holds the entry, with attempts and error cleared. An entry whose parent has left the main queue is not restored.
+- `retryDLQFiltered []` retries the whole DLQ, oldest first. `retryFromDLQBatch` takes a list of ids. Each tree retries in its own transaction.
+
+> [!IMPORTANT]
+> A retry drops the deduplication key. Once a job is in the DLQ, a new insert
+> can reuse its [`IgnoreDuplicate`](deduplication.md) key.
 
 ## Retention
 
-Entries stay until they are retried or deleted. A queue's DLQ retention purges
-old ones:
+Entries stay until retried or deleted. Purge them after 30 days:
 
 ```haskell
-Arb.setQueueDLQRetention "orders" (Just (30 * 86400)) -- 30 days
-Arb.setQueueDLQRetention "orders" Nothing             -- keep entries
+Arb.setQueueDLQRetention "order_queue" (Just (30 * 86400))
+Arb.setQueueDLQRetention "order_queue" Nothing  -- keep entries forever
 ```
 
-The retention lives on the queue's `arbiter_queues` row. Every worker pool and
-REST server sharing the schema applies the same value. The reaper deletes entries
-that failed longer ago than the retention, up to 1000 per queue per pass. A purge
-resumes a parent left without children, as `deleteDLQJob` does. `getQueue`
-returns the current retention as `dlqRetention`.
+The value is shared by every pool and server on the schema. The reaper purges
+up to 1000 entries per queue per pass.
 
-The [REST API and admin UI](../rest-api.md) expose list, retry, bulk retry, and
-delete.
+The [REST API and admin UI](../rest-api.md) list, retry, bulk retry and delete
+entries.
 
 Entry type: [`Arbiter.Core.Job.DLQ` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-Job-DLQ.html).

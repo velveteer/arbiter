@@ -30,7 +30,7 @@ import Data.Time (NominalDiffTime)
 import UnliftIO (MonadUnliftIO, SomeException)
 import UnliftIO.Concurrent (threadDelay)
 
-import Arbiter.Worker.Config (MaintenanceOp (..), maintenanceOpName)
+import Arbiter.Worker.Config (MaintenanceConfig (..), MaintenanceOp (..), maintenanceOpName)
 import Arbiter.Worker.Logger (LogConfig, LogLevel (..), tryLog)
 import Arbiter.Worker.Logger.Internal (runHook, tryWarnEither)
 
@@ -42,14 +42,19 @@ reaperLoop
      , RegistryTables (RegistryOf m)
      )
   => LogConfig
-  -> (MaintenanceOp -> Int64 -> m ())
-  -> MaintenancePace
-  -> NominalDiffTime
+  -> MaintenanceConfig m
   -> m ()
-reaperLoop logCfg report pace stmtTimeout =
+reaperLoop logCfg config =
   forever $ do
-    void $ runMaintenancePass logCfg report pace stmtTimeout
-    threadDelay (micros (paceWindow pace))
+    void $ runMaintenancePass logCfg (onMaintenance config) pace (maintenanceTimeout config)
+    threadDelay (micros (maintenanceInterval config))
+  where
+    pace =
+      MaintenancePace
+        { paceWindow = maintenanceInterval config
+        , paceSparseWindow = maintenanceSparseInterval config
+        , paceBucketIdle = maintenanceBucketIdle config
+        }
 
 -- | Gaps between runs of each kind of work, and the bucket idle age. A zero gap
 -- runs that work every pass.

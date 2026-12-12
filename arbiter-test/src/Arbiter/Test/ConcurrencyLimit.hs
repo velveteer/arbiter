@@ -22,6 +22,7 @@ import Arbiter.Core.Concurrency.Spec
   , concurrencyBy
   , concurrencyByCase
   , concurrencyPolicy
+  , globalConcurrency
   , registryConcurrencyPolicies
   )
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
@@ -65,15 +66,16 @@ import UnliftIO.Async (async, mapConcurrently, wait)
 import Arbiter.Test.Setup (drainWith, execQuery, execStatement, seedConcurrencyPolicySQL)
 
 -- | A payload that selects a concurrency policy by its text. @mx@, @my@ and @mz@
--- select those policies (limits 1, 2 and 3) on one key. Other text selects @declpolicy@
+-- select those policies (limits 1, 2 and 3) on one key. Text starting @global:@ selects
+-- @gpolicy@ (limit 2) on one key for every such payload. Other text selects @declpolicy@
 -- (limit 2), keyed by the text.
 newtype CLPayload = CLPayload Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
 
--- | A finite tag per payload. "mx", "my", and "mz" select those policies. Any other
--- text selects "declpolicy", keyed by the payload text.
-data CLTag = CLDecl | CLMx | CLMy | CLMz
+-- | A finite tag per payload. "mx", "my", and "mz" select those policies. Text starting
+-- "global:" selects "gpolicy". Any other text selects "declpolicy", keyed by the payload text.
+data CLTag = CLDecl | CLMx | CLMy | CLMz | CLGlobal
   deriving stock (Bounded, Enum, Eq)
 
 instance HasConcurrency CLPayload where
@@ -83,11 +85,13 @@ instance HasConcurrency CLPayload where
         | text == "mx" = CLMx
         | text == "my" = CLMy
         | text == "mz" = CLMz
+        | "global:" `T.isPrefixOf` text = CLGlobal
         | otherwise = CLDecl
       sel CLDecl = concurrencyBy (concurrencyPolicy "declpolicy" 2) (\(CLPayload text) -> text)
       sel CLMx = concurrencyBy (concurrencyPolicy "mx" 1) (const "k")
       sel CLMy = concurrencyBy (concurrencyPolicy "my" 2) (const "k")
       sel CLMz = concurrencyBy (concurrencyPolicy "mz" 3) (const "k")
+      sel CLGlobal = globalConcurrency (concurrencyPolicy "gpolicy" 2) "all"
 
 -- | A one-queue registry over 'CLPayload'.
 type CLReg = '[Queue "arbiter_concurrency_test" CLPayload]
@@ -248,16 +252,18 @@ concurrencyLimitSpec runM = do
         , ConcurrencyPolicy "mx" 1
         , ConcurrencyPolicy "my" 2
         , ConcurrencyPolicy "mz" 3
+        , ConcurrencyPolicy "gpolicy" 2
         ]
 
   it "the registry unions declared policies across all payloads" $ \_ ->
-    -- Two payloads, five policies.
+    -- Two payloads, six policies.
     registryConcurrencyPolicies @CLReg2
       `shouldBe` Set.fromList
         [ ConcurrencyPolicy "declpolicy" 2
         , ConcurrencyPolicy "mx" 1
         , ConcurrencyPolicy "my" 2
         , ConcurrencyPolicy "mz" 3
+        , ConcurrencyPolicy "gpolicy" 2
         , ConcurrencyPolicy "declpolicy2" 5
         ]
 
@@ -361,6 +367,25 @@ concurrencyLimitSpec runM = do
     overridePolicy env Nothing
     more <- claimAs env
     length more `shouldBe` 2
+
+  it "setConcurrencyLimit overrides the declared limit until clearConcurrencyLimit" $ \env -> do
+    seed env 3
+    enqueue env (replicate 6 (job "setlimit" "a"))
+    runM env (HL.setConcurrencyLimit (concurrencyPolicy "declpolicy" 1)) `shouldReturn` 1
+    lowered <- claimAs env
+    length lowered `shouldBe` 1
+    runM env (HL.clearConcurrencyLimit (concurrencyPolicy "declpolicy" 1)) `shouldReturn` 1
+    restored <- claimAs env
+    length restored `shouldBe` 2
+
+  it "globalConcurrency caps every payload on one key" $ \env -> do
+    runM env $ do
+      schema <- getSchema
+      traverse_ (\statement -> void (execStatement statement [])) (seedConcurrencyPolicySQL schema "gpolicy" 2)
+    enqueue env (replicate 3 (job "global" "a") <> replicate 3 (job "global" "b"))
+    claimed <- claimAs env
+    length claimed `shouldBe` 2
+    inFlight env "gpolicy:all" `shouldReturn` Just 2
 
   it "in_flight tracks claims and acks" $ \env -> do
     seed env 4

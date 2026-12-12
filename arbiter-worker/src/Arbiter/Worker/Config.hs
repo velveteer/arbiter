@@ -4,12 +4,31 @@
 -- | Configuration types for the arbiter worker pool.
 module Arbiter.Worker.Config
   ( -- * Worker configuration
-    WorkerConfig (..)
+    WorkerConfig
+      ( workerCount
+      , handlerMode
+      , pollInterval
+      , visibilityTimeout
+      , jobHeartbeatInterval
+      , maxJobDuration
+      , workerHeartbeatInterval
+      , backoffStrategy
+      , jitter
+      , observabilityHooks
+      , livenessFile
+      , gracefulShutdownTimeout
+      , logConfig
+      , cronJobs
+      , retiredCronJobs
+      , workerHost
+      , workerMetadata
+      , workerStaleThreshold
+      )
+  , workerId
   , transactionalWorkerConfig
   , manualWorkerConfig
   , batchedWorkerConfig
   , withHooks
-  , withMaintenance
   , HandlerMode (..)
   , handlerBatchSize
   , MaintenanceOp (..)
@@ -17,6 +36,12 @@ module Arbiter.Worker.Config
   , ResultOf
   , WorkerConfigException (..)
   , validateWorkerConfig
+
+    -- * Maintenance configuration
+  , MaintenanceConfig (..)
+  , defaultMaintenanceConfig
+  , withMaintenanceReport
+  , validateMaintenanceConfig
   , defaultMaintenanceSparseInterval
   , defaultMaintenanceBucketIdle
   , defaultMaintenanceTimeout
@@ -27,7 +52,6 @@ module Arbiter.Worker.Config
 
     -- * Worker state
   , WorkerState (..)
-  , WorkerRuntime
   , shutdownWorkerPool
   , getWorkerState
   , getListenerReady
@@ -55,7 +79,7 @@ import Arbiter.Core.Operations (singleJobBatchSize)
 import Control.Exception (Exception)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
-import Data.Aeson (Value, (.=))
+import Data.Aeson (Value)
 import Data.Bifunctor (first)
 import Data.Foldable (toList)
 import Data.Int (Int64)
@@ -75,7 +99,7 @@ import UnliftIO.STM qualified as STM
 import Arbiter.Worker.BackoffStrategy (BackoffStrategy, Jitter (..), exponentialBackoff)
 import Arbiter.Worker.Cron.Types (CronJob)
 import Arbiter.Worker.Cron.Types qualified as Cron
-import Arbiter.Worker.Logger (LogConfig, defaultLogConfig, withIdentity)
+import Arbiter.Worker.Logger (LogConfig, defaultLogConfig)
 import Arbiter.Worker.WorkerState (WorkerState (..))
 
 -- | Which reaper op a maintenance report came from.
@@ -126,8 +150,6 @@ data WorkerRuntime = WorkerRuntime
   , runtimePauseEpoch :: TVar Word64
   , runtimeHeartbeatSignal :: TMVar ()
   , runtimeListenerReadyVar :: TVar Bool
-  , runtimeStarted :: TVar Bool
-  -- ^ Set by the first run. Each later run resets the runtime.
   }
 
 -- | Configuration for a worker pool.
@@ -161,23 +183,18 @@ data WorkerConfig m payload = WorkerConfig
   , observabilityHooks :: ObservabilityHooks m payload
   -- ^ Callbacks for metrics or tracing.
   -- Default: 'Arbiter.Core.Job.Types.defaultObservabilityHooks'.
-  , onMaintenance :: MaintenanceOp -> Int64 -> m ()
-  -- ^ Called after a reaper op this pool won the gate for, with the rows it touched.
-  -- Reaper work is schema-wide and carries no queue. Default: no-op.
   , workerRuntime :: WorkerRuntime
-  -- ^ Mutable lifecycle state allocated for this pool.
   , livenessFile :: Maybe FilePath
   -- ^ When set, each beat touches this file, for a file-based liveness probe.
   -- See 'workerHeartbeatInterval' for when a beat occurs.
-  -- Default: @arbiter-worker-\<uuid\>@ in the system temporary directory, from the UUID
-  -- the constructor generated. Overriding 'workerId' does not change it.
+  -- Default: @arbiter-worker-\<uuid\>@ in the system temporary directory, with the
+  -- pool's 'workerId'.
   , gracefulShutdownTimeout :: Maybe NominalDiffTime
   -- ^ Seconds a graceful shutdown waits on in-flight jobs before force-exiting.
   -- 'Nothing' waits indefinitely. Default: @Just 30@.
   , logConfig :: LogConfig
   -- ^ Structured JSON log destination, level, and additional context.
-  -- Default: @Info@ to stdout, with a @worker_id@ context pair from the UUID the
-  -- constructor generated. Overriding 'workerId' does not change it.
+  -- Default: @Info@ to stdout. A run adds a @worker_id@ context pair.
   , cronJobs :: [CronJob payload]
   -- ^ Cron schedules. A non-empty list gives the pool a scheduler thread, which reads
   -- the @cron_schedules@ table each tick for runtime overrides. Default: @[]@.
@@ -185,18 +202,7 @@ data WorkerConfig m payload = WorkerConfig
   -- ^ Names of cron schedules removed from 'cronJobs'. Each pool start deletes their
   -- rows that belong to this pool's queue. A name also in 'cronJobs' fails validation.
   -- Default: @[]@.
-  , reaperInterval :: NominalDiffTime
-  -- ^ Sleep in seconds between reaper passes, and the gap between runs of each ordinary
-  -- reaper operation. Default: @300@ (5 minutes).
-  , reaperSparseInterval :: NominalDiffTime
-  -- ^ Gap in seconds between runs of 'PruneRateLimitBuckets' and
-  -- 'ReconcilePruneConcurrency'. Default: 'defaultMaintenanceSparseInterval'.
-  , reaperBucketIdle :: NominalDiffTime
-  -- ^ Idle age in seconds at which the reaper prunes a full rate-limit bucket. Default: 'defaultMaintenanceBucketIdle'.
-  , reaperTimeout :: NominalDiffTime
-  -- ^ Abort any single reaper statement that runs longer than this many seconds. Default: 'defaultMaintenanceTimeout'.
-  , workerId :: UUID
-  -- ^ This worker's registry id. Default: a fresh random UUID.
+  , configWorkerId :: UUID
   , workerHost :: Maybe Text
   -- ^ Hostname recorded in the worker registry. Default: this machine's hostname.
   , workerMetadata :: Maybe Value
@@ -328,18 +334,13 @@ fieldInvariants config =
     <*> waived (backoffStrategy config)
     <*> waived (jitter config)
     <*> waived (observabilityHooks config)
-    <*> waived (onMaintenance config)
     <*> waived (workerRuntime config)
     <*> waived (livenessFile config)
     <*> traverse (nonNegative "gracefulShutdownTimeout") (gracefulShutdownTimeout config)
     <*> waived (logConfig config)
     <*> waived (cronJobs config)
     <*> waived (retiredCronJobs config)
-    <*> positive "reaperInterval" (reaperInterval config)
-    <*> positive "reaperSparseInterval" (reaperSparseInterval config)
-    <*> positive "reaperBucketIdle" (reaperBucketIdle config)
-    <*> positive "reaperTimeout" (reaperTimeout config)
-    <*> waived (workerId config)
+    <*> waived (configWorkerId config)
     <*> waived (workerHost config)
     <*> waived (workerMetadata config)
     <*> positive "workerStaleThreshold" (workerStaleThreshold config)
@@ -429,14 +430,56 @@ withHooks
   -> WorkerConfig m payload
 withHooks rework cfg = cfg {observabilityHooks = rework (observabilityHooks cfg)}
 
--- | Run @report@ before the pool's own maintenance callback. Each runs even when the other fails.
-withMaintenance
+-- | The reaper settings of a run. A run of any number of pools has one reaper.
+-- Each operation runs at most once per window across every run and replica on the
+-- schema. When they set different windows, the shortest wins.
+data MaintenanceConfig m = MaintenanceConfig
+  { maintenanceInterval :: NominalDiffTime
+  -- ^ Seconds between reaper passes, and the gap between runs of each ordinary
+  -- operation. Default: @300@.
+  , maintenanceSparseInterval :: NominalDiffTime
+  -- ^ Gap in seconds between runs of 'PruneRateLimitBuckets' and
+  -- 'ReconcilePruneConcurrency'. Default: 'defaultMaintenanceSparseInterval'.
+  , maintenanceBucketIdle :: NominalDiffTime
+  -- ^ Idle age in seconds at which the reaper prunes a full rate-limit bucket.
+  -- Default: 'defaultMaintenanceBucketIdle'.
+  , maintenanceTimeout :: NominalDiffTime
+  -- ^ Abort any single reaper statement that runs longer than this many seconds.
+  -- Default: 'defaultMaintenanceTimeout'.
+  , onMaintenance :: MaintenanceOp -> Int64 -> m ()
+  -- ^ Called after an operation this run won the gate for, with the rows it touched.
+  -- Default: no-op.
+  }
+
+-- | The default reaper settings.
+defaultMaintenanceConfig :: (Applicative m) => MaintenanceConfig m
+defaultMaintenanceConfig =
+  MaintenanceConfig
+    { maintenanceInterval = defaultReaperInterval
+    , maintenanceSparseInterval = defaultMaintenanceSparseInterval
+    , maintenanceBucketIdle = defaultMaintenanceBucketIdle
+    , maintenanceTimeout = defaultMaintenanceTimeout
+    , onMaintenance = \_ _ -> pure ()
+    }
+
+-- | Run @report@ before the config's own maintenance callback. Each runs even when the other fails.
+withMaintenanceReport
   :: (MonadUnliftIO m)
   => (MaintenanceOp -> Int64 -> m ())
-  -> WorkerConfig m payload
-  -> WorkerConfig m payload
-withMaintenance report cfg =
+  -> MaintenanceConfig m
+  -> MaintenanceConfig m
+withMaintenanceReport report cfg =
   cfg {onMaintenance = \operation count -> report operation count `andThen` onMaintenance cfg operation count}
+
+-- | Check that every window and the timeout are positive. Return all violations.
+validateMaintenanceConfig :: MaintenanceConfig m -> Either Text ()
+validateMaintenanceConfig config =
+  let Validation result =
+        positive "maintenanceInterval" (maintenanceInterval config)
+          *> positive "maintenanceSparseInterval" (maintenanceSparseInterval config)
+          *> positive "maintenanceBucketIdle" (maintenanceBucketIdle config)
+          *> positive "maintenanceTimeout" (maintenanceTimeout config)
+   in first (T.intercalate "; " . toList) (void result)
 
 -- | Gap between polls when no notification arrives.
 defaultPollInterval :: NominalDiffTime
@@ -498,7 +541,6 @@ mkDefaultConfig workerCnt mode = do
   pauseTVar <- newTVarIO False
   pauseEpochTVar <- newTVarIO 0
   listenerReadyTVar <- newTVarIO False
-  startedTVar <- newTVarIO False
   uuid <- liftIO UUID.nextRandom
   tmpDir <- liftIO getTemporaryDirectory
   host <- liftIO getHostName
@@ -515,7 +557,6 @@ mkDefaultConfig workerCnt mode = do
       , backoffStrategy = exponentialBackoff defaultBackoffBase defaultBackoffCap
       , jitter = EqualJitter
       , observabilityHooks = defaultObservabilityHooks
-      , onMaintenance = \_ _ -> pure ()
       , workerRuntime =
           WorkerRuntime
             { runtimeStateVar = stateTVar
@@ -523,22 +564,21 @@ mkDefaultConfig workerCnt mode = do
             , runtimePauseEpoch = pauseEpochTVar
             , runtimeHeartbeatSignal = heartbeatTMVar
             , runtimeListenerReadyVar = listenerReadyTVar
-            , runtimeStarted = startedTVar
             }
       , livenessFile = Just livenessPath
       , gracefulShutdownTimeout = Just defaultGracefulShutdownTimeout
-      , logConfig = withIdentity ("worker_id" .= uuid) defaultLogConfig
+      , logConfig = defaultLogConfig
       , cronJobs = []
       , retiredCronJobs = []
-      , reaperInterval = defaultReaperInterval
-      , reaperSparseInterval = defaultMaintenanceSparseInterval
-      , reaperBucketIdle = defaultMaintenanceBucketIdle
-      , reaperTimeout = defaultMaintenanceTimeout
-      , workerId = uuid
+      , configWorkerId = uuid
       , workerHost = Just (T.pack host)
       , workerMetadata = Nothing
       , workerStaleThreshold = defaultWorkerStaleThreshold
       }
+
+-- | This pool's worker registry id, a random UUID the config constructor generated.
+workerId :: WorkerConfig n payload -> UUID
+workerId = configWorkerId
 
 -- | Run\/shutdown state for a pool.
 workerStateVar :: WorkerConfig n payload -> TVar WorkerState
@@ -579,16 +619,14 @@ getWorkerState config = STM.atomically $ readEffectiveState config
 getListenerReady :: (MonadIO m) => WorkerConfig n payload -> m Bool
 getListenerReady config = STM.readTVarIO (listenerReadyVar config)
 
--- | Return the runtime a previous run left behind to its starting state. The first
--- run keeps it, including a shutdown requested before the run began.
+-- | Return the runtime to its starting state when a run ends. A shutdown requested
+-- between runs is kept for the next run.
 resetRuntime :: (MonadIO m) => WorkerConfig n payload -> m ()
 resetRuntime config = liftIO . STM.atomically $ do
-  started <- STM.swapTVar (runtimeStarted runtime) True
-  when started $ do
-    STM.writeTVar (runtimeStateVar runtime) Running
-    writePause config False
-    void $ STM.tryTakeTMVar (runtimeHeartbeatSignal runtime)
-    STM.writeTVar (runtimeListenerReadyVar runtime) False
+  STM.writeTVar (runtimeStateVar runtime) Running
+  writePause config False
+  void $ STM.tryTakeTMVar (runtimeHeartbeatSignal runtime)
+  STM.writeTVar (runtimeListenerReadyVar runtime) False
   where
     runtime = workerRuntime config
 

@@ -1,59 +1,54 @@
 # Worker Configuration
 
-`WorkerConfig` holds the handler, thread count, timings, and callbacks.
-Set fields before the pool starts.
+```haskell
+emailConfig <- Worker.transactionalWorkerConfig 5 processEmail
+imageConfig <- Worker.manualWorkerConfig 2 processImage
+let workers = (emailConfig, imageConfig)
 
-`poolConfigForWorkers` sizes the database pool for a list of worker pools. Pass
-the same list to `poolConfigForWorkers`, `runWorkerPools`, and
-[`shutdownWorkerPools`](shutdown.md).
+-- Opens a connection pool sized for the workers, closes it on exit
+Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
+```
+
+Application monad: write a `DbBracket`, as [arbiter-orville](../backends/orville.md) shows.
 
 ## Multiple Queues
 
-One pool per queue, named with `namedWorkerPool`:
-
 ```haskell
-let workers = [Worker.namedWorkerPool emailConfig, Worker.namedWorkerPool imageConfig]
+-- A record holds one pool per queue. A second pool for a queue is a type error.
+data Workers = Workers
+  { email :: Worker.WorkerConfig App EmailPayload
+  , images :: Worker.WorkerConfig App ImagePayload
+  }
+  deriving stock (Generic)
+  deriving anyclass (Worker.WorkerPools App)
+
+workers <-
+  Workers
+    <$> Worker.transactionalWorkerConfig 5 processEmail
+    <*> Worker.manualWorkerConfig 2 processImage
+
+-- One setting for every pool
+let tuned = Worker.mapWorkerPools (\cfg -> cfg {Worker.gracefulShutdownTimeout = Just 60}) workers
 ```
 
-When one pool exits, the others stop. `runWorkerPools` then throws the first
-failure.
-
-`ARBITER_ENABLED_QUEUES` selects pools by name. Unset, every pool starts. An
-unknown name throws at startup.
+- When one pool exits, the others stop.
 
 ```bash
+# Run a subset of pools in this deployment. Unset runs all. An unknown name throws at startup.
 ARBITER_ENABLED_QUEUES=email_queue,image_queue
 ```
 
-## Configuration Types
+## Handler Styles
 
-| Constructor | Transaction | Finalization |
-| --- | --- | --- |
-| `transactionalWorkerConfig` | wraps the handler | a return acks and stores the result. An exception rolls back, then retries or moves to the DLQ. |
-| `manualWorkerConfig` | none | callbacks, one job per call |
-| `batchedWorkerConfig` | none | callbacks, up to `batchSize` jobs per call |
+```haskell
+-- One job in a transaction. Return to ack, throw to retry.
+Worker.transactionalWorkerConfig 5 handler
+-- One job, settled with callbacks
+Worker.manualWorkerConfig 5 handler
+-- Up to 10 jobs at once, settled with callbacks
+Worker.batchedWorkerConfig 5 10 handler
+```
 
-A manual or batched handler must ack, fail, or nack each job:
-
-| Handler | Unfinalized job |
-| --- | --- |
-| returns | redelivered after its lease expires, with the attempt spent |
-| throws | handled as the exception directs. See [Error Handling](../features/error-handling.md) |
-
-A nack consumes no attempt. The job is redelivered after its lease expires.
-
-`withDbTransaction` around a callback commits the ack with the application
-writes. Inside an outer transaction the callback is a savepoint. `onJobSuccess`
-fires at the savepoint release, before the outer commit.
-
-## Timings
-
-| Field | Meaning |
-| --- | --- |
-| `visibilityTimeout` | the lease length: how long a claim holds a job |
-| `jobHeartbeatInterval` | how often the worker renews the hold |
-| `maxJobDuration` | longest a handler can run |
-
-Timing details: [Leases and Deadlines](deadlines.md).
-Reaper settings: [Maintenance](maintenance.md).
-Field reference: [`WorkerConfig` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html).
+Callbacks: [Batched Handlers](batched-handlers.md). A throwing
+handler: [Error Handling](../features/error-handling.md). All fields:
+[`WorkerConfig` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html).

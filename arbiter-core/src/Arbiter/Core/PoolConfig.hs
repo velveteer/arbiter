@@ -15,8 +15,8 @@ data PoolConfig = PoolConfig
   }
   deriving stock (Eq, Show)
 
--- | 10 connections, 300s idle timeout, 1 stripe. For workers, size the pool
--- with @Arbiter.Worker.poolConfigForWorkers@.
+-- | 10 connections, 300s idle timeout, 1 stripe. For workers,
+-- @Arbiter.Worker.runWorkerPoolsIn@ sizes the pool.
 defaultPoolConfig :: PoolConfig
 defaultPoolConfig =
   PoolConfig

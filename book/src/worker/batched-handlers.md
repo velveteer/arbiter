@@ -1,11 +1,7 @@
 # Batched Handlers
 
-`batchedWorkerConfig workers batchSize handler` passes up to
-`batchSize` jobs per call. A grouped batch holds one group. An ungrouped batch
-holds ready jobs.
-
 ```haskell
--- batchedWorkerConfig <workerCount> <batchSize> handler
+-- Score up to 5 images in one model call, ack them in one statement
 config <- Worker.batchedWorkerConfig 10 5 batchHandler
 
 batchHandler
@@ -13,61 +9,32 @@ batchHandler
   -> Worker.BatchCallbacks (ArbS.SimpleDb AppRegistry IO) ImagePayload Score
   -> ArbS.SimpleDb AppRegistry IO ()
 batchHandler jobs cbs = do
-  -- bulkProcess :: [Arb.JobRead ImagePayload] -> IO [(Arb.JobRead ImagePayload, Score)]
-  scored <- liftIO $ bulkProcess (toList jobs)
-  -- Bulk-ack the whole batch in one transaction.
-  Worker.ackAllWith cbs scored
-```
+  scores <- liftIO $ scoreImages (Arb.payload <$> toList jobs)
+  Worker.ackAllWith cbs (zip (toList jobs) scores)
 
-Each callback commits on its own. `withDbTransaction` commits a callback with
-application writes:
-
-```haskell
+-- Commit each ack with your own writes
 batchHandler jobs cbs =
   for_ jobs $ \job -> do
     score <- liftIO $ scoreImage (Arb.payload job)
     Arb.withDbTransaction $ do
       recordCharge (Arb.payload job)
       Worker.ackWith cbs job score
+
+-- Other callbacks
+Worker.ack cbs job
+Worker.failRetry cbs job "vendor timeout"
+Worker.nack cbs job                          -- give it back, attempt not spent
+Worker.spawn cbs job children                -- see Job Trees
 ```
 
-`onJobSuccess` fires after the callback's transaction or savepoint completes.
-Inside an outer transaction, this is before the outer commit. Put once-only
-database effects in the ack's transaction rather than in the success hook.
+> [!IMPORTANT]
+> An ack inside a transaction that later rolls back has already fired
+> `onJobSuccess`. The job is redelivered and the hook fires again. Put
+> once-only effects in the transaction, not in a hook.
 
-### If an outer transaction rolls back
+> [!IMPORTANT]
+> A job the handler returns without settling is redelivered after its lease
+> expires, with the attempt spent.
 
-A settlement callback can return successfully and still have its database changes
-rolled back by a later failure:
-
-```haskell
-Arb.withDbTransaction $ do
-  Worker.ack cbs job   -- succeeds and releases its savepoint
-  updateSomethingElse  -- if this throws, the outer transaction rolls back
-```
-
-In this case, let the exception escape the handler. Catching it to log and then
-rethrow is fine. Do not catch it and continue processing or settling those jobs.
-PostgreSQL restores the job, but the worker still considers it settled and no
-longer heartbeats it. Another worker can reclaim it after its lease expires.
-
-This restriction concerns an outer rollback **after a callback returned
-successfully**, not every exception thrown by a callback. It also applies to
-transactions opened directly through the driver. Success hooks already fired at
-savepoint release are not undone by the rollback and may fire on redelivery.
-They are not proof that the outer transaction committed.
-
-| Callback | Effect |
-| --- | --- |
-| `ack`, `ackAll` | complete, no result |
-| `ackWith`, `ackAllWith` | complete and store the queue [result](../features/results.md) |
-| `failRetry`, `failRetryAfter`, `failPermanent`, `cancelBranch`, `cancelTree`, `nack`, `nackAfter` | see [Error Handling](../features/error-handling.md) |
-| `spawn` | insert children under the job and suspend it. See [runtime spawning](../features/job-trees.md#spawning-children-at-runtime) |
-
-`hoistBatchCallbacks` calls the callbacks from another monad through a monad
-morphism. It must keep the worker's connection and schema so each callback
-joins the handler's transaction. [arbiter-orville](../backends/orville.md)
-provides `orvilleBatchedHandler`, which builds that morphism from the worker's
-own env.
-
-Callback signatures: [`BatchCallbacks` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html#t:BatchCallbacks).
+Orville handlers: `orvilleBatchedHandler` in [arbiter-orville](../backends/orville.md).
+Every callback: [`BatchCallbacks` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html#t:BatchCallbacks).

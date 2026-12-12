@@ -20,7 +20,7 @@ import UnliftIO (MonadIO, atomically)
 import UnliftIO.STM (TVar)
 import UnliftIO.STM qualified as STM
 
-import Arbiter.Worker.Config (WorkerConfig (..), workerStateVar, writePause)
+import Arbiter.Worker.Config (WorkerConfig (..), workerId, workerStateVar, writePause)
 import Arbiter.Worker.Heartbeat (PoolGuard, recheckJob)
 import Arbiter.Worker.WorkerState (isShuttingDown)
 

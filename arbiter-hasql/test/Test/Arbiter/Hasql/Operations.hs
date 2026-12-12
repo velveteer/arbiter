@@ -7,6 +7,7 @@ module Test.Arbiter.Hasql.Operations (spec) where
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
 import Arbiter.Core.MonadArbiter (executeQuery, runHandlerWithConnection, withDbTransaction)
+import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
 import Arbiter.Core.QueueRegistry (QueueSpec (..))
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
@@ -27,12 +28,14 @@ import Test.Hspec
 
 import Arbiter.Hasql.Compat qualified as Compat
 import Arbiter.Hasql.HasqlDb
-  ( HasqlConfig (..)
-  , HasqlDb
+  ( HasqlDb
   , createHasqlEnvWithPool
   , inTransaction
   , inTransactionWith
   , runHasqlDb
+  , setPreparedStatements
+  , withHasqlDb
+  , withoutPreparedStatements
   )
 import Test.Arbiter.Hasql.TestHelpers (createHasqlPool, testConnect)
 
@@ -79,11 +82,19 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
       it "prepares no statement when the config disables prepared statements" $ \_ -> do
         bracket (Compat.acquireConnect (testConnect connStr) >>= either fail pure) Hasql.release $ \conn -> do
           Compat.runSQL conn "BEGIN"
-          prepared <- inTransactionWith @HasqlOpsTestRegistry (HasqlConfig False) conn testSchema $ do
+          prepared <- inTransactionWith @HasqlOpsTestRegistry (setPreparedStatements False) conn testSchema $ do
             _ <- HL.claimNextVisibleJobs 1 60 :: HasqlOpsDb [JobRead TestPayload]
             executeQuery preparedCountSQL
           Compat.runSQL conn "ROLLBACK"
           prepared `shouldBe` [0]
+
+      it "prepares no statement in withHasqlDb when the connect settings disable them" $ \_ -> do
+        let connect = withoutPreparedStatements (testConnect connStr)
+        prepared <- withHasqlDb (Proxy @HasqlOpsTestRegistry) connect testSchema defaultPoolConfig {poolSize = 1} $ \run ->
+          run . withDbTransaction $ do
+            _ <- HL.claimNextVisibleJobs 1 60 :: HasqlOpsDb [JobRead TestPayload]
+            executeQuery preparedCountSQL
+        prepared `shouldBe` [0]
 
       it "rolls back job insertion when user transaction fails" $ \env -> do
         let job = defaultJob (TestMessage "RollbackTest")

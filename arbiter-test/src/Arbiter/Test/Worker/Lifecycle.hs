@@ -43,7 +43,6 @@ import Arbiter.Worker
   , WorkerState (..)
   , mergedChildResults
   , runMaintenancePass
-  , runWorkerPool
   )
 import Arbiter.Worker.Config
   ( MaintenanceOp (..)
@@ -57,9 +56,11 @@ import Arbiter.Worker.Config
   , nack
   , shutdownWorkerPool
   , transactionalWorkerConfig
+  , workerId
   )
 import Arbiter.Worker.Cron (OverlapPolicy (AllowOverlap), cronJob)
 import Arbiter.Worker.Logger (silentLogConfig)
+import Arbiter.Worker.Pool (runWorkerPool)
 import Arbiter.Worker.Reaper (runReaperOp)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
@@ -464,6 +465,21 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                 void (Async.waitCatch worker)
         runUntil 1
         runUntil 2
+
+      it "honors a shutdown requested between runs" $ \env -> do
+        processedRef <- newIORef (0 :: Int)
+        let handler :: JobRead payload -> m ()
+            handler _ = liftIO (bumpRef processedRef)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        let cfg = config {pollInterval = 0.1}
+        void $ runM env (HL.insertJob (defaultJob (mkSimple "between-runs")))
+        withLinkedAsync (runM env $ runWorkerPool cfg) $ \worker -> do
+          waitUntil 10_000 $ (== 1) <$> readIORef processedRef
+          shutdownWorkerPool cfg
+          void (Async.waitCatch worker)
+        shutdownWorkerPool cfg
+        rerun <- timeout 10_000_000 (runM env $ runWorkerPool cfg)
+        rerun `shouldBe` Just ()
 
     describe "Batched Job Mode" $ do
       it "ackAll skips a job reclaimed mid-batch" $ \env -> do

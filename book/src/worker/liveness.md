@@ -1,10 +1,7 @@
 # Liveness Probes
 
-The heartbeat loop touches `livenessFile` at each worker heartbeat. The default
-is `arbiter-worker-<uuid>` in the system temp directory. `Nothing` writes no
-file. A probe checks the file's age:
-
 ```yaml
+# Fail the pod when no pool has touched its file in 5 minutes
 livenessProbe:
   exec:
     command: ["sh", "-c", "find ${TMPDIR:-/tmp}/arbiter-worker-* -mmin -5 | grep -q ."]
@@ -12,12 +9,11 @@ livenessProbe:
   periodSeconds: 60
 ```
 
-`grep -q .` fails the probe when no fresh file exists. `find` alone exits 0.
-A normal shutdown removes the file.
+- Each worker heartbeat touches `livenessFile`. The default is
+  `arbiter-worker-<uuid>` in the system temp directory. `Nothing` writes none.
+- Keep `grep -q .`. `find` alone exits 0 with no match.
+- A glob passes while any one file is fresh. With several pools in one process,
+  set each pool's `livenessFile` to a fixed path and probe each.
 
-A glob passes while any one file is fresh. With several pools in one process,
-give each its own `livenessFile` and probe each.
-
-The REST API adds `GET health`, a readiness check that queries the database,
-and `GET health/live`, a liveness check that does not. See
-[REST API and Admin UI](../rest-api.md).
+For HTTP probes, the [REST API](../rest-api.md) serves `GET health` (readiness,
+queries the database) and `GET health/live` (liveness, does not).

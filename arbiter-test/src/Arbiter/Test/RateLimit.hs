@@ -40,7 +40,7 @@ import Arbiter.Core.RateLimit.Spec
   ( HasRateLimit (..)
   , RateLimitFor
   , RateLimitKey (..)
-  , RateLimitPolicy
+  , RateLimitPolicy (..)
   , chooseWhen
   , collectPolicies
   , limitBy
@@ -416,6 +416,35 @@ rateLimitSpec runM = do
     void $ runM env (HL.addRateLimitTokens (rlKey "topupwake") 3)
     woken <- claim env
     length woken `shouldBe` 3
+
+  it "a negative top-up empties a bucket at zero" $ \env -> do
+    flip finally (clearOverride env) $ do
+      setOverride env 3 0
+      deleteBuckets env
+      enqueue env [job "drain"]
+      first <- claim env
+      length first `shouldBe` 1
+      void $ runM env (HL.addRateLimitTokens (rlKey "drain") (-1000))
+      remaining <- listToMaybe . map tokens <$> runM env (HL.listRateLimitBuckets "rl" 100 0)
+      remaining `shouldBe` Just 0
+      enqueue env (replicate 3 (job "drain"))
+      drained <- claim env
+      length drained `shouldBe` 0
+      void $ runM env (HL.addRateLimitTokens (rlKey "drain") 3)
+      refilled <- claim env
+      length refilled `shouldBe` 3
+
+  it "setRateLimit overrides the declared policy until clearRateLimit" $ \env ->
+    flip finally (void (runM env (HL.clearRateLimit rlPolicy))) $ do
+      runM env (HL.setRateLimit rlPolicy {policyMax = 5}) `shouldReturn` 1
+      enqueue env (replicate 10 (job "setlimit"))
+      raised <- claim env
+      length raised `shouldBe` 5
+      deleteJobs env
+      runM env (HL.clearRateLimit rlPolicy) `shouldReturn` 1
+      enqueue env (replicate 10 (job "clearlimit"))
+      restored <- claim env
+      length restored `shouldBe` 3
 
   it "seeds an absent bucket at full on a top-up" $ \env -> do
     -- An absent bucket is full. A top-up of 1 leaves it full.

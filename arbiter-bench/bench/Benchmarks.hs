@@ -16,9 +16,9 @@ import Arbiter.Core.Job.Types
   , payload
   , setNotVisibleUntil
   )
-import Arbiter.Core.MonadArbiter (HasRegistry, MonadArbiter (..), ResultOf)
+import Arbiter.Core.MonadArbiter (HasRegistry, ResultOf)
 import Arbiter.Core.PoolConfig (PoolConfig (..))
-import Arbiter.Core.QueueRegistry (Queue, RegistryTables)
+import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.RateLimit.Spec (HasRateLimit (..), limitBy, tokenBucket)
 import Arbiter.Hasql (HasqlDb, createHasqlEnvWithConfig, runHasqlDb)
 import Arbiter.Migrations (MigrationResult (..), defaultMigrationConfig, runMigrationsForRegistry)
@@ -30,10 +30,10 @@ import Arbiter.Worker
   , EncodeJobResult
   , WorkerConfig (..)
   , batchedWorkerConfig
-  , runWorkerPool
   , silentLogConfig
   , transactionalWorkerConfig
   )
+import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (mapConcurrently_, race, race_)
 import Control.Concurrent.MVar (modifyMVar, newMVar)
@@ -884,7 +884,6 @@ runGatedSteadyTrial
   :: ( EncodeJobResult (ResultOf m payload)
      , QueueOperation SimpleM payload
      , QueueOperation m payload
-     , RegistryTables (RegistryOf m)
      )
   => RunM m
   -> RunM SimpleM

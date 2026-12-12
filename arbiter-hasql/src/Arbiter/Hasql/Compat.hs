@@ -13,24 +13,14 @@ module Arbiter.Hasql.Compat
   , HasqlSettings
   , HasqlConnect
   , toHasqlConnect
+  , withoutPreparedStatements
   , acquireConnect
   , withDedicatedListenConn
   ) where
 
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (orThrowInternal, throwInternal)
-import Arbiter.Core.Listen (ListenConn (..))
-import Data.Bifunctor (first)
-import Data.ByteString (ByteString)
-import Data.Either (fromRight)
-import Data.Text (Text)
-import Data.Text.Encoding qualified as TE
-import Data.Text.Encoding.Error qualified as TE
-import Hasql.Connection qualified as Hasql
-import Hasql.Connection.Settings qualified as Settings
-import Hasql.Session qualified as Session
-
-import Arbiter.Core.Listen (Notification (..))
+import Arbiter.Core.Listen (ListenConn (..), Notification (..))
 import Arbiter.Core.Listen.Driver
   ( ConnStatus (..)
   , ConnectDriver (..)
@@ -40,8 +30,18 @@ import Arbiter.Core.Listen.Driver
   , interruptibleExec
   , withDriverListenConn
   )
-import Data.Either (isRight)
+import Data.Bifunctor (first)
+import Data.ByteString (ByteString)
+import Data.Either (fromRight, isRight)
+import Data.Text (Text)
+import Data.Text.Encoding qualified as TE
+import Data.Text.Encoding.Error qualified as TE
+import Hasql.Connection qualified as Hasql
+import Hasql.Connection.Settings qualified as Settings
+import Hasql.Session qualified as Session
 import Pqi qualified as PQ
+
+import Arbiter.Hasql.Connect (HasqlConnect (..), toHasqlConnect, withoutPreparedStatements)
 
 -- | Run a bare SQL command, such as @BEGIN@ or @COMMIT@.
 runSQL :: Hasql.Connection -> ByteString -> IO ()
@@ -53,20 +53,13 @@ runSQL conn sql =
 lenientText :: ByteString -> Text
 lenientText = TE.decodeUtf8With TE.lenientDecode
 
--- | Connection settings: transport adapter (for example @Pqi.Ffi.adapter@) and connection string.
-data HasqlConnect = HasqlConnect PQ.Adapter ByteString
-
--- | Connection settings from a pqi adapter and a connection string.
-toHasqlConnect :: PQ.Adapter -> ByteString -> HasqlConnect
-toHasqlConnect = HasqlConnect
-
 -- | Open a connection. A failure comes back as its description.
 acquireConnect :: HasqlConnect -> IO (Either String Hasql.Connection)
-acquireConnect (HasqlConnect adapter connStr) = first show <$> Hasql.acquire adapter (hasqlSettings connStr)
+acquireConnect (HasqlConnect adapter connStr _) = first show <$> Hasql.acquire adapter (hasqlSettings connStr)
 
 -- | Run the listener loop on a driver connection of its own.
 withDedicatedListenConn :: HasqlConnect -> (ListenConn -> IO a) -> IO a
-withDedicatedListenConn (HasqlConnect adapter connStr) = withDriverListenConn (pqiConnectDriver adapter) toListenConn connStr
+withDedicatedListenConn (HasqlConnect adapter connStr _) = withDriverListenConn (pqiConnectDriver adapter) toListenConn connStr
 
 -- | Whether the connection is in a transaction block, valid or aborted.
 connectionInTransaction :: Hasql.Connection -> IO Bool

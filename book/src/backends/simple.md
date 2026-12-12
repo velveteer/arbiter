@@ -1,20 +1,23 @@
 # arbiter-simple (postgresql-simple)
 
-`postgresql-simple` and `resource-pool`. Handlers receive a `Connection`.
-Nested transactions are savepoints.
-
 ```haskell
+ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" Arb.defaultPoolConfig $ \runDb ->
+  runDb $ void $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
+
+-- An env your app keeps for its lifetime
 env <- ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
-ArbS.runSimpleDb env $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
-```
+ArbS.runSimpleDb env $
+  void $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
 
-Share a transaction with external database work:
+-- Workers, over a pool sized for them
+Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
 
-```haskell
+-- Enqueue in the same transaction as your own writes
 PG.withTransaction conn $ do
-  PG.execute conn "INSERT INTO orders (id) VALUES (?)" (PG.Only orderId)
+  _ <- PG.execute conn "INSERT INTO orders (id) VALUES (?)" (PG.Only orderId)
   ArbS.inTransaction @AppRegistry conn "arbiter" $
-    Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
+    void $ Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 ```
 
-Environment and pool constructors: [arbiter-simple Haddocks](https://arbiterq.dev/arbiter-simple/Arbiter-Simple.html).
+Handlers receive a `Connection`. Nested transactions are savepoints. Other
+constructors: [arbiter-simple Haddocks](https://arbiterq.dev/arbiter-simple/Arbiter-Simple.html).
