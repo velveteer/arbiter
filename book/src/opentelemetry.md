@@ -33,8 +33,8 @@ OTEL_METRICS_EXPORTER=none        # metrics off
 ```
 
 > [!IMPORTANT]
-> The gauge loop takes one pool connection. Size a pool you open yourself one
-> above `poolConfigForWorkers`.
+> The gauge loop takes one pool connection. Size a pool you open yourself with
+> `Otel.poolConfigForWorkers`.
 
 ## Traces
 

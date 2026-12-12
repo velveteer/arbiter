@@ -344,6 +344,12 @@ spec = do
         Otel.runWorkerPoolsIn tel (\poolCfg _body -> writeIORef opened (Just (poolSize poolCfg))) cfg
         readIORef opened `shouldReturn` Just (workersSize + 1)
 
+  describe "poolConfigForWorkers" $
+    it "sizes the pool one connection above the workers' size, for the gauges" $ do
+      cfg <- transactionalWorkerConfig 2 noopHandler :: IO (WorkerConfig (SimpleDb Reg IO) Greeting)
+      workersSize <- poolSize <$> poolConfigForWorkers cfg
+      (poolSize <$> Otel.poolConfigForWorkers cfg) `shouldReturn` workersSize + 1
+
   describe "instrument export" $
     it "exports no token stats for a policy without buckets" $ do
       (meterProvider, env) <- createMeterProvider (materializeResources (mkResource [])) defaultSdkMeterProviderOptions
