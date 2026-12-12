@@ -64,8 +64,9 @@ GRANT USAGE, CREATE ON SCHEMA arbiter TO your_app_user;
 ```
 
 Rerun after changing `enableNotifications`, `enableEventStreaming`, or
-`rateLimitDurability`. Never edit the migration history. Replicas can migrate concurrently, except through a
-transaction-mode pooler. `migrationLockTimeout` bounds the lock wait.
+`rateLimitDurability`. Never edit the migration history. Replicas can migrate
+concurrently, except through a transaction-mode pooler. `migrationLockTimeout`
+bounds the lock wait.
 
 ### Removing a Queue
 

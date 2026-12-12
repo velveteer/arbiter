@@ -4,13 +4,15 @@
 -- Opens a connection pool sized for the workers, closes it on exit
 Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
 
--- Over a pool you own
+-- Keep the env, for example to share it with producers
 poolCfg <- Worker.poolConfigForWorkers workers
 env <- ArbS.createSimpleEnvWithConfig (Proxy @AppRegistry) connStr "arbiter" poolCfg
 ArbS.runSimpleDb env (Worker.runWorkerPools workers)
 ```
 
-Pass the same pools to [`shutdownWorkerPools`](shutdown.md).
+Pass the same pools to [`shutdownWorkerPools`](shutdown.md). For workers in an
+application monad, write a `DbBracket` that opens its pool, as
+[arbiter-orville](../backends/orville.md) shows.
 
 ## Multiple Queues
 

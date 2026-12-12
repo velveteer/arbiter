@@ -1,8 +1,9 @@
 # Logging
 
 A pool writes structured JSON logs to stdout at `Info` and above. Pool and
-hook logs carry the job context. A run adds `pool` and `worker_id` to every
-line, also under a replaced `logConfig`.
+hook logs carry the job context. Every line carries `worker_id`, and lines
+from `runWorkerPools` and `runWorkerPoolsIn` also carry `pool`, the queue name.
+A replaced `logConfig` keeps both, since the run adds them.
 
 ```haskell
 import Arbiter.Worker qualified as Worker

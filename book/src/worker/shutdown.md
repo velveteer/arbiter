@@ -19,6 +19,5 @@ Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter
 
 The dispatcher stops claiming and waits for in-flight jobs. `runWorkerPoolsIn`
 returns when they finish or after `gracefulShutdownTimeout` (default 30
-seconds, `Nothing` waits indefinitely). A job still
-running at the timeout is left unfinalized and redelivered after its
-lease expires.
+seconds, `Nothing` waits indefinitely). A job still running at the timeout is
+left unfinalized and redelivered after its lease expires.

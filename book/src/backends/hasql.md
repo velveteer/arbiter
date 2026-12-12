@@ -13,6 +13,13 @@ ArbH.runHasqlDb env $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example
 `toHasqlConnect` takes the transport adapter and the connection string.
 `pqi-ffi` wraps libpq. `pqi-native` is pure Haskell.
 
+Run workers over a pool sized for them:
+
+```haskell
+let connect = ArbH.toHasqlConnect Ffi.adapter connStr
+Worker.runWorkerPoolsIn (ArbH.withHasqlDb (Proxy @AppRegistry) connect "arbiter") workers
+```
+
 Share a transaction with external hasql work:
 
 ```haskell

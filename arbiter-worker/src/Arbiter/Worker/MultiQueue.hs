@@ -271,10 +271,10 @@ data NamedWorkerPool m
   , _workerPoolConfig :: WorkerConfig m payload
   }
 
--- | Open a database pool of the given size, run the body with a function that runs
--- @m@ actions over it, and close the pool. @withSimpleDb@ and @withHasqlDb@, applied
--- to their connection settings, are brackets. A bracket for an application monad
--- can be a top-level definition:
+-- | Open a database pool of the given size and run the body with a function that runs
+-- @m@ actions over it. @withSimpleDb@ and @withHasqlDb@, applied to their connection
+-- settings, are brackets that close the pool when the body returns. A bracket for an
+-- application monad can be a top-level definition:
 --
 -- @
 -- withApp :: DbBracket AppM

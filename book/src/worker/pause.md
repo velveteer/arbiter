@@ -7,8 +7,8 @@ A pause stops new claims. In-flight jobs finish.
 _ <- Arb.setQueuePaused "email_queue" True
 _ <- Arb.setQueuePaused "email_queue" False
 
--- Pause one pool, by the id from Worker.workerId
-_ <- Arb.setWorkerPaused poolId True
+-- Pause one pool
+_ <- Arb.setWorkerPaused (Worker.workerId emailConfig) True
 
 -- Hold one job, or every claimable job below a tree root
 _ <- Arb.suspendJob @EmailPayload jobId
