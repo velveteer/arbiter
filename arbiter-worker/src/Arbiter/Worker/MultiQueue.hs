@@ -41,12 +41,13 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Generics (C, D, Generic (..), K1 (..), M1 (..), R, S, (:*:) (..))
 import GHC.TypeLits (ErrorMessage (..), TypeError)
-import UnliftIO (MonadUnliftIO)
+import UnliftIO (MonadUnliftIO, finally)
 import UnliftIO.Async qualified as Async
 import UnliftIO.STM qualified as STM
 
 import Arbiter.Worker.Config
   ( WorkerConfig (..)
+  , resetRuntime
   , workerStateVar
   )
 import Arbiter.Worker.EnabledQueues (WorkerPoolSelectionException (..), requestedQueues)
@@ -336,11 +337,12 @@ runSelectedWorkerPools
 runSelectedWorkerPools enabled pools =
   either (liftIO . E.throwIO) runPools (selectPools enabled (poolList pools))
 
--- | Run already selected pools together.
+-- | Run already selected pools together, then reset each pool's runtime once every
+-- pool has ended.
 runPools :: forall m. (MonadUnliftIO m, RegistryTables (RegistryOf m)) => [NamedWorkerPool m] -> m ()
 runPools selected = evalContT $ do
   asyncs <- traverse withPoolAsync selected
-  lift $ do
+  lift . (`finally` traverse_ (\(NamedWorkerPool _ cfg) -> resetRuntime cfg) selected) $ do
     _ <- Async.waitAnyCatch asyncs
     shutdownPools selected
     results <- traverse Async.waitCatch asyncs

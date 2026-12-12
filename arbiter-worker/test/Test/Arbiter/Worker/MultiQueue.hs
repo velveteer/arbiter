@@ -20,7 +20,7 @@ import Arbiter.Worker
   ( WorkerConfig (..)
   , WorkerPoolSelectionException (..)
   , WorkerPools (..)
-  , WorkerState (ShuttingDown)
+  , WorkerState (Running)
   , getWorkerState
   , runSelectedWorkerPools
   , transactionalWorkerConfig
@@ -75,7 +75,7 @@ spec = do
       runFailingDb (runSelectedWorkerPools ["missing_queue"] config)
         `shouldThrow` (\(WorkerPoolSelectionException message) -> message == "No worker pool configured for: missing_queue")
 
-    it "rethrows the first pool failure after winding down its peers" $ do
+    it "rethrows the first pool failure and leaves every pool ready to run again" $ do
       let handler :: JobHandler FailingDb TaskPayload ()
           handler _ = pure ()
           peerHandler :: JobHandler FailingDb PeerPayload ()
@@ -85,7 +85,8 @@ spec = do
       let pools = (first, peer)
       runFailingDb (runSelectedWorkerPools ["failing_queue", "peer_queue"] pools)
         `shouldThrow` (== PoolFailure)
-      getWorkerState peer >>= (`shouldBe` ShuttingDown)
+      getWorkerState first >>= (`shouldBe` Running)
+      getWorkerState peer >>= (`shouldBe` Running)
 
     it "runs a record of pools" $ do
       let handler :: JobHandler FailingDb TaskPayload ()
@@ -98,7 +99,7 @@ spec = do
       pollInterval (peerPool paced) `shouldBe` 7
       runFailingDb (runSelectedWorkerPools ["failing_queue", "peer_queue"] workers)
         `shouldThrow` (== PoolFailure)
-      getWorkerState (peerPool workers) >>= (`shouldBe` ShuttingDown)
+      getWorkerState (peerPool workers) >>= (`shouldBe` Running)
 
   describe "worker config" $ do
     it "accepts a poll interval above the stale threshold" $ do

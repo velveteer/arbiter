@@ -7,6 +7,7 @@ module Main (main) where
 import Arbiter.Concurrency qualified as Conc
 import Arbiter.Core qualified as Arb
 import Arbiter.Core.Enum qualified as Enum
+import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Arbiter.Core.Threads qualified as Threads
 import Arbiter.Hasql qualified as ArbH
 import Arbiter.Hasql.Compat (runSQL)
@@ -177,7 +178,7 @@ runDemo tel = do
   putStrLn "Resetting schema..."
   let connect = ArbH.toHasqlConnect Ffi.adapter connStr
   bracket (ArbH.acquireConnect connect >>= either die pure) Hasql.release $ \conn ->
-    runSQL conn (TE.encodeUtf8 ("DROP SCHEMA IF EXISTS " <> quoteIdent schema <> " CASCADE"))
+    runSQL conn (TE.encodeUtf8 ("DROP SCHEMA IF EXISTS " <> quoteIdentifier schema <> " CASCADE"))
 
   putStrLn "Running migrations..."
   migrationResult <-
@@ -270,10 +271,6 @@ runDemo tel = do
   race_
     (Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb (Proxy @DemoRegistry) connect schema) workers)
     (runSettings (setPort port defaultSettings) app)
-
--- | A double-quoted SQL identifier.
-quoteIdent :: Text -> Text
-quoteIdent ident = "\"" <> T.replace "\"" "\"\"" ident <> "\""
 
 -- ---------------------------------------------------------------------------
 -- Worker configs
