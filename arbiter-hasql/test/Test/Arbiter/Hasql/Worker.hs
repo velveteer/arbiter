@@ -12,7 +12,7 @@ module Test.Arbiter.Hasql.Worker
   , lifecycleSpec
   ) where
 
-import Arbiter.Core.Backend (destroyEnv)
+import Arbiter.Core.Backend qualified as Backend
 import Arbiter.Core.Listen (withChannels)
 import Arbiter.Core.MonadArbiter (JobHandler, getListener)
 import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
@@ -99,7 +99,7 @@ dedicatedListenerSpec connStr =
       threadDelay workerStartMicros
       stopped <- timeout stopTimeoutMicros (cancel worker)
       stopped `shouldSatisfy` isJust
-      destroyEnv env
+      Backend.destroyEnv env
 
 transportListenerSpec :: ByteString -> Spec
 transportListenerSpec connStr =
@@ -113,7 +113,7 @@ transportListenerSpec connStr =
         waitUntil 5_000 (atomically ready)
         withConn connStr $ \conn -> execute_ conn "NOTIFY arbiter_hasql_native_listen"
         waitUntil 5_000 $ (== 1) <$> readIORef received
-      destroyEnv env
+      Backend.destroyEnv env
     it "stops on deregistration when the session cleanup fails" $ do
       pool <- createHasqlPoolWith refusingCancelConnect 2 connStr
       env <- createHasqlEnvWithPool (Proxy @HasqlListenRegistry) pool listenSchema
@@ -123,7 +123,7 @@ transportListenerSpec connStr =
           withChannels listener quietHubLog [("arbiter_hasql_refused_cancel", \_ -> pure ())] $ \ready ->
             waitUntil 5_000 (atomically ready)
       stopped `shouldSatisfy` isJust
-      destroyEnv env
+      Backend.destroyEnv env
 
 mqSchema :: Text
 mqSchema = "arbiter_hasql_mq_test"
@@ -154,7 +154,7 @@ multiQueueSpec connStr =
         , mkEnv = freshEnv
         , pollOnly = disableListener
         , mkFreshEnv = freshEnv
-        , destroyEnv = destroyEnv
+        , destroyEnv = Backend.destroyEnv
         , mkHandler = TestKit.plainHandler
         , runCommand = runHasqlCommand
         , runM = runHasqlDb
@@ -178,7 +178,7 @@ withHasqlBackend proxy connStr schema suite =
   beforeAll (setupOnce connStr schema schema True) $ do
     pool <- runIO (createHasqlPool workerPoolSize connStr)
     env <- runIO (createHasqlEnvWithPool proxy pool schema)
-    afterAll_ (destroyEnv env) $ suite (hasqlBackend proxy connStr schema env)
+    afterAll_ (Backend.destroyEnv env) $ suite (hasqlBackend proxy connStr schema env)
 
 hasqlBackend
   :: Proxy registry
@@ -196,7 +196,7 @@ hasqlBackend proxy connStr schema env =
     , mkEnv = cleanupOnce connStr schema schema >> pure env
     , pollOnly = disableListener
     , mkFreshEnv = cleanupOnce connStr schema schema >> createHasqlEnv proxy (testConnect connStr) schema
-    , destroyEnv = destroyEnv
+    , destroyEnv = Backend.destroyEnv
     , mkHandler = TestKit.plainHandler
     , runCommand = runHasqlCommand
     , runM = runHasqlDb

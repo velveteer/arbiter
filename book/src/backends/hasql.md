@@ -1,51 +1,34 @@
 # arbiter-hasql (hasql)
 
-`hasql` 2 and `resource-pool`. Handlers receive a `Hasql.Connection` in the
-worker transaction.
-
 ```haskell
-import Pqi.Ffi qualified as Ffi
+import Pqi.Ffi qualified as Ffi -- pqi-ffi wraps libpq. pqi-native is pure Haskell.
 
-env <- ArbH.createHasqlEnv (Proxy @AppRegistry) (ArbH.toHasqlConnect Ffi.adapter connStr) "arbiter"
-ArbH.runHasqlDb env $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
-```
-
-`toHasqlConnect` takes the transport adapter and the connection string.
-`pqi-ffi` wraps libpq. `pqi-native` is pure Haskell.
-
-Run workers over a pool sized for them:
-
-```haskell
 let connect = ArbH.toHasqlConnect Ffi.adapter connStr
+ArbH.withHasqlDb (Proxy @AppRegistry) connect "arbiter" Arb.defaultPoolConfig $ \runDb ->
+  runDb $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
+
+-- Workers, over a pool sized for them
 Worker.runWorkerPoolsIn (ArbH.withHasqlDb (Proxy @AppRegistry) connect "arbiter") workers
-```
 
-Share a transaction with external hasql work:
-
-```haskell
+-- Enqueue in the same transaction as your own hasql work
 _ <- Hasql.use conn (Session.script "BEGIN")
 ArbH.inTransaction @AppRegistry conn "arbiter" $
   Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 _ <- Hasql.use conn (Session.script "COMMIT")
-```
 
-Behind a pooler without prepared statements, such as PgBouncer in transaction
-mode, turn them off in the connection settings:
-`ArbH.withoutPreparedStatements (ArbH.toHasqlConnect Ffi.adapter connStr)`.
-Every env made from those settings, including `withHasqlDb`, honors it. For a
-custom pool use `ArbH.setPreparedStatements False env`, and for a pinned
-connection `ArbH.inTransactionWith (ArbH.setPreparedStatements False)`.
-
-With a custom pool, the environment reserves one connection for
-`LISTEN/NOTIFY`. Any adapter can open the pool:
-
-```haskell
+-- Your own pool. The listener holds one of its slots.
 import Data.Pool (defaultPoolConfig, newPool)
-import Pqi.Ffi qualified as Ffi
 
 let acquire = Hasql.acquire Ffi.adapter (ArbH.hasqlSettings connStr) >>= either (fail . show) pure
 pool <- newPool (defaultPoolConfig acquire Hasql.release 60 10)
 env <- ArbH.createHasqlEnvWithPool (Proxy @AppRegistry) pool "arbiter"
+
+-- Behind PgBouncer in transaction mode: prepared statements off
+let connect = ArbH.withoutPreparedStatements (ArbH.toHasqlConnect Ffi.adapter connStr)
+-- the same, for an env over your own pool, and for a pinned connection
+let env' = ArbH.setPreparedStatements False env
+ArbH.inTransactionWith @AppRegistry (ArbH.setPreparedStatements False) conn "arbiter" action
 ```
 
-Environment and pool constructors: [arbiter-hasql Haddocks](https://arbiterq.dev/arbiter-hasql/Arbiter-Hasql.html).
+Other constructors:
+[arbiter-hasql Haddocks](https://arbiterq.dev/arbiter-hasql/Arbiter-Hasql.html).

@@ -18,7 +18,8 @@ A PostgreSQL job queue for Haskell applications.
 
 Add the repository to your project. Replace `arbiter-simple` with
 `arbiter-orville` or `arbiter-hasql` in the lists below to use that backend.
-Orville also needs `arbiter-libpq` for the listener, and Hasql also needs `pqi-ffi`.
+Orville keeps `arbiter-libpq` for the listener. Hasql drops `arbiter-libpq` and
+needs `pqi-ffi` or `pqi-native`.
 
 **Cabal** - add to your `cabal.project`:
 
@@ -69,8 +70,12 @@ type AppRegistry = '[ Queue "email_queue" EmailPayload ]
 ```haskell
 import Arbiter.Migrations qualified as Mig
 import Data.Proxy (Proxy (..))
+import System.Exit (die)
 
-Mig.runMigrationsForRegistry (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig
+result <- Mig.runMigrationsForRegistry (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig
+case result of
+  Mig.MigrationSuccess -> putStrLn "Migrations complete"
+  Mig.MigrationError err -> die $ "Migration failed: " <> err
 ```
 
 **Producer** - enqueues only, no worker configuration:
@@ -79,10 +84,8 @@ Mig.runMigrationsForRegistry (Proxy @AppRegistry) connStr "arbiter" Mig.defaultM
 import Arbiter.Core qualified as Arb
 import Arbiter.Simple qualified as ArbS
 
-env <- ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
-
-ArbS.runSimpleDb env $
-  void $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
+ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" Arb.defaultPoolConfig $ \runDb ->
+  runDb . void $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
 ```
 
 **Worker** - a separate process:

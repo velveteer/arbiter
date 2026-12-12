@@ -1,30 +1,26 @@
 # Worker Configuration
 
 ```haskell
+emailConfig <- Worker.transactionalWorkerConfig 5 processEmail
+imageConfig <- Worker.manualWorkerConfig 2 processImage
+let workers = (emailConfig, imageConfig)
+
 -- Opens a connection pool sized for the workers, closes it on exit
 Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
 
--- Keep the env, for example to share it with producers
+-- Run producers on the same pool, with room for them
 poolCfg <- Worker.poolConfigForWorkers workers
-env <- ArbS.createSimpleEnvWithConfig (Proxy @AppRegistry) connStr "arbiter" poolCfg
-ArbS.runSimpleDb env (Worker.runWorkerPools workers)
+let shared = poolCfg {Arb.poolSize = Arb.poolSize poolCfg + producerConnections}
+ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" shared $ \runDb ->
+  race_ (runDb (Worker.runWorkerPools workers)) (runProducers runDb)
 ```
 
-Pass the same pools to [`shutdownWorkerPools`](shutdown.md). For workers in an
-application monad, write a `DbBracket` that opens its pool, as
-[arbiter-orville](../backends/orville.md) shows.
+Application monad: write a `DbBracket`, as [arbiter-orville](../backends/orville.md) shows.
 
 ## Multiple Queues
 
-One config runs alone. Several run as a tuple or a record, one pool per queue:
-
 ```haskell
-let workers = (emailConfig, imageConfig)
-```
-
-A record names each pool. Derive `WorkerPools` with `Generic`:
-
-```haskell
+-- A record holds one pool per queue. A second pool for a queue is a type error.
 data Workers = Workers
   { email :: Worker.WorkerConfig App EmailPayload
   , images :: Worker.WorkerConfig App ImagePayload
@@ -36,40 +32,29 @@ workers <-
   Workers
     <$> Worker.transactionalWorkerConfig 5 processEmail
     <*> Worker.manualWorkerConfig 2 processImage
+
+-- One setting for every pool
+let tuned = Worker.mapWorkerPools (\cfg -> cfg {Worker.gracefulShutdownTimeout = Just 60}) workers
 ```
 
-Each pool serves its payload's queue from the registry. A second pool for a
-queue is a type error. Tuples run to seven pools and nest for more.
-
-When one pool exits, the others stop. `runWorkerPoolsIn` then throws the first
-failure.
-
-`ARBITER_ENABLED_QUEUES` selects pools by name. Unset, every pool starts. An
-unknown name throws at startup.
+- When one pool exits, the others stop.
 
 ```bash
+# Run a subset of pools in this deployment. Unset runs all. An unknown name throws at startup.
 ARBITER_ENABLED_QUEUES=email_queue,image_queue
 ```
 
-## Configuration Types
+## Handler Styles
 
-| Constructor | Transaction | Finalization |
-| --- | --- | --- |
-| `transactionalWorkerConfig` | wraps the handler | a return acks and stores the result. An exception rolls back, then retries or moves to the DLQ. |
-| `manualWorkerConfig` | none | callbacks, one job per call |
-| `batchedWorkerConfig` | none | callbacks, up to `batchSize` jobs per call |
+```haskell
+-- One job in a transaction. Return to ack, throw to retry.
+Worker.transactionalWorkerConfig 5 handler
+-- One job, settled with callbacks
+Worker.manualWorkerConfig 5 handler
+-- Up to 10 jobs at once, settled with callbacks
+Worker.batchedWorkerConfig 5 10 handler
+```
 
-A manual or batched handler must ack, fail, or nack each job:
-
-| Handler | Unfinalized job |
-| --- | --- |
-| returns | redelivered after its lease expires, with the attempt spent |
-| throws | handled as the exception directs. See [Error Handling](../features/error-handling.md) |
-
-A nack consumes no attempt. The job is redelivered after its lease expires.
-
-`withDbTransaction` around a callback commits the ack with your writes. See
-[Batched Handlers](batched-handlers.md).
-
-Timings: [Leases and Deadlines](deadlines.md). Reaper: [Maintenance](maintenance.md).
-Field reference: [`WorkerConfig` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html).
+Callbacks: [Batched Handlers](batched-handlers.md). A throwing
+handler: [Error Handling](../features/error-handling.md). All fields:
+[`WorkerConfig` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html).

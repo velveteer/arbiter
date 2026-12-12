@@ -1,11 +1,6 @@
 # Installation
 
-Add the repository to your project. Replace `arbiter-simple` with
-`arbiter-orville` or `arbiter-hasql` in the lists below to use that backend.
-Orville also needs `arbiter-libpq` for the listener. Hasql needs a `pqi`
-adapter: `pqi-ffi` or `pqi-native`.
-
-**Cabal:** Add this source repository to `cabal.project`:
+`cabal.project`:
 
 ```text
 source-repository-package
@@ -15,12 +10,12 @@ source-repository-package
   subdir:
     arbiter-core
     arbiter-worker
+    arbiter-migrations
     arbiter-simple
     arbiter-libpq
-    arbiter-migrations
 ```
 
-**Stack:** Add this source repository to `stack.yaml`:
+`stack.yaml`:
 
 ```yaml
 extra-deps:
@@ -29,15 +24,19 @@ extra-deps:
     subdirs:
       - arbiter-core
       - arbiter-worker
+      - arbiter-migrations
       - arbiter-simple
       - arbiter-libpq
-      - arbiter-migrations
 ```
+
+- Orville: `arbiter-orville` in place of `arbiter-simple`
+- hasql: `arbiter-hasql` in place of `arbiter-simple` and `arbiter-libpq`, plus `pqi-ffi` or `pqi-native` in `build-depends`
+- REST API and admin UI: `arbiter-servant` and `arbiter-servant-ui`, plus `arbiter-servant-openapi` for `/openapi.json`
+- OpenTelemetry: `arbiter-otel`
 
 ## GHC 9.14
 
-Until `postgresql-simple` and `insert-ordered-containers` widen their bounds,
-add this to `cabal.project`:
+Until `postgresql-simple` and `insert-ordered-containers` widen their bounds:
 
 ```text
 allow-newer:

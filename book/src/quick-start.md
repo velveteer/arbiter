@@ -2,8 +2,6 @@
 
 ## Payload and Result Types
 
-Payload and [result](features/results.md) types need `ToJSON` and `FromJSON`:
-
 ```haskell
 data EmailPayload
   = SendWelcome Text Text
@@ -17,6 +15,7 @@ data ImagePayload
   deriving stock (Eq, Show, Generic)
   deriving anyclass (ToJSON, FromJSON)
 
+-- A handler result, stored for a parent rollup or the archive
 data Score = Score
   { sharpness :: Double
   , sizeBytes :: Int
@@ -25,20 +24,19 @@ data Score = Score
   deriving anyclass (ToJSON, FromJSON)
 ```
 
-## Type-Level Registry
+See [Job Results](features/results.md).
 
-`Queue` has no result. `QueueWithResult` names the result type.
+## Type-Level Registry
 
 ```haskell
 import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
 
+-- One payload type per queue. A repeated table name or payload type is a type error.
 type AppRegistry =
-  '[ Queue "email_queue" EmailPayload
+  '[ Queue "email_queue" EmailPayload               -- no result
    , QueueWithResult "image_queue" ImagePayload Score
    ]
 ```
-
-A duplicate table name or payload type is a type error.
 
 ## Migrations
 
@@ -55,22 +53,20 @@ main = do
     Mig.MigrationError err -> die $ "Migration failed: " <> err
 ```
 
-If the database user lacks `CREATE` privilege on the schema, create it manually
-first:
+If the app user cannot create schemas, create the schema as an admin first:
 
 ```sql
 CREATE SCHEMA IF NOT EXISTS arbiter;
 GRANT USAGE, CREATE ON SCHEMA arbiter TO your_app_user;
 ```
 
-Rerun after changing `enableNotifications`, `enableEventStreaming`, or
-`rateLimitDurability`. Never edit the migration history. Replicas can migrate
-concurrently, except through a transaction-mode pooler. `migrationLockTimeout`
-bounds the lock wait.
+- Rerun after changing `enableNotifications`, `enableEventStreaming` or `rateLimitDurability`.
+- Never edit the migration history.
+- Replicas can migrate at the same time, except through a transaction-mode pooler. `migrationLockTimeout` bounds the wait.
 
 ### Removing a Queue
 
-Dropping a queue from the registry leaves its tables. Retire it to drop them:
+Dropping a queue from the registry leaves its tables. Retire it:
 
 ```haskell
 -- Stop producing to old_email_queue first. Each migrate retries the drop
@@ -99,31 +95,24 @@ import Arbiter.Core qualified as Arb
 import Arbiter.Simple qualified as ArbS
 import Data.Proxy (Proxy (..))
 
--- A producer needs no worker-pool config
-env <- ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
-
-ArbS.runSimpleDb env $ do
-  -- Ungrouped: processed concurrently by any available worker
+-- Opens a pool, closes it when the block returns
+ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" Arb.defaultPoolConfig $ \runDb -> runDb $ do
+  -- Ungrouped: any free worker runs it
   _ <- Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
 
-  -- Grouped: jobs with the same group key are processed one at a time
+  -- Grouped: jobs with the same key run one at a time, in order
   _ <- Arb.insertJob (Arb.defaultGroupedJob "user-42" $ SendReceipt "alice@example.com" 1001)
+
+  -- Configure with setters
+  void . Arb.insertJob $
+    Arb.defaultJob (SendWelcome "bob@example.com" "Bob")
+      & Arb.setPriority 10
+      & Arb.setMaxAttempts (Just 3)
+      & Arb.setArchiveFor (Just Arb.dayRetention)
 ```
 
 `insertJob` returns `Nothing` when a [dedup key](features/deduplication.md)
 skips the insert.
-
-## Configuring a Job
-
-Configure `defaultJob` or `defaultGroupedJob` with setters:
-
-```haskell
-job =
-  Arb.defaultJob (SendWelcome "alice@example.com" "Alice")
-    & Arb.setPriority 10
-    & Arb.setMaxAttempts (Just 3)
-    & Arb.setArchiveFor (Just Arb.dayRetention)
-```
 
 ## Processing Jobs
 
@@ -138,33 +127,26 @@ import Database.PostgreSQL.Simple qualified as PG
 
 main :: IO ()
 main = do
-  -- One pool of five worker threads, each handler in a transaction
+  -- Five worker threads. Each job runs in a transaction with its ack.
   config <- Worker.transactionalWorkerConfig 5 processEmail
   Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") config
 
 processEmail :: Arb.JobHandler (ArbS.SimpleDb AppRegistry IO) EmailPayload ()
-processEmail conn job = do
+processEmail conn job =
   case Arb.payload job of
     SendWelcome recipient name -> do
       result <- liftIO $ sendEmail recipient ("Welcome, " <> name)
-      case result of
-        Left err -> Arb.throwRetryable err
-        Right () -> pure ()
+      -- An exception rolls back, then retries or dead-letters
+      either Arb.throwRetryable pure result
 
-    SendReceipt recipient orderId -> do
-      -- Transactional: this INSERT and the job ack commit together
+    SendReceipt recipient orderId ->
+      -- Commits with the ack, or not at all
       void $ liftIO $ PG.execute conn
         "INSERT INTO email_log (recipient, order_id) VALUES (?, ?)"
         (recipient, orderId)
 ```
 
-`runWorkerPoolsIn` opens a connection pool sized for the workers, runs them,
-and closes the pool when they stop.
-
-`transactionalWorkerConfig` commits the handler's writes and the ack together.
-An exception rolls back, then retries or moves to the DLQ.
-
-`manualWorkerConfig` runs no transaction and passes callbacks:
+Without a worker transaction, ack through callbacks:
 
 ```haskell
 config <- Worker.manualWorkerConfig 5 processEmail
@@ -178,5 +160,5 @@ processEmail job cbs = do
   Worker.ack cbs job
 ```
 
-Configuration details: [Worker Configuration](worker/configuration.md),
+See [Worker Configuration](worker/configuration.md) and
 [Batched Handlers](worker/batched-handlers.md).

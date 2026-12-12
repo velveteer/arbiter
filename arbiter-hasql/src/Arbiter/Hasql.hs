@@ -9,9 +9,9 @@
 --
 -- main :: IO ()
 -- main = do
---   env <- ArbH.createHasqlEnv (Proxy \@MyRegistry) (ArbH.toHasqlConnect Ffi.adapter connStr) "arbiter"
---   ArbH.runHasqlDb env $ do
---     void $ Arb.insertJob (Arb.defaultJob myPayload)
+--   let connect = ArbH.toHasqlConnect Ffi.adapter connStr
+--   ArbH.withHasqlDb (Proxy \@MyRegistry) connect "arbiter" Arb.defaultPoolConfig $ \\runDb ->
+--     runDb $ void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 --
 -- @Pqi.Ffi@ is in the pqi-ffi package.

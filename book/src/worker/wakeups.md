@@ -1,37 +1,21 @@
 # Wakeups (LISTEN/NOTIFY)
 
-`LISTEN/NOTIFY` wakes workers at once for new jobs, pause and resume,
-force-cancel, and manual cron runs. `SimpleDb`, `HasqlDb`, and custom
-`MonadArbiter` instances supply the listener. Orville needs
-`Arbiter.LibPQ.newLibPQListener` in its `OrvilleEnv`. See
-[arbiter-orville](../backends/orville.md).
-
-Without a listener, workers poll every `pollInterval`. Control paths fall back
-to:
-
-| Path | Without a listener |
-| --- | --- |
-| Pause and resume | the next worker heartbeat (`workerHeartbeatInterval`) |
-| Cron run-now | the scheduler's next tick |
-| Force-cancel | the next job heartbeat (`jobHeartbeatInterval`) |
-
-The listener opens with the first worker pool and holds one pool connection.
-A producer-only process opens none.
-
-`useDedicatedListener` opens a separate listener connection:
-
 ```haskell
-import Arbiter.Hasql qualified as ArbH
-import Pqi.Ffi qualified as Ffi
+-- Default: the listener borrows one pool connection once a worker pool starts
+env <- ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
 
+-- Keep the listener off the pool
 env <- ArbS.useDedicatedListener connStr =<< ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
 
 let connect = ArbH.toHasqlConnect Ffi.adapter connStr
 env <- ArbH.useDedicatedListener connect =<< ArbH.createHasqlEnv (Proxy @AppRegistry) connect "arbiter"
-```
 
-`disableListener` switches to polling:
-
-```haskell
+-- Poll only, for example behind a pooler without LISTEN support
 env <- ArbS.disableListener <$> ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
 ```
+
+The listener wakes workers at once for new jobs, pauses, force-cancels and cron
+run-nows. Without one they land on the next poll, heartbeat or cron minute.
+
+Orville runs poll-only unless its `OrvilleEnv` has a listener. See
+[arbiter-orville](../backends/orville.md).

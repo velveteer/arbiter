@@ -142,6 +142,10 @@ schema = "arbiter_otel_test"
 queue :: Text
 queue = "greetings"
 
+-- | A handler that does nothing.
+noopHandler :: JobHandler (SimpleDb Reg IO) Greeting ()
+noopHandler _conn _job = pure ()
+
 -- | A known-good W3C header.
 sampleTraceparent :: ByteString
 sampleTraceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
@@ -300,8 +304,6 @@ spec = do
       Otel.withExternalTelemetry (everySecond meterProvider) $ \tel -> do
         job <- enqueue plainEnv (Greeting "measured")
         now <- getCurrentTime
-        let noopHandler :: JobHandler (SimpleDb Reg IO) Greeting ()
-            noopHandler _conn _job = pure ()
         -- Through the pool's own instrumentation.
         instrumented <- Otel.instrumentConfig tel <$> transactionalWorkerConfig 1 noopHandler
         let hooks = observabilityHooks instrumented
@@ -336,8 +338,6 @@ spec = do
   describe "runWorkerPoolsIn" $
     it "opens the pool one connection above the workers' size, for the gauges" $
       Otel.withExternalTelemetry Otel.defaultExternalProviders $ \tel -> do
-        let noopHandler :: JobHandler (SimpleDb Reg IO) Greeting ()
-            noopHandler _conn _job = pure ()
         cfg <- transactionalWorkerConfig 2 noopHandler :: IO (WorkerConfig (SimpleDb Reg IO) Greeting)
         workersSize <- poolSize <$> poolConfigForWorkers cfg
         opened <- newIORef Nothing
@@ -423,15 +423,13 @@ spec = do
       (recorded, provider) <- recordingTracerProvider
       setGlobalTracerProvider provider
       seen <- newIORef []
-      let handler :: JobHandler (SimpleDb Reg IO) Greeting ()
-          handler _conn _job = pure ()
-          hooks =
+      let hooks =
             defaultObservabilityHooks
               { onJobClaimed = \claimedJob _ -> liftIO $ do
                   ctx <- currentTraceContext
                   modifyIORef' seen ((payload claimedJob, traceparent <$> ctx) :)
               }
-      config <- transactionalWorkerConfig 1 handler
+      config <- transactionalWorkerConfig 1 noopHandler
       void $ enqueue plainEnv (Greeting "claim-hook")
       withAsync (runSimpleDb plainEnv (runWorkerPool config {observabilityHooks = hooks, pollInterval = 0.05})) $ \_ -> do
         waitUntil 20_000 $ any ((== Greeting "claim-hook") . fst) <$> readIORef seen

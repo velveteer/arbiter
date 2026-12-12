@@ -5,7 +5,7 @@
 module Test.Arbiter.Worker.MultiQueue (spec) where
 
 import Arbiter.Core.Job.Kind (HasKind)
-import Arbiter.Core.MonadArbiter (JobHandler, MonadArbiter (..))
+import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.QueueRegistry (Queue)
 import Control.Exception (Exception)
 import Control.Monad.IO.Class (MonadIO)
@@ -69,19 +69,13 @@ spec :: Spec
 spec = do
   describe "multi-pool lifecycle" $ do
     it "rejects selected queues without a configured pool" $ do
-      let handler :: JobHandler FailingDb TaskPayload ()
-          handler _ = pure ()
-      config <- transactionalWorkerConfig 1 handler
+      config <- failingConfig
       runFailingDb (runSelectedWorkerPools ["missing_queue"] config)
         `shouldThrow` (\(WorkerPoolSelectionException message) -> message == "No worker pool configured for: missing_queue")
 
     it "rethrows the first pool failure and leaves every pool ready to run again" $ do
-      let handler :: JobHandler FailingDb TaskPayload ()
-          handler _ = pure ()
-          peerHandler :: JobHandler FailingDb PeerPayload ()
-          peerHandler _ = pure ()
-      first <- transactionalWorkerConfig 1 handler
-      peer <- transactionalWorkerConfig 1 peerHandler
+      first <- failingConfig
+      peer <- peerConfig
       let pools = (first, peer)
       runFailingDb (runSelectedWorkerPools ["failing_queue", "peer_queue"] pools)
         `shouldThrow` (== PoolFailure)
@@ -89,11 +83,7 @@ spec = do
       getWorkerState peer >>= (`shouldBe` Running)
 
     it "runs a record of pools" $ do
-      let handler :: JobHandler FailingDb TaskPayload ()
-          handler _ = pure ()
-          peerHandler :: JobHandler FailingDb PeerPayload ()
-          peerHandler _ = pure ()
-      workers <- FailingWorkers <$> transactionalWorkerConfig 1 handler <*> transactionalWorkerConfig 1 peerHandler
+      workers <- FailingWorkers <$> failingConfig <*> peerConfig
       workerPoolNames workers `shouldBe` ["failing_queue", "peer_queue"]
       let paced = mapWorkerPools (\cfg -> cfg {pollInterval = 7}) workers
       pollInterval (peerPool paced) `shouldBe` 7
@@ -108,3 +98,6 @@ spec = do
   where
     failingConfig :: IO (WorkerConfig FailingDb TaskPayload)
     failingConfig = transactionalWorkerConfig 1 (\_ -> pure ())
+
+    peerConfig :: IO (WorkerConfig FailingDb PeerPayload)
+    peerConfig = transactionalWorkerConfig 1 (\_ -> pure ())

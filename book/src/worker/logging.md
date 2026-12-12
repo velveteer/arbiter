@@ -1,13 +1,6 @@
 # Logging
 
-A pool writes structured JSON logs to stdout at `Info` and above. Pool and
-hook logs carry the job context. Every line carries `worker_id`, and lines
-from `runWorkerPools` and `runWorkerPoolsIn` also carry `pool`, the queue name.
-A replaced `logConfig` keeps both, since the run adds them.
-
 ```haskell
-import Arbiter.Worker qualified as Worker
-
 -- Debug to stderr, tagged with the deploy
 config
   { Worker.logConfig =
@@ -29,14 +22,10 @@ config
 
 -- Nothing
 config {Worker.logConfig = Worker.silentLogConfig}
+
+-- Both stdout and the app logger
+Worker.LogTee Worker.LogStdout (Worker.LogCallback appCallback)
 ```
 
-| `LogDestination` | |
-| --- | --- |
-| `LogStdout`, `LogStderr` | JSON lines |
-| `LogFastLogger` | a fast-logger `LoggerSet` |
-| `LogCallback` | level, message, context as `[Pair]` |
-| `LogTee a b` | both, `a` first |
-| `LogDiscard` | nothing |
-
-`LogConfig` and destinations: [`Arbiter.Worker.Logger` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Logger.html).
+Every line carries `worker_id`, and `pool` under `runWorkerPools` or
+`runWorkerPoolsIn`, even with a replaced `logConfig`.

@@ -1,29 +1,17 @@
 # Deduplication
 
-A dedup key sets what happens when the key is already queued:
-
 ```haskell
--- skip the insert
-job1 = Arb.defaultJob payload & Arb.setDedupKey (Just $ IgnoreDuplicate "order-123")
+-- a webhook delivered twice charges once
+charge = Arb.defaultJob (ChargeOrder orderId)
+  & Arb.setDedupKey (Just $ Arb.IgnoreDuplicate ("charge-" <> orderIdText))
 
--- replace the queued job
-job2 = Arb.defaultJob payload & Arb.setDedupKey (Just $ ReplaceDuplicate "order-123")
+-- a settings change replaces the pending sync with the newest payload
+sync = Arb.defaultJob (SyncSettings accountId newSettings)
+  & Arb.setDedupKey (Just $ Arb.ReplaceDuplicate ("sync-" <> accountIdText))
+
+-- Nothing when skipped, or when the queued job can't be replaced (in flight, flagged for cancel, under another parent, or has children)
+mJob <- Arb.insertJob sync
 ```
 
-Keys are scoped to one queue. A job in the DLQ or the archive is not a duplicate.
-
-`ReplaceDuplicate` overwrites the job with the new job's settings. It clears
-the attempt count, last error, and claim.
-
-A replacement is refused when the queued job is in flight, has a force-cancel
-flag, has a different parent, or has children in the queue or DLQ. The queued
-job is unchanged.
-
-| Outcome | `insertJob` returns |
-| --- | --- |
-| Inserted | `Just` the new job |
-| Replaced | `Just` the updated job |
-| Skipped by `IgnoreDuplicate` | `Nothing` |
-| Replacement refused | `Nothing` |
-
-Key type: [`Arbiter.Core.Job.Dedup` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-Job-Dedup.html).
+- Keys are scoped to one queue.
+- A job in the DLQ or the archive releases its key.

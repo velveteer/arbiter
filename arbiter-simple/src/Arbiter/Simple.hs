@@ -8,9 +8,8 @@
 --
 -- main :: IO ()
 -- main = do
---   env <- ArbS.createSimpleEnv (Proxy \@MyRegistry) connStr "arbiter"
---   ArbS.runSimpleDb env $ do
---     void $ Arb.insertJob (Arb.defaultJob myPayload)
+--   ArbS.withSimpleDb (Proxy \@MyRegistry) connStr "arbiter" Arb.defaultPoolConfig $ \\runDb ->
+--     runDb $ void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 --
 -- "Arbiter.Simple.MonadArbiter" has the primitives for an application's own instance.

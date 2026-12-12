@@ -1,18 +1,17 @@
 # Archiving Completed Jobs
 
-An acked job is deleted. `archiveFor` keeps a copy in the queue's archive for
-that many seconds:
+An acked job is deleted. Keep invoices around for a week to audit or re-send:
 
 ```haskell
-job1 = Arb.defaultJob payload & Arb.setArchiveFor (Just Arb.dayRetention)       -- 24h
-job2 = Arb.defaultJob payload & Arb.setArchiveFor (Just $ Arb.dayRetention * 7) -- 1 week
+invoice = Arb.defaultJob (SendInvoice orderId)
+  & Arb.setArchiveFor (Just (Arb.dayRetention * 7))  -- seconds
+
+-- re-send one from the archive as a fresh job
+resent <- Arb.reEnqueueFromArchive @InvoicePayload archiveId
 ```
 
-The archive entry holds the handler's [result](results.md). The reaper deletes
-expired entries. The REST API and admin UI list, re-enqueue, and delete
-archived jobs.
-
-A re-enqueued job keeps its payload and settings and has no parent. Retry a
-failed [tree](job-trees.md) from the [dead-letter queue](dead-letter-queue.md).
+- The entry holds the handler's [result](results.md). The reaper deletes it when `archiveFor` runs out.
+- A re-enqueued job keeps its payload and settings but has no parent. Retry a failed [tree](job-trees.md) from the [dead-letter queue](dead-letter-queue.md).
+- The [REST API and admin UI](../rest-api.md) list, re-enqueue and delete archived jobs.
 
 Archive row and queries: [`Arbiter.Core.Job.Archive` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-Job-Archive.html).

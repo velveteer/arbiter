@@ -1,20 +1,17 @@
 # Arbiter
 
-A PostgreSQL job queue for Haskell applications.
+A PostgreSQL job queue for Haskell. Enqueue in the same transaction as your own
+writes:
 
-- Transactional job processing: jobs and database operations commit together
-- At-least-once delivery with leases and heartbeats
-- Per-group ordering (partitioned FIFO)
-- Concurrent worker pools with `LISTEN/NOTIFY` wakeups and polling fallback
-- Dead-letter queues
-- Opt-in archiving of completed jobs with per-job retention
-- Job trees with fan-out/fan-in result collection
-- Cron/periodic job scheduling
-- Job deduplication via unique keys
-- Cross-queue per-job rate limiting with operator-tunable token-bucket policies
-- Cross-queue per-job concurrency limits: at most N jobs with the same key can be in flight
-- Integrated OpenTelemetry traces, with metrics and logs from `arbiter-otel`
-- Observability callbacks, structured logging
-- REST API with SSE and an embedded admin UI
-- File-based liveness probes for Kubernetes and systemd
+```haskell
+PG.withTransaction conn $ do
+  _ <- PG.execute conn "INSERT INTO orders (id, total) VALUES (?, ?)" (orderId, total)
+  ArbS.inTransaction @AppRegistry conn "arbiter" $
+    Arb.insertJob (Arb.defaultJob (ChargeOrder orderId))
+```
 
+- At-least-once delivery with leases, per-group ordering, a [dead-letter queue](features/dead-letter-queue.md) and [archiving](features/archiving.md)
+- [Priority](features/priority.md), [deduplication](features/deduplication.md), [cron](features/cron.md) and [job trees](features/job-trees.md) with result fan-in
+- Cross-queue [rate limits](features/rate-limiting.md) and [concurrency limits](features/concurrency-limiting.md)
+- [Worker pools](worker/configuration.md) woken by [`LISTEN/NOTIFY`](worker/wakeups.md), with [liveness probes](worker/liveness.md)
+- [OpenTelemetry](opentelemetry.md), [hooks](worker/hooks.md) and a [REST API with an admin UI](rest-api.md)
