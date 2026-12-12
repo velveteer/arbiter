@@ -16,8 +16,7 @@ config {Worker.workerStaleThreshold = 300} -- heartbeat age before its worker ro
 ```
 
 Each operation runs once per window across every run and replica on the schema.
-The shortest window wins. `Worker.onMaintenance` reports the rows each operation
-touched. `Otel.runWorkerPools` records them as metrics.
+The shortest window wins.
 
 ## Without a Worker Pool
 

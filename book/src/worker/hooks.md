@@ -23,7 +23,6 @@ let instrumented = config {Worker.observabilityHooks = Arb.hoistObservabilityHoo
 
 - A throwing hook is logged and ignored.
 - A nack, an unsettled job and a job still running at shutdown fire no outcome hook.
-- Reaper activity goes to the run's [`onMaintenance`](maintenance.md).
 
 Orville: `orvilleHooks` in [arbiter-orville](../backends/orville.md).
 Every hook: [`ObservabilityHooks` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-Job-Types.html#t:ObservabilityHooks).
