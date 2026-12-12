@@ -30,12 +30,9 @@ env <- ArbH.createHasqlEnvWithPool (Proxy @AppRegistry) pool "arbiter"
 -- Behind PgBouncer in transaction mode: prepared statements off, LISTEN on a direct connection
 let viaBouncer = ArbH.withoutPreparedStatements (ArbH.toHasqlConnect Ffi.adapter bouncerConnStr)
     direct = ArbH.toHasqlConnect Ffi.adapter directConnStr
-poolCfg <- Worker.poolConfigForWorkers workers
-env <- ArbH.useDedicatedListener direct =<< ArbH.createHasqlEnvWithConfig (Proxy @AppRegistry) viaBouncer "arbiter" poolCfg
-ArbH.runHasqlDb env (Worker.runWorkerPools workers)
+env <- ArbH.useDedicatedListener direct =<< ArbH.createHasqlEnv (Proxy @AppRegistry) viaBouncer "arbiter"
 
--- Prepared statements off for an env over your own pool, and for a pinned connection
-let env' = ArbH.setPreparedStatements False env
+-- Prepared statements off for a pinned connection
 ArbH.inTransactionWith @AppRegistry (ArbH.setPreparedStatements False) conn "arbiter" action
 ```
 

@@ -3,29 +3,21 @@
 ```haskell
 import Arbiter.Servant qualified as Servant
 import Arbiter.Servant.UI qualified as ServantUI
-import Network.Wai.Handler.Warp (run)
 
--- API at /api, dashboard at /
-ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" Arb.defaultPoolConfig $ \runDb -> do
-  config <- Servant.createArbiterServer runDb
-  run 8080 (ServantUI.arbiterAppWithAdmin @AppRegistry config)
-  -- or the API alone: Servant.runArbiterAPI 8080 config
-```
-
-> [!IMPORTANT]
-> The routes have no authentication. Put them behind middleware or an
-> authenticating proxy.
-
-Inside your own Servant app:
-
-```haskell
 -- Dashboard at /arbiter/, API at /arbiter/api/
 type MyAPI =
   "api" :> MyBusinessRoutes
     :<|> "arbiter" :> (Servant.ArbiterAPI AppRegistry :<|> ServantUI.AdminUI)
 
-server = myHandlers :<|> (Servant.arbiterServer config :<|> ServantUI.adminUIServer)
+-- Over an env your app keeps for its lifetime
+env <- ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
+config <- Servant.createArbiterServer (ArbS.runSimpleDb env)
+let server = myHandlers :<|> (Servant.arbiterServer config :<|> ServantUI.adminUIServer)
 ```
+
+> [!IMPORTANT]
+> The routes have no authentication. Put them behind middleware or an
+> authenticating proxy.
 
 ## Enqueue from Any Language
 
