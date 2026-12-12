@@ -7,7 +7,6 @@
 -- 'Arbiter.Core.ResultOf' is @()@.
 module Test.Arbiter.Simple.PlainResult (spec) where
 
-import Arbiter.Core.Backend (destroyEnv)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.Types
@@ -49,7 +48,7 @@ import GHC.Generics (Generic)
 import Test.Hspec (Spec, beforeAll, describe, it, shouldBe, shouldMatchList, shouldReturn)
 import UnliftIO (bracket)
 
-import Arbiter.Simple (SimpleDb, createSimpleEnv, runSimpleDb)
+import Arbiter.Simple (SimpleDb, createSimpleEnv, destroySimpleEnv, runSimpleDb)
 
 newtype NoResultPayload = NoResultTask Text
   deriving stock (Eq, Generic, Show)
@@ -204,4 +203,4 @@ spec connStr =
             waitUntil 15_000 $ isJust <$> readIORef mergedRef
           readIORef mergedRef >>= (`shouldBe` Just ["from-acc-b"])
   where
-    withEnv = bracket (createSimpleEnv (Proxy @PlainRegistry) connStr testSchema) destroyEnv
+    withEnv = bracket (createSimpleEnv (Proxy @PlainRegistry) connStr testSchema) destroySimpleEnv

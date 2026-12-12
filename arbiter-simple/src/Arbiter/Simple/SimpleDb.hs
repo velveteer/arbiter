@@ -25,6 +25,7 @@ module Arbiter.Simple.SimpleDb
   , createSimpleEnv
   , createSimpleEnvWithConfig
   , createSimpleEnvWithPool
+  , destroySimpleEnv
   , withSimpleDb
   , disableListener
   , useDedicatedListener
@@ -38,6 +39,7 @@ import Arbiter.Core.Backend
   , PoolState (..)
   , createEnvWithConfig
   , createEnvWithPool
+  , destroyEnv
   , disableListener
   , runDb
   )
@@ -103,6 +105,11 @@ instance (MonadUnliftIO m) => MonadArbiter (SimpleDb registry m) where
   runHandlerWithConnection = simpleRunHandlerWithConnection
   getListener = asks listener
 
+-- | Close the idle connections in the env's pool. Connections in use stay open and go
+-- back to the pool. The pool stays usable.
+destroySimpleEnv :: (MonadIO m) => SimpleEnv registry -> m ()
+destroySimpleEnv = destroyEnv
+
 -- | Run a 'SimpleDb' action in its env.
 runSimpleDb :: SimpleEnv registry -> SimpleDb registry m a -> m a
 runSimpleDb env = runDb env . unSimpleDb
@@ -130,7 +137,7 @@ inTransaction conn schemaName = Backend.inTransaction simpleDriver conn schemaNa
 -- | Create a 'SimpleEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Run worker pools
 -- with 'withSimpleDb' and @Arbiter.Worker.runWorkerPoolsIn@, which size the pool.
 -- While anything listens, the listener holds one pool slot. Close it with
--- 'Arbiter.Core.Backend.destroyEnv'.
+-- 'destroySimpleEnv'.
 createSimpleEnv
   :: forall registry m
    . (MonadIO m)
@@ -173,7 +180,7 @@ createSimpleEnvWithConfig _proxy connStr = createEnvWithConfig simpleDriver (con
 --
 -- @
 -- ArbS.withSimpleDb (Proxy \@MyRegistry) connStr \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
---   runDb $ Arb.insertJob (Arb.defaultJob myPayload)
+--   runDb $ void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 withSimpleDb
   :: forall registry m b

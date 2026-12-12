@@ -12,7 +12,6 @@ module Test.Arbiter.Simple.Worker
   , lifecycleSpec
   ) where
 
-import Arbiter.Core.Backend qualified as Backend
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (defaultJob, setGroupKey)
 import Arbiter.Core.MonadArbiter (JobHandler)
@@ -40,6 +39,7 @@ import Arbiter.Simple
   , SimpleEnv
   , createSimpleEnv
   , createSimpleEnvWithPool
+  , destroySimpleEnv
   , disableListener
   , runSimpleDb
   , useDedicatedListener
@@ -60,7 +60,7 @@ withSimpleBackend proxy connStr schema suite =
   beforeAll (setupOnce connStr schema schema True) $ do
     pool <- runIO (createSharedPool connStr)
     env <- runIO (createSimpleEnvWithPool proxy pool schema)
-    afterAll_ (Backend.destroyEnv env) $ suite (simpleBackend proxy connStr schema pool env)
+    afterAll_ (destroySimpleEnv env) $ suite (simpleBackend proxy connStr schema pool env)
 
 simpleBackend
   :: Proxy registry
@@ -79,7 +79,7 @@ simpleBackend proxy connStr schema pool env =
     , mkEnv = emptied >> pure env
     , pollOnly = disableListener
     , mkFreshEnv = emptied >> createSimpleEnv proxy connStr schema
-    , destroyEnv = Backend.destroyEnv
+    , destroyEnv = destroySimpleEnv
     , mkHandler = TestKit.plainHandler
     , runCommand = TestKit.statementCommand
     , runM = runSimpleDb
@@ -127,7 +127,7 @@ dedicatedListenerSpec connStr =
           $ defaultJob (SimpleTask "dedicated")
         waitUntil 5_000 $ (== 1) <$> readIORef ref
         readIORef ref >>= (`shouldBe` 1)
-      Backend.destroyEnv env
+      destroySimpleEnv env
 
 type MultiQRegistry =
   '[ Queue "mq_listen_a" QueueAPayload
@@ -158,7 +158,7 @@ multiQueueSpec connStr =
         , mkEnv = freshEnv
         , pollOnly = disableListener
         , mkFreshEnv = freshEnv
-        , destroyEnv = Backend.destroyEnv
+        , destroyEnv = destroySimpleEnv
         , mkHandler = TestKit.plainHandler
         , runCommand = TestKit.statementCommand
         , runM = runSimpleDb

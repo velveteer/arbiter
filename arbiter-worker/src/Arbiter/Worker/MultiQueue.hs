@@ -11,7 +11,6 @@ module Arbiter.Worker.MultiQueue
   ( WorkerPools (mapWorkerPools)
   , PoolPayload
   , foldMapWorkerPools
-  , workerPoolNames
   , WorkerPoolSelectionException (..)
   , shutdownWorkerPools
   , runWorkerPools
@@ -259,10 +258,6 @@ foldMapWorkerPools
   -> r
 foldMapWorkerPools summarize pools = mconcat [summarize cfg | NamedWorkerPool _ cfg <- poolList pools]
 
--- | The pools' queue names, in pool order.
-workerPoolNames :: (WorkerPools m pools) => pools -> [Text]
-workerPoolNames = map workerPoolName . poolList
-
 -- | One pool with its queue name, for the runtime plumbing.
 data NamedWorkerPool m
   = forall payload.
@@ -337,22 +332,24 @@ runSelectedWorkerPools
   => [Text]
   -> pools
   -> m ()
-runSelectedWorkerPools enabled pools =
-  either (liftIO . E.throwIO) pure (selectPools enabled (poolList pools)) >>= \selected -> do
-    traverse_ (\(NamedWorkerPool _ cfg) -> throwIfInvalid cfg) selected
-    runPools selected
+runSelectedWorkerPools enabled pools = do
+  selected <- either (liftIO . E.throwIO) pure (selectPools enabled (poolList pools))
+  traverse_ (\(NamedWorkerPool _ cfg) -> throwIfInvalid cfg) selected
+  runPools selected
 
 -- | Run already selected pools together, then reset each pool's runtime once every
 -- pool has ended.
 runPools :: forall m. (MonadUnliftIO m, RegistryTables (RegistryOf m)) => [NamedWorkerPool m] -> m ()
-runPools selected = (`finally` traverse_ (\(NamedWorkerPool _ cfg) -> resetRuntime cfg) selected) . evalContT $ do
-  asyncs <- traverse withPoolAsync selected
-  lift $ do
-    _ <- Async.waitAnyCatch asyncs
-    shutdownPools selected
-    results <- traverse Async.waitCatch asyncs
-    either (liftIO . E.throwIO) pure (sequence_ results)
+runPools selected = runAll `finally` traverse_ (\(NamedWorkerPool _ cfg) -> resetRuntime cfg) selected
   where
+    runAll = evalContT $ do
+      asyncs <- traverse withPoolAsync selected
+      lift $ do
+        _ <- Async.waitAnyCatch asyncs
+        shutdownPools selected
+        results <- traverse Async.waitCatch asyncs
+        either (liftIO . E.throwIO) pure (sequence_ results)
+
     withPoolAsync :: NamedWorkerPool m -> ContT () m (Async.Async ())
     withPoolAsync (NamedWorkerPool name cfg) =
       let cfg' = cfg {logConfig = withIdentity ("pool" .= name) (logConfig cfg)}

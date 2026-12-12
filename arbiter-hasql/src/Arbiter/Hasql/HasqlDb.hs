@@ -32,6 +32,7 @@ module Arbiter.Hasql.HasqlDb
   , createHasqlEnv
   , createHasqlEnvWithConfig
   , createHasqlEnvWithPool
+  , destroyHasqlEnv
   , withHasqlDb
   , disableListener
   , useDedicatedListener
@@ -53,6 +54,7 @@ import Arbiter.Core.Backend
   , PoolState (..)
   , createEnvWithConfig
   , createEnvWithPool
+  , destroyEnv
   , disableListener
   , runDb
   )
@@ -140,6 +142,11 @@ instance (MonadUnliftIO m) => MonadArbiter (HasqlDb registry m) where
   runHandlerWithConnection = hasqlRunHandlerWithConnection
   getListener = asks listener
 
+-- | Close the idle connections in the env's pool. Connections in use stay open and go
+-- back to the pool. The pool stays usable.
+destroyHasqlEnv :: (MonadIO m) => HasqlEnv registry -> m ()
+destroyHasqlEnv = destroyEnv
+
 -- | Run a 'HasqlDb' action in its env.
 runHasqlDb :: HasqlEnv registry -> HasqlDb registry m a -> m a
 runHasqlDb env = runDb env . unHasqlDb
@@ -180,7 +187,7 @@ inTransactionWith adjust conn schemaName =
 -- | Create a 'HasqlEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Run worker pools
 -- with 'withHasqlDb' and @Arbiter.Worker.runWorkerPoolsIn@, which size the pool.
 -- While anything listens, the listener holds one pool slot. Close it with
--- 'Arbiter.Core.Backend.destroyEnv'.
+-- 'destroyHasqlEnv'.
 createHasqlEnv
   :: forall registry m
    . (MonadIO m)

@@ -34,7 +34,6 @@ import Arbiter.Worker
   , shutdownWorkerPools
   , transactionalWorkerConfig
   , validateWorkerConfig
-  , workerPoolNames
   )
 import Test.Arbiter.Worker.Fixtures (TaskPayload)
 
@@ -114,7 +113,6 @@ spec = do
 
     it "runs a record of pools" $ do
       workers <- FailingWorkers <$> failingConfig <*> peerConfig
-      workerPoolNames workers `shouldBe` ["failing_queue", "peer_queue"]
       let paced = mapWorkerPools (\cfg -> cfg {pollInterval = 7}) workers
       pollInterval (peerPool paced) `shouldBe` 7
       runFailingDb (runSelectedWorkerPools ["failing_queue", "peer_queue"] workers)

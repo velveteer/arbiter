@@ -75,8 +75,8 @@ import Arbiter.Otel.Telemetry
   , withTelemetryIf
   )
 
--- | Give a pool lifecycle metrics, maintenance metrics, and the telemetry log destination.
--- The pool's registry queue name labels its metrics. Apply it once per pool.
+-- | Give each pool lifecycle metrics, maintenance metrics, and the telemetry log
+-- destination. A pool's registry queue name labels its metrics. Apply it once.
 instrumentPools :: (MonadUnliftIO m, WorkerPools m pools) => Telemetry -> pools -> pools
 instrumentPools tel = mapWorkerPools (instrumentConfig tel)
 
