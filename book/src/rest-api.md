@@ -22,7 +22,7 @@ let server = myHandlers :<|> (Servant.arbiterServer config :<|> ServantUI.adminU
 ## Enqueue from Any Language
 
 ```bash
-curl -X POST http://localhost:8080/api/queues/email_queue/jobs \
+curl -X POST http://localhost:8080/arbiter/api/queues/email_queue/jobs \
   -H 'Content-Type: application/json' \
   -d '{"payload": {"tag": "SendWelcome", "contents": ["alice@example.com", "Alice"]},
        "groupKey": "user-42",
@@ -33,7 +33,7 @@ curl -X POST http://localhost:8080/api/queues/email_queue/jobs \
        "archiveFor": 86400}'
 
 # Many at once
-curl -X POST http://localhost:8080/api/queues/email_queue/jobs/batch \
+curl -X POST http://localhost:8080/arbiter/api/queues/email_queue/jobs/batch \
   -H 'Content-Type: application/json' -d '{"jobs": [...]}'
 ```
 
@@ -44,8 +44,8 @@ Only `payload` is required.
 ```haskell
 import Arbiter.Servant.OpenApi (OpenApiAPI, openApiServer)
 
--- GET /openapi.json. OpenApiAPI goes before AdminUI, which matches every path.
-type MyApp = Servant.ArbiterAPI AppRegistry :<|> OpenApiAPI :<|> ServantUI.AdminUI
+-- GET /arbiter/openapi.json. OpenApiAPI goes before AdminUI, which matches every path.
+type MyApp = "arbiter" :> (Servant.ArbiterAPI AppRegistry :<|> OpenApiAPI :<|> ServantUI.AdminUI)
 
 run 8080 $
   serve (Proxy @MyApp)
@@ -61,13 +61,13 @@ data EmailPayload = SendWelcome Text Text | SendReceipt Text Int
 
 ```http
 # Retry a dead-lettered job with a corrected payload. An empty body reruns the stored one.
-POST /api/queues/email_queue/dlq/12/retry
+POST /arbiter/api/queues/email_queue/dlq/12/retry
 Content-Type: application/json
 
 {"payload": {"tag": "SendWelcome", "contents": ["alice@example.com", "Alice"]}}
 
 # Push a job later
-POST /api/queues/email_queue/jobs/41/reschedule
+POST /arbiter/api/queues/email_queue/jobs/41/reschedule
 Content-Type: application/json
 
 {"runAt": "2027-01-15T09:00:00Z"}
@@ -77,19 +77,19 @@ Content-Type: application/json
 
 ```http
 # Lease up to 5 jobs for 60 seconds
-POST /api/queues/image_queue/claim
+POST /arbiter/api/queues/image_queue/claim
 {"maxJobs": 5, "leaseSeconds": 60}
 
 # Finish one, with the claimSeq and claimedBy the claim returned
-POST /api/queues/image_queue/jobs/41/ack
+POST /arbiter/api/queues/image_queue/jobs/41/ack
 {"claimSeq": 7, "claimedBy": "0f5e...c31", "result": {"sharpness": 0.92, "sizeBytes": 48213}}
 
 # Need more time
-POST /api/queues/image_queue/jobs/41/extend
+POST /arbiter/api/queues/image_queue/jobs/41/extend
 {"claimSeq": 7, "claimedBy": "0f5e...c31", "leaseSeconds": 120}
 
 # Give it back without spending the attempt
-POST /api/queues/image_queue/jobs/41/nack
+POST /arbiter/api/queues/image_queue/jobs/41/nack
 {"claimSeq": 7, "claimedBy": "0f5e...c31"}
 ```
 
@@ -103,13 +103,13 @@ With no worker pools running, run the [reaper pass](worker/maintenance.md)
 from cron:
 
 ```bash
-*/5 * * * * curl -fsS -X POST http://arbiter:8080/api/maintenance
+*/5 * * * * curl -fsS -X POST http://arbiter:8080/arbiter/api/maintenance
 # {"ops": {"sweep-stale-workers": 2, "purge-archives": 140}, "failed": []}
 ```
 
 ## Endpoints
 
-Per queue, under `/api/queues/:queue/`:
+Per queue, under `/arbiter/api/queues/:queue/`:
 
 | Method | Path | Does |
 |--------|------|------|
@@ -148,7 +148,7 @@ Per queue, under `/api/queues/:queue/`:
 | `POST` | `resume` | Resume the queue |
 | `PUT` | `dlq-retention` | Set DLQ retention. `{"retentionSeconds": null}` keeps entries |
 
-Global, under `/api/`:
+Global, under `/arbiter/api/`:
 
 | Method | Path | Does |
 |--------|------|------|

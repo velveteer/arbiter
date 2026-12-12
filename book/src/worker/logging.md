@@ -27,5 +27,5 @@ config {Worker.logConfig = Worker.silentLogConfig}
 Worker.LogTee Worker.LogStdout (Worker.LogCallback appCallback)
 ```
 
-Every line carries `worker_id`, and `pool` under `runWorkerPools` or
+Each pool's lines carry `worker_id`, and `pool` under `runWorkerPools` or
 `runWorkerPoolsIn`, even with a replaced `logConfig`.

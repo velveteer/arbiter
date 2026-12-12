@@ -1,8 +1,7 @@
 # Archiving Completed Jobs
 
-An acked job is deleted. Keep invoices around for a week to audit or re-send:
-
 ```haskell
+-- An acked job is deleted. Keep invoices a week to audit or re-send.
 invoice = Arb.defaultJob (SendInvoice orderId)
   & Arb.setArchiveFor (Just (Arb.dayRetention * 7))  -- seconds
 

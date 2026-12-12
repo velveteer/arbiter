@@ -19,7 +19,3 @@ void $ clearConcurrencyLimit syncPolicy  -- back to the declared limit
 > [!IMPORTANT]
 > A job holds its slot from claim until ack, retry, nack or reclaim. A lease
 > expiry does not release it.
-
-## Limit 1 or a Group Key?
-
-A backing-off job holds its group. Under a limit of 1 it frees the slot.

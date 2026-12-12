@@ -9,7 +9,7 @@ let maintenance cfg =
         , Worker.maintenanceBucketIdle = 300      -- idle age before a full bucket is pruned
         , Worker.maintenanceTimeout = 300         -- statement timeout
         }
-Worker.runWorkerPools (Worker.withMaintenance maintenance workers)
+Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") (Worker.withMaintenance maintenance workers)
 
 -- Per pool
 config {Worker.workerStaleThreshold = 300} -- heartbeat age before its worker row is swept
@@ -25,28 +25,24 @@ The shortest window wins.
 failed <- runDb (Worker.runMaintenancePass Worker.defaultLogConfig Worker.defaultMaintenanceConfig)
 ```
 
-Or call `POST /api/maintenance` from a cron job.
+Or call `POST /arbiter/api/maintenance` from a cron job.
 
 ## Removing a Queue
 
-Dropping a queue from the registry leaves its tables. Retire it:
-
 ```haskell
+-- Dropping a queue from the registry leaves its tables. Retire it.
 -- Stop producing to old_email_queue first. Each migrate retries the drop
 -- until the queue is empty, unlocked and has no live worker.
 config = Mig.defaultMigrationConfig {Mig.retiredQueues = ["old_email_queue"]}
-```
 
-Find and drop leftovers by hand:
-
-```haskell
+-- Find and drop leftovers by hand
 orphans <- Mig.orphanedQueues (Proxy @AppRegistry) connStr "arbiter"
 for_ orphans $ \queue -> do
   result <- Mig.dropQueue connStr "arbiter" Mig.defaultMigrationConfig queue
   case result of
     Mig.MigrationSuccess -> putStrLn ("dropped " <> show queue)
     Mig.MigrationError why -> putStrLn ("kept " <> show queue <> ": " <> why)
-```
 
-`forceDropQueue` drops a queue that still holds jobs or has workers. Stop its
-workers and producers first.
+-- Drop a queue that still holds jobs or has workers. Stop them and its producers first.
+result <- Mig.forceDropQueue connStr "arbiter" Mig.defaultMigrationConfig "old_email_queue"
+```

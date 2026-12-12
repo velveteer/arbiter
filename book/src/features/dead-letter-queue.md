@@ -1,33 +1,20 @@
 # Dead-Letter Queue
 
-A job lands here after its last attempt or a `throwPermanent`
-([Error Handling](error-handling.md)).
-
-Log what failed:
-
 ```haskell
 import Arbiter.Core.Job.DLQ qualified as DLQ
 
+-- A job lands here after its last attempt or a throwPermanent. Log what failed.
 entries <- Arb.listDLQJobs @OrderPayload 50 0  -- limit, offset
 for_ entries $ \e ->
   logFailure (DLQ.dlqPrimaryKey e) (Arb.lastError (DLQ.jobSnapshot e))
-```
 
-Retry one entry once the bug is fixed:
-
-```haskell
+-- Retry one entry once the bug is fixed
 requeued <- Arb.retryFromDLQ @OrderPayload dlqId  -- dlqId is DLQ.dlqPrimaryKey, not the job id
-```
 
-After an outage, retry what it killed:
-
-```haskell
+-- After an outage, retry what it killed
 count <- Arb.retryDLQFiltered @OrderPayload [Arb.FilterErrorText "connection refused"]
-```
 
-Delete entries for good:
-
-```haskell
+-- Delete entries for good
 _ <- Arb.deleteDLQJob @OrderPayload dlqId
 _ <- Arb.deleteDLQJobsBatch @OrderPayload dlqIds
 ```
@@ -41,15 +28,11 @@ _ <- Arb.deleteDLQJobsBatch @OrderPayload dlqIds
 
 ## Retention
 
-Entries stay until retried or deleted. Purge them after 30 days:
-
 ```haskell
+-- Entries stay until retried or deleted. Purge them after 30 days.
 Arb.setQueueDLQRetention "order_queue" (Just (30 * 86400))
 Arb.setQueueDLQRetention "order_queue" Nothing  -- keep entries forever
 ```
-
-The value is shared by every pool and server on the schema. The reaper purges
-up to 1000 entries per queue per pass.
 
 The [REST API and admin UI](../rest-api.md) list, retry, bulk retry and delete
 entries.
