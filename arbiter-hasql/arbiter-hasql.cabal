@@ -52,6 +52,7 @@ library
     Arbiter.Hasql.MonadArbiter
 
   other-modules:
+    Arbiter.Hasql.Connect
     Arbiter.Hasql.Decode
     Arbiter.Hasql.Encode
 

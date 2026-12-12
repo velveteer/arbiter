@@ -7,12 +7,6 @@ let workers = (emailConfig, imageConfig)
 
 -- Opens a connection pool sized for the workers, closes it on exit
 Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
-
--- Run producers on the same pool, with room for them
-poolCfg <- Worker.poolConfigForWorkers workers
-let shared = poolCfg {Arb.poolSize = Arb.poolSize poolCfg + producerConnections}
-ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" shared $ \runDb ->
-  race_ (runDb (Worker.runWorkerPools workers)) (runProducers runDb)
 ```
 
 Application monad: write a `DbBracket`, as [arbiter-orville](../backends/orville.md) shows.

@@ -78,13 +78,13 @@ import Arbiter.Hasql.Compat
   ( HasqlConnect
   , HasqlSettings
   , acquireConnect
-  , connectPrepares
   , hasqlSettings
   , toHasqlConnect
   , withDedicatedListenConn
   , withHasqlListenConn
   , withoutPreparedStatements
   )
+import Arbiter.Hasql.Connect (connectPrepares)
 import Arbiter.Hasql.MonadArbiter
   ( hasqlExecuteQuery
   , hasqlExecuteQueryPrepared
