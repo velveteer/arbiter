@@ -7,6 +7,10 @@ let connect = ArbH.toHasqlConnect Ffi.adapter connStr
 ArbH.withHasqlDb (Proxy @AppRegistry) connect "arbiter" Arb.defaultPoolConfig $ \runDb ->
   runDb $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
 
+-- An env your app keeps for its lifetime
+env <- ArbH.createHasqlEnv (Proxy @AppRegistry) connect "arbiter"
+ArbH.runHasqlDb env $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
+
 -- Workers, over a pool sized for them
 Worker.runWorkerPoolsIn (ArbH.withHasqlDb (Proxy @AppRegistry) connect "arbiter") workers
 

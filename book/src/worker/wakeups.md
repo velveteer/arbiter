@@ -1,10 +1,7 @@
 # Wakeups (LISTEN/NOTIFY)
 
 ```haskell
--- Default: the listener borrows one pool connection once a worker pool starts
-env <- ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
-
--- Keep the listener off the pool
+-- Keep the listener off the pool. By default it borrows one pool connection.
 env <- ArbS.useDedicatedListener connStr =<< ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
 
 let connect = ArbH.toHasqlConnect Ffi.adapter connStr

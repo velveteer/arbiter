@@ -4,6 +4,10 @@
 ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" Arb.defaultPoolConfig $ \runDb ->
   runDb $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
 
+-- An env your app keeps for its lifetime
+env <- ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
+ArbS.runSimpleDb env $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
+
 -- Workers, over a pool sized for them
 Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
 
