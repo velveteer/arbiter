@@ -13,11 +13,10 @@ import Arbiter.Core.Job.Types
   , setGroupKey
   , setMaxAttempts
   )
-import Arbiter.Core.MonadArbiter (RegistryOf, ResultOf, withDbTransaction)
-import Arbiter.Core.QueueRegistry (RegistryTables)
-import Arbiter.Worker (runWorkerPool)
+import Arbiter.Core.MonadArbiter (ResultOf, withDbTransaction)
 import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config (WorkerConfig (..), transactionalWorkerConfig)
+import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -42,7 +41,6 @@ connectionRecoverySpec
   :: forall payload m env
    . ( Eq payload
      , QueueOperation m payload
-     , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ ()
      )
   => TestBackend payload m env

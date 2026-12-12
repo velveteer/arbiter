@@ -52,6 +52,7 @@ library
     Arbiter.Worker.Heartbeat
     Arbiter.Worker.Heartbeat.Guard
     Arbiter.Worker.Logger
+    Arbiter.Worker.Pool
     Arbiter.Worker.Reaper
     Arbiter.Worker.WorkQueue
 
@@ -67,7 +68,6 @@ library
     Arbiter.Worker.Logger.Internal
     Arbiter.Worker.MultiQueue
     Arbiter.Worker.NotificationListener
-    Arbiter.Worker.Pool
     Arbiter.Worker.Processing
     Arbiter.Worker.Results
     Arbiter.Worker.Retry

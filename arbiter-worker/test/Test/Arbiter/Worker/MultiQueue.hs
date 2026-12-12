@@ -9,11 +9,14 @@ import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.QueueRegistry (Queue)
 import Control.Concurrent (threadDelay)
 import Control.Exception (Exception, bracket_)
+import Control.Monad (filterM)
 import Control.Monad.IO.Class (MonadIO)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.Either (isRight)
 import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (isPrefixOf)
 import Data.Text (Text)
+import GHC.Conc.Sync (ThreadStatus (..), listThreads, threadLabel, threadStatus)
 import GHC.Generics (Generic)
 import System.Environment (setEnv, unsetEnv)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldSatisfy, shouldThrow)
@@ -21,7 +24,9 @@ import UnliftIO (MonadUnliftIO, throwIO)
 import UnliftIO.Async (cancel, withAsync)
 
 import Arbiter.Worker
-  ( WorkerConfig (..)
+  ( MaintenanceConfig (..)
+  , WorkerConfig (..)
+  , WorkerConfigException (..)
   , WorkerPoolSelectionException (..)
   , WorkerPools (..)
   , WorkerState (Running, ShuttingDown)
@@ -34,6 +39,8 @@ import Arbiter.Worker
   , shutdownWorkerPools
   , transactionalWorkerConfig
   , validateWorkerConfig
+  , withMaintenance
+  , workerPoolsMaintenance
   )
 import Test.Arbiter.Worker.Fixtures (TaskPayload)
 
@@ -172,6 +179,27 @@ spec = do
             getListenerReady peer `shouldReturn` False
       runAndCancel
       runAndCancel
+
+  describe "run reaper" $ do
+    it "runs one reaper for all the run's pools" $ do
+      first <- transactionalWorkerConfig 1 (\_ -> pure ()) :: IO (WorkerConfig IdleDb TaskPayload)
+      peer <- transactionalWorkerConfig 1 (\_ -> pure ()) :: IO (WorkerConfig IdleDb PeerPayload)
+      withAsync (runIdleDb (runSelectedWorkerPools ["failing_queue", "peer_queue"] (first, peer))) $ \_ -> do
+        threadDelay 200000
+        live <- filterM (fmap (`notElem` [ThreadFinished, ThreadDied]) . threadStatus) =<< listThreads
+        labels <- traverse threadLabel live
+        length (filter (maybe False ("arbiter:reaper" `isPrefixOf`)) labels) `shouldBe` 1
+
+    it "rejects a non-positive reaper interval before any pool starts" $ do
+      first <- failingConfig
+      runFailingDb (runWorkerPools (withMaintenance (\cfg -> cfg {maintenanceInterval = 0}) first))
+        `shouldThrow` (\(WorkerConfigException _) -> True)
+
+    it "applies an outer withMaintenance after an inner one" $ do
+      first <- failingConfig
+      let inner = withMaintenance (\cfg -> cfg {maintenanceInterval = 10}) first
+          outer = withMaintenance (\cfg -> cfg {maintenanceInterval = maintenanceInterval cfg * 2}) inner
+      maintenanceInterval (workerPoolsMaintenance outer) `shouldBe` 20
 
   describe "worker config" $ do
     it "accepts a poll interval above the stale threshold" $ do

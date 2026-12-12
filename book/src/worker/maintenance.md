@@ -1,15 +1,23 @@
 # Maintenance
 
 ```haskell
--- Defaults
-config {Worker.reaperInterval = 300}        -- group refresh, sweeps, archive and DLQ purges
-config {Worker.reaperSparseInterval = 3600} -- rate-limit bucket and concurrency key prunes
-config {Worker.reaperBucketIdle = 300}      -- idle age before a full bucket is pruned
-config {Worker.reaperTimeout = 300}         -- statement timeout
-config {Worker.workerStaleThreshold = 300}  -- heartbeat age before a worker row is swept
+-- Defaults. A run has one reaper, whatever its number of pools.
+let maintenance cfg =
+      cfg
+        { Worker.maintenanceInterval = 300        -- group refresh, sweeps, archive and DLQ purges
+        , Worker.maintenanceSparseInterval = 3600 -- rate-limit bucket and concurrency key prunes
+        , Worker.maintenanceBucketIdle = 300      -- idle age before a full bucket is pruned
+        , Worker.maintenanceTimeout = 300         -- statement timeout
+        }
+Worker.runWorkerPools (Worker.withMaintenance maintenance workers)
+
+-- Per pool
+config {Worker.workerStaleThreshold = 300} -- heartbeat age before its worker row is swept
 ```
 
-Each operation runs once per window across every pool and replica on the schema.
+Each operation runs once per window across every run and replica on the schema.
+The shortest window wins. `Worker.onMaintenance` reports the rows each operation
+touched. `Otel.runWorkerPools` records them as metrics.
 
 ## Without a Worker Pool
 

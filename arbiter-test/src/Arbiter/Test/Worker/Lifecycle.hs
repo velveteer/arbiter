@@ -43,7 +43,6 @@ import Arbiter.Worker
   , WorkerState (..)
   , mergedChildResults
   , runMaintenancePass
-  , runWorkerPool
   )
 import Arbiter.Worker.Config
   ( MaintenanceOp (..)
@@ -61,6 +60,7 @@ import Arbiter.Worker.Config
   )
 import Arbiter.Worker.Cron (OverlapPolicy (AllowOverlap), cronJob)
 import Arbiter.Worker.Logger (silentLogConfig)
+import Arbiter.Worker.Pool (runWorkerPool)
 import Arbiter.Worker.Reaper (runReaperOp)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)

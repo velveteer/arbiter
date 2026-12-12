@@ -28,7 +28,7 @@ spawnRetried
   :: (MonadUnliftIO m)
   => TVar WorkerState
   -> LogConfig
-  -> Text
+  -> Maybe Text
   -- ^ The queue this thread serves, for its RTS label.
   -> Text
   -- ^ Label for log messages, and the role in its RTS label.
@@ -37,7 +37,7 @@ spawnRetried
   -> ContT r m (Async ())
 spawnRetried stateVar logCfg queue label action =
   ContT . withAsync $ do
-    labelArbiterThread label (Just queue)
+    labelArbiterThread label queue
     loop
   where
     loop = tryAny action >>= either onFailure pure

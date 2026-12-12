@@ -56,7 +56,11 @@ connectionsPerWorker = 1
 
 -- | Pool connections each pool's background threads need.
 backgroundConnections :: Int
-backgroundConnections = 5
+backgroundConnections = 4
+
+-- | Pool connections the run's reaper needs.
+reaperConnections :: Int
+reaperConnections = 1
 
 -- | Pool connections the listener holds.
 listenerConnections :: Int
@@ -127,4 +131,4 @@ spec connStr = do
             waitUntil 10_000 $ (== 6) <$> readIORef ref
             readIORef ref >>= (`shouldBe` 6)
         fmap poolSize <$> readIORef sizedRef
-          >>= (`shouldBe` Just (connectionsPerWorker * sizedWorkers + backgroundConnections + listenerConnections))
+          >>= (`shouldBe` Just (connectionsPerWorker * sizedWorkers + backgroundConnections + reaperConnections + listenerConnections))

@@ -79,7 +79,7 @@ import Arbiter.Core.MonadArbiter
   )
 import Arbiter.Core.QueueRegistry (RegistryTables)
 import Arbiter.Core.Sql.Query (raw)
-import Arbiter.Worker (childResults, runWorkerPool)
+import Arbiter.Worker (MaintenanceConfig (..), childResults, runWorkerPools, withMaintenance)
 import Arbiter.Worker.BackoffStrategy (BackoffStrategy (Constant), Jitter (NoJitter))
 import Arbiter.Worker.Config
   ( BatchCallbacks
@@ -99,6 +99,7 @@ import Arbiter.Worker.Config
   , spawn
   , transactionalWorkerConfig
   )
+import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Monad (join, void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
@@ -134,6 +135,10 @@ import Arbiter.Test.Worker.Reclaim (reclaimSpec)
 -- | How long each handler runs in the worker-count test.
 concurrentHandlerMicros :: Int
 concurrentHandlerMicros = 500_000
+
+-- | A reaper pass every half second.
+everyHalfSecond :: MaintenanceConfig m -> MaintenanceConfig m
+everyHalfSecond maintenance = maintenance {maintenanceInterval = 0.5}
 
 -- | A pause for the worker to settle the job and run its hooks.
 settleMicros :: Int
@@ -350,7 +355,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       void $ runM env $ HL.insertJob (setArchiveFor (Just 1) $ setGroupKey (Just "g1") $ defaultJob (mkSimple "arch-purge"))
 
       withAsync
-        (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1, reaperInterval = 0.5})
+        (runM env $ runWorkerPools (withMaintenance everyHalfSecond config {workerCount = 1, pollInterval = 0.1}))
         $ \_ -> do
           -- First archived, then purged once it ages past the 1s window.
           waitUntil 10_000 $ isJust <$> archivedNamed env "arch-purge"
@@ -521,7 +526,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
           , setArchiveFor (Just dayRetention) $ setGroupKey (Just "pe2") $ defaultJob (mkSimple "purge-kept")
           ]
 
-      withAsync (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1, reaperInterval = 0.5}) $ \_ -> do
+      withAsync (runM env $ runWorkerPools (withMaintenance everyHalfSecond config {workerCount = 1, pollInterval = 0.1})) $ \_ -> do
         let has name arch = any ((== mkSimple name) . payload . Archive.jobSnapshot) arch
         waitUntil 10_000 $ do
           arch <- archived env
@@ -2337,7 +2342,6 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
 listenerSpec
   :: forall payload m env
    . ( QueueOperation m payload
-     , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ ()
      )
   => TestBackend payload m env
@@ -2449,7 +2453,6 @@ multiQueueListenerSpec
   :: forall payloadA payloadB m env
    . ( QueueOperation m payloadA
      , QueueOperation m payloadB
-     , RegistryTables (RegistryOf m)
      , ResultOf m payloadA ~ ()
      , ResultOf m payloadB ~ ()
      )

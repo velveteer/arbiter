@@ -11,6 +11,9 @@ module Arbiter.Worker.MultiQueue
   ( WorkerPools (mapWorkerPools)
   , PoolPayload
   , foldMapWorkerPools
+  , WithMaintenance
+  , withMaintenance
+  , workerPoolsMaintenance
   , WorkerPoolSelectionException (..)
   , shutdownWorkerPools
   , runWorkerPools
@@ -28,6 +31,7 @@ import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
 import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload)
 import Arbiter.Core.Threads (labelArbiterThread)
 import Control.Exception qualified as E
+import Control.Monad (void)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
@@ -45,13 +49,19 @@ import UnliftIO.Async qualified as Async
 import UnliftIO.STM qualified as STM
 
 import Arbiter.Worker.Config
-  ( WorkerConfig (..)
+  ( MaintenanceConfig
+  , WorkerConfig (..)
+  , WorkerConfigException (..)
+  , defaultMaintenanceConfig
   , resetRuntime
+  , validateMaintenanceConfig
   , workerStateVar
   )
 import Arbiter.Worker.EnabledQueues (WorkerPoolSelectionException (..), requestedQueues)
 import Arbiter.Worker.Logger (withIdentity, (.=))
 import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalid)
+import Arbiter.Worker.Reaper (reaperLoop)
+import Arbiter.Worker.Retry (spawnRetried)
 import Arbiter.Worker.WorkerState (WorkerState (ShuttingDown))
 
 -- | What a pool's payload needs to run.
@@ -76,6 +86,7 @@ type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), QueueOperati
 --
 -- Tuples run to seven and nest for more. A record field holds a config, a tuple or
 -- another record. A second pool for a queue is a type error that names the queue.
+-- A run has one reaper for all its pools. Set it with 'withMaintenance'.
 class WorkerPools m pools | pools -> m where
   -- | The pools' payload types, in pool order.
   type PoolPayloads pools :: [Type]
@@ -98,6 +109,10 @@ class WorkerPools m pools | pools -> m where
   poolList :: pools -> [NamedWorkerPool m]
   default poolList :: (GWorkerPools m (Rep pools), Generic pools) => pools -> [NamedWorkerPool m]
   poolList = gPoolList . from
+
+  -- | The changes 'withMaintenance' made to the run's reaper settings.
+  adjustMaintenance :: pools -> MaintenanceConfig m -> MaintenanceConfig m
+  adjustMaintenance _ = id
 
 -- | 'WorkerPools' over a record's generic representation.
 class GWorkerPools m rep where
@@ -233,6 +248,32 @@ instance
     )
   poolList (a, b, c, d, e, f, g) = poolList a <> poolList b <> poolList c <> poolList d <> poolList e <> poolList f <> poolList g
 
+-- | Pools with changes to their run's reaper settings. Built by 'withMaintenance'.
+data WithMaintenance m pools = WithMaintenance (MaintenanceConfig m -> MaintenanceConfig m) pools
+
+instance (WorkerPools m pools) => WorkerPools m (WithMaintenance m pools) where
+  type PoolPayloads (WithMaintenance m pools) = PoolPayloads pools
+  mapWorkerPools change (WithMaintenance adjust pools) = WithMaintenance adjust (mapWorkerPools change pools)
+  poolList (WithMaintenance _ pools) = poolList pools
+  adjustMaintenance (WithMaintenance adjust pools) = adjust . adjustMaintenance pools
+
+-- | Change the reaper settings of a run. A run has one reaper, whatever its number
+-- of pools. Wrap the value you run:
+--
+-- @
+-- Worker.runWorkerPools (Worker.withMaintenance (\\cfg -> cfg {Worker.maintenanceTimeout = 60}) workers)
+-- @
+withMaintenance :: (MaintenanceConfig m -> MaintenanceConfig m) -> pools -> WithMaintenance m pools
+withMaintenance = WithMaintenance
+
+-- | The reaper settings a run of these pools uses.
+workerPoolsMaintenance :: (Applicative m, WorkerPools m pools) => pools -> MaintenanceConfig m
+workerPoolsMaintenance pools = adjustMaintenance pools defaultMaintenanceConfig
+
+-- | Throw 'WorkerConfigException' for invalid reaper settings.
+throwIfInvalidMaintenance :: (MonadIO n) => MaintenanceConfig m -> n ()
+throwIfInvalidMaintenance = either (liftIO . E.throwIO . WorkerConfigException) pure . validateMaintenanceConfig
+
 -- | The payload lists end to end.
 type family Append (xs :: [Type]) (ys :: [Type]) :: [Type] where
   Append '[] ys = ys
@@ -296,20 +337,28 @@ runWorkerPoolsIn
   -> IO ()
 runWorkerPoolsIn withDb pools = do
   selected <- selectFromEnvironment pools
-  withDb (poolConfigFor selected) (\run -> run (runPools selected))
+  throwIfInvalidMaintenance maintenance
+  withDb (poolConfigFor selected) (\run -> run (runPools maintenance selected))
+  where
+    maintenance = workerPoolsMaintenance pools
 
 -- | Run the pools selected by @ARBITER_ENABLED_QUEUES@, or every configured
 -- pool when it is unset or blank. Throws 'WorkerPoolSelectionException' when
 -- @ARBITER_ENABLED_QUEUES@ has an unknown name or names no queues, for a selected
 -- queue with no pool, or when no pool is selected, and
--- 'Arbiter.Worker.Config.WorkerConfigException' for an invalid selected pool config,
--- before any pool starts.
+-- 'Arbiter.Worker.Config.WorkerConfigException' for an invalid selected pool config
+-- or reaper settings, before any pool starts.
 runWorkerPools
   :: forall m pools
    . (MonadUnliftIO m, RegistryTables (RegistryOf m), WorkerPools m pools)
   => pools
   -> m ()
-runWorkerPools pools = liftIO (selectFromEnvironment pools) >>= runPools
+runWorkerPools pools = do
+  selected <- liftIO (selectFromEnvironment pools)
+  throwIfInvalidMaintenance maintenance
+  runPools maintenance selected
+  where
+    maintenance = workerPoolsMaintenance pools
 
 -- | Signal graceful shutdown to every pool atomically.
 shutdownWorkerPools :: (MonadIO m, WorkerPools m' pools) => pools -> m ()
@@ -324,8 +373,8 @@ shutdownPools pools =
 -- | Run only named pools. A pool that exits winds down its peers. After every peer has
 -- been joined, the failure of the first failed pool in list order is rethrown. Throws
 -- 'WorkerPoolSelectionException' for a name with no pool, or when no pool is selected,
--- and 'Arbiter.Worker.Config.WorkerConfigException' for an invalid selected pool config,
--- before any pool starts.
+-- and 'Arbiter.Worker.Config.WorkerConfigException' for an invalid selected pool config
+-- or reaper settings, before any pool starts.
 runSelectedWorkerPools
   :: forall m pools
    . (MonadUnliftIO m, RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -335,14 +384,28 @@ runSelectedWorkerPools
 runSelectedWorkerPools enabled pools = do
   selected <- either (liftIO . E.throwIO) pure (selectPools enabled (poolList pools))
   traverse_ (\(NamedWorkerPool _ cfg) -> throwIfInvalid cfg) selected
-  runPools selected
+  throwIfInvalidMaintenance maintenance
+  runPools maintenance selected
+  where
+    maintenance = workerPoolsMaintenance pools
 
--- | Run already selected pools together, then reset each pool's runtime once every
--- pool has ended.
-runPools :: forall m. (MonadUnliftIO m, RegistryTables (RegistryOf m)) => [NamedWorkerPool m] -> m ()
-runPools selected = runAll `finally` traverse_ (\(NamedWorkerPool _ cfg) -> resetRuntime cfg) selected
+-- | Run already selected pools together with one reaper, then reset each pool's
+-- runtime once every pool has ended. The reaper logs through the first pool's log
+-- config and stops with the pools.
+runPools
+  :: forall m
+   . (MonadUnliftIO m, RegistryTables (RegistryOf m))
+  => MaintenanceConfig m
+  -> [NamedWorkerPool m]
+  -> m ()
+runPools maintenance selected = runAll `finally` traverse_ (\(NamedWorkerPool _ cfg) -> resetRuntime cfg) selected
   where
     runAll = evalContT $ do
+      case selected of
+        NamedWorkerPool _ first : _ ->
+          void . spawnRetried (workerStateVar first) (logConfig first) Nothing "Reaper" $
+            reaperLoop (logConfig first) maintenance
+        [] -> pure ()
       asyncs <- traverse withPoolAsync selected
       lift $ do
         _ <- Async.waitAnyCatch asyncs
@@ -360,10 +423,13 @@ connectionsPerWorker :: Int
 connectionsPerWorker = 1
 
 -- | Pool connections for an enabled pool's background threads: the dispatcher,
--- the job heartbeat guard and its one abandoned extension, the worker heartbeat,
--- and the reaper.
+-- the job heartbeat guard and its one abandoned extension, and the worker heartbeat.
 backgroundConnections :: Int
-backgroundConnections = 5
+backgroundConnections = 4
+
+-- | Pool connections for the run's reaper.
+reaperConnections :: Int
+reaperConnections = 1
 
 -- | Pool connections for a pool's cron scheduler.
 cronConnections :: Int
@@ -373,8 +439,8 @@ cronConnections = 1
 listenerConnections :: Int
 listenerConnections = 1
 
--- | A single-stripe connection pool sized for the selected pools' threads and the
--- listener. Selects as 'runWorkerPools' does, and throws its exceptions.
+-- | A single-stripe connection pool sized for the selected pools' threads, the reaper
+-- and the listener. Selects as 'runWorkerPools' does, and throws its exceptions.
 poolConfigForWorkers
   :: forall m pools
    . (RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -385,7 +451,9 @@ poolConfigForWorkers pools = poolConfigFor <$> selectFromEnvironment pools
 -- | The pool config for selected pools.
 poolConfigFor :: [NamedWorkerPool m] -> PoolConfig
 poolConfigFor selected =
-  defaultPoolConfig {poolSize = sum [poolConnections cfg | NamedWorkerPool _ cfg <- selected] + listenerConnections}
+  defaultPoolConfig
+    { poolSize = sum [poolConnections cfg | NamedWorkerPool _ cfg <- selected] + reaperConnections + listenerConnections
+    }
 
 -- | Pool connections one enabled worker pool needs.
 poolConnections :: WorkerConfig m payload -> Int

@@ -42,13 +42,15 @@ import Arbiter.Test.Config (getTestConnectionString)
 import Arbiter.Test.Poll (waitUntil)
 import Arbiter.Test.Setup (execute_, withConn)
 import Arbiter.Worker
-  ( MaintenanceOp (..)
+  ( MaintenanceConfig (..)
+  , MaintenanceOp (..)
   , WorkerConfig (..)
   , defaultLogConfig
   , poolConfigForWorkers
-  , runWorkerPool
   , transactionalWorkerConfig
+  , workerPoolsMaintenance
   )
+import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Exception (bracket)
 import Control.Monad (join, void)
 import Control.Monad.IO.Class (liftIO)
@@ -313,7 +315,7 @@ spec = do
           onJobFailedAndMovedToDLQ hooks job "boom"
           onJobCancelled hooks job "cancelled"
           onJobUnavailable hooks job "no longer available"
-        runSimpleDb plainEnv $ onMaintenance instrumented SweepExhaustedJobs 3
+        runSimpleDb plainEnv $ onMaintenance (workerPoolsMaintenance (Otel.instrumentPools tel instrumented)) SweepExhaustedJobs 3
 
         loop <- Otel.startGauges tel defaultLogConfig (runSimpleDb plainEnv) schema [(queue, kindsFor @Greeting)] 1
         withAsync loop $ \_ -> do

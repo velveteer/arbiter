@@ -24,7 +24,7 @@ import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
 import Arbiter.Test.Poll (waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup (addQueueTable, cleanupData, setupOnce, withConn)
-import Arbiter.Worker (mergedChildResults, runWorkerPool)
+import Arbiter.Worker (mergedChildResults)
 import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
@@ -32,6 +32,7 @@ import Arbiter.Worker.Config
   , batchedWorkerConfig
   , transactionalWorkerConfig
   )
+import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON, ToJSON, toJSON)

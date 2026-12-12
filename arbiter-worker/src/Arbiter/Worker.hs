@@ -2,8 +2,7 @@
 -- and cron.
 module Arbiter.Worker
   ( -- * Running worker pools
-    runWorkerPool
-  , module Arbiter.Worker.MultiQueue
+    module Arbiter.Worker.MultiQueue
   , getEnabledQueues
 
     -- * Job results
@@ -21,15 +20,11 @@ module Arbiter.Worker
   , manualWorkerConfig
   , batchedWorkerConfig
   , withHooks
-  , withMaintenance
   , HandlerMode (..)
   , handlerBatchSize
   , ResultOf
   , WorkerConfigException (..)
   , validateWorkerConfig
-  , defaultMaintenanceSparseInterval
-  , defaultMaintenanceBucketIdle
-  , defaultMaintenanceTimeout
   , module Arbiter.Worker.BackoffStrategy
 
     -- * Batch callbacks
@@ -53,6 +48,13 @@ module Arbiter.Worker
   , (.=)
 
     -- * Maintenance
+  , MaintenanceConfig (..)
+  , defaultMaintenanceConfig
+  , withMaintenanceReport
+  , validateMaintenanceConfig
+  , defaultMaintenanceSparseInterval
+  , defaultMaintenanceBucketIdle
+  , defaultMaintenanceTimeout
   , runMaintenancePass
   , MaintenancePace (..)
   , MaintenanceOp (..)
@@ -77,12 +79,14 @@ import Arbiter.Worker.BackoffStrategy
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
   , HandlerMode (..)
+  , MaintenanceConfig (..)
   , MaintenanceOp (..)
   , ResultOf
   , WorkerConfig (..)
   , WorkerConfigException (..)
   , batchedWorkerConfig
   , defaultMaintenanceBucketIdle
+  , defaultMaintenanceConfig
   , defaultMaintenanceSparseInterval
   , defaultMaintenanceTimeout
   , getListenerReady
@@ -94,9 +98,10 @@ import Arbiter.Worker.Config
   , readEffectiveState
   , shutdownWorkerPool
   , transactionalWorkerConfig
+  , validateMaintenanceConfig
   , validateWorkerConfig
   , withHooks
-  , withMaintenance
+  , withMaintenanceReport
   , workerId
   )
 import Arbiter.Worker.Cron.Types
@@ -122,7 +127,6 @@ import Arbiter.Worker.Logger
   , (.=)
   )
 import Arbiter.Worker.MultiQueue
-import Arbiter.Worker.Pool (runWorkerPool)
 import Arbiter.Worker.Reaper (MaintenancePace (..), runMaintenancePass)
 import Arbiter.Worker.Results (childResults, mergeChildResults, mergedChildResults, storeEncodedResult, storeJobResult)
 import Arbiter.Worker.WorkerState (WorkerState (..))

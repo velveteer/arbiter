@@ -19,8 +19,8 @@ import Arbiter.Test.Fixtures (QueueAPayload (..), QueueBPayload (..), WorkerTest
 import Arbiter.Test.Poll (bumpRef, waitUntil)
 import Arbiter.Test.Setup (addQueueTable, cleanupOnce, execute_, quietHubLog, setupOnce, withConn)
 import Arbiter.Test.Worker qualified as TestKit
-import Arbiter.Worker (runWorkerPool)
 import Arbiter.Worker.Config (transactionalWorkerConfig)
+import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.STM (atomically)
 import Data.ByteString (ByteString)

@@ -14,10 +14,9 @@ import Arbiter.Core.Job.Types
   , primaryKey
   , setMaxAttempts
   )
-import Arbiter.Core.MonadArbiter (RegistryOf, ResultOf)
-import Arbiter.Core.QueueRegistry (RegistryTables)
-import Arbiter.Worker (runWorkerPool)
+import Arbiter.Core.MonadArbiter (ResultOf)
 import Arbiter.Worker.Config (WorkerConfig (..), transactionalWorkerConfig)
+import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -47,7 +46,6 @@ reclaimSpec
   :: forall payload m env
    . ( Eq payload
      , QueueOperation m payload
-     , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ ()
      )
   => TestBackend payload m env

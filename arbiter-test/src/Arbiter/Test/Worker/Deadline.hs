@@ -20,10 +20,8 @@ import Arbiter.Core.Job.Types
   , setGroupKey
   , setMaxAttempts
   )
-import Arbiter.Core.MonadArbiter (JobHandler, RegistryOf, ResultOf)
-import Arbiter.Core.QueueRegistry (RegistryTables)
+import Arbiter.Core.MonadArbiter (JobHandler, ResultOf)
 import Arbiter.Core.Trace (capturingContextIO)
-import Arbiter.Worker (runWorkerPool)
 import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
@@ -36,6 +34,7 @@ import Arbiter.Worker.Config
 import Arbiter.Worker.Heartbeat (PoolGuard, newHeartbeatGuard)
 import Arbiter.Worker.Heartbeat.Guard (Batch (..), guardBatch, leaseExpiredReason, reclaimedReason, runHeartbeatGuard)
 import Arbiter.Worker.Logger (LogConfig (..), LogDestination (..), defaultLogConfig, silentLogConfig)
+import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, fromException, uninterruptibleMask_)
 import Control.Monad (void, when)
@@ -142,7 +141,6 @@ deadlineSpec
   :: forall payload m env
    . ( Eq payload
      , QueueOperation m payload
-     , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ ()
      )
   => TestBackend payload m env

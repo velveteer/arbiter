@@ -15,16 +15,11 @@ module Arbiter.Worker.Config
       , backoffStrategy
       , jitter
       , observabilityHooks
-      , onMaintenance
       , livenessFile
       , gracefulShutdownTimeout
       , logConfig
       , cronJobs
       , retiredCronJobs
-      , reaperInterval
-      , reaperSparseInterval
-      , reaperBucketIdle
-      , reaperTimeout
       , workerHost
       , workerMetadata
       , workerStaleThreshold
@@ -34,7 +29,6 @@ module Arbiter.Worker.Config
   , manualWorkerConfig
   , batchedWorkerConfig
   , withHooks
-  , withMaintenance
   , HandlerMode (..)
   , handlerBatchSize
   , MaintenanceOp (..)
@@ -42,6 +36,12 @@ module Arbiter.Worker.Config
   , ResultOf
   , WorkerConfigException (..)
   , validateWorkerConfig
+
+    -- * Maintenance configuration
+  , MaintenanceConfig (..)
+  , defaultMaintenanceConfig
+  , withMaintenanceReport
+  , validateMaintenanceConfig
   , defaultMaintenanceSparseInterval
   , defaultMaintenanceBucketIdle
   , defaultMaintenanceTimeout
@@ -183,9 +183,6 @@ data WorkerConfig m payload = WorkerConfig
   , observabilityHooks :: ObservabilityHooks m payload
   -- ^ Callbacks for metrics or tracing.
   -- Default: 'Arbiter.Core.Job.Types.defaultObservabilityHooks'.
-  , onMaintenance :: MaintenanceOp -> Int64 -> m ()
-  -- ^ Called after a reaper op this pool won the gate for, with the rows it touched.
-  -- Reaper work is schema-wide and carries no queue. Default: no-op.
   , workerRuntime :: WorkerRuntime
   , livenessFile :: Maybe FilePath
   -- ^ When set, each beat touches this file, for a file-based liveness probe.
@@ -205,16 +202,6 @@ data WorkerConfig m payload = WorkerConfig
   -- ^ Names of cron schedules removed from 'cronJobs'. Each pool start deletes their
   -- rows that belong to this pool's queue. A name also in 'cronJobs' fails validation.
   -- Default: @[]@.
-  , reaperInterval :: NominalDiffTime
-  -- ^ Sleep in seconds between reaper passes, and the gap between runs of each ordinary
-  -- reaper operation. Default: @300@ (5 minutes).
-  , reaperSparseInterval :: NominalDiffTime
-  -- ^ Gap in seconds between runs of 'PruneRateLimitBuckets' and
-  -- 'ReconcilePruneConcurrency'. Default: 'defaultMaintenanceSparseInterval'.
-  , reaperBucketIdle :: NominalDiffTime
-  -- ^ Idle age in seconds at which the reaper prunes a full rate-limit bucket. Default: 'defaultMaintenanceBucketIdle'.
-  , reaperTimeout :: NominalDiffTime
-  -- ^ Abort any single reaper statement that runs longer than this many seconds. Default: 'defaultMaintenanceTimeout'.
   , configWorkerId :: UUID
   , workerHost :: Maybe Text
   -- ^ Hostname recorded in the worker registry. Default: this machine's hostname.
@@ -347,17 +334,12 @@ fieldInvariants config =
     <*> waived (backoffStrategy config)
     <*> waived (jitter config)
     <*> waived (observabilityHooks config)
-    <*> waived (onMaintenance config)
     <*> waived (workerRuntime config)
     <*> waived (livenessFile config)
     <*> traverse (nonNegative "gracefulShutdownTimeout") (gracefulShutdownTimeout config)
     <*> waived (logConfig config)
     <*> waived (cronJobs config)
     <*> waived (retiredCronJobs config)
-    <*> positive "reaperInterval" (reaperInterval config)
-    <*> positive "reaperSparseInterval" (reaperSparseInterval config)
-    <*> positive "reaperBucketIdle" (reaperBucketIdle config)
-    <*> positive "reaperTimeout" (reaperTimeout config)
     <*> waived (configWorkerId config)
     <*> waived (workerHost config)
     <*> waived (workerMetadata config)
@@ -448,14 +430,56 @@ withHooks
   -> WorkerConfig m payload
 withHooks rework cfg = cfg {observabilityHooks = rework (observabilityHooks cfg)}
 
--- | Run @report@ before the pool's own maintenance callback. Each runs even when the other fails.
-withMaintenance
+-- | The reaper settings of a run. A run of any number of pools has one reaper.
+-- Each operation runs at most once per window across every run and replica on the
+-- schema. When they set different windows, the shortest wins.
+data MaintenanceConfig m = MaintenanceConfig
+  { maintenanceInterval :: NominalDiffTime
+  -- ^ Seconds between reaper passes, and the gap between runs of each ordinary
+  -- operation. Default: @300@.
+  , maintenanceSparseInterval :: NominalDiffTime
+  -- ^ Gap in seconds between runs of 'PruneRateLimitBuckets' and
+  -- 'ReconcilePruneConcurrency'. Default: 'defaultMaintenanceSparseInterval'.
+  , maintenanceBucketIdle :: NominalDiffTime
+  -- ^ Idle age in seconds at which the reaper prunes a full rate-limit bucket.
+  -- Default: 'defaultMaintenanceBucketIdle'.
+  , maintenanceTimeout :: NominalDiffTime
+  -- ^ Abort any single reaper statement that runs longer than this many seconds.
+  -- Default: 'defaultMaintenanceTimeout'.
+  , onMaintenance :: MaintenanceOp -> Int64 -> m ()
+  -- ^ Called after an operation this run won the gate for, with the rows it touched.
+  -- Default: no-op.
+  }
+
+-- | The default reaper settings.
+defaultMaintenanceConfig :: (Applicative m) => MaintenanceConfig m
+defaultMaintenanceConfig =
+  MaintenanceConfig
+    { maintenanceInterval = defaultReaperInterval
+    , maintenanceSparseInterval = defaultMaintenanceSparseInterval
+    , maintenanceBucketIdle = defaultMaintenanceBucketIdle
+    , maintenanceTimeout = defaultMaintenanceTimeout
+    , onMaintenance = \_ _ -> pure ()
+    }
+
+-- | Run @report@ before the config's own maintenance callback. Each runs even when the other fails.
+withMaintenanceReport
   :: (MonadUnliftIO m)
   => (MaintenanceOp -> Int64 -> m ())
-  -> WorkerConfig m payload
-  -> WorkerConfig m payload
-withMaintenance report cfg =
+  -> MaintenanceConfig m
+  -> MaintenanceConfig m
+withMaintenanceReport report cfg =
   cfg {onMaintenance = \operation count -> report operation count `andThen` onMaintenance cfg operation count}
+
+-- | Check that every window and the timeout are positive. Return all violations.
+validateMaintenanceConfig :: MaintenanceConfig m -> Either Text ()
+validateMaintenanceConfig config =
+  let Validation result =
+        positive "maintenanceInterval" (maintenanceInterval config)
+          *> positive "maintenanceSparseInterval" (maintenanceSparseInterval config)
+          *> positive "maintenanceBucketIdle" (maintenanceBucketIdle config)
+          *> positive "maintenanceTimeout" (maintenanceTimeout config)
+   in first (T.intercalate "; " . toList) (void result)
 
 -- | Gap between polls when no notification arrives.
 defaultPollInterval :: NominalDiffTime
@@ -533,7 +557,6 @@ mkDefaultConfig workerCnt mode = do
       , backoffStrategy = exponentialBackoff defaultBackoffBase defaultBackoffCap
       , jitter = EqualJitter
       , observabilityHooks = defaultObservabilityHooks
-      , onMaintenance = \_ _ -> pure ()
       , workerRuntime =
           WorkerRuntime
             { runtimeStateVar = stateTVar
@@ -547,10 +570,6 @@ mkDefaultConfig workerCnt mode = do
       , logConfig = defaultLogConfig
       , cronJobs = []
       , retiredCronJobs = []
-      , reaperInterval = defaultReaperInterval
-      , reaperSparseInterval = defaultMaintenanceSparseInterval
-      , reaperBucketIdle = defaultMaintenanceBucketIdle
-      , reaperTimeout = defaultMaintenanceTimeout
       , configWorkerId = uuid
       , workerHost = Just (T.pack host)
       , workerMetadata = Nothing

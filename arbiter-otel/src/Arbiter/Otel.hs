@@ -52,7 +52,7 @@ import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload, registryQueu
 import Arbiter.Core.Threads (labelArbiterThread)
 import Arbiter.Worker (WorkerPools, foldMapWorkerPools, mapWorkerPools)
 import Arbiter.Worker qualified as Worker
-import Arbiter.Worker.Config (WorkerConfig (..), withHooks, withMaintenance)
+import Arbiter.Worker.Config (WorkerConfig (..), withHooks, withMaintenanceReport)
 import Arbiter.Worker.Logger (LogConfig, defaultLogConfig)
 import Data.Maybe (fromMaybe)
 import Data.Monoid (First (..))
@@ -76,10 +76,17 @@ import Arbiter.Otel.Telemetry
   , withTelemetryIf
   )
 
--- | Give each pool lifecycle metrics, maintenance metrics, and the telemetry log
--- destination. A pool's registry queue name labels its metrics. Apply it once.
-instrumentPools :: (MonadUnliftIO m, WorkerPools m pools) => Telemetry -> pools -> pools
-instrumentPools tel = mapWorkerPools (instrumentConfig tel)
+-- | Give each pool lifecycle metrics and the telemetry log destination, and the run's
+-- reaper maintenance metrics. A pool's registry queue name labels its metrics. Apply
+-- it once.
+instrumentPools
+  :: (MonadUnliftIO m, WorkerPools m pools)
+  => Telemetry
+  -> pools
+  -> Worker.WithMaintenance m pools
+instrumentPools tel pools = Worker.withMaintenance reportMaintenance (mapWorkerPools (instrumentConfig tel) pools)
+  where
+    reportMaintenance = maybe id (withMaintenanceReport . otelMaintenance) (meters tel)
 
 -- | Run the registry's depth and health gauges alongside @action@. Nothing is scanned
 -- when the handle has metrics off.
@@ -155,7 +162,8 @@ gaugeConnections = 1
 poolsLogConfig :: (WorkerPools m pools) => pools -> LogConfig
 poolsLogConfig = fromMaybe defaultLogConfig . getFirst . foldMapWorkerPools (First . Just . logConfig)
 
--- | 'instrumentPools' for one config, labelled by the payload's registry queue.
+-- | Lifecycle metrics and the telemetry log destination for one config, labelled by
+-- the payload's registry queue. Maintenance metrics come from 'instrumentPools'.
 instrumentConfig
   :: forall m payload
    . (HasKind payload, KnownSymbol (TableForPayload payload (RegistryOf m)), MonadUnliftIO m)
@@ -173,4 +181,4 @@ labelledConfig
 labelledConfig tel queue cfg =
   maybe id instrument (meters tel) $ cfg {logConfig = telemetryLogConfig tel (logConfig cfg)}
   where
-    instrument meterSet = withHooks (otelHooks meterSet queue <>) . withMaintenance (otelMaintenance meterSet)
+    instrument meterSet = withHooks (otelHooks meterSet queue <>)
