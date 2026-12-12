@@ -98,6 +98,4 @@ batchHandler jobs cbs = Arb.withDbTransaction $ for_ jobs $ \job -> do
 > Without `withDbTransaction`, `Worker.spawn` commits at the call. Children can
 > run before the handler returns.
 
-
-
 Tree builders: [`Arbiter.Core.JobTree` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-JobTree.html).

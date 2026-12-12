@@ -37,3 +37,27 @@ maintenance runDb = forever $ do
 ```
 
 Or call `POST /api/maintenance` from a cron job.
+
+## Removing a Queue
+
+Dropping a queue from the registry leaves its tables. Retire it:
+
+```haskell
+-- Stop producing to old_email_queue first. Each migrate retries the drop
+-- until the queue is empty, unlocked and has no live worker.
+config = Mig.defaultMigrationConfig {Mig.retiredQueues = ["old_email_queue"]}
+```
+
+Find and drop leftovers by hand:
+
+```haskell
+orphans <- Mig.orphanedQueues (Proxy @AppRegistry) connStr "arbiter"
+for_ orphans $ \queue -> do
+  result <- Mig.dropQueue connStr "arbiter" Mig.defaultMigrationConfig queue
+  case result of
+    Mig.MigrationSuccess -> putStrLn ("dropped " <> show queue)
+    Mig.MigrationError why -> putStrLn ("kept " <> show queue <> ": " <> why)
+```
+
+`forceDropQueue` drops a queue that still holds jobs or has workers. Stop its
+workers and producers first.

@@ -42,8 +42,13 @@ type AppRegistry =
 
 ```haskell
 import Arbiter.Migrations qualified as Mig
+import Data.ByteString (ByteString)
 import Data.Proxy (Proxy (..))
 import System.Exit (die)
+
+-- Every backend takes a libpq connection string
+connStr :: ByteString
+connStr = "host=localhost dbname=app"
 
 main :: IO ()
 main = do
@@ -64,29 +69,7 @@ GRANT USAGE, CREATE ON SCHEMA arbiter TO your_app_user;
 - Never edit the migration history.
 - Replicas can migrate at the same time, except through a transaction-mode pooler. `migrationLockTimeout` bounds the wait.
 
-### Removing a Queue
-
-Dropping a queue from the registry leaves its tables. Retire it:
-
-```haskell
--- Stop producing to old_email_queue first. Each migrate retries the drop
--- until the queue is empty, unlocked and has no live worker.
-config = Mig.defaultMigrationConfig {Mig.retiredQueues = ["old_email_queue"]}
-```
-
-Find and drop leftovers by hand:
-
-```haskell
-orphans <- Mig.orphanedQueues (Proxy @AppRegistry) connStr "arbiter"
-for_ orphans $ \queue -> do
-  result <- Mig.dropQueue connStr "arbiter" Mig.defaultMigrationConfig queue
-  case result of
-    Mig.MigrationSuccess -> putStrLn ("dropped " <> show queue)
-    Mig.MigrationError why -> putStrLn ("kept " <> show queue <> ": " <> why)
-```
-
-`forceDropQueue` drops a queue that still holds jobs or has workers. Stop its
-workers and producers first.
+Removing a queue: [Maintenance](worker/maintenance.md#removing-a-queue).
 
 ## Inserting Jobs
 

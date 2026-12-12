@@ -25,6 +25,8 @@ Otel.withGauges tel logCfg (Worker.runWorkerPools (Otel.instrumentPools tel work
 ```
 
 ```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
+OTEL_SERVICE_NAME=email-worker
 OTEL_SDK_DISABLED=true            # all off
 OTEL_METRIC_EXPORT_INTERVAL=60000 # export and gauge rescan, ms
 OTEL_METRICS_EXPORTER=none        # metrics off
