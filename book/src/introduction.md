@@ -1,13 +1,19 @@
 # Arbiter
 
-A PostgreSQL job queue for Haskell. Enqueue in the same transaction as your own
-writes:
+A PostgreSQL job queue for Haskell. Jobs commit with your transactions:
 
 ```haskell
+-- Enqueue with your own writes
 PG.withTransaction conn $ do
-  _ <- PG.execute conn "INSERT INTO orders (id, total) VALUES (?, ?)" (orderId, total)
+  _ <- PG.execute conn insertQuery row
   ArbS.inTransaction @AppRegistry conn "arbiter" $
-    Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
+    Arb.insertJob (Arb.defaultJob payload)
+
+-- Ack with your own writes
+config <- Worker.manualWorkerConfig 5 $ \job cbs ->
+  Arb.withDbTransaction $ do
+    saveResult (Arb.payload job)
+    Worker.ack cbs job
 ```
 
 - At-least-once delivery with leases, per-group ordering, a [dead-letter queue](features/dead-letter-queue.md) and [archiving](features/archiving.md)
