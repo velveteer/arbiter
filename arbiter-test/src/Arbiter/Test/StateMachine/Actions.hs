@@ -78,7 +78,7 @@ import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload)
+import Arbiter.Core.QueueRegistry (RegistryTables)
 import Arbiter.Core.RateLimit.Schema (upsertRateLimitPolicyRowSQL)
 import Arbiter.Core.RateLimit.Spec
   ( HasRateLimit (..)
@@ -106,7 +106,6 @@ import Database.PostgreSQL.Simple (Only (..))
 import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.FromRow (FromRow (..), field)
 import GHC.Generics (Generic)
-import GHC.TypeLits (KnownSymbol)
 import Hedgehog (Gen, MonadGen)
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
@@ -119,9 +118,8 @@ import Arbiter.Test.StateMachine.Oracle (WithConn)
 
 -- | Constraints the runner of the state-machine suites must satisfy.
 type ArbiterC m =
-  ( KnownSymbol (TableForPayload SMPayload (RegistryOf m))
-  , MonadArbiter m
-  , MonadUnliftIO m
+  ( MonadUnliftIO m
+  , HL.QueueOperation m SMPayload
   , RegistryTables (RegistryOf m)
   )
 

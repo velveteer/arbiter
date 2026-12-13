@@ -842,7 +842,7 @@ spec connStr = do
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "err" job1
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "err" job2
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "err" job3
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 10 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow)
         pure $ map dlqPrimaryKey dlqs
 
       -- Batch delete
@@ -865,7 +865,7 @@ spec connStr = do
         for_ ["br1", "br2"] $ \key -> do
           Just job <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob key (TestMessage ("batch retry " <> key)))
           runSimpleDb mkEnv $ HL.moveToDLQ "err" job
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 10 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow)
         pure $ map dlqPrimaryKey dlqs
 
       resp <-
@@ -893,7 +893,7 @@ spec connStr = do
         retried body `shouldBe` 2
 
       liftIO $ do
-        remaining :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 10 0
+        remaining :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow)
         map (payload . jobSnapshot) remaining `shouldBe` [TestMessage "rm3"]
 
     it "PUT /api/queues/arbiter_servant_test/dlq-retention sets and clears the retention" $ do
@@ -916,7 +916,7 @@ spec connStr = do
         let jobWrite = defaultGroupedJob "group1" (TestMessage "retry me")
         Just jobRead <- runSimpleDb mkEnv $ HL.insertJob jobWrite
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 1 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow)
         pure $ dlqPrimaryKey (head dlqs)
 
       -- Retry from DLQ
@@ -983,7 +983,7 @@ spec connStr = do
         let jobWrite = defaultGroupedJob "group2" (TestMessage "delete me")
         Just jobRead <- runSimpleDb mkEnv $ HL.insertJob jobWrite
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 1 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow)
         pure $ dlqPrimaryKey (head dlqs)
 
       -- Delete from DLQ
@@ -1020,7 +1020,7 @@ spec connStr = do
         -- Cancel parent (cascade). This removes the suspended parent
         _ <- runSimpleDb mkEnv $ HL.cancelJobCascade @ServantTestPayload (primaryKey parent)
         -- Get DLQ job ID
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 1 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow)
         pure $ dlqPrimaryKey (head dlqs)
 
       -- Retry returns 409. The parent is gone
@@ -1050,7 +1050,7 @@ spec connStr = do
       (jobId, dlqId) <- liftIO $ do
         Just jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "edit-group" (TestMessage "wrong"))
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 1 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow)
         pure (primaryKey jobRead, dlqPrimaryKey (head dlqs))
 
       postJson (rowPath "dlq" dlqId "retry") (encode [aesonQQ|{"payload": {"tag": "TestCalculation", "contents": [2, 3]}}|])
@@ -1068,7 +1068,7 @@ spec connStr = do
       (jobId, dlqId) <- liftIO $ do
         Just jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "as stored"))
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 1 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow)
         pure (primaryKey jobRead, dlqPrimaryKey (head dlqs))
 
       postJson (rowPath "dlq" dlqId "retry") "" `shouldRespondWith` 204
@@ -1082,7 +1082,7 @@ spec connStr = do
       (jobId, dlqId) <- liftIO $ do
         Just jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "as stored"))
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 1 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow)
         pure (primaryKey jobRead, dlqPrimaryKey (head dlqs))
 
       post (rowPath "dlq" dlqId "retry") (encode [aesonQQ|{"payload": {"tag": "TestMessage", "contents": "edited"}}|])
@@ -1096,7 +1096,7 @@ spec connStr = do
       dlqId <- liftIO $ do
         Just jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "keep"))
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 1 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow)
         pure $ dlqPrimaryKey (head dlqs)
 
       postJson (rowPath "dlq" dlqId "retry") (encode [aesonQQ|{"payload": {"tag": "NoSuchTag"}}|]) `shouldRespondWith` 400
@@ -1116,13 +1116,13 @@ spec connStr = do
         claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs 1 60 :: IO [JobRead ServantTestPayload]
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "child failed" (head claimed)
         _ <- runSimpleDb mkEnv $ HL.cancelJobCascade @ServantTestPayload (primaryKey parent)
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 1 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow)
         pure $ dlqPrimaryKey (head dlqs)
 
       postJson (rowPath "dlq" dlqId "retry") (encode [aesonQQ|{"payload": {"tag": "TestMessage", "contents": "edited"}}|])
         `shouldRespondWith` 409
       liftIO $ do
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ HL.listDLQJobs 1 0
+        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow)
         map (payload . jobSnapshot) dlqs `shouldBe` [TestMessage "edit-orphan-child"]
 
     it "GET /api/queues/arbiter_servant_test/archive searches the payload" $ do

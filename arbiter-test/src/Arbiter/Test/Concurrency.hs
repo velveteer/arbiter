@@ -17,8 +17,7 @@ import Arbiter.Core.Codec (Col (..), col)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
-import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, executeQuery, getSchema, withDbTransaction)
-import Arbiter.Core.QueueRegistry (TableForPayload)
+import Arbiter.Core.MonadArbiter (MonadArbiter, executeQuery, getSchema, withDbTransaction)
 import Arbiter.Core.Sql.Query (rawRows)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
@@ -34,7 +33,6 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (addUTCTime, getCurrentTime)
 import Data.Traversable (for)
-import GHC.TypeLits (KnownSymbol)
 import Test.Hspec
 import UnliftIO.Async (mapConcurrently, replicateConcurrently_, withAsync)
 
@@ -115,10 +113,7 @@ lockJobRow suffix job = do
 -- Build the schema with 'Arbiter.Test.Setup.setupOnce' and empty it before each test with 'Arbiter.Test.Setup.cleanupData'.
 concurrencySpec
   :: forall payload m env
-   . ( JobPayload payload
-     , KnownSymbol (TableForPayload payload (RegistryOf m))
-     , MonadArbiter m
-     )
+   . (HL.QueueOperation m payload)
   => (Text -> payload)
   -- ^ Constructor for a simple test message payload
   -> (forall a. env -> m a -> IO a)
@@ -356,10 +351,7 @@ concurrencySpec mkMessage runM = do
 -- Build the schema with 'Arbiter.Test.Setup.setupOnce' and empty it before each test with 'Arbiter.Test.Setup.cleanupData'.
 raceConditionSpec
   :: forall payload m env
-   . ( JobPayload payload
-     , KnownSymbol (TableForPayload payload (RegistryOf m))
-     , MonadArbiter m
-     )
+   . (HL.QueueOperation m payload)
   => (Text -> payload)
   -- ^ Constructor for a simple test message payload
   -> (forall a. env -> m a -> IO a)

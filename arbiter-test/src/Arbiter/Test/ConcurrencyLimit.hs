@@ -42,6 +42,7 @@ import Arbiter.Core.Job.Types
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
+import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.Selector (runSelector)
 import Arbiter.Core.Sql.Concurrency qualified as Tmpl
@@ -496,7 +497,7 @@ concurrencyLimitSpec runM = do
     enqueue env [job "dlq" "a"]
     claimed <- claimAs env
     runM env (traverse_ (void . HL.moveToDLQ "boom") claimed)
-    dlqs <- runM env (HL.listDLQJobs 10 0) :: IO [DLQ.DLQJob CLPayload]
+    dlqs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob CLPayload]
     runM
       env
       (traverse_ (\dlqJob -> void (HL.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob) :: m (Maybe (JobRead CLPayload)))) dlqs)
@@ -512,7 +513,7 @@ concurrencyLimitSpec runM = do
     parents <- claimAs env
     length parents `shouldBe` 1
     timeOut env 120
-    dlqs <- runM env (HL.listDLQJobs 10 0) :: IO [DLQ.DLQJob CLPayload]
+    dlqs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob CLPayload]
     runM
       env
       (traverse_ (\dlqJob -> void (HL.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob) :: m (Maybe (JobRead CLPayload)))) dlqs)

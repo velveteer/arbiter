@@ -78,6 +78,7 @@ test-suite arbiter-simple-tests
     Test.Arbiter.Simple.PoolSizing
     Test.Arbiter.Simple.RateLimit
     Test.Arbiter.Simple.StateMachine
+    Test.Arbiter.Simple.TypeErrors
     Test.Arbiter.Simple.Worker
 
   build-depends:

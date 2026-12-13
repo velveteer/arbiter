@@ -21,6 +21,7 @@ import Arbiter.Core.Job.Types
   , setMaxAttempts
   )
 import Arbiter.Core.MonadArbiter (JobHandler, ResultOf)
+import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Trace (capturingContextIO)
 import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config
@@ -579,7 +580,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
     idleHandler :: JobHandler m payload ()
     idleHandler = mkHandler (\_job -> pure ())
     listDLQ :: env -> IO [DLQJob payload]
-    listDLQ env = runM env (HL.listDLQJobs 10 0)
+    listDLQ env = runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow)
 
 maskedSeconds :: Double
 maskedSeconds = fromIntegral maskedMicros / 1_000_000

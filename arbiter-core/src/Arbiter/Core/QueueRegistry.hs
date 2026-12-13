@@ -70,7 +70,22 @@ type family SpecResult (spec :: QueueSpec) :: Type where
 
 -- | Look up a payload type's registry entry.
 type family SpecForPayload (payload :: Type) (registry :: JobPayloadRegistry) :: QueueSpec where
-  SpecForPayload payload registry = MatchIn payload '[] registry
+  SpecForPayload payload registry =
+    Inferred (TypeError AmbiguousPayloadMsg) payload (MatchIn payload '[] registry)
+
+-- | @spec@ once GHC knows @payload@. While @payload@ is an unsolved type variable the
+-- equations can't be chosen, and GHC reports @err@ in place of the lookup's internals.
+type family Inferred (err :: Type) (payload :: Type) (spec :: QueueSpec) :: QueueSpec where
+  Inferred _ Unresolved _ = QueueWithResult "" Unresolved ()
+  Inferred _ _ spec = spec
+
+-- | A type no user code names. Matching against it keeps 'Inferred' stuck while its
+-- payload is.
+data Unresolved
+
+type AmbiguousPayloadMsg =
+  'Text "Can't tell which queue this call targets."
+    ':$$: 'Text "Name its payload type with a type application, such as @EmailPayload."
 
 -- | Walk to the entry for @payload@. Carries the entries already passed over
 -- and compares the match with all other entries.

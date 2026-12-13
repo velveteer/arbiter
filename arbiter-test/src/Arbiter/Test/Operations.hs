@@ -67,9 +67,7 @@ operationsSpec
   :: forall payload m env
    . ( EncodeJobResult (ResultOf m payload)
      , Eq payload
-     , JobPayload payload
-     , KnownSymbol (TableForPayload payload (RegistryOf m))
-     , MonadArbiter m
+     , HL.QueueOperation m payload
      , Show payload
      )
   => (Text -> payload)
@@ -93,7 +91,7 @@ operationsSpec mkMessage mkResult runM = do
       assertGone env jobId = do
         fetched <- getJob env jobId
         fetched `shouldBe` Nothing
-      dlqAll env = runM env (HL.listDLQJobs 10 0) :: IO [DLQ.DLQJob payload]
+      dlqAll env = runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       dlqNamed name = find ((== mkMessage name) . payload . DLQ.jobSnapshot)
       claimedFor job = find ((== primaryKey job) . primaryKey)
       deleteCancelledAs env owner jobs =
@@ -187,7 +185,7 @@ operationsSpec mkMessage mkResult runM = do
       claimed <- claimJobs env 1
       void $ runM env (HL.moveToDLQ "boom" (head claimed))
       Just kind <- pure (kindOf (mkMessage "dead" :: payload))
-      dead <- runM env (HL.listDLQFiltered [Ops.FilterKind kind] 10 0) :: IO [DLQ.DLQJob payload]
+      dead <- runM env (HL.listDLQFiltered [Ops.FilterKind kind] 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       map (jobKind . payloadKeys . DLQ.jobSnapshot) dead `shouldBe` [Just kind]
 
   describe "JobFilter across tables" $ do
@@ -221,7 +219,7 @@ operationsSpec mkMessage mkResult runM = do
       claimed <- claimJobs env 1
       void $ runM env (HL.moveToDLQ "boom" (head claimed))
       now <- getCurrentTime
-      byStatus <- runM env (HL.listDLQFiltered [Ops.FilterStatus Ready] 10 0) :: IO [DLQ.DLQJob payload]
+      byStatus <- runM env (HL.listDLQFiltered [Ops.FilterStatus Ready] 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       byStatus `shouldBe` []
       byCompletion <- runM env (HL.countDLQFiltered @payload [Ops.FilterCompletedBefore (addUTCTime 60 now)])
       byCompletion `shouldBe` 0
@@ -1866,7 +1864,7 @@ operationsSpec mkMessage mkResult runM = do
       Just _inserted <- runM env (HL.insertJob job)
       claimed <- claimJobs env 1
       void $ runM env (HL.moveToDLQ "err" (head claimed))
-      dlqJobs <- runM env (HL.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
+      dlqJobs <- runM env (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       -- Delete it first, then retry the stale reference
       _ <- runM env (HL.deleteDLQJob @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
       result <- runM env (HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
@@ -1877,7 +1875,7 @@ operationsSpec mkMessage mkResult runM = do
       Just _inserted <- runM env (HL.insertJob job)
       claimed <- claimJobs env 1
       void $ runM env (HL.moveToDLQ "err" (head claimed))
-      dlqJobs <- runM env (HL.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
+      dlqJobs <- runM env (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       _ <- runM env (HL.deleteDLQJob @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
       -- A second delete returns 0
       deletedAgain <- runM env (HL.deleteDLQJob @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
@@ -1922,15 +1920,15 @@ operationsSpec mkMessage mkResult runM = do
         void $ runM env (HL.moveToDLQ "Failed" claimedJob)
 
       -- List first 2
-      dlqJobs1 <- runM env (HL.listDLQJobs 2 0) :: IO [DLQ.DLQJob payload]
+      dlqJobs1 <- runM env (HL.listDLQJobs 2 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       length dlqJobs1 `shouldBe` 2
 
       -- List next 2
-      dlqJobs2 <- runM env (HL.listDLQJobs 2 2) :: IO [DLQ.DLQJob payload]
+      dlqJobs2 <- runM env (HL.listDLQJobs 2 2 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       length dlqJobs2 `shouldBe` 2
 
       -- List last 1
-      dlqJobs3 <- runM env (HL.listDLQJobs 2 4) :: IO [DLQ.DLQJob payload]
+      dlqJobs3 <- runM env (HL.listDLQJobs 2 4 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       length dlqJobs3 `shouldBe` 1
 
       -- All pages contain distinct jobs
@@ -3123,7 +3121,7 @@ operationsSpec mkMessage mkResult runM = do
       void $ runM env (HL.moveToDLQ "Child failed" (head claimedChild))
 
       -- Retry from DLQ
-      dlqJobs <- runM env (HL.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
+      dlqJobs <- runM env (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       length dlqJobs `shouldBe` 1
       Just retried <- runM env (HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
 
@@ -3131,7 +3129,7 @@ operationsSpec mkMessage mkResult runM = do
       parentId retried `shouldBe` Just (primaryKey parent)
 
       -- The DLQ is empty
-      dlqAfter <- runM env (HL.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
+      dlqAfter <- runM env (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       length dlqAfter `shouldBe` 0
 
     it "cancelJobCascade on suspended parent with paused children" $ \env -> do
@@ -3322,7 +3320,7 @@ operationsSpec mkMessage mkResult runM = do
       Just _job <- runM env (HL.insertJob (defaultJob (mkMessage "DLQExistsJob")))
       claimed <- claimJobs env 1
       void $ runM env (HL.moveToDLQ "test error" (head claimed))
-      dlqJobs <- runM env (HL.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
+      dlqJobs <- runM env (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       exists <- runM env (HL.dlqJobExists @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
       exists `shouldBe` True
 
@@ -3346,7 +3344,7 @@ operationsSpec mkMessage mkResult runM = do
       void $ runM env (HL.cancelJobCascade @payload (primaryKey parent))
 
       -- Retry returns Nothing.
-      dlqJobs <- runM env (HL.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
+      dlqJobs <- runM env (HL.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       length dlqJobs `shouldBe` 1
       result <- runM env (HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
       result `shouldBe` Nothing

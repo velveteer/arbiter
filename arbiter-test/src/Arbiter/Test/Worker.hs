@@ -77,6 +77,7 @@ import Arbiter.Core.MonadArbiter
   , getListener
   , withDbTransaction
   )
+import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (RegistryTables)
 import Arbiter.Core.Sql.Query (raw)
 import Arbiter.Worker (MaintenanceConfig (..), childResults, runWorkerPools, withMaintenance)
@@ -2327,7 +2328,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
     archivedNamed :: env -> Text -> IO (Maybe (Archive.ArchiveJob payload))
     archivedNamed env name = find ((== mkSimple name) . payload . Archive.jobSnapshot) <$> archived env
     dlqAll :: env -> IO [DLQ.DLQJob payload]
-    dlqAll env = runM env (HL.listDLQJobs 100 0)
+    dlqAll env = runM env (HL.listDLQJobs 100 0 >>= traverse Ops.typedDLQRow)
     mkBatchedConfig
       :: Int
       -> Int

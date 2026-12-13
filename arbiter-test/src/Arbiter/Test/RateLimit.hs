@@ -30,6 +30,7 @@ import Arbiter.Core.Job.Types
   , setDedupKey
   )
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema)
+import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.RateLimit.Schema
   ( arbiterRateLimitPoliciesTable
@@ -513,7 +514,7 @@ rateLimitSpec runM = do
     case claimed of
       [claimedJob] -> do
         _ <- runM env (HL.moveToDLQ "boom" claimedJob)
-        dlqs <- runM env (HL.listDLQJobs 10 0) :: IO [DLQ.DLQJob RLPayload]
+        dlqs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob RLPayload]
         case find ((== "dlqkey") . rlTenant . payload . DLQ.jobSnapshot) dlqs of
           Just dlqJob -> do
             retried <- runM env (HL.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob)) :: IO (Maybe (JobRead RLPayload))

@@ -1,5 +1,7 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE UndecidableInstances #-}
 
 -- | Job queue operations over the registry. A payload operation gets its table from the
 -- payload's registry entry.
@@ -169,6 +171,7 @@ import Control.Monad (void, when)
 import Data.Aeson (Value)
 import Data.Foldable (toList)
 import Data.Int (Int64)
+import Data.Kind (Constraint)
 import Data.List (genericLength)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
@@ -178,7 +181,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (NominalDiffTime, UTCTime)
 import Data.UUID.Types (UUID)
-import GHC.TypeLits (KnownSymbol, symbolVal)
+import GHC.TypeLits (ErrorMessage (..), KnownSymbol, TypeError, symbolVal)
 import UnliftIO (MonadUnliftIO)
 
 import Arbiter.Core.Admission (AdmissionPolicy (..))
@@ -196,6 +199,7 @@ import Arbiter.Core.Job.Types
   , JobRead
   , JobWrite
   , RegistryAdmissionPolicies
+  , Stored
   , claimSeq
   , claimedBy
   , kindsFor
@@ -206,7 +210,7 @@ import Arbiter.Core.JobResult (EncodeJobResult, encodeJobResult)
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf)
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.QueueRegistry (RegistryTables (..), TableForPayload)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry, QueueSpec (..), RegistryTables (..), TableForPayload)
 import Arbiter.Core.Queues (QueueRow (..))
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..), RateLimitPolicy (..))
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyUpdate (..), RateLimitPolicyView)
@@ -216,9 +220,26 @@ import Arbiter.Core.Worker (WorkerHealth (..), WorkerRow (..))
 -- | Constraints for queue operations (requires table name lookup from registry).
 type QueueOperation m payload =
   ( JobPayload payload
+  , Resolved (TypeError (NotArbiterMonad m)) (RegistryOf m)
   , KnownSymbol (TableForPayload payload (RegistryOf m))
   , MonadArbiter m
   )
+
+-- | @()@ once GHC knows @registry@. While @registry@ is stuck, the equations can't be
+-- chosen and GHC reports @err@ in place of the registry lookup's internals.
+type family Resolved (err :: Constraint) (registry :: JobPayloadRegistry) :: Constraint where
+  Resolved _ '[QueueWithResult "" Unresolved ()] = ((), ())
+  Resolved _ _ = ()
+
+-- | A type no user code names. Matching against it keeps 'Resolved' stuck while its
+-- registry is.
+data Unresolved
+
+type NotArbiterMonad m =
+  'Text "Can't run an arbiter operation in "
+    ':<>: 'ShowType m
+    ':<>: 'Text "."
+    ':$$: 'Text "Run it in a backend's monad, through runSimpleDb, runHasqlDb, runOrvilleDb or inTransaction."
 
 -- | Constraints for job operations (table name stored in job).
 type JobOperation m payload = (JobPayload payload, MonadArbiter m)
@@ -722,7 +743,8 @@ countJobsFiltered filters =
   onQueue @payload $ \schemaName tableName ->
     Ops.countJobsFiltered schemaName tableName filters
 
--- | List filtered DLQ jobs, most recently failed first.
+-- | List filtered DLQ jobs, most recently failed first. Payloads stay as stored, since
+-- the DLQ holds payloads that failed to decode. Decode one with 'Arbiter.Core.Job.Types.decodeStored'.
 listDLQFiltered
   :: forall payload m
    . (QueueOperation m payload)
@@ -732,10 +754,10 @@ listDLQFiltered
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [DLQ.DLQJob payload]
+  -> m [DLQ.DLQJob (Stored payload)]
 listDLQFiltered filters limit offset =
   onQueue @payload $ \schemaName tableName ->
-    Ops.listDLQFiltered schemaName tableName filters limit offset >>= traverse Ops.typedDLQRow
+    Ops.listDLQFiltered schemaName tableName filters limit offset
 
 -- | Count filtered DLQ jobs.
 countDLQFiltered
@@ -794,7 +816,8 @@ moveToDLQBatch
 moveToDLQBatch jobsWithErrors =
   onJobs fst 0 jobsWithErrors $ \schemaName tableName -> Ops.moveToDLQBatch schemaName tableName jobsWithErrors
 
--- | List DLQ jobs, most recently failed first.
+-- | List DLQ jobs, most recently failed first. Payloads stay as stored, since the DLQ
+-- holds payloads that failed to decode. Decode one with 'Arbiter.Core.Job.Types.decodeStored'.
 listDLQJobs
   :: forall payload m
    . (QueueOperation m payload)
@@ -802,10 +825,10 @@ listDLQJobs
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [DLQ.DLQJob payload]
+  -> m [DLQ.DLQJob (Stored payload)]
 listDLQJobs limit offset =
   onQueue @payload $ \schemaName tableName ->
-    Ops.listDLQJobs schemaName tableName limit offset >>= traverse Ops.typedDLQRow
+    Ops.listDLQJobs schemaName tableName limit offset
 
 -- | Retry the whole DLQ tree that holds a DLQ row, with a fresh attempt count. The dedup
 -- key is left behind. Returns the restored job for that row. 'Nothing' when the row is
