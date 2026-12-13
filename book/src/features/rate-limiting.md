@@ -4,15 +4,15 @@
 import Arbiter.RateLimit
 
 -- Cap sends per recipient domain, with a tighter budget for bulk mail
-transactional, bulk :: RateLimitPolicy
-transactional = tokenBucket "transactional" 100 1 -- 100/second, burst 100
-bulk          = tokenBucket "bulk" 1000 3600      -- 1000/hour, burst 1000
+standard, bulk :: RateLimitPolicy
+standard = tokenBucket "standard" 100 1  -- 100/second, burst 100
+bulk     = tokenBucket "bulk" 1000 3600  -- 1000/hour, burst 1000
 
 instance HasRateLimit EmailPayload where
   rateLimitFor =
-    chooseWhen isTransactional
-      (limitBy transactional recipientDomain)
+    chooseWhen isBulk
       (limitBy bulk recipientDomain)
+      (limitBy standard recipientDomain)
   rateLimitCost p = fromIntegral (length (recipients p))  -- default 1
 
 -- Burst 50, then 10 per second
@@ -43,8 +43,8 @@ processEmail job cbs = do
     Sent -> Worker.ack cbs job
 
 -- The whole vendor is throttled: halve the refill, restore it later
-void $ setRateLimit transactional {policyRefill = policyRefill transactional / 2}
-void $ clearRateLimit transactional
+void $ setRateLimit standard {policyRefill = policyRefill standard / 2}
+void $ clearRateLimit standard
 ```
 
 > [!IMPORTANT]

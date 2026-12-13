@@ -1,8 +1,9 @@
 # Error Handling
 
 ```haskell
-processCharge conn job = do
-  result <- liftIO $ chargeCard (Arb.primaryKey job) (Arb.payload job)
+-- No transaction held across the external call. A throw settles the job.
+processCharge job cbs = do
+  result <- liftIO $ chargeCard (Arb.payload job)
   case result of
     -- Retry after the pool's backoff. Any other exception does the same.
     Left Timeout -> Arb.throwRetryable "gateway timeout"
@@ -10,7 +11,7 @@ processCharge conn job = do
     Left (RateLimited retryAfter) -> Arb.throwRetryableAfter retryAfter "gateway busy"
     -- Straight to the dead-letter queue
     Left (CardDeclined reason) -> Arb.throwPermanent ("declined: " <> reason)
-    Right receipt -> pure receipt
+    Right receipt -> Worker.ackWith cbs job receipt
 
 processExport conn job = do
   -- Upstream not ready: try again in a minute without spending an attempt

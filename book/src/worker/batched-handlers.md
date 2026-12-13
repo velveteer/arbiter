@@ -17,7 +17,7 @@ batchHandler jobs cbs =
   for_ jobs $ \job -> do
     score <- liftIO $ scoreImage (Arb.payload job)
     Arb.withDbTransaction $ do
-      recordCharge (Arb.payload job)
+      saveScore (Arb.payload job) score
       Worker.ackWith cbs job score
 
 -- Other callbacks

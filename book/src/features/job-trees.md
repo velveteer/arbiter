@@ -1,10 +1,10 @@
 # Job Trees (Fan-out/Fan-in)
 
 ```haskell
--- Migrate a table in 1000-row chunks in parallel, then report the total
 import Arbiter.Core.JobTree ((<~~))
 import Data.List.NonEmpty qualified as NE
 
+-- Migrate a table in 1000-row chunks in parallel, then report the total
 data MigrationJob
   = MigrateChunk [Int64]
   | MigrationComplete

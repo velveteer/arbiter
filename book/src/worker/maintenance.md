@@ -9,7 +9,8 @@ let maintenance cfg =
         , Worker.maintenanceBucketIdle = 300      -- idle age before a full bucket is pruned
         , Worker.maintenanceTimeout = 300         -- statement timeout
         }
-Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") (Worker.withMaintenance maintenance workers)
+Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") $
+  Worker.withMaintenance maintenance workers
 
 -- Per pool
 config {Worker.workerStaleThreshold = 300} -- heartbeat age before its worker row is swept
@@ -33,7 +34,7 @@ Or call `POST /arbiter/api/maintenance` from a cron job.
 -- Dropping a queue from the registry leaves its tables. Retire it.
 -- Stop producing to old_email_queue first. Each migrate retries the drop
 -- until the queue is empty, unlocked and has no live worker.
-config = Mig.defaultMigrationConfig {Mig.retiredQueues = ["old_email_queue"]}
+migrationConfig = Mig.defaultMigrationConfig {Mig.retiredQueues = ["old_email_queue"]}
 
 -- Find and drop leftovers by hand
 orphans <- Mig.orphanedQueues (Proxy @AppRegistry) connStr "arbiter"
