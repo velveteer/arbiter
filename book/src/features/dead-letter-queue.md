@@ -34,6 +34,19 @@ Arb.setQueueDLQRetention "order_queue" (Just (30 * 86400))
 Arb.setQueueDLQRetention "order_queue" Nothing  -- keep entries forever
 ```
 
+## Changing a Payload
+
+```haskell
+-- Queued and dead-lettered jobs keep the JSON they were written with. Add the new
+-- shape as a constructor, and drop the old one once none remain.
+data OrderPayload
+  = ProcessOrder Int            -- the shape already queued
+  | ProcessOrderV2 Int Bool     -- the new shape
+
+-- A payload that no longer decodes dead-letters. Retry it with one that does.
+requeued <- Arb.retryFromDLQWithPayload dlqId (ProcessOrderV2 orderId False)
+```
+
 The [REST API and admin UI](../rest-api.md) list, retry, bulk retry and delete
 entries.
 

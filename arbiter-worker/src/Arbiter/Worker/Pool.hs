@@ -80,7 +80,6 @@ throwIfInvalid = either (liftIO . E.throwIO . WorkerConfigException) pure . vali
 poolSpanShape :: WorkerConfig m payload -> ConsumeShape
 poolSpanShape = toConsumeShape . handlerBatchSize
 
-
 -- | Run a worker pool until 'shutdownWorkerPool', then drain within
 -- 'gracefulShutdownTimeout'. Throws 'WorkerConfigException' for an invalid config.
 -- A config can run again after its run returns. Runs no reaper. A run through

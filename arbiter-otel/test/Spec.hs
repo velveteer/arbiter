@@ -315,7 +315,8 @@ spec = do
           onJobFailedAndMovedToDLQ hooks job "boom"
           onJobCancelled hooks job "cancelled"
           onJobUnavailable hooks job "no longer available"
-        runSimpleDb plainEnv $ onMaintenance (workerPoolsMaintenance (Otel.instrumentPools tel instrumented)) SweepExhaustedJobs 3
+        runSimpleDb plainEnv $
+          onMaintenance (workerPoolsMaintenance (Otel.instrumentPools tel instrumented)) SweepExhaustedJobs 3
 
         loop <- Otel.startGauges tel defaultLogConfig (runSimpleDb plainEnv) schema [(queue, kindsFor @Greeting)] 1
         withAsync loop $ \_ -> do

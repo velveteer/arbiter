@@ -20,8 +20,11 @@ main = Otel.withExternalTelemetry providers $ \tel ->
         , Otel.externalGaugeRefresh = 30 -- match the meter provider's export interval
         }
 
--- Your own pool runner
-Otel.withGauges tel logCfg (Worker.runWorkerPools (Otel.instrumentPools tel workers))
+-- Your own env, its pool sized for the workers and the gauge loop
+poolCfg <- Otel.poolConfigForWorkers workers
+env <- ArbS.createSimpleEnvWithConfig (Proxy @AppRegistry) connStr "arbiter" poolCfg
+ArbS.runSimpleDb env $
+  Otel.withGauges tel logCfg (Worker.runWorkerPools (Otel.instrumentPools tel workers))
 ```
 
 ```bash

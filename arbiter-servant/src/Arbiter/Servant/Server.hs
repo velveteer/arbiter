@@ -14,11 +14,11 @@ module Arbiter.Servant.Server
   , arbiterApp
   , runArbiterAPI
   , ArbiterServerConfig
-      ( enableSSE
-      , statsCacheTtl
-      , serverMaintenance
-      , serverLogConfig
-      )
+    ( enableSSE
+    , statsCacheTtl
+    , serverMaintenance
+    , serverLogConfig
+    )
   , createArbiterServer
   , defaultStatsCacheTtl
   , BuildServer (..)

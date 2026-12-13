@@ -9,6 +9,11 @@ let workers = (emailConfig, imageConfig)
 
 -- Opens a connection pool sized for the workers, closes it on exit
 Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
+
+-- Your own env, its pool sized for the workers
+poolCfg <- Worker.poolConfigForWorkers workers
+env <- ArbS.createSimpleEnvWithConfig (Proxy @AppRegistry) connStr "arbiter" poolCfg
+ArbS.runSimpleDb env (Worker.runWorkerPools workers)
 ```
 
 Application monad: write a `DbBracket`, as [arbiter-orville](../backends/orville.md) shows.
