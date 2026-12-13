@@ -1,9 +1,15 @@
 # Leases and Deadlines
 
 ```haskell
--- A report calls a slow vendor API: give it five minutes, then fail and retry
-config <- Worker.transactionalWorkerConfig 4 processReport
-let reportConfig = config {Worker.maxJobDuration = Just 300}
+import System.Timeout (timeout)
+
+-- A slow external call, with no transaction held open. Each job gets its own bound.
+config <- Worker.manualWorkerConfig 4 $ \job cbs -> do
+  done <- liftIO (timeout (microsFor (Arb.payload job)) (callVendor (Arb.payload job)))
+  maybe (Worker.failRetry cbs job "vendor timeout") (\_ -> Worker.ack cbs job) done
+
+-- The pool's ceiling, above the longest per-job bound
+let reportConfig = config {Worker.maxJobDuration = Just 600}
 
 -- Defaults
 config {Worker.visibilityTimeout = 60}     -- lease length

@@ -113,44 +113,42 @@ skips the insert.
 import Arbiter.Core qualified as Arb
 import Arbiter.Simple qualified as ArbS
 import Arbiter.Worker qualified as Worker
-import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
 import Data.Proxy (Proxy (..))
-import Database.PostgreSQL.Simple qualified as PG
 
 main :: IO ()
 main = do
-  -- Five worker threads. Each job runs in a transaction with its ack.
-  config <- Worker.transactionalWorkerConfig 5 processEmail
+  -- Five worker threads. The handler settles each job.
+  config <- Worker.manualWorkerConfig 5 processEmail
   Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") config
-
-processEmail :: Arb.JobHandler (ArbS.SimpleDb AppRegistry IO) EmailPayload ()
-processEmail conn job =
-  case Arb.payload job of
-    SendWelcome recipient name -> do
-      result <- liftIO $ sendEmail recipient ("Welcome, " <> name)
-      -- An exception rolls back, then retries or dead-letters
-      either Arb.throwRetryable pure result
-
-    SendReceipt recipient orderId ->
-      -- Commits with the ack, or not at all
-      void $ liftIO $ PG.execute conn
-        "INSERT INTO email_log (recipient, order_id) VALUES (?, ?)"
-        (recipient, orderId)
-```
-
-Without a worker transaction, ack through callbacks:
-
-```haskell
-config <- Worker.manualWorkerConfig 5 processEmail
 
 processEmail
     :: Arb.JobRead EmailPayload
     -> Worker.BatchCallbacks (ArbS.SimpleDb AppRegistry IO) EmailPayload ()
     -> ArbS.SimpleDb AppRegistry IO ()
 processEmail job cbs = do
-  liftIO $ deliverEmail (Arb.payload job)
-  Worker.ack cbs job
+  result <- liftIO $ case Arb.payload job of
+    SendWelcome recipient name -> sendEmail recipient ("Welcome, " <> name)
+    SendReceipt recipient _ -> sendEmail recipient "Your receipt"
+  -- A failure retries after backoff, or dead-letters on the last attempt
+  either (Worker.failRetry cbs job) (\() -> Worker.ack cbs job) result
+```
+
+For database work, run the handler in the worker's transaction:
+
+```haskell
+import Control.Monad (void)
+import Data.Aeson qualified as Aeson
+import Database.PostgreSQL.Simple qualified as PG
+
+config <- Worker.transactionalWorkerConfig 5 logEmail
+
+-- Commits with the ack, or not at all. A throw rolls back, then retries or dead-letters.
+logEmail :: Arb.JobHandler (ArbS.SimpleDb AppRegistry IO) EmailPayload ()
+logEmail conn job =
+  void $ liftIO $ PG.execute conn
+    "INSERT INTO email_log (payload) VALUES (?)"
+    (PG.Only (Aeson.toJSON (Arb.payload job)))
 ```
 
 See [Worker Configuration](worker/configuration.md) and

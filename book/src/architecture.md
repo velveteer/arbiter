@@ -10,18 +10,18 @@ Side effects outside it must be idempotent.
 ## Lifecycle
 
 ```haskell
--- transactionalWorkerConfig: the handler's transaction decides the outcome
-handler conn job = do
+-- manualWorkerConfig: the handler settles the job
+handler job cbs = do
   outcome <- liftIO $ chargeCard (Arb.payload job)
   case outcome of
-    Charged -> pure ()                             -- acked
-    GatewayTimeout -> Arb.throwRetryable "timeout" -- rolled back, retried after backoff
-    Declined -> Arb.throwPermanent "declined"      -- rolled back, dead-lettered
+    Charged -> Worker.ack cbs job                            -- acked
+    GatewayTimeout -> Worker.failRetry cbs job "timeout"     -- retried after backoff
+    Declined -> Worker.failPermanent cbs job "declined"      -- dead-lettered
 ```
 
-- A retryable throw on the last attempt also dead-letters.
+- A retry on the last attempt also dead-letters.
 - Rate and concurrency limits apply at claim, across every pool, process and [REST](rest-api.md) client.
-- `manualWorkerConfig` and `batchedWorkerConfig` run no transaction. The handler settles each job with callbacks.
+- `transactionalWorkerConfig` settles by return or throw, in a transaction open while the handler runs. Use it for database work.
 
 ## Group Ordering
 

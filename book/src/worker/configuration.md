@@ -1,7 +1,9 @@
 # Worker Configuration
 
 ```haskell
-emailConfig <- Worker.transactionalWorkerConfig 5 processEmail
+-- Database work. The transaction stays open while the handler runs.
+emailConfig <- Worker.transactionalWorkerConfig 5 logEmail
+-- Slow or external work. No transaction. Ack when done.
 imageConfig <- Worker.manualWorkerConfig 2 processImage
 let workers = (emailConfig, imageConfig)
 
@@ -24,7 +26,7 @@ data Workers = Workers
 
 workers <-
   Workers
-    <$> Worker.transactionalWorkerConfig 5 processEmail
+    <$> Worker.transactionalWorkerConfig 5 logEmail
     <*> Worker.manualWorkerConfig 2 processImage
 
 -- One setting for every pool
