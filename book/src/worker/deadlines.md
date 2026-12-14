@@ -9,7 +9,7 @@ config <- Worker.manualWorkerConfig 4 $ \job cbs -> do
   maybe (Worker.failRetry cbs job "vendor timeout") (\_ -> Worker.ack cbs job) done
 
 -- The pool's ceiling, above the longest per-job bound
-let reportConfig = config {Worker.maxJobDuration = Just 600}
+let vendorConfig = config {Worker.maxJobDuration = Just 600}
 
 -- Defaults
 config {Worker.visibilityTimeout = 60}     -- lease length

@@ -75,7 +75,7 @@ handler _conn job = do
   chunks <- discoverChunks (Arb.payload job) results
   case NE.nonEmpty chunks of
     Nothing -> do
-      sendToS3 results
+      saveResults results
       pure results
     Just cs -> do
       Arb.spawnChildren job (fmap (Arb.defaultJob . ProcessChunk) cs)
@@ -89,7 +89,7 @@ batchHandler jobs cbs = Arb.withDbTransaction $ for_ jobs $ \job -> do
   chunks <- discoverChunks (Arb.payload job) results
   case NE.nonEmpty chunks of
     Nothing -> do
-      sendToS3 results
+      saveResults results
       Worker.ack cbs job
     Just cs -> Worker.spawn cbs job (fmap (Arb.defaultJob . ProcessChunk) cs)
 ```

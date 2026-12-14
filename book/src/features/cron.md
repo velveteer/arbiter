@@ -17,7 +17,7 @@ let Right healthCheck = Cron.cronJob "health-check" "*/5 * * * *" Cron.SkipOverl
     Right marketOpen = Cron.cronJobInTimezone "market-open" "America/New_York" "30 9 * * 1-5"
       Cron.SkipOverlap (\_kind tick -> Arb.defaultJob (OpeningBell tick))
 
-config <- Worker.transactionalWorkerConfig 4 processScheduled
+config <- Worker.manualWorkerConfig 4 processScheduled
 let configWithCron = config {Worker.cronJobs = [healthCheck, nightlyWithBackfill, marketOpen]}
 ```
 

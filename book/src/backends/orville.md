@@ -35,7 +35,7 @@ import Arbiter.Orville.Worker (orvilleBatchedHandler, orvilleHooks)
 processOrder :: ArbO.OrvilleEnv AppRegistry -> Arb.JobRead OrderPayload -> AppM ()
 processOrder arbiterEnv job = case Arb.payload job of
   ProcessOrder orderId -> do
-    recipient <- shipOrder orderId
+    recipient <- customerEmail orderId
     void $ ArbO.runOrvilleDb arbiterEnv $ Arb.insertJob (Arb.defaultJob (SendReceipt recipient orderId))
 
 -- Batched and manual handlers, and hooks, written in AppM and adapted
