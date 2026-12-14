@@ -18,12 +18,13 @@ import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Test.Fixtures (WorkerTestPayload (..))
 import Arbiter.Test.Poll (waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup qualified as TestSetup
+import Arbiter.Worker (runWorkerPoolsIn)
 import Arbiter.Worker.Config (BatchCallbacks, WorkerConfig (..), ack, ackAll, batchedWorkerConfig)
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Trans.Reader (ReaderT)
+import Control.Monad.Trans.Reader (ReaderT, runReaderT)
 import Data.ByteString (ByteString)
 import Data.Foldable (for_, toList)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
@@ -33,7 +34,8 @@ import Orville.PostgreSQL qualified as O
 import Test.Hspec (Spec, afterAll, beforeAll, it, shouldBe, shouldMatchList)
 import UnliftIO.Exception (Exception, throwIO, try)
 
-import Arbiter.Orville.Worker (orvilleBatchedHandler, orvilleHooks)
+import Arbiter.Orville.OrvilleDb (OrvilleEnv (..), runOrvilleDb)
+import Arbiter.Orville.Worker (orvilleBatchedHandler, orvilleHooks, withOrvilleDb)
 import Test.Arbiter.Orville.TestHelpers
   ( OrvilleTestEnv
   , TestOrville
@@ -105,6 +107,27 @@ spec connStr =
           rolledBack `shouldBe` True
           stillQueued <- run env (HL.jobExists @WorkerTestPayload jobId)
           stillQueued `shouldBe` True
+
+      it "runs pools over the Orville pool withOrvilleDb opens" $ \env -> do
+        cleanupOrvilleTest env
+        doneRef <- newIORef []
+
+        let
+          handler :: NonEmpty (JobRead WorkerTestPayload) -> BatchCallbacks Base WorkerTestPayload () -> Base ()
+          handler jobs callbacks = do
+            liftIO $ atomicModifyIORef' doneRef $ \seen -> (map payload (toList jobs) <> seen, ())
+            ackAll callbacks (toList jobs)
+          arbiterEnv = OrvilleEnv {schema = adapterSchema, listener = Nothing} :: OrvilleEnv AdapterRegistry
+
+        void . run env $ HL.insertJob (defaultJob (SimpleTask "bracketed"))
+        config <- batchedWorkerConfig 1 10 (orvilleBatchedHandler handler)
+
+        withLinkedAsync
+          ( runWorkerPoolsIn
+              (withOrvilleDb connStr (\st -> flip runReaderT st . runOrvilleDb arbiterEnv))
+              config {pollInterval = 0.05}
+          )
+          $ \_ -> waitUntil 10_000 $ (== [SimpleTask "bracketed"]) <$> readIORef doneRef
   where
     run :: OrvilleTestEnv AdapterRegistry -> TestOrville AdapterRegistry a -> IO a
     run = runOrvilleTest

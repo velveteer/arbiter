@@ -66,6 +66,10 @@ reaperConnections = 1
 listenerConnections :: Int
 listenerConnections = 1
 
+-- | Pool connections arbiter-otel's gauge loop holds.
+gaugeConnections :: Int
+gaugeConnections = 1
+
 spec :: ByteString -> Spec
 spec connStr = do
   describe "worker configuration" $ do
@@ -131,4 +135,7 @@ spec connStr = do
             waitUntil 10_000 $ (== 6) <$> readIORef ref
             readIORef ref >>= (`shouldBe` 6)
         fmap poolSize <$> readIORef sizedRef
-          >>= (`shouldBe` Just (connectionsPerWorker * sizedWorkers + backgroundConnections + reaperConnections + listenerConnections))
+          >>= ( `shouldBe`
+                  Just
+                    (connectionsPerWorker * sizedWorkers + backgroundConnections + reaperConnections + listenerConnections + gaugeConnections)
+              )

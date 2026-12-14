@@ -417,6 +417,17 @@ operationsSpec mkMessage mkResult runM = do
       -- The flagged row survives, left for the cancel path to reap.
       getJob env (primaryKey inserted) >>= (`shouldSatisfy` isJust)
 
+    it "force-cancels every job in a group and leaves other groups alone" $ \env -> do
+      let grouped key name = setGroupKey (Just key) (defaultJob (mkMessage name))
+      traverse_ (runM env . HL.insertJob) [grouped "fcg" "fcg-1", grouped "fcg" "fcg-2", grouped "other" "other-1"]
+      claimed <- runM env (HL.claimNextVisibleJobsAs 1 60 UUID.nil) :: IO [JobRead payload]
+      map groupKey claimed `shouldBe` [Just "fcg"]
+
+      runM env (HL.forceCancelGroup @payload "fcg") `shouldReturn` 2
+      -- The claimed job stays, flagged, for its worker to reap.
+      runM env (HL.countJobsByGroup @payload "fcg") `shouldReturn` 1
+      runM env (HL.countJobsByGroup @payload "other") `shouldReturn` 1
+
     it "leaves a force-cancel-flagged job for the worker holding its lease" $ \env -> do
       -- Deleting it elsewhere takes the flag away before its holder can read it.
       let owner = UUID.nil

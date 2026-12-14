@@ -40,6 +40,7 @@ module Arbiter.Core.Sql.Jobs
   , insertJobsBatchSQL
   , insertJobsBatchSQL_
   , getJobByIdSQL
+  , groupJobIdsSQL
   , getJobByDedupKeySQL
   , cancelJobSQL
   , unionAllOverQueueTables
@@ -602,6 +603,12 @@ insertJobsBatchBase schemaName tableName batchSrc returning =
 -- ---------------------------------------------------------------------------
 -- Admin Operations
 -- ---------------------------------------------------------------------------
+
+-- | The ids of a group's jobs, ascending.
+groupJobIdsSQL :: SchemaName -> TableName -> Text -> Query Int64
+groupJobIdsSQL schemaName tableName key =
+  let tbl = jobQueueTable schemaName tableName
+   in [sql|SELECT @{id :: CInt8} FROM ${tbl} WHERE group_key = #{key :: CText} ORDER BY id|]
 
 -- | Fetch a job by id.
 getJobByIdSQL :: SchemaName -> TableName -> Int64 -> Query (JobRead (Stored payload))

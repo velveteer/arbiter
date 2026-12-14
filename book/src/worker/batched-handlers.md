@@ -23,8 +23,9 @@ batchHandler jobs cbs =
 -- Other callbacks
 Worker.ack cbs job
 Worker.failRetry cbs job "vendor timeout"
-Worker.nack cbs job                          -- give it back, attempt not spent
-Worker.spawn cbs job children                -- see Job Trees
+Worker.failPermanentAll cbs rejected "bad input" -- one transaction
+Worker.nack cbs job                              -- give it back, attempt not spent
+Worker.spawn cbs job children                    -- see Job Trees
 ```
 
 > [!IMPORTANT]

@@ -96,6 +96,10 @@ jobs:
           ARBITER_TEST_CONN_STRING: "host=localhost port=5432 user=postgres password=master dbname=postgres"
         run: cabal test all
 
+      - name: PostgreSQL deadlocks
+        if: failure()
+        run: docker logs "${{ job.services.postgres.id }}" 2>&1 | grep -A 40 "deadlock detected" || true
+
       - name: Resolve packages
         run: |
           packages=$(bash .github/release-packages.sh)

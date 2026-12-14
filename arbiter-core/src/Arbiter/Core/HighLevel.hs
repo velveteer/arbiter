@@ -95,6 +95,7 @@ module Arbiter.Core.HighLevel
   , cancelJob
   , cancelJobsBatch
   , forceCancelJob
+  , forceCancelGroup
   , promoteJob
   , rescheduleJob
   , Ops.QueueStats (..)
@@ -1069,6 +1070,16 @@ forceCancelJob
   -- ^ Root job id
   -> m Int64
 forceCancelJob jobId = onQueue @payload $ \schemaName tableName -> Ops.forceCancelJob schemaName tableName jobId
+
+-- | 'forceCancelJob' on each job in a group when it starts, each tree in its own
+-- transaction. Returns the number flagged or deleted.
+forceCancelGroup
+  :: forall payload m
+   . (QueueOperation m payload)
+  => Text
+  -- ^ Group key
+  -> m Int64
+forceCancelGroup groupKey = onQueue @payload $ \schemaName tableName -> Ops.forceCancelGroup schemaName tableName groupKey
 
 -- | Make a delayed or retrying job immediately visible. Refuses an in-flight or suspended job.
 promoteJob

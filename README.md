@@ -70,12 +70,9 @@ type AppRegistry = '[ Queue "email_queue" EmailPayload ]
 ```haskell
 import Arbiter.Migrations qualified as Mig
 import Data.Proxy (Proxy (..))
-import System.Exit (die)
 
-result <- Mig.runMigrationsForRegistry (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig
-case result of
-  Mig.MigrationSuccess -> putStrLn "Migrations complete"
-  Mig.MigrationError err -> die $ "Migration failed: " <> err
+-- Throws Mig.MigrationFailed on failure
+Mig.runMigrationsForRegistryOrThrow (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig
 ```
 
 **Producer** - enqueues only, no worker configuration:

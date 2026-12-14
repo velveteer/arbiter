@@ -32,7 +32,6 @@ module Arbiter.Otel
   , runWorkerPools
   , runWorkerPoolsIn
   , runSelectedWorkerPools
-  , poolConfigForWorkers
 
     -- * Gauges
   , withGauges
@@ -47,7 +46,6 @@ module Arbiter.Otel
 import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.Job.Types (HasKind)
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, getSchema)
-import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload, registryQueueKinds)
 import Arbiter.Core.Threads (labelArbiterThread)
 import Arbiter.Worker (WorkerPools, foldMapWorkerPools, mapWorkerPools)
@@ -104,7 +102,7 @@ withGauges tel baseLog action = do
       \loop -> withAsync (labelArbiterThread "gauges" Nothing >> loop) (const (runDb action))
 
 -- | 'Arbiter.Worker.runWorkerPools' with the pools instrumented and the gauges running.
--- Size a pool you open yourself with 'poolConfigForWorkers'.
+-- Size a pool you open yourself with 'Arbiter.Worker.poolConfigForWorkers'.
 runWorkerPools
   :: forall m pools
    . (MonadArbiter m, RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -115,7 +113,7 @@ runWorkerPools tel pools =
   withGauges tel (poolsLogConfig pools) (Worker.runWorkerPools (instrumentPools tel pools))
 
 -- | 'Arbiter.Worker.runSelectedWorkerPools' with the pools instrumented and the gauges
--- running. Size a pool you open yourself with 'poolConfigForWorkers'.
+-- running. Size a pool you open yourself with 'Arbiter.Worker.poolConfigForWorkers'.
 runSelectedWorkerPools
   :: forall m pools
    . (MonadArbiter m, RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -127,7 +125,6 @@ runSelectedWorkerPools tel enabled pools =
   withGauges tel (poolsLogConfig pools) (Worker.runSelectedWorkerPools enabled (instrumentPools tel pools))
 
 -- | 'Arbiter.Worker.runWorkerPoolsIn' with the pools instrumented and the gauges running.
--- The bracket's pool has one more connection, for the gauge loop.
 runWorkerPoolsIn
   :: forall m pools
    . (MonadArbiter m, RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -138,25 +135,9 @@ runWorkerPoolsIn
 runWorkerPoolsIn tel withDb pools =
   Worker.runWorkerPoolsIn
     ( \poolCfg body ->
-        withDb
-          poolCfg {poolSize = poolSize poolCfg + gaugeConnections}
-          (\run -> body (run . withGauges tel (poolsLogConfig pools)))
+        withDb poolCfg (\run -> body (run . withGauges tel (poolsLogConfig pools)))
     )
     (instrumentPools tel pools)
-
--- | 'Arbiter.Worker.poolConfigForWorkers' with one more connection, for the gauge loop.
-poolConfigForWorkers
-  :: forall m pools
-   . (RegistryTables (RegistryOf m), WorkerPools m pools)
-  => pools
-  -> IO PoolConfig
-poolConfigForWorkers pools = do
-  poolCfg <- Worker.poolConfigForWorkers pools
-  pure poolCfg {poolSize = poolSize poolCfg + gaugeConnections}
-
--- | Pool connections for the gauge loop, which runs its queries one at a time.
-gaugeConnections :: Int
-gaugeConnections = 1
 
 -- | The first pool's log config, used as the gauge loop's base.
 poolsLogConfig :: (WorkerPools m pools) => pools -> LogConfig

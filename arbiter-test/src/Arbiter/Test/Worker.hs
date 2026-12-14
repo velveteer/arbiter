@@ -93,8 +93,10 @@ import Arbiter.Worker.Config
   , cancelBranch
   , cancelTree
   , failPermanent
+  , failPermanentAll
   , failRetry
   , failRetryAfter
+  , failRetryAll
   , nack
   , nackAfter
   , spawn
@@ -1344,6 +1346,46 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         fmap (attempts . DLQ.jobSnapshot) (find ((== mkSimple "fr-job") . payload . DLQ.jobSnapshot) dlq) `shouldBe` Just 2
         calls <- readIORef callsRef
         calls `shouldBe` 2
+
+    it "failPermanentAll DLQs every job it names while the rest complete" $ \env -> do
+      failureRef <- newIORef ([] :: [payload])
+      let hooks =
+            defaultObservabilityHooks
+              { onJobFailedAndMovedToDLQ = \job _ -> liftIO $ atomicModifyIORef' failureRef $ \seen -> (payload job : seen, ())
+              }
+          isBad = (`elem` [mkSimple "fpa-bad1", mkSimple "fpa-bad2"]) . payload
+          batchHandler jobs cbs = do
+            let (bad, good) = partition isBad (toList jobs)
+            failPermanentAll cbs bad "bad input"
+            ackAll cbs good
+      runM env $
+        traverse_
+          (\name -> HL.insertJob (setGroupKey (Just "fpa") $ defaultJob (mkSimple name)))
+          ["fpa-good", "fpa-bad1", "fpa-bad2"]
+      config <- mkBatchedConfig 1 10 batchHandler
+
+      withAsync (runM env $ runWorkerPool config {pollInterval = 0.05, observabilityHooks = hooks}) $ \_ ->
+        waitUntil 10_000 $ (== 0) <$> runM env (HL.countJobs @payload)
+      dlq <- dlqAll env
+      map (payload . DLQ.jobSnapshot) dlq `shouldMatchList` [mkSimple "fpa-bad1", mkSimple "fpa-bad2"]
+      readIORef failureRef >>= (`shouldMatchList` [mkSimple "fpa-bad1", mkSimple "fpa-bad2"])
+
+    it "failRetryAll retries every job and DLQs each at its maxAttempts" $ \env -> do
+      callsRef <- newIORef (0 :: Int)
+      let batchHandler jobs cbs = do
+            liftIO $ bumpRef callsRef
+            failRetryAll cbs (toList jobs) "transient"
+      runM env $
+        traverse_
+          (\name -> HL.insertJob (setMaxAttempts (Just 2) $ setGroupKey (Just "fra") $ defaultJob (mkSimple name)))
+          ["fra-1", "fra-2"]
+      config <- mkBatchedConfig 1 10 batchHandler
+
+      withAsync (runM env $ runWorkerPool config {pollInterval = 0.05, jitter = NoJitter}) $ \_ ->
+        waitUntil 15_000 $ (== 2) . length <$> dlqAll env
+      dlq <- dlqAll env
+      map (attempts . DLQ.jobSnapshot) dlq `shouldBe` [2, 2]
+      readIORef callsRef `shouldReturn` 2
 
     it "nack callback leaves a job to be reprocessed with no failure" $ \env -> do
       callsRef <- newIORef (0 :: Int)

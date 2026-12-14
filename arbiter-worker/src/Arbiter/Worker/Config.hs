@@ -250,6 +250,10 @@ data BatchCallbacks m payload result = BatchCallbacks
   , failPermanent :: JobRead payload -> Text -> m ()
   -- ^ Straight to the DLQ. Fires 'Arbiter.Core.Job.Types.onJobFailure' and
   -- 'Arbiter.Core.Job.Types.onJobFailedAndMovedToDLQ'.
+  , failRetryAll :: [JobRead payload] -> Text -> m ()
+  -- ^ 'failRetry' for every job, in one transaction.
+  , failPermanentAll :: [JobRead payload] -> Text -> m ()
+  -- ^ 'failPermanent' for every job, in one transaction.
   , cancelBranch :: JobRead payload -> Text -> m ()
   -- ^ Cancel the job's branch: its parent with all descendants, or the job's own
   -- subtree when it has no parent. Fires 'Arbiter.Core.Job.Types.onJobCancelled'.
@@ -281,6 +285,8 @@ hoistBatchCallbacks nat callbacks =
     , failRetry = \job msg -> nat (failRetry callbacks job msg)
     , failRetryAfter = \job delay msg -> nat (failRetryAfter callbacks job delay msg)
     , failPermanent = \job msg -> nat (failPermanent callbacks job msg)
+    , failRetryAll = \jobs msg -> nat (failRetryAll callbacks jobs msg)
+    , failPermanentAll = \jobs msg -> nat (failPermanentAll callbacks jobs msg)
     , cancelBranch = \job msg -> nat (cancelBranch callbacks job msg)
     , cancelTree = \job msg -> nat (cancelTree callbacks job msg)
     , nack = nat . nack callbacks

@@ -160,6 +160,8 @@ batchCallbacks callbacks =
     , failRetry = failAs RetryFailure
     , failRetryAfter = \job delay -> failAs (RetryAfterFailure delay) job
     , failPermanent = failAs PermanentFailure
+    , failRetryAll = failAllAs RetryFailure
+    , failPermanentAll = failAllAs PermanentFailure
     , cancelBranch = failAs BranchCancelFailure
     , cancelTree = failAs TreeCancelFailure
     , nack = \job -> here (\ctx -> callbackNack callbacks ctx Nothing job)
@@ -170,6 +172,7 @@ batchCallbacks callbacks =
     here act = askUnliftIO >>= liftIO . act
     ackAs stored job = here (\ctx -> callbackAck callbacks ctx job stored)
     failAs kind job msg = here (\ctx -> callbackFail callbacks ctx (msg, kind) job)
+    failAllAs kind jobs msg = here (\ctx -> callbackFailAll callbacks ctx (msg, kind) jobs)
 
 -- | Ack a job inside the caller's transaction, throwing if another worker reclaimed it mid-flight.
 ackOrGone :: (MonadArbiter m) => Ops.JobStatements -> Job.JobRead payload -> m ()

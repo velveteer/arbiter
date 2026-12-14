@@ -21,7 +21,7 @@ main = Otel.withExternalTelemetry providers $ \tel ->
         }
 
 -- Your own env, its pool sized for the workers and the gauge loop
-poolCfg <- Otel.poolConfigForWorkers workers
+poolCfg <- Worker.poolConfigForWorkers workers
 env <- ArbS.createSimpleEnvWithConfig (Proxy @AppRegistry) connStr "arbiter" poolCfg
 ArbS.runSimpleDb env $
   Otel.withGauges tel logCfg (Worker.runWorkerPools (Otel.instrumentPools tel workers))
@@ -34,10 +34,6 @@ OTEL_SDK_DISABLED=true            # all off
 OTEL_METRIC_EXPORT_INTERVAL=60000 # export and gauge rescan, ms
 OTEL_METRICS_EXPORTER=none        # metrics off
 ```
-
-> [!IMPORTANT]
-> The gauge loop takes one pool connection. Size a pool you open yourself with
-> `Otel.poolConfigForWorkers`.
 
 ## Traces
 

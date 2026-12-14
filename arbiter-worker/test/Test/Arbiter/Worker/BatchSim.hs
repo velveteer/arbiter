@@ -803,7 +803,7 @@ repeatedCallbacksAfter first =
 ignoredCallbackLogs :: [Text]
 ignoredCallbackLogs =
   [ "Ignoring ack on a job its handler already finalized"
-  , "Ignoring bulk completion on jobs their handler already finalized"
+  , "Ignoring bulk settlement on jobs their handler already finalized"
   , "Ignoring failure on a job its handler already finalized"
   , "Ignoring nack on a job its handler already finalized"
   , "Ignoring spawn on a job its handler already finalized"

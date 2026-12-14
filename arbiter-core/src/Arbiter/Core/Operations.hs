@@ -180,6 +180,7 @@ module Arbiter.Core.Operations
   , cancelJobCascade
   , cancelJobTree
   , forceCancelJob
+  , forceCancelGroup
   , CancelledScope (..)
   , deleteCancelledJobs
   , Tmpl.cancelTokenBump
@@ -2582,6 +2583,19 @@ forceCancelJob
   -> m Int64
 forceCancelJob schemaName tableName =
   cascadeDeleteJob 0 (> 0) (countOr0 . Tmpl.forceCancelJobSQL schemaName tableName) schemaName tableName
+
+-- | 'forceCancelJob' on each job in a group when it starts, each tree in its own
+-- transaction. Returns the number flagged or deleted.
+forceCancelGroup
+  :: (MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> Text
+  -- ^ Group key
+  -> m Int64
+forceCancelGroup schemaName tableName key =
+  MA.executeQuery (Tmpl.groupJobIdsSQL schemaName tableName key)
+    >>= fmap sum . traverse (forceCancelJob schemaName tableName)
 
 -- | Which force-cancel-flagged jobs 'deleteCancelledJobs' deletes.
 data CancelledScope payload

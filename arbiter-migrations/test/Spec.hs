@@ -46,6 +46,7 @@ import Test.Tasty.HUnit (assertBool, testCase, (@?=))
 
 import Arbiter.Migrations
   ( MigrationConfig (..)
+  , MigrationFailed (..)
   , MigrationResult (..)
   , allTableAdmission
   , conflictingPolicyPrefixes
@@ -56,6 +57,7 @@ import Arbiter.Migrations
   , noAdmissionSeeds
   , orphanedQueues
   , runMigrationsForRegistry
+  , runMigrationsForRegistryOrThrow
   , runMigrationsTrackedForTables
   , schemaLevelMigrations
   , validateRegistryNames
@@ -624,6 +626,17 @@ dropQueueTests connStr =
           dropSchema
           defaultMigrationConfig {retiredQueues = ["migration_reconciliation_q"]}
           >>= shouldRefuse "both registered and retired"
+    , testCase "throws a refused migration from the throwing runner" $ do
+        outcome <-
+          try $
+            runMigrationsForRegistryOrThrow
+              (Proxy @MigrationRegistry)
+              connStr
+              dropSchema
+              defaultMigrationConfig {retiredQueues = ["migration_reconciliation_q"]}
+        case outcome of
+          Left (MigrationFailed message) -> assertBool message ("both registered and retired" `isInfixOf` message)
+          Right () -> assertBool "expected MigrationFailed" False
     ]
   where
     migrate =

@@ -9,21 +9,20 @@ O.withTransaction $ do
 ```
 
 ```haskell
--- Workers: a DbBracket that opens the Orville pool at the size they need.
+-- Workers: withOrvilleDb opens the Orville pool at the size they need.
 -- AppM needs MonadOrville and MonadUnliftIO.
 import Arbiter.LibPQ (newLibPQListener)
+import Arbiter.Orville.Worker (withOrvilleDb)
 
-withOrville :: ArbO.OrvilleEnv AppRegistry -> Worker.DbBracket (ArbO.OrvilleDb AppRegistry AppM)
-withOrville arbiterEnv poolCfg body = do
-  orvillePool <- O.createConnectionPool (ArbO.toOrvilleConnectionOptions connStr poolCfg)
-  let orvilleState = O.newOrvilleState O.defaultErrorDetailLevel orvillePool
-  body (runAppM orvilleState . ArbO.runOrvilleDb arbiterEnv)
+runAppM :: O.OrvilleState -> AppM a -> IO a
 
-main :: IO ()
-main = do
-  listen <- newLibPQListener connStr -- or listener = Nothing to poll
-  let arbiterEnv = ArbO.OrvilleEnv {ArbO.schema = "arbiter", ArbO.listener = Just listen}
-  Worker.runWorkerPoolsIn (withOrville arbiterEnv) workers
+-- AppM is the MonadArbiter instance (see Writing a Backend)
+Worker.runWorkerPoolsIn (withOrvilleDb connStr runAppM) workers
+
+-- AppM is not: the workers run in OrvilleDb over AppM
+listen <- newLibPQListener connStr -- or listener = Nothing to poll
+let arbiterEnv = ArbO.OrvilleEnv {ArbO.schema = "arbiter", ArbO.listener = Just listen}
+Worker.runWorkerPoolsIn (withOrvilleDb connStr (\st -> runAppM st . ArbO.runOrvilleDb arbiterEnv)) workers
 ```
 
 ```haskell
@@ -44,6 +43,9 @@ config <- Worker.manualWorkerConfig 5 (orvilleBatchedHandler processEmail)
 let emailPool = config {Worker.observabilityHooks = orvilleHooks appHooks}
 ```
 
-To make `AppM` itself the `MonadArbiter` instance, see
-[Writing a Backend](custom.md). Connection options:
+Handlers that call arbiter themselves: make `AppM` the `MonadArbiter` instance,
+as [Writing a Backend](custom.md) shows. They then use the worker's env and
+listener with no `runOrvilleDb`.
+
+Connection options:
 [arbiter-orville Haddocks](https://arbiterq.dev/arbiter-orville/Arbiter-Orville.html).

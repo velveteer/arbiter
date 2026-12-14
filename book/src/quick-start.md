@@ -44,7 +44,6 @@ type AppRegistry =
 import Arbiter.Migrations qualified as Mig
 import Data.ByteString (ByteString)
 import Data.Proxy (Proxy (..))
-import System.Exit (die)
 
 -- Every backend takes a libpq connection string
 connStr :: ByteString
@@ -52,10 +51,8 @@ connStr = "host=localhost dbname=app"
 
 main :: IO ()
 main = do
-  result <- Mig.runMigrationsForRegistry (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig
-  case result of
-    Mig.MigrationSuccess -> putStrLn "Migrations complete"
-    Mig.MigrationError err -> die $ "Migration failed: " <> err
+  -- Throws Mig.MigrationFailed on failure
+  Mig.runMigrationsForRegistryOrThrow (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig
 ```
 
 If the app user cannot create schemas, create the schema as an admin first:

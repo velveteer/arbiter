@@ -156,6 +156,8 @@ data Callbacks n ctx job kids stored = Callbacks
   -- ^ Ack in bulk, storing each result.
   , callbackFail :: ctx -> Failure -> job -> n ()
   -- ^ Write one job's failure.
+  , callbackFailAll :: ctx -> Failure -> [job] -> n ()
+  -- ^ Write the same failure for every job, in one transaction.
   , callbackNack :: ctx -> Maybe NominalDiffTime -> job -> n ()
   -- ^ Release one job for reprocessing, after the delay when there is one.
   , callbackSpawn :: ctx -> job -> kids -> n ()
@@ -434,9 +436,11 @@ callbacks base jobs startTime =
     { callbackAck = \ctx job stored -> unlessHandled "ack" job $ within ctx $ \run ->
         settle run (finalized [job]) (effect effectAck run job stored) $ \at () ->
           reportSuccess at startTime job
-    , callbackAckAll = \ctx pairs -> within ctx $ \run -> dropHandled pairs >>= ackJobs run startTime
+    , callbackAckAll = \ctx pairs -> within ctx $ \run -> dropHandled base fst pairs >>= ackJobs run startTime
     , callbackFail = \ctx failure job -> unlessHandled "failure" job $ within ctx $ \run ->
         failJob run jobs startTime failure job
+    , callbackFailAll = \ctx failure targets -> within ctx $ \run ->
+        dropHandled base id targets >>= failJobsTogether run startTime failure
     , callbackNack = \ctx delay job -> unlessHandled "nack" job $ within ctx $ \run -> releaseJobs run delay [job]
     , callbackSpawn = \ctx job kids -> unlessHandled "spawn" job $ within ctx $ \run ->
         settle run (finalized [job]) (effect effectSpawn run job kids) $ \at () ->
@@ -450,12 +454,15 @@ callbacks base jobs startTime =
       if hasIdIn (runHandoff base) handled job
         then logAt base Warning [job] ("Ignoring " <> label <> " on a job its handler already finalized")
         else act
-    dropHandled pairs = do
-      handled <- handledIds
-      let (ignored, fresh) = partition (hasIdIn (runHandoff base) handled . fst) pairs
-      unless (null ignored) $
-        logAt base Warning (map fst ignored) "Ignoring bulk completion on jobs their handler already finalized"
-      pure fresh
+
+-- | The items whose job the handler has not finalized. Logs the rest.
+dropHandled :: (MonadSTM n) => Run n ctx job kids stored -> (a -> job) -> [a] -> n [a]
+dropHandled run jobOf items = do
+  handled <- progressHandled <$> readProgress (runHandoff run)
+  let (ignored, fresh) = partition (hasIdIn (runHandoff run) handled . jobOf) items
+  unless (null ignored) $
+    logAt run Warning (map jobOf ignored) "Ignoring bulk settlement on jobs their handler already finalized"
+  pure fresh
 
 -- | Ack a bulk completion's fresh jobs in one statement. Only the commit knows which
 -- jobs it acked and which had moved.
@@ -470,6 +477,17 @@ ackJobs run startTime fresh =
         unless (null reclaimed) $ do
           logAt at Info reclaimed ("Jobs " <> unownedReason <> " during bulk completion, skipped")
           void (settleGoneJobs at unownedReason reclaimed)
+
+-- | Write one failure for every fresh job in one transaction, then report each.
+failJobsTogether
+  :: (MonadMask n, MonadSTM n, MonadTime n) => Run n ctx job kids stored -> UTCTime -> Failure -> [job] -> n ()
+failJobsTogether _ _ _ [] = pure ()
+failJobsTogether run startTime failure@(msg, _) fresh = do
+  endTime <- getCurrentTime
+  void $
+    settle run (finalized fresh) (effect effectFailAll run failure fresh []) $ \at outcomes -> do
+      traverse_ (\(job, outcome) -> reportFailed at msg startTime endTime job outcome) outcomes
+      settleUnwritten at outcomes
 
 -- | Write one job's failure and report it with the batch siblings a tree cancel deleted.
 failJob

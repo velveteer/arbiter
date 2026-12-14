@@ -11,6 +11,8 @@ module Arbiter.Migrations
 
     -- * Tracked migrations
   , runMigrationsForRegistry
+  , runMigrationsForRegistryOrThrow
+  , MigrationFailed (..)
   , runMigrationsTrackedForTables
   , jobQueueMigrationsForTable
   , schemaLevelMigrations
@@ -152,7 +154,7 @@ import Arbiter.Core.SchemaTables (sharedArbiterTables)
 import Arbiter.Core.Sql.Workers (workerStaleSQL)
 import Arbiter.Core.SqlLiterals (maxIdentifierBytes, quoteIdentifier)
 import Arbiter.Core.Worker (arbiterWorkersTable, createWorkersTableSQL)
-import Control.Exception (bracket, bracket_, catch, throwIO, try)
+import Control.Exception (Exception (..), bracket, bracket_, catch, throwIO, try)
 import Control.Monad (filterM, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -274,6 +276,33 @@ runMigrationsForRegistry proxy connStr schemaName config = do
           , seedConcurrencyPolicies = Set.toList (registryConcurrencyPolicies @registry)
           }
   runMigrationsTrackedForTables connStr schemaName tables config seeds
+
+-- | 'runMigrationsForRegistry' that throws 'MigrationFailed' when a migration fails.
+runMigrationsForRegistryOrThrow
+  :: forall registry
+   . ( RegistryAdmissionPolicies registry
+     , RegistryTables registry
+     )
+  => Proxy registry
+  -- ^ Proxy for the job payload registry
+  -> ByteString
+  -- ^ Database connection string
+  -> SchemaName
+  -- ^ Schema for the arbiter tables
+  -> MigrationConfig
+  -- ^ Migration options
+  -> IO ()
+runMigrationsForRegistryOrThrow proxy connStr schemaName config =
+  runMigrationsForRegistry proxy connStr schemaName config >>= \case
+    MigrationSuccess -> pure ()
+    MigrationError err -> throwIO (MigrationFailed err)
+
+-- | A migration run failed, with the reason.
+newtype MigrationFailed = MigrationFailed String
+  deriving stock (Eq, Show)
+
+instance Exception MigrationFailed where
+  displayException (MigrationFailed err) = "Arbiter migration failed: " <> err
 
 -- | Admission policy rows to seed after a successful migration.
 data AdmissionSeeds = AdmissionSeeds

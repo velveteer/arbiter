@@ -439,8 +439,13 @@ cronConnections = 1
 listenerConnections :: Int
 listenerConnections = 1
 
--- | A single-stripe connection pool sized for the selected pools' threads, the reaper
--- and the listener. Selects as 'runWorkerPools' does, and throws its exceptions.
+-- | Pool connections for arbiter-otel's gauge loop, which runs its queries one at a time.
+gaugeConnections :: Int
+gaugeConnections = 1
+
+-- | A single-stripe connection pool sized for the selected pools' threads, the reaper,
+-- the listener and arbiter-otel's gauge loop. Selects as 'runWorkerPools' does, and
+-- throws its exceptions.
 poolConfigForWorkers
   :: forall m pools
    . (RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -452,7 +457,11 @@ poolConfigForWorkers pools = poolConfigFor <$> selectFromEnvironment pools
 poolConfigFor :: [NamedWorkerPool m] -> PoolConfig
 poolConfigFor selected =
   defaultPoolConfig
-    { poolSize = sum [poolConnections cfg | NamedWorkerPool _ cfg <- selected] + reaperConnections + listenerConnections
+    { poolSize =
+        sum [poolConnections cfg | NamedWorkerPool _ cfg <- selected]
+          + reaperConnections
+          + listenerConnections
+          + gaugeConnections
     }
 
 -- | Pool connections one enabled worker pool needs.
