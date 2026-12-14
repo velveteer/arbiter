@@ -80,13 +80,23 @@ type family Inferred (err :: Type) (payload :: Type) (spec :: QueueSpec) :: Queu
   Inferred _ Unresolved _ = QueueWithResult "" Unresolved ()
   Inferred _ _ spec = spec
 
--- | @()@ once GHC knows @registry@. While @registry@ is stuck, the equations can't be
--- chosen and GHC reports @err@ in place of the registry lookup's internals.
-type family Resolved (err :: Constraint) (registry :: JobPayloadRegistry) :: Constraint where
-  Resolved _ '[QueueWithResult "" Unresolved ()] = ((), ())
-  Resolved _ _ = ()
+-- | Holds once GHC knows @registry@. While @registry@ is stuck, GHC reports @err@ in
+-- place of the registry lookup's internals.
+type Resolved (err :: Bool) (registry :: JobPayloadRegistry) = IsResolved (ResolvedFlag err registry)
 
--- | A type no user code names. Matching against it keeps 'Inferred' and 'Resolved'
+-- | @'True@ once GHC knows @registry@. While @registry@ is stuck, the equations can't be
+-- chosen.
+type family ResolvedFlag (err :: Bool) (registry :: JobPayloadRegistry) :: Bool where
+  ResolvedFlag _ '[QueueWithResult "" Unresolved ()] = 'False
+  ResolvedFlag _ _ = 'True
+
+-- | Holds for every registry GHC knows. GHC 9.10 treats a stuck constraint family in a
+-- given as a possible equality. A class constraint is not one.
+class IsResolved (resolved :: Bool)
+
+instance IsResolved 'True
+
+-- | A type no user code names. Matching against it keeps 'Inferred' and 'ResolvedFlag'
 -- stuck while their argument is.
 data Unresolved
 
