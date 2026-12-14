@@ -1854,7 +1854,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         moved <- runM env $ Ops.moveToDLQ Ops.TakeLocks schema table "poison" poison
         moved `shouldBe` 1
 
-        [entry] <- runM env (Ops.listDLQJobs schema table 100 0) :: IO [DLQ.DLQJob (Stored payload)]
+        [entry] <- runM env (HL.listDLQJobs @payload 100 0)
         let row = DLQ.jobSnapshot entry
         primaryKey row `shouldBe` primaryKey poison
         -- JSONB spaces its output. A payload spliced from the row keeps that spacing.

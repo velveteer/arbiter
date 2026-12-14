@@ -5,8 +5,10 @@ import Arbiter.Core.Job.DLQ qualified as DLQ
 
 -- A job lands here after its last attempt or a throwPermanent. Log what failed.
 entries <- Arb.listDLQJobs @OrderPayload 50 0  -- limit, offset
-for_ entries $ \e ->
-  logFailure (DLQ.dlqPrimaryKey e) (Arb.lastError (DLQ.jobSnapshot e))
+for_ entries $ \e -> do
+  let job = DLQ.jobSnapshot e
+  -- Payloads come back as stored. Left when one no longer decodes.
+  logFailure (DLQ.dlqPrimaryKey e) (Arb.decodeStored (Arb.payload job)) (Arb.lastError job)
 
 -- Retry one entry once the bug is fixed
 requeued <- Arb.retryFromDLQ @OrderPayload dlqId  -- dlqId is DLQ.dlqPrimaryKey, not the job id

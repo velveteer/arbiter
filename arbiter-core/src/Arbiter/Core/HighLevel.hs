@@ -1,7 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE TypeFamilies #-}
-{-# LANGUAGE UndecidableInstances #-}
 
 -- | Job queue operations over the registry. A payload operation gets its table from the
 -- payload's registry entry.
@@ -171,7 +169,6 @@ import Control.Monad (void, when)
 import Data.Aeson (Value)
 import Data.Foldable (toList)
 import Data.Int (Int64)
-import Data.Kind (Constraint)
 import Data.List (genericLength)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
@@ -210,7 +207,7 @@ import Arbiter.Core.JobResult (EncodeJobResult, encodeJobResult)
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf)
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.QueueRegistry (JobPayloadRegistry, QueueSpec (..), RegistryTables (..), TableForPayload)
+import Arbiter.Core.QueueRegistry (RegistryTables (..), Resolved, TableForPayload)
 import Arbiter.Core.Queues (QueueRow (..))
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..), RateLimitPolicy (..))
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyUpdate (..), RateLimitPolicyView)
@@ -224,16 +221,6 @@ type QueueOperation m payload =
   , KnownSymbol (TableForPayload payload (RegistryOf m))
   , MonadArbiter m
   )
-
--- | @()@ once GHC knows @registry@. While @registry@ is stuck, the equations can't be
--- chosen and GHC reports @err@ in place of the registry lookup's internals.
-type family Resolved (err :: Constraint) (registry :: JobPayloadRegistry) :: Constraint where
-  Resolved _ '[QueueWithResult "" Unresolved ()] = ((), ())
-  Resolved _ _ = ()
-
--- | A type no user code names. Matching against it keeps 'Resolved' stuck while its
--- registry is.
-data Unresolved
 
 type NotArbiterMonad m =
   'Text "Can't run an arbiter operation in "

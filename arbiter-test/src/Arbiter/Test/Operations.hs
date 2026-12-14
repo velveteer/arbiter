@@ -219,7 +219,8 @@ operationsSpec mkMessage mkResult runM = do
       claimed <- claimJobs env 1
       void $ runM env (HL.moveToDLQ "boom" (head claimed))
       now <- getCurrentTime
-      byStatus <- runM env (HL.listDLQFiltered [Ops.FilterStatus Ready] 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+      byStatus <-
+        runM env (HL.listDLQFiltered [Ops.FilterStatus Ready] 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
       byStatus `shouldBe` []
       byCompletion <- runM env (HL.countDLQFiltered @payload [Ops.FilterCompletedBefore (addUTCTime 60 now)])
       byCompletion `shouldBe` 0

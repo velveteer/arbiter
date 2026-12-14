@@ -20,6 +20,7 @@ module Arbiter.Core.QueueRegistry
   , SpecName
   , SpecPayload
   , SpecResult
+  , Resolved
 
     -- * Registry validation
   , AllQueuesUnique
@@ -79,8 +80,14 @@ type family Inferred (err :: Type) (payload :: Type) (spec :: QueueSpec) :: Queu
   Inferred _ Unresolved _ = QueueWithResult "" Unresolved ()
   Inferred _ _ spec = spec
 
--- | A type no user code names. Matching against it keeps 'Inferred' stuck while its
--- payload is.
+-- | @()@ once GHC knows @registry@. While @registry@ is stuck, the equations can't be
+-- chosen and GHC reports @err@ in place of the registry lookup's internals.
+type family Resolved (err :: Constraint) (registry :: JobPayloadRegistry) :: Constraint where
+  Resolved _ '[QueueWithResult "" Unresolved ()] = ((), ())
+  Resolved _ _ = ()
+
+-- | A type no user code names. Matching against it keeps 'Inferred' and 'Resolved'
+-- stuck while their argument is.
 data Unresolved
 
 type AmbiguousPayloadMsg =
