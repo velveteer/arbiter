@@ -35,6 +35,7 @@ module Arbiter.Worker.Config
   , maintenanceOpName
   , ResultOf
   , WorkerConfigException (..)
+  , WorkerPoolCrashed (..)
   , validateWorkerConfig
 
     -- * Maintenance configuration
@@ -73,7 +74,7 @@ module Arbiter.Worker.Config
 import Arbiter.Core.Job.Types (JobRead, JobWrite, ObservabilityHooks, andThen, defaultObservabilityHooks)
 import Arbiter.Core.MonadArbiter (JobHandler, MonadArbiter, ResultOf)
 import Arbiter.Core.Operations (singleJobBatchSize)
-import Control.Exception (Exception)
+import Control.Exception (Exception, SomeException)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (Value)
@@ -138,6 +139,14 @@ maintenanceOpName operation = case operation of
 -- | Invalid worker configuration detected before a pool starts.
 newtype WorkerConfigException = WorkerConfigException Text
   deriving stock (Eq, Show)
+  deriving anyclass (Exception)
+
+-- | A pool thread or the reaper died with this exception. Every pool it ran with drained
+-- and shut down before it was rethrown. Synchronous even when the cause is asynchronous, such as a
+-- 'Control.Exception.StackOverflow' raised in a handler or the failure of an async the
+-- handler linked.
+newtype WorkerPoolCrashed = WorkerPoolCrashed SomeException
+  deriving stock (Show)
   deriving anyclass (Exception)
 
 -- | Mutable state owned by one worker pool. The config constructors allocate it.

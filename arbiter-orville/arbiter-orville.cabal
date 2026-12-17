@@ -61,7 +61,7 @@ library
     , base                >=4.20 && <5
     , bytestring          >=0.10.12 && <0.13
     , exceptions          >=0.10 && <0.11
-    , orville-postgresql  >=1.0  && <1.2
+    , orville-postgresql  >=1.1  && <1.2
     , postgresql-libpq    >=0.10 && <0.12
     , text                >=1.2  && <2.2
     , transformers        >=0.5  && <0.7
@@ -93,7 +93,7 @@ test-suite arbiter-orville-tests
     , base                >=4.20    && <5
     , bytestring          >=0.10.12 && <0.13
     , hspec               >=2.8     && <2.12
-    , orville-postgresql  >=1.0     && <1.2
+    , orville-postgresql  >=1.1.1   && <1.2
     , postgresql-simple   >=0.6     && <0.8
     , resource-pool       >=0.4     && <0.6
     , text                >=1.2     && <2.2

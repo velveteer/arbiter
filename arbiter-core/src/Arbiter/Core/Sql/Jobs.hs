@@ -525,7 +525,9 @@ dedupUpdateSet tbl =
 dedupResetColumns :: [Text]
 dedupResetColumns = ["dedup_key", "attempts", "last_error"]
 
--- | An existing row is replaceable when idle, unflagged, childless and same-parent.
+-- | An existing row is replaceable when idle, unflagged, childless and same-parent. A
+-- suspended finalizer counts as having children. A replace that waited for the transaction
+-- that inserted them cannot see them.
 replaceableGuard :: Text -> Text -> Text
 replaceableGuard tbl dlqTbl =
   [text|
@@ -534,6 +536,7 @@ replaceableGuard tbl dlqTbl =
       OR ${tbl}.not_visible_until IS NULL
       OR ${tbl}.not_visible_until <= NOW())
       AND ${tbl}.cancel_requested_at IS NULL
+      AND NOT (${tbl}.suspended AND ${tbl}.parent_state IS NOT NULL)
       AND ${tbl}.parent_id IS NOT DISTINCT FROM EXCLUDED.parent_id
       AND NOT EXISTS (SELECT 1 FROM ${tbl} child WHERE child.parent_id = ${tbl}.id)
       AND NOT EXISTS (SELECT 1 FROM ${dlqTbl} dlq_child WHERE dlq_child.parent_id = ${tbl}.id)

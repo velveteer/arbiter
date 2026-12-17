@@ -8,7 +8,7 @@ module Arbiter.Test.Operations
   ( operationsSpec
   ) where
 
-import Arbiter.Core.Codec (Col (..), col, pval)
+import Arbiter.Core.Codec (Col (..), col, jobRowCodec, pval)
 import Arbiter.Core.Exceptions (JobGoneException (..), ParsingException (..))
 import Arbiter.Core.HighLevel (SetVisibilityResult (..))
 import Arbiter.Core.HighLevel qualified as HL
@@ -24,11 +24,15 @@ import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, ResultOf, getSchema,
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (TableForPayload)
+import Arbiter.Core.Sql.Claim qualified as Claim
 import Arbiter.Core.Sql.DLQ qualified as Tmpl
 import Arbiter.Core.Sql.Groups qualified as GroupsTmpl
+import Arbiter.Core.Sql.Query (Piece (..), Query (..), mkQuery)
 import Arbiter.Core.Sql.Tree qualified as TreeTmpl
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (void)
+import Control.Monad.IO.Class (liftIO)
 import Data.Aeson qualified as Aeson
 import Data.Foldable (for_, traverse_)
 import Data.Int (Int32, Int64)
@@ -43,10 +47,12 @@ import Data.Time (addUTCTime, getCurrentTime)
 import Data.Traversable (for)
 import Data.UUID.Types qualified as UUID
 import GHC.TypeLits (KnownSymbol)
+import System.Timeout (timeout)
 import Test.Hspec
-import UnliftIO.Async (concurrently)
+import UnliftIO.Async (concurrently, wait, withAsync)
 
 import Arbiter.Test.Concurrency (findDuplicates)
+import Arbiter.Test.Poll (waitUntil)
 import Arbiter.Test.Setup (execQuery, execStatement, truncateToMicros)
 
 -- | Past a 0.5 s lease.
@@ -105,6 +111,50 @@ operationsSpec mkMessage mkResult runM = do
       groupsTable = do
         schemaName <- getSchema
         pure (Schema.jobQueueGroupsTable schemaName (HL.queueTable @payload @m))
+      -- Run an action, up to 10s, while another transaction holds a group's summary.
+      whileInserting :: env -> Text -> m a -> IO (Maybe a)
+      whileInserting env key action = do
+        held <- newEmptyMVar
+        release <- newEmptyMVar
+        let holder = runM env . withDbTransaction $ do
+              void (HL.insertJob (defaultGroupedJob key (mkMessage "held-next")))
+              liftIO (putMVar held () >> takeMVar release)
+        withAsync holder $ \holding -> do
+          takeMVar held
+          outcome <- timeout 10_000_000 (runM env action)
+          putMVar release ()
+          outcome <$ wait holding
+      -- Run the first action in a transaction that commits once the second waits on it.
+      commitOnceWaitedOn :: env -> m a -> m b -> IO (a, b)
+      commitOnceWaitedOn env first second = do
+        held <- newEmptyMVar
+        release <- newEmptyMVar
+        let holder = runM env . withDbTransaction $ do
+              result <- first
+              pids <- execQuery "SELECT pg_backend_pid() AS pid" [] (col "pid" CInt4)
+              liftIO (putMVar held (head pids) >> takeMVar release)
+              pure result
+            waitedOn pid =
+              or
+                <$> execQuery
+                  "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))) AS waiting"
+                  [pval CInt4 pid]
+                  (col "waiting" CBool)
+        withAsync holder $ \holding -> do
+          pid <- takeMVar held
+          withAsync (runM env second) $ \waiting -> do
+            waitUntil 10_000 (runM env (waitedOn pid))
+            putMVar release ()
+            (,) <$> wait holding <*> wait waiting
+      -- Move a group's other jobs ahead of this one.
+      outrank env key jobId =
+        runM env $ do
+          schemaName <- getSchema
+          let tbl = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
+          void $
+            execStatement
+              ("UPDATE " <> tbl <> " SET attempts = 1, priority = -1 WHERE group_key = ? AND id <> ?")
+              [pval CText key, pval CInt8 jobId]
       deleteRowDirectly env jobId =
         runM env $ do
           schemaName <- getSchema
@@ -675,7 +725,247 @@ operationsSpec mkMessage mkResult runM = do
             (col "late" CBool)
       lateDeadline `shouldBe` [True]
 
+    it "does not claim past a live lease its stale summary misses" $ \env -> do
+      let key = "grp-stale-summary"
+      runM env $ for_ ["stale-head", "stale-next"] $ \name ->
+        void (HL.insertJob (defaultGroupedJob key (mkMessage name)))
+      length <$> claimJobs env 1 `shouldReturn` 1
+      runM env $ do
+        tbl <- groupsTable
+        void $
+          execStatement
+            ("UPDATE " <> tbl <> " SET in_flight_until = NULL, next_due = NOW() - interval '1 second' WHERE group_key = ?")
+            [pval CText key]
+      length <$> claimJobs env 1 `shouldReturn` 0
+
+    it "claims a due group behind more live leases with stale summaries than its candidate window" $ \env -> do
+      let staleKeys = map (\i -> "grp-stale-window-" <> T.pack (show i)) [1 .. 12 :: Int]
+          dueKey = "grp-due-behind-stale"
+      runM env $ for_ staleKeys $ \key -> void (HL.insertJob (defaultGroupedJob key (mkMessage key)))
+      length <$> claimJobs env 12 `shouldReturn` 12
+      Just due <- runM env (HL.insertJob (defaultGroupedJob dueKey (mkMessage dueKey)))
+      runM env $ do
+        schemaName <- getSchema
+        summaries <- groupsTable
+        let jobs = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
+        void $
+          execStatement
+            ("UPDATE " <> jobs <> " SET not_visible_until = NOW() - interval '1 minute' WHERE id = ?")
+            [pval CInt8 (primaryKey due)]
+        void $
+          execStatement
+            ( "UPDATE "
+                <> summaries
+                <> " SET in_flight_until = NOW() - interval '1 hour', next_due = NOW() - interval '1 hour'"
+                <> " WHERE group_key LIKE 'grp-stale-window-%'"
+            )
+            []
+      map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey due]
+
+    it "claims past a group whose lapsed lease an open transaction is extending" $ \env -> do
+      let key = "grp-extending"
+      runM env $ void (HL.insertJob (defaultGroupedJob key (mkMessage "extending-head")))
+      [holder] <- runM env (HL.claimNextVisibleJobs 1 1) :: IO [JobRead payload]
+      summaryHeld <- newEmptyMVar
+      extended <- newEmptyMVar
+      finish <- newEmptyMVar
+      let handler = runM env . withDbTransaction $ do
+            liftIO (takeMVar summaryHeld)
+            void (HL.setVisibilityTimeoutBatch 60 [holder])
+            liftIO (putMVar extended () >> takeMVar finish)
+      withAsync handler $ \handling -> do
+        whileInserting env key (liftIO (putMVar summaryHeld () >> takeMVar extended)) `shouldReturn` Just ()
+        outrank env key (primaryKey holder)
+        others <- for ["past-single", "past-batched"] $ \name -> do
+          Just other <- runM env (HL.insertJob (defaultJob (mkMessage name)))
+          pure (primaryKey other)
+        threadDelay 1_500_000
+        single <- claimJobs env 1
+        batched <- runM env (HL.claimNextVisibleJobsBatched 2 1 60) :: IO [NE.NonEmpty (JobRead payload)]
+        putMVar finish ()
+        wait handling
+        map primaryKey single <> concatMap (map primaryKey . NE.toList) batched `shouldBe` others
+      length <$> claimJobs env 1 `shouldReturn` 0
+
+    it "claims behind more groups than its candidate window while one transaction extends them" $ \env -> do
+      let keys = ["grp-held-" <> T.pack (show n) | n <- [10 .. 24 :: Int]]
+          urgent key = setPriority (-1) (defaultGroupedJob key (mkMessage key))
+      runM env $ void (HL.insertJobsBatch (map urgent keys))
+      held <- runM env (HL.claimNextVisibleJobs (length keys) 1) :: IO [JobRead payload]
+      length held `shouldBe` length keys
+      inserted <- newEmptyMVar
+      commit <- newEmptyMVar
+      extended <- newEmptyMVar
+      finish <- newEmptyMVar
+      let producer = runM env . withDbTransaction $ do
+            void (HL.insertJobsBatch (map urgent keys))
+            liftIO (putMVar inserted () >> takeMVar commit)
+          handler = runM env . withDbTransaction $ do
+            traverse_ (HL.setVisibilityTimeout 60) held
+            liftIO (putMVar extended () >> takeMVar finish)
+      withAsync producer $ \producing -> do
+        takeMVar inserted
+        withAsync handler $ \handling -> do
+          threadDelay 300_000
+          putMVar commit ()
+          wait producing
+          takeMVar extended
+          Just other <- runM env (HL.insertJob (defaultGroupedJob "grp-behind" (mkMessage "behind")))
+          threadDelay 1_200_000
+          claimed <- claimJobs env 1
+          putMVar finish ()
+          wait handling
+          map primaryKey claimed `shouldBe` [primaryKey other]
+
+    it "skips a group whose leases changed after its snapshot" $ \env -> do
+      let pausePoint = "summary.job_count > 0"
+          pauseLock = "(SELECT pg_advisory_xact_lock(7788110)::text)"
+          pausing = \case
+            Lit literal -> Lit (T.replace pausePoint (pausePoint <> " AND " <> pauseLock <> " IS NOT NULL") literal)
+            hole -> hole
+          lateCommit = do
+            held <- HL.claimNextVisibleJobs 1 0.2 :: m [JobRead payload]
+            void $ execQuery ("SELECT " <> pauseLock <> " AS locked") [] (col "locked" CText)
+            length held <$ liftIO (threadDelay 400_000)
+          pausedClaim = do
+            schemaName <- getSchema
+            let table = HL.queueTable @payload @m
+                ungated = Claim.ClaimAdmission {Claim.admitConcurrent = False, Claim.admitRateLimited = False}
+                claim = Claim.claimJobsBatchedSQL schemaName table ungated 1 1 60 UUID.nil
+            length <$> MA.executeQuery (mkQuery (map pausing (qPieces claim)) (qParams claim) (jobRowCodec table))
+      runM env $ void (HL.insertJob (defaultGroupedJob "grp-late-commit" (mkMessage "only")))
+      commitOnceWaitedOn env lateCommit pausedClaim `shouldReturn` (1, 0)
+      length <$> claimJobs env 1 `shouldReturn` 1
+
+  describe "a lapsed lease left behind by a later claim in its group" $ do
+    let refused env stale =
+          for_ stale $ \held -> do
+            runM env (HL.setVisibilityTimeout 60 held) `shouldReturn` 0
+            runM env (HL.setVisibilityTimeoutBatch 60 [held])
+              >>= (`shouldBe` [JobReclaimed (primaryKey held) (claimSeq held) (claimSeq held + 1)])
+            runM env (HL.ackJob held) `shouldReturn` 0
+        insertInto env key = runM env . void . HL.insertJob . defaultGroupedJob key . mkMessage
+
+    it "cannot renew or ack on its last attempt" $ \env -> do
+      let key = "grp-void-exhausted"
+      runM env $ void (HL.insertJob (setMaxAttempts (Just 1) (defaultGroupedJob key (mkMessage "last-attempt"))))
+      stale <- runM env (HL.claimNextVisibleJobs 1 1) :: IO [JobRead payload]
+      threadDelay 1_200_000
+      insertInto env key "next"
+      length <$> claimJobs env 1 `shouldReturn` 1
+      length stale `shouldBe` 1
+      refused env stale
+
+    it "cannot be renewed with a freshly read token" $ \env -> do
+      let key = "grp-void-reread"
+      runM env $ void (HL.insertJob (setMaxAttempts (Just 1) (defaultGroupedJob key (mkMessage "last-attempt"))))
+      stale <- runM env (HL.claimNextVisibleJobs 1 1) :: IO [JobRead payload]
+      length stale `shouldBe` 1
+      threadDelay 1_200_000
+      insertInto env key "next"
+      next <- claimJobs env 1
+      length next `shouldBe` 1
+      let renewReread =
+            for stale $ \held -> do
+              Just row <- runM env (HL.getJobById (primaryKey held)) :: IO (Maybe (JobRead payload))
+              runM env (HL.setVisibilityTimeout 60 row)
+      renewReread `shouldReturn` [0]
+      traverse_ (runM env . HL.ackJob) next
+      renewReread `shouldReturn` [0]
+
+    it "cannot be renewed once cleared by hand, even with its group idle" $ \env -> do
+      insertInto env "grp-void-self-cleared" "only"
+      held <- claimJobs env 1
+      traverse (runM env . HL.setVisibilityTimeout 0) held `shouldReturn` [1]
+      traverse (runM env . HL.setVisibilityTimeout 60) held `shouldReturn` [0]
+      length <$> claimJobs env 1 `shouldReturn` 1
+
+    it "can be renewed beside a job from the same claim" $ \env -> do
+      traverse_ (insertInto env "grp-void-same") ["first", "second"]
+      batches <- runM env (HL.claimNextVisibleJobsBatched 2 1 1) :: IO [NE.NonEmpty (JobRead payload)]
+      threadDelay 1_200_000
+      traverse (runM env . HL.setVisibilityTimeout 60) (concatMap NE.toList batches) `shouldReturn` [1, 1]
+
+    it "cannot renew or ack once a sibling outranks it" $ \env -> do
+      let key = "grp-void-outranked"
+      insertInto env key "first"
+      stale <- runM env (HL.claimNextVisibleJobs 1 1) :: IO [JobRead payload]
+      insertInto env key "sibling"
+      traverse_ (outrank env key . primaryKey) stale
+      threadDelay 1_200_000
+      next <- claimJobs env 1
+      length next `shouldBe` 1
+      map primaryKey next `shouldNotBe` map primaryKey stale
+      refused env stale
+
+    it "cannot renew or ack the rest of a batch" $ \env -> do
+      let key = "grp-void-batch"
+      traverse_ (insertInto env key) ["first", "second", "third"]
+      batches <- runM env (HL.claimNextVisibleJobsBatched 3 1 1) :: IO [NE.NonEmpty (JobRead payload)]
+      let stale = concatMap NE.toList batches
+      length stale `shouldBe` 3
+      threadDelay 1_200_000
+      taken <- map primaryKey <$> claimJobs env 1
+      length taken `shouldBe` 1
+      refused env (filter ((`notElem` taken) . primaryKey) stale)
+
+    it "cannot renew or ack a lease cleared by hand" $ \env -> do
+      let key = "grp-void-cleared"
+      insertInto env key "first"
+      stale <- claimJobs env 1
+      insertInto env key "sibling"
+      traverse_ (outrank env key . primaryKey) stale
+      traverse_ (runM env . HL.setVisibilityTimeout 0) stale
+      next <- claimJobs env 1
+      length next `shouldBe` 1
+      map primaryKey next `shouldNotBe` map primaryKey stale
+      refused env stale
+
+    it "cannot renew or ack once suspended and resumed" $ \env -> do
+      insertInto env "grp-void-suspended" "only"
+      stale <- runM env (HL.claimNextVisibleJobs 1 1) :: IO [JobRead payload]
+      length stale `shouldBe` 1
+      threadDelay 1_200_000
+      for_ stale $ \held -> do
+        runM env (HL.suspendJob @payload (primaryKey held)) `shouldReturn` 1
+        runM env (HL.resumeJob @payload (primaryKey held)) `shouldReturn` 1
+      refused env stale
+
+    it "is voided once, not by every later claim" $ \env -> do
+      let key = "grp-void-once"
+      traverse_ (insertInto env key) ["first", "second", "third"]
+      batches <- runM env (HL.claimNextVisibleJobsBatched 3 1 1) :: IO [NE.NonEmpty (JobRead payload)]
+      threadDelay 1_200_000
+      for_ [1, 2 :: Int] $ \_ -> claimJobs env 1 >>= traverse_ (runM env . HL.ackJob)
+      left <- claimJobs env 1
+      map claimSeq left `shouldBe` map ((+ 2) . claimSeq) (take 1 (concatMap NE.toList batches))
+
+    it "cannot be extended once force-cancelled, with a freshly read token" $ \env -> do
+      let key = "grp-void-flagged"
+      insertInto env key "flagged"
+      claimed <- claimJobs env 1
+      length claimed `shouldBe` 1
+      for_ claimed $ \held -> do
+        runM env (HL.forceCancelJob @payload (primaryKey held)) `shouldReturn` 1
+        Just flagged <- runM env (HL.getJobById (primaryKey held)) :: IO (Maybe (JobRead payload))
+        runM env (HL.setVisibilityTimeout 0 flagged) `shouldReturn` 1
+        insertInto env key "sibling"
+        length <$> claimJobs env 1 `shouldReturn` 1
+        runM env (HL.setVisibilityTimeout 60 flagged) `shouldReturn` 0
+
+    it "keeps its token while no sibling is claimed" $ \env -> do
+      insertInto env "grp-void-idle" "only"
+      held <- runM env (HL.claimNextVisibleJobs 1 1) :: IO [JobRead payload]
+      threadDelay 1_200_000
+      traverse (runM env . HL.setVisibilityTimeout 60) held `shouldReturn` [1]
+
   describe "setVisibilityTimeout" $ do
+    it "counts from the call, not from the start of its transaction" $ \env -> do
+      void $ runM env (HL.insertJob (defaultJob (mkMessage "late-extension")))
+      [held] <- claimJobs env 1
+      runM env (withDbTransaction (liftIO (threadDelay 2_500_000) >> HL.setVisibilityTimeout 2 held)) `shouldReturn` 1
+      length <$> claimJobs env 1 `shouldReturn` 0
+
     it "extends visibility timeout for retry" $ \env -> do
       let job = setGroupKey (Just "visibility-extend-test") $ defaultJob (mkMessage "Test")
 
@@ -736,6 +1026,55 @@ operationsSpec mkMessage mkResult runM = do
       -- Claimable again
       reclaimed <- claimJobs env 1
       length reclaimed `shouldBe` 1
+
+  describe "acking a finalizer while a DLQ retry restores its child" $ do
+    let suspendsFor name ack = it name $ \env -> do
+          Right (parent :| [child]) <-
+            runM env
+              $ HL.insertJobTree
+              $ JT.rollup
+                (defaultJob (mkMessage "retry-race-parent"))
+                (JT.leaf (defaultJob (mkMessage "retry-race-child")) :| [])
+          [claimedChild] <- claimJobs env 1
+          runM env (HL.moveToDLQ "boom" claimedChild) `shouldReturn` 1
+          [claimedParent] <- claimJobs env 1
+          primaryKey claimedParent `shouldBe` primaryKey parent
+          [dead] <- dlqAll env
+          (restored, acked) <-
+            commitOnceWaitedOn
+              env
+              (HL.retryFromDLQ (DLQ.dlqPrimaryKey dead) :: m (Maybe (JobRead payload)))
+              (ack claimedParent)
+          fmap primaryKey restored `shouldBe` Just (primaryKey child)
+          acked `shouldBe` (1 :: Int)
+          assertSuspended env (primaryKey parent)
+          [again] <- claimJobs env 1
+          primaryKey again `shouldBe` primaryKey child
+          runM env (HL.ackJob again) `shouldReturn` 1
+          map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey parent]
+    suspendsFor "suspends it through ackJob" (fmap fromIntegral . HL.ackJob)
+    suspendsFor "suspends it through ackJobsBatch" (fmap length . HL.ackJobsBatch . pure)
+
+  describe "a replace-dedup that waits on a finalizer gaining children" $ do
+    let keyed name = setDedupKey (Just (ReplaceDuplicate "replace-race")) (defaultJob (mkMessage name))
+        replaceOne = length <$> HL.insertJob (keyed "replacement")
+        replaceBatch = length <$> HL.insertJobsBatch [keyed "replacement"]
+        refusedBy name replace = do
+          it (name <> " refuses one that spawned") $ \env -> do
+            void $ runM env (HL.insertJob (keyed "original"))
+            [held] <- claimJobs env 1
+            let spawnAndAck = HL.spawnChildren held (defaultJob (mkMessage "spawned") :| []) >> HL.ackJob held
+            commitOnceWaitedOn env spawnAndAck replace `shouldReturn` (1, 0)
+            (fmap payload <$> getJob env (primaryKey held)) `shouldReturn` Just (mkMessage "original")
+            assertSuspended env (primaryKey held)
+          it (name <> " refuses one inserted with its tree") $ \env -> do
+            let tree = JT.rollup (keyed "original") (JT.leaf (defaultJob (mkMessage "leaf")) :| [])
+            (Right (parent :| _), replaced) <- commitOnceWaitedOn env (HL.insertJobTree tree) replace
+            replaced `shouldBe` 0
+            (fmap payload <$> getJob env (primaryKey parent)) `shouldReturn` Just (mkMessage "original")
+            assertSuspended env (primaryKey parent)
+    refusedBy "insertJob" replaceOne
+    refusedBy "insertJobsBatch" replaceBatch
 
   describe "ackJobsBatch" $ do
     it "settles two batches over the same parents concurrently without deadlocking" $ \env -> do
@@ -834,6 +1173,41 @@ operationsSpec mkMessage mkResult runM = do
       claimed' <- claimJobs env 10
       length claimed' `shouldBe` 3
 
+    it "keeps a longer lease and waits on no summary another transaction holds" $ \env -> do
+      let longKey = "grp-long-lease"
+          heldKey = "grp-held-extend"
+      runM env $ for_ [longKey, heldKey] $ \key -> void (HL.insertJob (defaultGroupedJob key (mkMessage key)))
+      claimed <- claimJobs env 2
+      length claimed `shouldBe` 2
+      for_ (filter ((== Just longKey) . groupKey) claimed) $ \job -> runM env (HL.setVisibilityTimeout 3600 job)
+      beat <- whileInserting env heldKey $ HL.setVisibilityTimeoutBatch 120 claimed
+      fmap (\results -> length [() | VisibilityExtended _ <- results]) beat `shouldBe` Just 2
+      leases <-
+        runM env $ do
+          schemaName <- getSchema
+          execQuery
+            ( "SELECT not_visible_until > NOW() + interval '600 seconds' AS long FROM "
+                <> Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
+                <> " WHERE group_key = ?"
+            )
+            [pval CText longKey]
+            (col "long" CBool)
+      leases `shouldBe` [True]
+
+    it "clears no lease while another transaction holds its group summary" $ \env -> do
+      let key = "grp-held-clear"
+      runM env $ void (HL.insertJob (defaultGroupedJob key (mkMessage "held-head")))
+      [claimedHead] <- claimJobs env 1
+      beat <- whileInserting env key $ HL.setVisibilityTimeoutBatch 0 [claimedHead]
+      beat `shouldBe` Just [VisibilityUnchanged (primaryKey claimedHead)]
+
+    it "leaves a cleared lease cleared" $ \env -> do
+      void $ runM env (HL.insertJob (defaultJob (mkMessage "cleared-lease")))
+      [job] <- claimJobs env 1
+      runM env (HL.setVisibilityTimeoutBatch 0 [job]) `shouldReturn` [VisibilityExtended (primaryKey job)]
+      runM env (HL.setVisibilityTimeoutBatch 120 [job]) `shouldReturn` [VisibilityUnchanged (primaryKey job)]
+      length <$> claimJobs env 1 `shouldReturn` 1
+
     it "returns JobGone for manually acked jobs (not an error)" $ \env -> do
       -- A batch handler acks some jobs before the heartbeat fires.
       let jobs = [defaultJob (mkMessage $ "Job" <> T.pack (show index)) | index <- [1 .. 5 :: Int]]
@@ -887,7 +1261,7 @@ operationsSpec mkMessage mkResult runM = do
       assertSuspended env (primaryKey parent)
 
       runM env (HL.setVisibilityTimeoutBatch 120 [claimedParent])
-        >>= (`shouldBe` [JobSuspended (primaryKey parent)])
+        >>= (`shouldBe` [JobReclaimed (primaryKey parent) (claimSeq claimedParent) (claimSeq claimedParent + 1)])
 
     it "re-suspends a finalizer in retry backoff when a DLQ retry restores its child" $ \env -> do
       Right (parent :| [_child]) <-

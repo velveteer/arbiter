@@ -33,11 +33,14 @@ import Arbiter.Core.Job.Types
   ( DedupKey (..)
   , JobRead
   , JobWrite
+  , claimSeq
+  , claimedBy
   , defaultGroupedJob
   , defaultJob
   , payload
   , primaryKey
   , setDedupKey
+  , setMaxAttempts
   )
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
@@ -141,6 +144,7 @@ concurrencyLimitSpec runM = do
       enqueue env jobs = void (runM env (HL.insertJobsBatch jobs) :: IO [JobRead CLPayload])
       -- Claims are attributed.
       claimAs env = runM env (HL.claimNextVisibleJobsAs 100 60 wid) :: IO [JobRead CLPayload]
+      rowOf env held = runM env (HL.getJobById (primaryKey held)) :: IO (Maybe (JobRead CLPayload))
       ackAll env jobs = runM env (traverse_ HL.ackJob jobs)
       retryAll env jobs = runM env (traverse_ (HL.updateJobForRetry 60 "boom") jobs)
       nackAll env jobs = runM env (traverse_ HL.nackJob jobs)
@@ -531,6 +535,52 @@ concurrencyLimitSpec runM = do
     others <- claimAs env
     map primaryKey others `shouldNotContain` [primaryKey held]
     length others `shouldBe` 1
+
+  it "a claim that voids a lapsed sibling frees its key once" $ \env -> do
+    seed env 5
+    enqueue env [setMaxAttempts (Just 1) (groupedJob "g-void" "void" "a")]
+    stale <- claimAs env
+    length stale `shouldBe` 1
+    timeOut env 120
+    enqueue env [groupedJob "g-void" "void" "b", groupedJob "g-void" "void" "b"]
+    for_ [1, 2 :: Int] $ \_ -> do
+      next <- claimAs env
+      length next `shouldBe` 1
+      inFlight env (fullKey "void" "a") `shouldReturn` Just 0
+      inFlight env (fullKey "void" "b") `shouldReturn` Just 1
+      left <- traverse (rowOf env) stale
+      map (fmap claimedBy) left `shouldBe` map (const (Just Nothing)) stale
+      map (fmap claimSeq) left `shouldBe` map (Just . (+ 1) . claimSeq) stale
+      ackAll env next
+
+  it "a claim that voids a lapsed sibling never waits on its key" $ \env -> do
+    seed env 5
+    enqueue env [setMaxAttempts (Just 1) (groupedJob "g-busy" "busy" "a")]
+    stale <- claimAs env
+    timeOut env 120
+    enqueue env [groupedJob "g-busy" "busy" "b"]
+    held <- newEmptyMVar
+    release <- newEmptyMVar
+    holding <- async . runM env . withDbTransaction $ do
+      schema <- getSchema
+      void $
+        execStatement
+          ("UPDATE " <> arbiterConcurrencyTable schema <> " SET in_flight = in_flight WHERE concurrency_key = ?")
+          [pval CText (fullKey "busy" "a")]
+      liftIO (putMVar held () >> takeMVar release)
+    takeMVar held
+    next <- timeout 10_000_000 (claimAs env)
+    putMVar release ()
+    wait holding
+    fmap length next `shouldBe` Just 1
+    inFlight env (fullKey "busy" "a") `shouldReturn` Just 1
+    -- The old holder reads the moved token back. Its extension is still refused.
+    reread <- traverse (rowOf env) stale
+    map (fmap claimSeq) reread `shouldBe` map (Just . (+ 1) . claimSeq) stale
+    for_ reread . traverse_ $ \row -> do
+      claimedBy row `shouldBe` Just wid
+      runM env (HL.setVisibilityTimeout 60 row) `shouldReturn` 0
+      runM env (HL.setVisibilityTimeoutBatch 60 [row]) `shouldReturn` [HL.VisibilityUnchanged (primaryKey row)]
 
   it "pausing the children of a parent frees the keys of lapsed leases" $ \env -> do
     seed env 1

@@ -17,5 +17,5 @@ void $ clearConcurrencyLimit syncPolicy  -- back to the declared limit
 ```
 
 > [!IMPORTANT]
-> A job holds its slot from claim until ack, retry, nack or reclaim. A lease
-> expiry does not release it.
+> A job holds its slot from claim until ack, retry, nack, suspend or reclaim. A
+> lease expiry does not release it. A later claim in the job's group does.

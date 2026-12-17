@@ -9,7 +9,7 @@ charge = Arb.defaultJob (ChargeOrder orderId)
 sync = Arb.defaultJob (SyncSettings accountId newSettings)
   & Arb.setDedupKey (Just $ Arb.ReplaceDuplicate ("sync-" <> accountIdText))
 
--- Nothing when skipped, or when the queued job can't be replaced (in flight, flagged for cancel, under another parent, or has children)
+-- Nothing when skipped, or when the queued job can't be replaced (in flight, flagged for cancel, under another parent, has children, or is a suspended finalizer)
 mJob <- Arb.insertJob sync
 ```
 

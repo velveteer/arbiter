@@ -774,9 +774,9 @@ reconcileAndPruneConcurrency schemaName tableNames = do
 
 -- | Insert a job, returning it with its database-generated fields. 'Nothing' when an
 -- @IgnoreDuplicate@ key already exists, or a @ReplaceDuplicate@ one names a job that is
--- in flight (claimed under a live lease), force-cancel-flagged, has a different parent, or
--- has children (DLQ children count). Parent and rollup state come from
--- 'Arbiter.Core.JobTree.insertJobTree'.
+-- in flight (claimed under a live lease), force-cancel-flagged, has a different parent,
+-- has children (DLQ children count), or is a suspended finalizer. Parent and rollup state
+-- come from 'Arbiter.Core.JobTree.insertJobTree'.
 insertJob
   :: forall m payload
    . (JobPayload payload, MonadArbiter m)
@@ -1051,7 +1051,8 @@ archivesOnAck = any (> 0) . archiveFor
 
 -- | Ack a completed job. Deletes a childless job, suspends a parent whose children are
 -- still running, and wakes a parent whose last child finished. A child's ack takes
--- the parent's advisory lock. Returns 1, or 0 for a job gone or reclaimed.
+-- the parent's advisory lock, and a finalizer's takes its own. Returns 1, or 0 for a job
+-- gone or reclaimed.
 ackJob
   :: forall m payload
    . (MonadArbiter m)
@@ -1133,7 +1134,7 @@ noStagedCapacities = 0
 -- | 'ackJob' inside the caller's transaction, over staged statements.
 ackJobWith :: (MonadArbiter m) => AckStatements -> JobRead payload -> m Int64
 ackJobWith statements job = do
-  ackParents statements [parentId job]
+  lockForAck statements [job]
   countOr0Prepared (ackFor statements (archivesOnAck job) (primaryKey job) (claimSeq job))
 
 -- | The distinct parents named, ascending.
@@ -1168,9 +1169,12 @@ lockJobsAndParents :: (MonadArbiter m) => SchemaName -> TableName -> [(Int64, Ma
 lockJobsAndParents schemaName tableName pairs =
   lockJobParents schemaName tableName ([Just jobId | (jobId, _) <- pairs] <> map snd pairs)
 
--- | 'lockJobParents' on the table the ack statements name.
-ackParents :: (MonadArbiter m) => AckStatements -> [Maybe Int64] -> m ()
-ackParents statements = lockJobParents (ackSchema statements) (ackTable statements)
+-- | Take the advisory locks of the jobs' parents and of the finalizers among them. A DLQ
+-- retry under a finalizer holds its lock, and the ack then sees the restored child.
+lockForAck :: (MonadArbiter m) => AckStatements -> [JobRead payload] -> m ()
+lockForAck statements jobs =
+  lockJobParents (ackSchema statements) (ackTable statements) $
+    map parentId jobs <> [Just (primaryKey job) | job <- jobs, isRollup job]
 
 -- | Read a job's parent and take the advisory locks of both, before any row lock.
 lockParentAndSelf :: (MonadArbiter m) => SchemaName -> TableName -> Int64 -> m (Maybe Int64)
@@ -1236,8 +1240,8 @@ tryResumeParent (TreesLocked _) schemaName tableName pid =
     MA.executeStatement
       (Tmpl.tryWakeAncestorSQL schemaName tableName pid)
 
--- | 'ackJob' over a batch in one statement, locking the distinct parents to serialize
--- with concurrent sibling acks.
+-- | 'ackJob' over a batch in one statement, taking every advisory lock in one ordered
+-- pass to serialize with concurrent sibling acks.
 ackJobsBatch
   :: forall m payload
    . (MonadArbiter m)
@@ -1252,7 +1256,7 @@ ackJobsBatch schemaName tableName = withDbTransaction . ackJobsBatchWith (mkAckS
 ackJobsBatchWith :: (MonadArbiter m) => AckStatements -> [JobRead payload] -> m [Int64]
 ackJobsBatchWith _ [] = pure []
 ackJobsBatchWith statements jobs = do
-  ackParents statements (map parentId jobs)
+  lockForAck statements jobs
   MA.executeQueryPrepared (ackBatchFor statements (any archivesOnAck jobs) (map primaryKey jobs) (map claimSeq jobs))
 
 -- | Extend a job's visibility timeout. Matches the claim token only.
@@ -1265,9 +1269,11 @@ setVisibilityTimeout
   -- ^ Timeout in seconds
   -> JobRead payload
   -> m Int64
-  -- ^ Rows updated. 0 for a row that is gone, reclaimed, or suspended.
+  -- ^ Rows updated. 0 for a row that is gone, reclaimed, voided or suspended, and for an
+  -- extension of a cancel-flagged row, a visible unheld row, a cleared lease or a lapsed
+  -- lease beside another claim's live one.
 setVisibilityTimeout schemaName tableName timeout job =
-  MA.executeStatement
+  countOr0
     (Tmpl.setVisibilityTimeoutSQL schemaName tableName (realToFrac timeout) (primaryKey job) (claimSeq job))
 
 -- | What a batch visibility update found for one job.
@@ -1288,8 +1294,8 @@ data VisibilityUpdateInfo = VisibilityUpdateInfo
   deriving stock (Eq, Generic, Show)
 
 -- | 'setVisibilityTimeout' over a batch, reporting each row through 'VisibilityUpdateInfo'.
--- Each row must also match its holder. A row whose row lock or group lock is busy is
--- not extended.
+-- Each row must also match its holder. A row whose row lock is busy is not changed, nor
+-- is a lease cleared while its group summary is busy.
 setVisibilityTimeoutBatch
   :: forall m payload
    . (MonadArbiter m)
@@ -2631,7 +2637,7 @@ deleteCancelledJobs schemaName tableName scope
               [(primaryKey job, claimSeq job) | job <- jobs, locked (primaryKey job)]
         )
 
--- | Suspend a job, making it unclaimable. Refuses an in-flight job.
+-- | Suspend a job, making it unclaimable, and void a lapsed claim. Refuses an in-flight job.
 suspendJob
   :: (MonadArbiter m)
   => SchemaName

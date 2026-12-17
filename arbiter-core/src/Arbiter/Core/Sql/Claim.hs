@@ -22,6 +22,7 @@ import NeatInterpolation (text)
 import Arbiter.Core.Admission (effectivePolicyCol)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyPoliciesTable, arbiterConcurrencyTable)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueGroupsTable, jobQueueTable)
+import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitPoliciesTable, arbiterRateLimitsTable, bucketSeedInsert)
 import Arbiter.Core.Sql.Jobs (claimablePred, jobReadColumns)
 import Arbiter.Core.Sql.QQ (sql)
@@ -112,37 +113,75 @@ gatedHeadPred tbl groupKey batchLimit headGate =
     )
   |]
 
+-- | Whether a job's holder has no live lease but could still renew it. A cancel flag has
+-- already moved the claim token.
+lapsedLeasePred :: Text -> Text
+lapsedLeasePred alias =
+  [text|
+    ${alias}.claimed_by IS NOT NULL
+    AND (${alias}.not_visible_until IS NULL OR ${alias}.not_visible_until <= NOW())
+    AND NOT ${alias}.suspended
+    AND ${alias}.cancel_requested_at IS NULL
+    AND ${alias}.attempts > 0
+  |]
+
 -- | Candidate stage one. Groups with ready or due work, locked and reduced
 -- to each head row. A gated group is judged on the row its next batch would take.
+-- A group whose job rows hold a live lease is skipped before either source's limit. A
+-- lease extension leaves a summary locked by another transaction behind. A group whose
+-- leases changed after this claim's snapshot is skipped too, because the claim reads its
+-- job rows as of that snapshot. A group is also skipped, before it takes a slot, unless
+-- this claim locks every lapsed or cleared lease in it. A row it cannot lock may be one
+-- its holder is extending. OFFSET 0 keeps the live-lease probes correlated.
 groupCandidateCtes :: Text -> Text -> Text -> Text -> Text
 groupCandidateCtes groupsTbl tbl overfetch headGate =
   let claimable = claimablePred "job"
+      inFlight = inFlightPredicate "live."
+      lapsed = lapsedLeasePred "lapsed"
    in [text|
     group_candidates AS (
       (
-        SELECT candidate_group.group_key FROM ${groupsTbl} candidate_group
+        SELECT candidate_group.group_key, candidate_group.in_flight_until FROM ${groupsTbl} candidate_group
         WHERE ready_count > 0 AND in_flight_until IS NULL
           ${headGate}
+          AND NOT EXISTS (
+            SELECT 1 FROM ${tbl} live
+            WHERE live.group_key = candidate_group.group_key AND ${inFlight}
+            OFFSET 0
+          )
         ORDER BY min_priority ASC, min_id ASC
         LIMIT ${overfetch}
       )
       UNION
       (
-        SELECT candidate_group.group_key FROM ${groupsTbl} candidate_group
+        SELECT candidate_group.group_key, candidate_group.in_flight_until FROM ${groupsTbl} candidate_group
         WHERE next_due <= NOW()
           ${headGate}
+          AND NOT EXISTS (
+            SELECT 1 FROM ${tbl} live
+            WHERE live.group_key = candidate_group.group_key AND ${inFlight}
+            OFFSET 0
+          )
         ORDER BY next_due ASC
         LIMIT ${overfetch}
       )
     ),
     eligible_groups AS (
       SELECT summary.group_key FROM ${groupsTbl} summary
-      WHERE summary.group_key IN (SELECT group_key FROM group_candidates)
-        AND summary.job_count > 0
+      INNER JOIN group_candidates candidate ON candidate.group_key = summary.group_key
+      WHERE summary.job_count > 0
+        AND summary.in_flight_until IS NOT DISTINCT FROM candidate.in_flight_until
         AND (summary.in_flight_until IS NULL OR summary.in_flight_until <= NOW())
       ORDER BY summary.min_priority ASC, summary.min_id ASC
       LIMIT ${overfetch}
-      FOR UPDATE SKIP LOCKED
+      FOR UPDATE OF summary SKIP LOCKED
+    ),
+    lapsed_held AS MATERIALIZED (
+      SELECT lapsed.id, lapsed.group_key, lapsed.concurrency_key
+      FROM eligible_groups eligible
+      INNER JOIN ${tbl} lapsed ON lapsed.group_key = eligible.group_key
+      WHERE ${lapsed}
+      FOR UPDATE OF lapsed SKIP LOCKED
     ),
     eligible_heads AS (
       SELECT eligible.group_key, head.min_priority, head.min_id
@@ -155,6 +194,12 @@ groupCandidateCtes groupsTbl tbl overfetch headGate =
         ORDER BY job.priority ASC, job.id ASC
         LIMIT 1
       ) head
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${tbl} lapsed
+        WHERE lapsed.group_key = eligible.group_key
+          AND ${lapsed}
+          AND lapsed.id NOT IN (SELECT id FROM lapsed_held)
+      )
     )
   |]
 
@@ -548,15 +593,49 @@ decisionCte admission =
       ),
     |]
 
--- | The @claimed@ UPDATE and the final SELECT, over the CTEs rendered before them.
-claimStatement :: ClaimAdmission -> Text -> Text -> Text -> UUID -> Query ()
-claimStatement admission tbl timeout ctes claimant =
+-- | The @claimed@ UPDATE and the final SELECT, over the CTEs rendered before them. The
+-- @voided@ UPDATE moves the token of every lapsed lease left behind in a claimed group.
+-- Its old holder can no longer renew it beside the new claim. It also clears the holder,
+-- which marks the row as voided for later claims. A row keeps its holder while another
+-- transaction holds its concurrency key's count row, and a later claim voids it again.
+claimStatement :: ClaimAdmission -> Text -> Text -> Text -> Text -> UUID -> Query ()
+claimStatement admission tbl concTbl timeout ctes claimant =
   let claimed = claimedCte admission tbl timeout claimant
       admitFilter = mwhen (admitRateLimited admission) (" WHERE _admit" :: Text)
+      leftBehind =
+        [text|
+          SELECT held.id FROM lapsed_held held
+          WHERE held.group_key IN (SELECT group_key FROM claimed${admitFilter})
+            AND held.id NOT IN (SELECT id FROM claimed)
+        |]
+      voidedCounts =
+        mwhen
+          (admitConcurrent admission)
+          [text|
+            voided_counts AS MATERIALIZED (
+              SELECT counts.concurrency_key FROM ${concTbl} counts
+              WHERE counts.concurrency_key IN (
+                SELECT keyed.concurrency_key FROM lapsed_held keyed WHERE keyed.id IN (${leftBehind})
+              )
+              FOR UPDATE SKIP LOCKED
+            ),
+          |]
+      countHeld =
+        mwhen
+          (admitConcurrent admission)
+          ("OR job.concurrency_key IN (SELECT concurrency_key FROM voided_counts)" :: Text)
    in [sql|
         WITH
         ${ctes}
-        ${claimed}
+        ${claimed},
+        ${voidedCounts}
+        voided AS (
+          UPDATE ${tbl} job
+          SET claim_seq = job.claim_seq + 1,
+              claimed_by = CASE WHEN job.concurrency_key IS NULL ${countHeld} THEN NULL ELSE job.claimed_by END,
+              updated_at = NOW()
+          WHERE job.id = ANY(ARRAY(${leftBehind}))
+        )
         SELECT ${jobReadColumns} FROM claimed${admitFilter} ORDER BY priority ASC, id ASC
       |]
 
@@ -666,4 +745,4 @@ claimJobsBatchedSQL schemaName tableName admission batchSize maxBatches timeoutS
           ${rlSpend}
           ${decision}
         |]
-   in claimStatement admission tbl timeout ctes
+   in claimStatement admission tbl concTbl timeout ctes

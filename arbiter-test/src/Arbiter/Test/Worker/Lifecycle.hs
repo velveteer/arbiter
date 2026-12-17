@@ -44,10 +44,13 @@ import Arbiter.Worker
   , defaultMaintenanceConfig
   , mergedChildResults
   , runMaintenancePass
+  , runWorkerPools
+  , withMaintenance
   )
 import Arbiter.Worker.Config
   ( MaintenanceOp (..)
   , WorkerConfig (..)
+  , WorkerPoolCrashed (..)
   , ackAll
   , ackAllWith
   , ackWith
@@ -65,7 +68,7 @@ import Arbiter.Worker.Pool (runWorkerPool)
 import Arbiter.Worker.Reaper (runReaperOp)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (SomeException, finally, throwIO, try)
+import Control.Exception (AsyncException (StackOverflow), SomeException, finally, throwIO, try)
 import Control.Monad (replicateM, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson qualified as Aeson
@@ -487,6 +490,70 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         shutdownWorkerPool cfg
         rerun <- timeout 10_000_000 (runM env $ runWorkerPool cfg)
         rerun `shouldBe` Just ()
+
+      it "throws once a worker thread dies, after draining the others" $ \env -> do
+        slowStarted <- newEmptyMVar
+        finished <- newIORef (0 :: Int)
+        let slow = mkSimple "thread-death-survivor"
+            handler :: JobRead payload -> m ()
+            handler job
+              | payload job == slow =
+                  liftIO (putMVar slowStarted () >> threadDelay inFlightJobMicros >> bumpRef finished)
+              | otherwise = liftIO (takeMVar slowStarted >> throwIO StackOverflow)
+        void $ runM env (HL.insertJobsBatch (map defaultJob [slow, mkSimple "thread-death"]))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        result <-
+          timeout 30_000_000 . try @WorkerPoolCrashed . runM env $
+            runWorkerPool config {workerCount = 2, pollInterval = 0.1}
+        fmap (either (const True) (const False)) result `shouldBe` Just True
+        readIORef finished `shouldReturn` 1
+
+      it "throws when the only worker thread dies with a backlog queued" $ \env -> do
+        let handler :: JobRead payload -> m ()
+            handler _ = liftIO (throwIO StackOverflow)
+        void $ runM env (HL.insertJobsBatch (replicate 20 (defaultJob (mkSimple "thread-death-backlog"))))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        result <-
+          timeout 30_000_000 . try @WorkerPoolCrashed . runM env $
+            runWorkerPool config {pollInterval = 0.1, gracefulShutdownTimeout = Nothing}
+        fmap (either (const True) (const False)) result `shouldBe` Just True
+
+      it "throws once the reaper dies, after draining the pools" $ \env -> do
+        slowStarted <- newEmptyMVar
+        finished <- newIORef (0 :: Int)
+        let handler :: JobRead payload -> m ()
+            handler _ = liftIO (putMVar slowStarted () >> threadDelay inFlightJobMicros >> bumpRef finished)
+            dying maintenance =
+              maintenance
+                { maintenanceInterval = 0.1
+                , onMaintenance = \_ _ -> liftIO (takeMVar slowStarted >> throwIO StackOverflow)
+                }
+        void $ runM env (HL.insertJob (defaultJob (mkSimple "reaper-death")))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        result <-
+          timeout 30_000_000 . try @WorkerPoolCrashed . runM env $
+            runWorkerPools (withMaintenance dying config {pollInterval = 0.1})
+        fmap (either (const True) (const False)) result `shouldBe` Just True
+        readIORef finished `shouldReturn` 1
+
+    describe "Lease renewal" $ do
+      it "renews a grouped lease while its own transaction holds the group summary" $ \env -> do
+        holderRuns <- newIORef (0 :: Int)
+        followUps <- newIORef (0 :: Int)
+        let holder = mkSimple "summary-holder"
+            handler :: JobRead payload -> m ()
+            handler job
+              | payload job == holder = do
+                  liftIO (bumpRef holderRuns)
+                  void $ HL.insertJob (setGroupKey (Just "held-summary") (defaultJob (mkSimple "summary-follow-up")))
+                  liftIO (threadDelay pastLeaseMicros)
+              | otherwise = liftIO (bumpRef followUps)
+        void $ runM env (HL.insertJob (setGroupKey (Just "held-summary") (defaultJob holder)))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        let cfg = config {pollInterval = 0.1, visibilityTimeout = 2, jobHeartbeatInterval = 0.5}
+        withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
+          waitUntil 30_000 $ (== 1) <$> readIORef followUps
+        readIORef holderRuns `shouldReturn` 1
 
     describe "Batched Job Mode" $ do
       it "ackAll skips a job reclaimed mid-batch" $ \env -> do
@@ -1109,7 +1176,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         let handler :: JobRead payload -> m ()
             handler _job = pure ()
         baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
-        let config = baseConfig {workerCount = 1, pollInterval = 0.1}
+        let config = baseConfig {workerCount = 1, pollInterval = 0.1, workerHeartbeatInterval = 0.5}
 
         withLinkedAsync (runM env $ runWorkerPool config) $ \_ -> do
           waitUntil 5_000 $ (== Running) <$> getWorkerState config
@@ -1873,6 +1940,10 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 -- | A handler run shorter than the graceful-shutdown timeout.
 inFlightJobMicros :: Int
 inFlightJobMicros = 2_000_000
+
+-- | A handler run that outlasts a 2s lease several times over.
+pastLeaseMicros :: Int
+pastLeaseMicros = 6_000_000
 
 -- | A handler run longer than the graceful-shutdown timeout.
 overrunJobMicros :: Int

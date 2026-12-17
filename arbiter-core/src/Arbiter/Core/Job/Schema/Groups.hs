@@ -340,12 +340,30 @@ groupsDeleteFunction funcName groupsTbl tbl =
     ${dollarQuote} LANGUAGE plpgsql;
   |]
 
+-- | Whether an updated row only pushed out its own lease: same group, holder and
+-- claim, every other summary input unchanged. NULL when either deadline is NULL.
+leaseExtendedPredicate :: Text
+leaseExtendedPredicate =
+  "(n.group_key IS NOT DISTINCT FROM o.group_key"
+    <> " AND n.claimed_by IS NOT NULL AND n.claimed_by IS NOT DISTINCT FROM o.claimed_by"
+    <> " AND n.claim_seq = o.claim_seq"
+    <> " AND n.not_visible_until > o.not_visible_until"
+    <> " AND n.priority IS NOT DISTINCT FROM o.priority"
+    <> " AND n.suspended IS NOT DISTINCT FROM o.suspended"
+    <> " AND n.attempts IS NOT DISTINCT FROM o.attempts"
+    <> " AND n.max_attempts IS NOT DISTINCT FROM o.max_attempts"
+    <> " AND n.cancel_requested_at IS NOT DISTINCT FROM o.cancel_requested_at"
+    <> " AND n.throttled_until IS NOT DISTINCT FROM o.throttled_until)"
+
 -- | Updated rows keep their group unless a dedup replace moved them. A moved row
 -- leaves the old summary and merges into the new one. Counts come from the
--- transition tables. Everything else comes from the snapshot lookups.
+-- transition tables. Everything else comes from the snapshot lookups. A statement
+-- that only extends leases skips each summary another transaction holds, which the
+-- next extension or the reaper corrects.
 groupsUpdateFunction :: Text -> Text -> Text -> Text
 groupsUpdateFunction funcName groupsTbl tbl =
   let valueChanged = summaryValueChanged
+      leaseExtended = leaseExtendedPredicate
       changed = "n.group_key IS DISTINCT FROM o.group_key OR " <> valueChanged
       readyOld = readyPredicate "o."
       readyNew = readyPredicate "n."
@@ -384,6 +402,24 @@ groupsUpdateFunction funcName groupsTbl tbl =
             WHERE n.group_key IS NOT NULL AND o.group_key IS DISTINCT FROM n.group_key
             GROUP BY n.group_key
           |]
+      extendedLock =
+        [text|
+          SELECT array_agg(free.group_key) INTO held_keys
+          FROM (
+            SELECT held.group_key FROM ${groupsTbl} held
+            WHERE held.group_key IN (
+              SELECT n.group_key FROM new_table n JOIN old_table o ON o.id = n.id
+              WHERE n.group_key IS NOT NULL AND (${changed})
+            )
+            ORDER BY held.group_key
+            FOR UPDATE SKIP LOCKED
+          ) free
+        |]
+      extendedUpdate =
+        groupsSnapshotUpdate
+          groupsTbl
+          tbl
+          "SELECT held.group_key, 0 AS count_delta, 0 AS ready_delta FROM unnest(held_keys) AS held(group_key)"
       sameGroupUpdate =
         groupsSnapshotUpdate
           groupsTbl
@@ -400,6 +436,8 @@ groupsUpdateFunction funcName groupsTbl tbl =
    in [text|
     CREATE OR REPLACE FUNCTION ${funcName}()
     RETURNS TRIGGER AS ${dollarQuote}
+    DECLARE
+      held_keys text[];
     BEGIN
       IF NOT EXISTS (SELECT 1 FROM new_table WHERE group_key IS NOT NULL LIMIT 1)
          AND NOT EXISTS (SELECT 1 FROM old_table WHERE group_key IS NOT NULL LIMIT 1) THEN
@@ -412,6 +450,20 @@ groupsUpdateFunction funcName groupsTbl tbl =
           AND (${changed})
         LIMIT 1
       ) THEN
+        RETURN NULL;
+      END IF;
+
+      IF NOT EXISTS (
+        SELECT 1 FROM new_table n JOIN old_table o ON o.id = n.id
+        WHERE (n.group_key IS NOT NULL OR o.group_key IS NOT NULL)
+          AND (${changed})
+          AND NOT COALESCE(${leaseExtended}, FALSE)
+        LIMIT 1
+      ) THEN
+        ${extendedLock};
+        IF held_keys IS NOT NULL THEN
+          ${extendedUpdate}
+        END IF;
         RETURN NULL;
       END IF;
 

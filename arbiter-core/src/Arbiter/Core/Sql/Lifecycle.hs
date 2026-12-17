@@ -20,8 +20,10 @@ module Arbiter.Core.Sql.Lifecycle
 import Data.Int (Int32, Int64)
 import Data.Text (Text)
 import Data.Time (UTCTime)
+import NeatInterpolation (text)
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueGroupsTable, jobQueueTable)
+import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
 import Arbiter.Core.Job.Types (JobRead, claimSeq, claimedBy, primaryKey)
 import Arbiter.Core.Sql.Archive (archiveAckCte)
 import Arbiter.Core.Sql.Groups (settleGroupLocksCte)
@@ -122,25 +124,65 @@ smartAckJobsBatchSQL schemaName tableName archiveEnabled =
         CROSS JOIN (SELECT count(*) FROM group_locks) held
       |]
 
--- | Extend a job's visibility timeout. Matches on the claim token and does not check
--- the holder. Suspended rows hold no lease. @secs@ at or below 0 clears the lease.
-setVisibilityTimeoutSQL :: SchemaName -> TableName -> Double -> Int64 -> Int64 -> Query ()
-setVisibilityTimeoutSQL schemaName tableName secs jobId cseq =
-  let tbl = jobQueueTable schemaName tableName
-      leaseUntil = leaseDeadline secs
-   in [sql|
-        UPDATE ${tbl}
-        SET not_visible_until = ${leaseUntil},
-            updated_at = NOW()
-        WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8} AND NOT suspended
+-- | Whether a positive extension may push out the row: its deadline is still ahead, or has
+-- passed while the row names a holder and no other claim holds a live lease in its group.
+-- Reads the clock, which passes the deadline inside a long transaction too. Jobs taken by
+-- one claim share its holder and time.
+extendablePred :: Text -> Text
+extendablePred tbl =
+  let inFlight = inFlightPredicate "live."
+   in [text|
+        (job.not_visible_until > clock_timestamp()
+         OR (job.not_visible_until IS NOT NULL AND job.claimed_by IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM ${tbl} live
+           WHERE live.group_key = job.group_key AND live.id <> job.id
+             AND ${inFlight}
+             AND live.claimed_by IS NOT NULL
+             AND (live.claimed_by, live.last_attempted_at)
+                 IS DISTINCT FROM (job.claimed_by, job.last_attempted_at)
+         )))
       |]
 
--- | 'setVisibilityTimeoutSQL' over a batch, for the heartbeat. Extends every job still
+-- | Extend a job's visibility timeout. Matches on the claim token and does not check
+-- the holder. Suspended rows hold no lease. @secs@ at or below 0 clears the lease. A
+-- cancel-flagged row's lease can be cleared but not extended. A cleared lease stays
+-- cleared, and 'extendablePred' limits the extension of a lapsed one.
+-- Waits for the group summary after updating the row, in the triggers' lock order, and
+-- holds it until the transaction ends. Returns the number of rows updated.
+setVisibilityTimeoutSQL :: SchemaName -> TableName -> Double -> Int64 -> Int64 -> Query Int64
+setVisibilityTimeoutSQL schemaName tableName secs jobId cseq =
+  let tbl = jobQueueTable schemaName tableName
+      groupsTbl = jobQueueGroupsTable schemaName tableName
+      leaseUntil = leaseDeadline secs
+      extendable = extendablePred tbl
+      extending = mwhen (secs > 0) [sql|AND job.cancel_requested_at IS NULL AND ${extendable}|]
+   in [sql|
+        WITH updated AS (
+          UPDATE ${tbl} job
+          SET not_visible_until = ${leaseUntil},
+              updated_at = NOW()
+          WHERE job.id = #{jobId :: CInt8} AND job.claim_seq = #{cseq :: CInt8} AND NOT job.suspended
+            ${extending}
+          RETURNING job.group_key
+        ),
+        group_locks AS (
+          SELECT 1 FROM ${groupsTbl} held
+          WHERE held.group_key IN (SELECT group_key FROM updated)
+          FOR UPDATE
+        )
+        SELECT @{updated_rows :: CInt8}
+        FROM (SELECT count(*) AS updated_rows FROM updated) counted
+        CROSS JOIN (SELECT count(*) FROM group_locks) held
+      |]
+
+-- | 'setVisibilityTimeoutSQL' over a batch, for the heartbeat. Updates every job still
 -- under this claim, held by the same worker and unsuspended, and reports per row whether
 -- the update landed alongside its claim token, holder, cancel flag and suspension.
--- @secs@ at or below 0 clears the lease. The statement never waits on a lock. It takes
--- the group summaries first, then the rows, both with SKIP LOCKED, and a row whose
--- summary or row is busy reads back unchanged. The caller attaches the row decoder.
+-- A positive @secs@ only moves an existing lease later. It keeps a longer lease and leaves a
+-- cleared one cleared. It does not extend a cancel-flagged row. @secs@ at or below 0 clears
+-- the lease. The statement never waits on a lock. A row another transaction holds reads
+-- back unchanged, as does a clear whose group summary another transaction holds. The
+-- caller attaches the row decoder.
 setVisibilityTimeoutBatchSQL :: SchemaName -> TableName -> Double -> [JobRead payload] -> Query ()
 setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
   let tbl = jobQueueTable schemaName tableName
@@ -153,6 +195,34 @@ setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
             cseq = claimSeq job
             holder = claimedBy job
          in [sql|(#{jid :: CInt8}, #{cseq :: CInt8}, #{holder :: Maybe CUuid})|]
+      clearing = secs <= 0
+      groupLocks =
+        mwhen
+          clearing
+          [sql|
+        held_groups AS MATERIALIZED (
+          SELECT group_key FROM ${groupsTbl}
+          WHERE group_key IN (SELECT group_key FROM ${tbl} WHERE id = ANY(#{ids :: [CInt8]}) AND group_key IS NOT NULL)
+          ORDER BY group_key
+          FOR UPDATE SKIP LOCKED
+        ),
+          |]
+      lockable =
+        mwhen
+          clearing
+          [sql|
+            AND (job.group_key IS NULL
+                 OR job.group_key IN (SELECT group_key FROM held_groups)
+                 OR NOT EXISTS (SELECT 1 FROM ${groupsTbl} summary WHERE summary.group_key = job.group_key))
+          |]
+      deadline
+        | clearing = leaseUntil
+        | otherwise = [sql|GREATEST(job.not_visible_until, ${leaseUntil})|]
+      extendable = extendablePred tbl
+      leased =
+        mwhen
+          (not clearing)
+          [sql|AND job.claimed_by IS NOT NULL AND job.cancel_requested_at IS NULL AND ${extendable}|]
    in [sql|
         WITH input_jobs AS (
           SELECT input_values.id::bigint AS id,
@@ -160,37 +230,23 @@ setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
                  input_values.expected_claimed_by::uuid AS expected_claimed_by
           FROM (VALUES ${valuesFrag}) AS input_values(id, expected_claim_seq, expected_claimed_by)
         ),
-        wanted_groups AS MATERIALIZED (
-          SELECT DISTINCT group_key FROM ${tbl}
-          WHERE id = ANY(#{ids :: [CInt8]}) AND group_key IS NOT NULL
-        ),
-        held_groups AS (
-          SELECT group_key FROM ${groupsTbl}
-          WHERE group_key IN (SELECT group_key FROM wanted_groups)
-          ORDER BY group_key
-          FOR UPDATE SKIP LOCKED
-        ),
-        busy_groups AS MATERIALIZED (
-          SELECT group_key FROM ${groupsTbl}
-          WHERE group_key IN (SELECT group_key FROM wanted_groups)
-          EXCEPT
-          SELECT group_key FROM held_groups
-        ),
+        ${groupLocks}
         locked AS (
           SELECT id FROM ${tbl} job
           WHERE job.id = ANY(#{ids :: [CInt8]})
-            AND (job.group_key IS NULL OR NOT EXISTS (SELECT 1 FROM busy_groups busy WHERE busy.group_key = job.group_key))
+            ${lockable}
           ORDER BY id DESC
           FOR UPDATE SKIP LOCKED
         ),
         updated AS (
           UPDATE ${tbl} job
-          SET not_visible_until = ${leaseUntil},
+          SET not_visible_until = ${deadline},
               updated_at = NOW()
           FROM input_jobs input_job
           WHERE job.id = input_job.id AND job.id IN (SELECT id FROM locked)
             AND job.claim_seq = input_job.expected_claim_seq AND NOT job.suspended
             AND job.claimed_by IS NOT DISTINCT FROM input_job.expected_claimed_by
+            ${leased}
           RETURNING job.id
         )
         SELECT
@@ -294,7 +350,8 @@ rescheduleJobSQL schemaName tableName jobId runAt =
           AND ${attemptsLeft}
       |]
 
--- | The lease deadline @secs@ from now, or NULL when @secs@ is at or below 0.
+-- | The lease deadline @secs@ from now, or NULL when @secs@ is at or below 0. Reads the
+-- clock, because @NOW()@ is the start of the transaction.
 leaseDeadline :: Double -> Query ()
 leaseDeadline secs =
-  [sql|CASE WHEN #{secs :: CFloat8}::double precision <= 0 THEN NULL ELSE NOW() + (#{secs :: CFloat8}::double precision * interval '1 second') END|]
+  [sql|CASE WHEN #{secs :: CFloat8}::double precision <= 0 THEN NULL ELSE clock_timestamp() + (#{secs :: CFloat8}::double precision * interval '1 second') END|]

@@ -50,23 +50,35 @@ holTrigger _ table = "detect_hol_" <> table
 -- | DDL to install the gap-free HOL detector. A row trigger logs a violation
 -- when a claim makes a job in-flight while another @attempts > 0@ job in its
 -- group is still in flight at the trigger's clock time. Only a claim raises
--- @attempts@. The @attempts > 0@ filter excludes scheduled jobs.
+-- @attempts@. The @attempts > 0@ filter excludes scheduled jobs. It also logs a holder
+-- that renews a lapsed or cleared lease while another claim's lease in the group is live.
 holInstallSql :: Text -> Text -> [Text]
 holInstallSql schema table =
   [ "SET client_min_messages TO warning"
-  , "CREATE TABLE IF NOT EXISTS " <> holViolTbl schema table <> " (group_key TEXT NOT NULL, job_id BIGINT NOT NULL)"
-  , "TRUNCATE " <> holViolTbl schema table
+  , "DROP TABLE IF EXISTS " <> holViolTbl schema table
+  , "CREATE TABLE " <> holViolTbl schema table <> " (group_key TEXT NOT NULL, job_id BIGINT NOT NULL, detail TEXT NOT NULL)"
   , "CREATE OR REPLACE FUNCTION "
       <> holFn schema table
-      <> "() RETURNS TRIGGER AS $t$ BEGIN IF NEW.not_visible_until > NOW()"
-      <> " AND NOT NEW.suspended AND NEW.attempts > OLD.attempts AND NEW.group_key IS NOT NULL"
-      <> " AND EXISTS (SELECT 1 FROM "
+      <> "() RETURNS TRIGGER AS $t$ DECLARE other "
+      <> tbl
+      <> "; BEGIN IF NEW.not_visible_until > NOW()"
+      <> " AND NOT NEW.suspended AND (NEW.attempts > OLD.attempts OR "
+      <> renewed
+      <> ") AND NEW.group_key IS NOT NULL THEN SELECT * INTO other FROM "
       <> tbl
       <> " WHERE group_key = NEW.group_key AND id <> NEW.id"
-      <> " AND not_visible_until > clock_timestamp() AND NOT suspended AND attempts > 0)"
-      <> " THEN INSERT INTO "
+      <> " AND not_visible_until > clock_timestamp() AND NOT suspended AND attempts > 0"
+      <> " AND (NEW.attempts > OLD.attempts OR (claimed_by IS NOT NULL"
+      <> " AND last_attempted_at IS DISTINCT FROM NEW.last_attempted_at)) LIMIT 1;"
+      <> " IF FOUND THEN INSERT INTO "
       <> holViolTbl schema table
-      <> " (group_key, job_id) VALUES (NEW.group_key, NEW.id); END IF; RETURN NULL; END; $t$ LANGUAGE plpgsql"
+      <> " (group_key, job_id, detail) VALUES (NEW.group_key, NEW.id, concat_ws(' ', 'old', "
+      <> leaseOf "OLD"
+      <> ", 'new', "
+      <> leaseOf "NEW"
+      <> ", 'other', "
+      <> leaseOf "other"
+      <> ")); END IF; END IF; RETURN NULL; END; $t$ LANGUAGE plpgsql"
   , "DROP TRIGGER IF EXISTS " <> holTrigger schema table <> " ON " <> tbl
   , "CREATE TRIGGER "
       <> holTrigger schema table
@@ -78,6 +90,15 @@ holInstallSql schema table =
   ]
   where
     tbl = jobQueueTable schema table
+    leaseOf row =
+      "to_jsonb("
+        <> row
+        <> ") - ARRAY(SELECT key FROM jsonb_object_keys(to_jsonb("
+        <> row
+        <> ")) AS key WHERE key NOT IN ('id', 'attempts', 'claim_seq', 'claimed_by', 'not_visible_until', 'last_attempted_at', 'cancel_requested_at'))"
+    renewed =
+      "(NEW.claimed_by IS NOT NULL AND NEW.claimed_by IS NOT DISTINCT FROM OLD.claimed_by"
+        <> " AND (OLD.not_visible_until IS NULL OR OLD.not_visible_until <= clock_timestamp()))"
 
 -- | DDL to remove the HOL detector trigger, function, and violations table.
 holRemoveSql :: Text -> Text -> [Text]
@@ -338,10 +359,15 @@ installHolDetector conn schema table =
 -- | One message per violation the HOL detector trigger recorded.
 holViolations :: PG.Connection -> Text -> Text -> IO [String]
 holViolations conn schema table = do
-  rows <- PG.query_ conn (toQuery ("SELECT group_key, job_id FROM " <> holViolTbl schema table))
+  rows <- PG.query_ conn (toQuery ("SELECT group_key, job_id, detail FROM " <> holViolTbl schema table))
   pure
-    [ "HOL violation: job " <> show (jid :: Int64) <> " claimed while group " <> T.unpack groupName <> " already in-flight"
-    | (groupName, jid) <- rows
+    [ "HOL violation: job "
+        <> show (jid :: Int64)
+        <> " claimed or renewed while group "
+        <> T.unpack groupName
+        <> " already in-flight: "
+        <> T.unpack detail
+    | (groupName, jid, detail) <- rows
     ]
 
 -- | Remove the HOL detector trigger, function, and violations table.

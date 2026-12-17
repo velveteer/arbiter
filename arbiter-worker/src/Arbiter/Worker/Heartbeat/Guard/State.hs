@@ -56,9 +56,9 @@ settleGrace = 0.25
 leaseExpiredReason :: Text
 leaseExpiredReason = "lease expired without renewal"
 
--- | The reason a batch another worker reclaimed is stopped.
+-- | The reason a job whose claim token moved is stopped.
 reclaimedReason :: Text
-reclaimedReason = "reclaimed by another worker"
+reclaimedReason = "claim lost to another worker or voided"
 
 -- | The reason a batch whose row was deleted under it is stopped.
 deletedReason :: Text

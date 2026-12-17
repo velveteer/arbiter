@@ -62,6 +62,7 @@ import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Core.SqlLiterals (intLiteral, textLiteral)
 
 -- | Suspend every unsuspended visible job in a parent's subtree, lapsed leases included.
+-- Moves each claim token, which voids a lapsed claim.
 -- Jobs with a future visibility (delayed, backoff, throttled, leased) are skipped.
 pauseChildrenSQL :: SchemaName -> TableName -> Int64 -> Query ()
 pauseChildrenSQL schemaName tableName parentId =
@@ -72,7 +73,7 @@ pauseChildrenSQL schemaName tableName parentId =
         ${cte},
         ${locked}
         UPDATE ${tbl}
-        SET suspended = TRUE, claimed_by = NULL, updated_at = NOW()
+        SET suspended = TRUE, claimed_by = NULL, claim_seq = claim_seq + 1, updated_at = NOW()
         WHERE id IN (SELECT id FROM locked)
           AND NOT suspended
           AND (not_visible_until IS NULL OR not_visible_until <= NOW())
@@ -468,13 +469,13 @@ spawnedAlreadySQL schemaName tableName jobId cseq =
         WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8}
       |]
 
--- | Suspend a job, making it unclaimable. Refuses an in-flight job.
+-- | Suspend a job, making it unclaimable, and void a lapsed claim. Refuses an in-flight job.
 suspendJobSQL :: SchemaName -> TableName -> Int64 -> Query ()
 suspendJobSQL schemaName tableName jobId =
   let tbl = jobQueueTable schemaName tableName
    in [sql|
         UPDATE ${tbl}
-        SET suspended = TRUE, claimed_by = NULL, updated_at = NOW()
+        SET suspended = TRUE, claimed_by = NULL, claim_seq = claim_seq + 1, updated_at = NOW()
         WHERE id = #{jobId :: CInt8}
           AND NOT suspended
           AND NOT (claimed_by IS NOT NULL AND not_visible_until IS NOT NULL AND not_visible_until > NOW())

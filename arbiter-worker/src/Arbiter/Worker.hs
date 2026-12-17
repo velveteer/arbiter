@@ -24,6 +24,7 @@ module Arbiter.Worker
   , handlerBatchSize
   , ResultOf
   , WorkerConfigException (..)
+  , WorkerPoolCrashed (..)
   , validateWorkerConfig
   , module Arbiter.Worker.BackoffStrategy
 
@@ -80,6 +81,7 @@ import Arbiter.Worker.Config
   , ResultOf
   , WorkerConfig (..)
   , WorkerConfigException (..)
+  , WorkerPoolCrashed (..)
   , batchedWorkerConfig
   , defaultMaintenanceConfig
   , getListenerReady

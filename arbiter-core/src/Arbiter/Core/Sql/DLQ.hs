@@ -140,10 +140,10 @@ retryFromDLQSQL schemaName tableName dlqId edit =
           RETURNING *
         ),
         -- Re-suspend any rollup parents already in the main queue that just
-        -- got fresh children re-inserted under them.
+        -- got fresh children re-inserted under them, voiding a lapsed claim.
         parent_resuspend AS (
           UPDATE ${tbl}
-          SET suspended = TRUE, claimed_by = NULL, updated_at = NOW()
+          SET suspended = TRUE, claimed_by = NULL, claim_seq = claim_seq + 1, updated_at = NOW()
           WHERE parent_state IS NOT NULL
             AND id IN (SELECT DISTINCT parent_id FROM inserted WHERE parent_id IS NOT NULL)
             AND NOT suspended

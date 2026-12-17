@@ -174,7 +174,7 @@ batchCallbacks callbacks =
     failAs kind job msg = here (\ctx -> callbackFail callbacks ctx (msg, kind) job)
     failAllAs kind jobs msg = here (\ctx -> callbackFailAll callbacks ctx (msg, kind) jobs)
 
--- | Ack a job inside the caller's transaction, throwing if another worker reclaimed it mid-flight.
+-- | Ack a job inside the caller's transaction, throwing if its claim was lost mid-flight.
 ackOrGone :: (MonadArbiter m) => Ops.JobStatements -> Job.JobRead payload -> m ()
 ackOrGone statements job = do
   rowsAffected <- Ops.ackJobWith (Ops.statementsAck statements) job

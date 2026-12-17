@@ -90,6 +90,8 @@ END;
 $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION "arbiter"."maintain_golden_jobs_groups_update"()
 RETURNS TRIGGER AS $$
+DECLARE
+  held_keys text[];
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM new_table WHERE group_key IS NOT NULL LIMIT 1)
      AND NOT EXISTS (SELECT 1 FROM old_table WHERE group_key IS NOT NULL LIMIT 1) THEN
@@ -102,6 +104,67 @@ BEGIN
       AND (n.group_key IS DISTINCT FROM o.group_key OR n.priority IS DISTINCT FROM o.priority OR n.not_visible_until IS DISTINCT FROM o.not_visible_until OR n.suspended IS DISTINCT FROM o.suspended OR n.attempts IS DISTINCT FROM o.attempts OR n.max_attempts IS DISTINCT FROM o.max_attempts OR n.cancel_requested_at IS DISTINCT FROM o.cancel_requested_at OR n.throttled_until IS DISTINCT FROM o.throttled_until)
     LIMIT 1
   ) THEN
+    RETURN NULL;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM new_table n JOIN old_table o ON o.id = n.id
+    WHERE (n.group_key IS NOT NULL OR o.group_key IS NOT NULL)
+      AND (n.group_key IS DISTINCT FROM o.group_key OR n.priority IS DISTINCT FROM o.priority OR n.not_visible_until IS DISTINCT FROM o.not_visible_until OR n.suspended IS DISTINCT FROM o.suspended OR n.attempts IS DISTINCT FROM o.attempts OR n.max_attempts IS DISTINCT FROM o.max_attempts OR n.cancel_requested_at IS DISTINCT FROM o.cancel_requested_at OR n.throttled_until IS DISTINCT FROM o.throttled_until)
+      AND NOT COALESCE((n.group_key IS NOT DISTINCT FROM o.group_key AND n.claimed_by IS NOT NULL AND n.claimed_by IS NOT DISTINCT FROM o.claimed_by AND n.claim_seq = o.claim_seq AND n.not_visible_until > o.not_visible_until AND n.priority IS NOT DISTINCT FROM o.priority AND n.suspended IS NOT DISTINCT FROM o.suspended AND n.attempts IS NOT DISTINCT FROM o.attempts AND n.max_attempts IS NOT DISTINCT FROM o.max_attempts AND n.cancel_requested_at IS NOT DISTINCT FROM o.cancel_requested_at AND n.throttled_until IS NOT DISTINCT FROM o.throttled_until), FALSE)
+    LIMIT 1
+  ) THEN
+    SELECT array_agg(free.group_key) INTO held_keys
+    FROM (
+      SELECT held.group_key FROM "arbiter"."golden_jobs_groups" held
+      WHERE held.group_key IN (
+        SELECT n.group_key FROM new_table n JOIN old_table o ON o.id = n.id
+        WHERE n.group_key IS NOT NULL AND (n.group_key IS DISTINCT FROM o.group_key OR n.priority IS DISTINCT FROM o.priority OR n.not_visible_until IS DISTINCT FROM o.not_visible_until OR n.suspended IS DISTINCT FROM o.suspended OR n.attempts IS DISTINCT FROM o.attempts OR n.max_attempts IS DISTINCT FROM o.max_attempts OR n.cancel_requested_at IS DISTINCT FROM o.cancel_requested_at OR n.throttled_until IS DISTINCT FROM o.throttled_until)
+      )
+      ORDER BY held.group_key
+      FOR UPDATE SKIP LOCKED
+    ) free;
+    IF held_keys IS NOT NULL THEN
+      WITH t AS (
+        SELECT g0.group_key,
+          CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.job_count + d.count_delta) END AS job_count,
+          CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
+          COALESCE(hp.priority, 0) AS min_priority,
+          COALESCE(hp.id, 0) AS min_id,
+          nd.not_visible_until AS next_due,
+          fi.not_visible_until AS in_flight_until
+        FROM (
+          SELECT held.group_key, 0 AS count_delta, 0 AS ready_delta FROM unnest(held_keys) AS held(group_key)
+        ) d
+        JOIN "arbiter"."golden_jobs_groups" g0 ON g0.group_key = d.group_key
+        LEFT JOIN LATERAL (
+          SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+          WHERE q.group_key = d.group_key
+          ORDER BY q.priority ASC, q.id ASC LIMIT 1
+        ) hp ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT q.not_visible_until FROM "arbiter"."golden_jobs" q
+          WHERE q.group_key = d.group_key AND q.not_visible_until IS NOT NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
+          ORDER BY q.not_visible_until ASC LIMIT 1
+        ) nd ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT q.not_visible_until FROM "arbiter"."golden_jobs" q
+          WHERE q.group_key = d.group_key AND q.not_visible_until > NOW() AND NOT q.suspended AND (q.attempts > 0 OR q.throttled_until > NOW())
+          ORDER BY q.not_visible_until DESC NULLS LAST LIMIT 1
+        ) fi ON TRUE
+      )
+      UPDATE "arbiter"."golden_jobs_groups" g
+      SET job_count = t.job_count,
+        ready_count = t.ready_count,
+        min_priority = t.min_priority,
+        min_id = t.min_id,
+        next_due = t.next_due,
+        in_flight_until = t.in_flight_until
+      FROM t
+      WHERE g.group_key = t.group_key
+        AND (g.job_count, g.ready_count, g.min_priority, g.min_id, g.next_due, g.in_flight_until)
+            IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.min_id, t.next_due, t.in_flight_until);
+    END IF;
     RETURN NULL;
   END IF;
 

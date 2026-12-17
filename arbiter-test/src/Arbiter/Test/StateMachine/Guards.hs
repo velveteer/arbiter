@@ -98,6 +98,8 @@ guardSpec run schema table withConn reset = do
     withinSecs 60 (promoteLeaseGuard @sm run schema table withConn reset)
   it "abandoned jobs are reclaimed and acked exactly once under concurrent workers" $
     withinSecs 90 (concurrentReclaimGuard @sm run schema table withConn reset)
+  it "detects a lapsed lease renewed beside a live one" $
+    withinSecs 30 (renewalDetectorGuard @sm run schema table withConn reset)
   it "claims honor priority order" $
     withinSecs 60 (priorityOrderGuard @sm run reset)
   it "a freshly scheduled job becomes claimable when its delay elapses" $
@@ -484,6 +486,39 @@ concurrentReclaimGuard run schema table withConn reset = do
     Set.size (Set.fromList got) `shouldBe` total
     hol <- withConn $ \conn -> holViolations conn schema table
     hol `shouldBe` []
+
+-- | The head-of-line detector records a raw renewal of a lapsed lease whose group has
+-- since been claimed, and 'HL.setVisibilityTimeout' refuses the same renewal.
+renewalDetectorGuard
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+renewalDetectorGuard run schema table withConn reset = do
+  reset
+  withConn $ \conn -> installHolDetector conn schema table
+  flip finally (withConn $ \conn -> removeHolDetector conn schema table) $ do
+    truncateHol schema table withConn
+    void (run (mkInsert @sm id (Just "renewal") Nothing 0 (Just 1)))
+    stale <- run (HL.claimNextVisibleJobs 1 1 :: sm [JobRead SMPayload])
+    threadDelay crashedLeaseLapseMicros
+    void (run (mkInsert @sm id (Just "renewal") Nothing 0 Nothing))
+    live <- run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
+    (length stale, length live) `shouldBe` (1, 1)
+    run (traverse (HL.setVisibilityTimeout 60) stale) >>= (`shouldBe` [0])
+    refused <- withConn $ \conn -> holViolations conn schema table
+    refused `shouldBe` []
+    let forge assignment =
+          withConn $ \conn ->
+            execute_ conn ("UPDATE " <> jobQueueTable schema table <> " SET " <> assignment <> " WHERE max_attempts = 1")
+    forge "claimed_by = gen_random_uuid()"
+    forge "not_visible_until = NOW() + interval '1 minute'"
+    forged <- withConn $ \conn -> holViolations conn schema table
+    length forged `shouldBe` 1
 
 -- | Deterministic guard that claims honor priority. Ungrouped jobs come out in
 -- ascending priority order, and the grouped candidate ranking serves the lowest

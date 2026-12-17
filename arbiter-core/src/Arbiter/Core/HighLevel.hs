@@ -276,8 +276,8 @@ publishSpan = withPublishSpan (queueTable @payload @m)
 -- | Insert a job. Returns the job inserted or replaced. 'Nothing' when an
 -- 'Arbiter.Core.Job.Dedup.IgnoreDuplicate' key already exists, or a
 -- 'Arbiter.Core.Job.Dedup.ReplaceDuplicate' key names a job that is in flight (claimed
--- under a live lease), force-cancel-flagged, has a different parent, or has children
--- (DLQ children count).
+-- under a live lease), force-cancel-flagged, has a different parent, has children (DLQ
+-- children count), or is a suspended finalizer.
 insertJob
   :: forall payload m
    . (QueueOperation m payload)
@@ -432,8 +432,13 @@ nackJobsBatchAfter delay jobs =
   onJobs id [] jobs $ \schemaName tableName -> Ops.nackJobsBatch schemaName tableName (Just delay) jobs
 
 -- | Extend a job's visibility timeout by hand, for a long-running job. Matches the claim
--- token only. It also extends a job the caller released (nack, retry). Returns 0 for a
--- job that is gone, reclaimed or suspended.
+-- token only. A timeout shorter than the time left shortens the lease, and one at or below
+-- 0 clears it. A job the caller released (nack, retry) can be extended until it is visible
+-- again. Returns 0 for a job that is gone, reclaimed or suspended. An extension also
+-- returns 0 for a force-cancelled job, a cleared lease, and a lapsed lease whose group has
+-- another claim running or that a later claim in its group voided. For a grouped job it
+-- waits for any transaction writing to the same group, and holds the group until the
+-- caller's transaction ends.
 setVisibilityTimeout
   :: forall payload m
    . (MonadArbiter m)
@@ -446,7 +451,9 @@ setVisibilityTimeout timeout job =
     Ops.setVisibilityTimeout schemaName tableName timeout job
 
 -- | Extend the visibility timeout of a batch from one queue. Each row must still match
--- its holder. A row whose row lock or group lock is busy is skipped.
+-- its holder. A positive timeout only moves an existing lease later. It keeps a longer lease
+-- and leaves a cleared one cleared. A timeout at or below 0 clears the lease. A row
+-- whose row lock is busy is skipped, as is a clear whose group summary is busy.
 setVisibilityTimeoutBatch
   :: forall payload m
    . (MonadArbiter m)
@@ -487,16 +494,17 @@ data SetVisibilityResult
     VisibilityExtended JobId
   | -- | Job no longer exists (was deleted/acked).
     JobGone JobId
-  | -- | Job was reclaimed by another worker. Carries this claim's token, then the
-    -- row's current token.
+  | -- | The job's claim is no longer this one. Another worker claimed it, or its lease
+    -- lapsed and it was suspended, rescheduled, deferred by a rate limit, or left behind by
+    -- a later claim in its group. Carries this claim's token, then the row's current token.
     JobReclaimed JobId ClaimSeq ClaimSeq
   | -- | Job was force-cancel-flagged.
     JobCancelled JobId
   | -- | Job is suspended. It holds no lease.
     JobSuspended JobId
-  | -- | Nothing was extended. The claim was released, the row or its group summary was
-    -- locked, the row changed mid-statement, or another claimant holds it at the same
-    -- claim token.
+  | -- | Nothing was changed. The claim was released or its lease cleared, the row was
+    -- locked, its group summary was locked during a clear, the row changed mid-statement,
+    -- or another claimant holds it at the same claim token.
     VisibilityUnchanged JobId
   deriving stock (Eq, Show)
 
@@ -1212,7 +1220,7 @@ cancelJobCascade jobId =
   onQueue @payload $ \schemaName tableName ->
     genericLength <$> Ops.cancelJobCascade schemaName tableName jobId
 
--- | Suspend a job, making it unclaimable. Refuses an in-flight job.
+-- | Suspend a job, making it unclaimable, and void a lapsed claim. Refuses an in-flight job.
 suspendJob
   :: forall payload m
    . (QueueOperation m payload)

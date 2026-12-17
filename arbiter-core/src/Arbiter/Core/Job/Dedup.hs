@@ -25,7 +25,7 @@ data DedupKey
     IgnoreDuplicate Text
   | -- | Replace the main queue table's job with this key (@DO UPDATE@), unless it is
     -- in flight (claimed under a live lease), force-cancel-flagged, has a different
-    -- parent, or has children. Children in the DLQ count.
+    -- parent, has children, or is a suspended finalizer. Children in the DLQ count.
     ReplaceDuplicate Text
   deriving stock (Eq, Generic, Show)
 

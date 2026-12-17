@@ -23,6 +23,7 @@ module Arbiter.Worker.MultiQueue
   , poolConfigForWorkers
   ) where
 
+import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.JobResult (EncodeJobResult)
@@ -31,13 +32,12 @@ import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
 import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload)
 import Arbiter.Core.Threads (labelArbiterThread)
 import Control.Exception qualified as E
-import Control.Monad (void)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.Kind (Constraint, Type)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, maybeToList)
 import Data.Proxy (Proxy (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -52,13 +52,14 @@ import Arbiter.Worker.Config
   ( MaintenanceConfig
   , WorkerConfig (..)
   , WorkerConfigException (..)
+  , WorkerPoolCrashed (..)
   , defaultMaintenanceConfig
   , resetRuntime
   , validateMaintenanceConfig
   , workerStateVar
   )
 import Arbiter.Worker.EnabledQueues (WorkerPoolSelectionException (..), requestedQueues)
-import Arbiter.Worker.Logger (withIdentity, (.=))
+import Arbiter.Worker.Logger (LogLevel (..), tryLog, withIdentity, (.=))
 import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalid)
 import Arbiter.Worker.Reaper (reaperLoop)
 import Arbiter.Worker.Retry (spawnRetried)
@@ -328,7 +329,8 @@ type DbBracket m = PoolConfig -> ((forall a. m a -> IO a) -> IO ()) -> IO ()
 -- Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy \@AppRegistry) connStr \"arbiter\") workers
 -- @
 --
--- Throws as 'runWorkerPools' and 'poolConfigForWorkers' do, before the bracket opens.
+-- Throws as 'runWorkerPools' and 'poolConfigForWorkers' do. A bad selection or config
+-- throws before the bracket opens.
 runWorkerPoolsIn
   :: forall m pools
    . (MonadUnliftIO m, RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -347,7 +349,8 @@ runWorkerPoolsIn withDb pools = do
 -- @ARBITER_ENABLED_QUEUES@ has an unknown name or names no queues, for a selected
 -- queue with no pool, or when no pool is selected, and
 -- 'Arbiter.Worker.Config.WorkerConfigException' for an invalid selected pool config
--- or reaper settings, before any pool starts.
+-- or reaper settings, before any pool starts. A pool thread or the reaper dying winds
+-- down every pool, then 'Arbiter.Worker.Config.WorkerPoolCrashed' is thrown.
 runWorkerPools
   :: forall m pools
    . (MonadUnliftIO m, RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -374,7 +377,8 @@ shutdownPools pools =
 -- been joined, the failure of the first failed pool in list order is rethrown. Throws
 -- 'WorkerPoolSelectionException' for a name with no pool, or when no pool is selected,
 -- and 'Arbiter.Worker.Config.WorkerConfigException' for an invalid selected pool config
--- or reaper settings, before any pool starts.
+-- or reaper settings, before any pool starts. A pool thread or the reaper dying winds
+-- down every pool, then 'Arbiter.Worker.Config.WorkerPoolCrashed' is thrown.
 runSelectedWorkerPools
   :: forall m pools
    . (MonadUnliftIO m, RegistryTables (RegistryOf m), WorkerPools m pools)
@@ -391,7 +395,8 @@ runSelectedWorkerPools enabled pools = do
 
 -- | Run already selected pools together with one reaper, then reset each pool's
 -- runtime once every pool has ended. The reaper logs through the first pool's log
--- config and stops with the pools.
+-- config and stops with the pools. A reaper that dies winds down every pool, then
+-- 'WorkerPoolCrashed' is thrown.
 runPools
   :: forall m
    . (MonadUnliftIO m, RegistryTables (RegistryOf m))
@@ -401,17 +406,23 @@ runPools
 runPools maintenance selected = runAll `finally` traverse_ (\(NamedWorkerPool _ cfg) -> resetRuntime cfg) selected
   where
     runAll = evalContT $ do
-      case selected of
+      reaper <- case selected of
         NamedWorkerPool _ first : _ ->
-          void . spawnRetried (workerStateVar first) (logConfig first) Nothing "Reaper" $
-            reaperLoop (logConfig first) maintenance
-        [] -> pure ()
+          fmap (Just . (logConfig first,))
+            . spawnRetried (workerStateVar first) (logConfig first) Nothing "Reaper"
+            $ reaperLoop (logConfig first) maintenance
+        [] -> pure Nothing
       asyncs <- traverse withPoolAsync selected
       lift $ do
-        _ <- Async.waitAnyCatch asyncs
+        (_, firstExit) <- Async.waitAnyCatch (asyncs <> map snd (maybeToList reaper))
+        for_ reaper $ \(logCfg, thread) -> do
+          let logDeath = tryLog logCfg Error . ("Reaper died, shutting down every pool: " <>) . displayEx
+          Async.poll thread >>= traverse_ (either logDeath pure)
         shutdownPools selected
-        results <- traverse Async.waitCatch asyncs
-        either (liftIO . E.throwIO) pure (sequence_ results)
+        poolExits <- traverse Async.waitCatch asyncs
+        either (liftIO . E.throwIO) pure (sequence_ poolExits)
+        -- No pool failed, which leaves the reaper as the only possible failure.
+        either (liftIO . E.throwIO . WorkerPoolCrashed) pure firstExit
 
     withPoolAsync :: NamedWorkerPool m -> ContT () m (Async.Async ())
     withPoolAsync (NamedWorkerPool name cfg) =

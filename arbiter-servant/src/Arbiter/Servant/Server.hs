@@ -895,7 +895,7 @@ nackClaimedJobHandler tableName config jobId lease =
   withHeldJob tableName config jobId lease $ \schemaName job ->
     Ops.nackJob schemaName tableName Nothing job
 
--- | Extend a held HTTP lease, equivalent to a worker heartbeat.
+-- | Set a held HTTP lease to end the requested time from now.
 extendClaimedJobHandler
   :: forall m
    . (MonadArbiter m)
