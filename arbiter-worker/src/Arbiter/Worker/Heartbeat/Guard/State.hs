@@ -58,7 +58,7 @@ leaseExpiredReason = "lease expired without renewal"
 
 -- | The reason a job whose claim token moved is stopped.
 reclaimedReason :: Text
-reclaimedReason = "claim lost to another worker or voided"
+reclaimedReason = "reclaimed by another worker or voided"
 
 -- | The reason a batch whose row was deleted under it is stopped.
 deletedReason :: Text

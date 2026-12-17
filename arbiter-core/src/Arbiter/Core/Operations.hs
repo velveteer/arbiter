@@ -1052,7 +1052,7 @@ archivesOnAck = any (> 0) . archiveFor
 -- | Ack a completed job. Deletes a childless job, suspends a parent whose children are
 -- still running, and wakes a parent whose last child finished. A child's ack takes
 -- the parent's advisory lock, and a finalizer's takes its own. Returns 1, or 0 for a job
--- gone or reclaimed.
+-- gone, reclaimed or voided.
 ackJob
   :: forall m payload
    . (MonadArbiter m)
@@ -2499,7 +2499,7 @@ countDLQChildrenBatch _ _ [] = pure Map.empty
 countDLQChildrenBatch schemaName tableName ids =
   Map.fromList <$> MA.executeQuery (Tmpl.countDLQChildrenBatchSQL schemaName tableName ids)
 
--- | Suspend every unsuspended visible job in a parent's subtree, lapsed leases included.
+-- | Suspend every unsuspended visible job in a parent's subtree, voiding lapsed claims.
 -- Jobs with a future visibility (delayed, backoff, throttled, leased) are skipped.
 -- Returns the number suspended.
 pauseChildren

@@ -15,3 +15,5 @@ Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter
 - Claiming stops at once. `runWorkerPoolsIn` returns when in-flight jobs finish
   or after `gracefulShutdownTimeout` (default `Just 30`, `Nothing` waits indefinitely).
 - A job still running at the timeout is redelivered after its lease expires.
+- If a worker thread or the reaper dies, every pool drains and `runWorkerPoolsIn`
+  throws `WorkerPoolCrashed`.

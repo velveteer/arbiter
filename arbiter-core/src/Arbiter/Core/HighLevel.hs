@@ -360,7 +360,8 @@ claimNextVisibleJobsBatched batchSize maxBatches timeout =
     Ops.claimNextVisibleJobsBatched schemaName tableName batchSize maxBatches timeout
 
 -- | Ack a completed job, deleting it or suspending it when its children are still
--- running. Returns 1, or 0 for a job that is gone or reclaimed.
+-- running. Returns 1, or 0 for a job that is gone, was reclaimed, or whose lapsed claim
+-- was voided by a later claim in its group or by a suspend.
 ackJob
   :: forall payload m
    . (MonadArbiter m)
@@ -369,7 +370,7 @@ ackJob
 ackJob job = onJob job $ \schemaName tableName -> Ops.ackJob schemaName tableName job
 
 -- | 'ackJob' over a batch from one queue in one statement, returning the ids acked.
--- Gone or reclaimed jobs are absent.
+-- Gone, reclaimed or voided jobs are absent.
 ackJobsBatch
   :: forall payload m
    . (MonadArbiter m)
@@ -452,8 +453,9 @@ setVisibilityTimeout timeout job =
 
 -- | Extend the visibility timeout of a batch from one queue. Each row must still match
 -- its holder. A positive timeout only moves an existing lease later. It keeps a longer lease
--- and leaves a cleared one cleared. A timeout at or below 0 clears the lease. A row
--- whose row lock is busy is skipped, as is a clear whose group summary is busy.
+-- and leaves a cleared one cleared. It does not extend a force-cancelled job or a lapsed
+-- lease whose group has another claim running. A timeout at or below 0 clears the lease.
+-- A row whose row lock is busy is skipped, as is a clear whose group summary is busy.
 setVisibilityTimeoutBatch
   :: forall payload m
    . (MonadArbiter m)
@@ -495,8 +497,9 @@ data SetVisibilityResult
   | -- | Job no longer exists (was deleted/acked).
     JobGone JobId
   | -- | The job's claim is no longer this one. Another worker claimed it, or its lease
-    -- lapsed and it was suspended, rescheduled, deferred by a rate limit, or left behind by
-    -- a later claim in its group. Carries this claim's token, then the row's current token.
+    -- lapsed and it was suspended, rescheduled, replaced through its dedup key, deferred by
+    -- a rate limit, or left behind by a later claim in its group. Carries this claim's
+    -- token, then the row's current token.
     JobReclaimed JobId ClaimSeq ClaimSeq
   | -- | Job was force-cancel-flagged.
     JobCancelled JobId
@@ -504,7 +507,8 @@ data SetVisibilityResult
     JobSuspended JobId
   | -- | Nothing was changed. The claim was released or its lease cleared, the row was
     -- locked, its group summary was locked during a clear, the row changed mid-statement,
-    -- or another claimant holds it at the same claim token.
+    -- its lease lapsed while another claim in its group runs, or another claimant holds it
+    -- at the same claim token.
     VisibilityUnchanged JobId
   deriving stock (Eq, Show)
 
@@ -1184,7 +1188,7 @@ countDLQChildrenBatch ids =
   onQueue @payload $ \schemaName tableName ->
     Ops.countDLQChildrenBatch schemaName tableName ids
 
--- | Suspend every unsuspended visible job in a parent's subtree, lapsed leases included.
+-- | Suspend every unsuspended visible job in a parent's subtree, voiding lapsed claims.
 -- Jobs with a future visibility (delayed, backoff, throttled, leased) are skipped.
 -- Returns the number suspended.
 pauseChildren
