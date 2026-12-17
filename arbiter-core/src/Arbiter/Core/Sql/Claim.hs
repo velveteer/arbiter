@@ -125,46 +125,51 @@ lapsedLeasePred alias =
     AND ${alias}.attempts > 0
   |]
 
+-- | One source of candidate groups, locked in @order@. A group whose job rows hold a live
+-- lease is skipped, because a lease extension leaves a summary locked by another
+-- transaction behind. Skipped and locked groups take none of @limit@. OFFSET 0 keeps the
+-- live-lease probe correlated.
+groupSource :: Text -> Text -> Text -> Text -> Text -> Text -> Text
+groupSource groupsTbl tbl headGate limit found order =
+  let inFlight = inFlightPredicate "live."
+   in [text|
+    SELECT candidate_group.group_key, candidate_group.in_flight_until FROM ${groupsTbl} candidate_group
+    WHERE ${found}
+      ${headGate}
+      AND NOT EXISTS (
+        SELECT 1 FROM ${tbl} live
+        WHERE live.group_key = candidate_group.group_key AND ${inFlight}
+        OFFSET 0
+      )
+    ORDER BY ${order}
+    LIMIT ${limit}
+    FOR UPDATE OF candidate_group SKIP LOCKED
+  |]
+
 -- | Candidate stage one. Groups with ready or due work, locked and reduced
 -- to each head row. A gated group is judged on the row its next batch would take.
--- A group whose job rows hold a live lease is skipped before either source's limit. A
--- lease extension leaves a summary locked by another transaction behind. A group whose
--- leases changed after this claim's snapshot is skipped too, because the claim reads its
--- job rows as of that snapshot. A group is also skipped, before it takes a slot, unless
--- this claim locks every lapsed or cleared lease in it. A row it cannot lock may be one
--- its holder is extending. OFFSET 0 keeps the live-lease probes correlated.
+-- A group whose leases changed after this claim's snapshot is skipped,
+-- because the claim reads its job rows as of that snapshot. A group is also skipped, before
+-- it takes a slot, unless this claim locks every lapsed or cleared lease in it. A row it
+-- cannot lock may be one its holder is extending.
 groupCandidateCtes :: Text -> Text -> Text -> Text -> Text
 groupCandidateCtes groupsTbl tbl overfetch headGate =
   let claimable = claimablePred "job"
-      inFlight = inFlightPredicate "live."
       lapsed = lapsedLeasePred "lapsed"
+      source = groupSource groupsTbl tbl headGate overfetch
+      ready = source "ready_count > 0 AND in_flight_until IS NULL" "min_priority ASC, min_id ASC"
+      due = source "next_due <= NOW()" "next_due ASC"
    in [text|
+    ready_groups AS (
+      ${ready}
+    ),
+    due_groups AS (
+      ${due}
+    ),
     group_candidates AS (
-      (
-        SELECT candidate_group.group_key, candidate_group.in_flight_until FROM ${groupsTbl} candidate_group
-        WHERE ready_count > 0 AND in_flight_until IS NULL
-          ${headGate}
-          AND NOT EXISTS (
-            SELECT 1 FROM ${tbl} live
-            WHERE live.group_key = candidate_group.group_key AND ${inFlight}
-            OFFSET 0
-          )
-        ORDER BY min_priority ASC, min_id ASC
-        LIMIT ${overfetch}
-      )
+      SELECT group_key, in_flight_until FROM ready_groups
       UNION
-      (
-        SELECT candidate_group.group_key, candidate_group.in_flight_until FROM ${groupsTbl} candidate_group
-        WHERE next_due <= NOW()
-          ${headGate}
-          AND NOT EXISTS (
-            SELECT 1 FROM ${tbl} live
-            WHERE live.group_key = candidate_group.group_key AND ${inFlight}
-            OFFSET 0
-          )
-        ORDER BY next_due ASC
-        LIMIT ${overfetch}
-      )
+      SELECT group_key, in_flight_until FROM due_groups
     ),
     eligible_groups AS (
       SELECT summary.group_key FROM ${groupsTbl} summary
@@ -174,7 +179,6 @@ groupCandidateCtes groupsTbl tbl overfetch headGate =
         AND (summary.in_flight_until IS NULL OR summary.in_flight_until <= NOW())
       ORDER BY summary.min_priority ASC, summary.min_id ASC
       LIMIT ${overfetch}
-      FOR UPDATE OF summary SKIP LOCKED
     ),
     lapsed_held AS MATERIALIZED (
       SELECT lapsed.id, lapsed.group_key, lapsed.concurrency_key

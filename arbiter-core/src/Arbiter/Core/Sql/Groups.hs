@@ -21,7 +21,7 @@ import Data.Text qualified as T
 import NeatInterpolation (text)
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueGroupsTable, jobQueueTable)
-import Arbiter.Core.Job.Schema.Groups (groupAggregates, inFlightPredicate)
+import Arbiter.Core.Job.Schema.Groups (groupSummary)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Core.SqlLiterals (lockGroupKeyOnConflictSQL)
@@ -95,13 +95,6 @@ lockGroupsSQL schemaName tableName cursor upper emptied =
         FOR UPDATE SKIP LOCKED
       |]
 
--- | Summary columns, shared by the refresh and the insert.
-summaryAggregates :: Text
-summaryAggregates =
-  let aggs = groupAggregates ""
-      inFlight = inFlightPredicate ""
-   in [text|${aggs}, MAX(not_visible_until) FILTER (WHERE ${inFlight}) AS in_flight_until|]
-
 -- | Recompute the groups table, scoped to the locked keys from 'lockGroupsSQL'.
 -- Deletes the summary of a key with no jobs left. Returns the count of rows updated or
 -- deleted. A separate statement whose snapshot post-dates the lock.
@@ -109,7 +102,7 @@ refreshGroupsSQL :: SchemaName -> TableName -> [Text] -> Query Int64
 refreshGroupsSQL schemaName tableName keys =
   let tbl = jobQueueTable schemaName tableName
       groupsTbl = jobQueueGroupsTable schemaName tableName
-      aggs = summaryAggregates
+      aggs = groupSummary
    in [sql|
         WITH params AS (
           SELECT unnest(#{keys :: [CText]}::text[]) AS group_key
@@ -152,7 +145,7 @@ insertMissingGroupsSQL :: SchemaName -> TableName -> Int -> Maybe Text -> Maybe 
 insertMissingGroupsSQL schemaName tableName limit lower upper =
   let tbl = jobQueueTable schemaName tableName
       groupsTbl = jobQueueGroupsTable schemaName tableName
-      aggs = summaryAggregates
+      aggs = groupSummary
       lim = fromIntegral limit :: Int64
       after = foldMap (\key -> [sql|AND job.group_key > #{key :: CText}|]) lower
       upTo = foldMap (\key -> [sql|AND job.group_key <= #{key :: CText}|]) upper

@@ -27,7 +27,7 @@ BEGIN
       ELSE "arbiter"."golden_jobs_groups".min_id END,
     job_count = "arbiter"."golden_jobs_groups".job_count + EXCLUDED.job_count,
     ready_count = "arbiter"."golden_jobs_groups".ready_count + EXCLUDED.ready_count,
-    next_due = LEAST("arbiter"."golden_jobs_groups".next_due, EXCLUDED.next_due),
+    next_due = LEAST(LEAST("arbiter"."golden_jobs_groups".next_due, EXCLUDED.next_due), CASE WHEN "arbiter"."golden_jobs_groups".ready_count + EXCLUDED.ready_count > 0 THEN CASE WHEN "arbiter"."golden_jobs_groups".in_flight_until > NOW() THEN "arbiter"."golden_jobs_groups".in_flight_until END END),
     in_flight_until = CASE WHEN "arbiter"."golden_jobs_groups".in_flight_until <= NOW()
       THEN NULL ELSE "arbiter"."golden_jobs_groups".in_flight_until END;
 
@@ -50,7 +50,7 @@ BEGIN
       CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
       COALESCE(hp.priority, 0) AS min_priority,
       COALESCE(hp.id, 0) AS min_id,
-      nd.not_visible_until AS next_due,
+      LEAST(nd.not_visible_until, CASE WHEN CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END > 0 THEN fi.not_visible_until END) AS next_due,
       fi.not_visible_until AS in_flight_until
     FROM (
       SELECT group_key, (-COUNT(*))::int AS count_delta,
@@ -131,7 +131,7 @@ BEGIN
           CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
           COALESCE(hp.priority, 0) AS min_priority,
           COALESCE(hp.id, 0) AS min_id,
-          nd.not_visible_until AS next_due,
+          LEAST(nd.not_visible_until, CASE WHEN CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END > 0 THEN fi.not_visible_until END) AS next_due,
           fi.not_visible_until AS in_flight_until
         FROM (
           SELECT held.group_key, 0 AS count_delta, 0 AS ready_delta FROM unnest(held_keys) AS held(group_key)
@@ -187,7 +187,7 @@ BEGIN
         CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
         COALESCE(hp.priority, 0) AS min_priority,
         COALESCE(hp.id, 0) AS min_id,
-        nd.not_visible_until AS next_due,
+        LEAST(nd.not_visible_until, CASE WHEN CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END > 0 THEN fi.not_visible_until END) AS next_due,
         fi.not_visible_until AS in_flight_until
       FROM (
         SELECT o.group_key, (-COUNT(*))::int AS count_delta,
@@ -241,7 +241,7 @@ BEGIN
       ELSE "arbiter"."golden_jobs_groups".min_id END,
     job_count = "arbiter"."golden_jobs_groups".job_count + EXCLUDED.job_count,
     ready_count = "arbiter"."golden_jobs_groups".ready_count + EXCLUDED.ready_count,
-    next_due = LEAST("arbiter"."golden_jobs_groups".next_due, EXCLUDED.next_due);
+    next_due = LEAST(LEAST("arbiter"."golden_jobs_groups".next_due, EXCLUDED.next_due), CASE WHEN "arbiter"."golden_jobs_groups".ready_count + EXCLUDED.ready_count > 0 THEN CASE WHEN "arbiter"."golden_jobs_groups".in_flight_until > NOW() THEN "arbiter"."golden_jobs_groups".in_flight_until END END);
 
     WITH t AS (
       SELECT g0.group_key,
@@ -249,7 +249,7 @@ BEGIN
         CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
         COALESCE(hp.priority, 0) AS min_priority,
         COALESCE(hp.id, 0) AS min_id,
-        nd.not_visible_until AS next_due,
+        LEAST(nd.not_visible_until, CASE WHEN CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END > 0 THEN fi.not_visible_until END) AS next_due,
         fi.not_visible_until AS in_flight_until
       FROM (
         SELECT n.group_key, 0 AS count_delta, 0 AS ready_delta
@@ -292,7 +292,7 @@ BEGIN
       CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
       COALESCE(hp.priority, 0) AS min_priority,
       COALESCE(hp.id, 0) AS min_id,
-      nd.not_visible_until AS next_due,
+      LEAST(nd.not_visible_until, CASE WHEN CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END > 0 THEN fi.not_visible_until END) AS next_due,
       fi.not_visible_until AS in_flight_until
     FROM (
       SELECT n.group_key, 0 AS count_delta,

@@ -2356,6 +2356,7 @@ data GroupSummary = GroupSummary
   -- ^ Jobs with no visibility time set that are not suspended, cancelled or out of attempts.
   , gsNextDue :: Maybe UTCTime
   -- ^ The earliest visibility time of the group's jobs that are not suspended, cancelled or out of attempts.
+  -- Never later than the end of the running lease when the group has ready jobs.
   , gsInFlightUntil :: Maybe UTCTime
   -- ^ When the lease of the job that holds the group runs out.
   , gsInFlight :: Bool

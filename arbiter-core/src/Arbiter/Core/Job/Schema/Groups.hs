@@ -20,7 +20,7 @@ module Arbiter.Core.Job.Schema.Groups
   , createGroupsEmptiedIndexSQL
 
     -- * Summary column definitions
-  , groupAggregates
+  , groupSummary
   , inFlightPredicate
 
     -- * Groups trigger SQL
@@ -153,6 +153,11 @@ groupsMergeSet :: Text -> Text
 groupsMergeSet groupsTbl =
   let takesHead =
         [text|${groupsTbl}.job_count = 0 OR (EXCLUDED.min_priority, EXCLUDED.min_id) < (${groupsTbl}.min_priority, ${groupsTbl}.min_id)|]
+      due =
+        groupDue
+          [text|${groupsTbl}.ready_count + EXCLUDED.ready_count|]
+          [text|LEAST(${groupsTbl}.next_due, EXCLUDED.next_due)|]
+          [text|CASE WHEN ${groupsTbl}.in_flight_until > NOW() THEN ${groupsTbl}.in_flight_until END|]
    in [text|
     min_priority = CASE WHEN ${takesHead} THEN EXCLUDED.min_priority
       ELSE ${groupsTbl}.min_priority END,
@@ -160,7 +165,7 @@ groupsMergeSet groupsTbl =
       ELSE ${groupsTbl}.min_id END,
     job_count = ${groupsTbl}.job_count + EXCLUDED.job_count,
     ready_count = ${groupsTbl}.ready_count + EXCLUDED.ready_count,
-    next_due = LEAST(${groupsTbl}.next_due, EXCLUDED.next_due)
+    next_due = ${due}
   |]
 
 -- | Lock a queue's existing group summaries in @group_key@ order.
@@ -214,19 +219,57 @@ groupsInsertFunction funcName groupsTbl =
     ${dollarQuote} LANGUAGE plpgsql;
   |]
 
--- | The group summary aggregates over job rows grouped by @group_key@. @min_priority@
--- and @min_id@ rank the group. @col@ prefixes each column.
+-- | The group summary aggregates over newly grouped job rows. @min_priority@ and @min_id@
+-- rank the group. @col@ prefixes each column.
 groupAggregates :: Text -> Text
 groupAggregates col =
-  let ready = readyPredicate col
-      scheduled = scheduledPredicate col
+  let ranked = rankAndCounts col
+      due = scheduledDueAggregate col
+   in [text|
+    ${ranked},
+    ${due} AS next_due
+  |]
+
+-- | The whole group summary over job rows grouped by @group_key@.
+groupSummary :: Text
+groupSummary =
+  let ranked = rankAndCounts ""
+      inFlight = inFlightPredicate ""
+      leaseEnd = [text|MAX(not_visible_until) FILTER (WHERE ${inFlight})|]
+      due = groupDue (readyCountAggregate "") (scheduledDueAggregate "") leaseEnd
+   in [text|
+    ${ranked},
+    ${due} AS next_due,
+    ${leaseEnd} AS in_flight_until
+  |]
+
+-- | The summary columns that rank a group and count its jobs.
+rankAndCounts :: Text -> Text
+rankAndCounts col =
+  let readyCount = readyCountAggregate col
    in [text|
     MIN(${col}priority) AS min_priority,
     (MIN(ARRAY[${col}priority::bigint, ${col}id]))[2] AS min_id,
     COUNT(*) AS job_count,
-    COUNT(*) FILTER (WHERE ${ready}) AS ready_count,
-    MIN(${col}not_visible_until) FILTER (WHERE ${scheduled}) AS next_due
+    ${readyCount} AS ready_count
   |]
+
+readyCountAggregate :: Text -> Text
+readyCountAggregate col =
+  let ready = readyPredicate col
+   in [text|COUNT(*) FILTER (WHERE ${ready})|]
+
+scheduledDueAggregate :: Text -> Text
+scheduledDueAggregate col =
+  let scheduled = scheduledPredicate col
+   in [text|MIN(${col}not_visible_until) FILTER (WHERE ${scheduled})|]
+
+-- | When a group next has claimable work, given its ready count, its earliest scheduled
+-- deadline and its live lease deadline. Ready work is due when the lease ends, even if the
+-- leased job is cancelled or out of attempts and not due itself.
+groupDue :: Text -> Text -> Text -> Text
+groupDue readyCount scheduledDue leaseEnd =
+  [text|LEAST(${scheduledDue}, CASE WHEN ${readyCount} > 0 THEN ${leaseEnd} END)|]
 
 -- | Whether a job counts toward its group's ready total. @col@ prefixes each column.
 readyPredicate :: Text -> Text
@@ -269,14 +312,16 @@ groupsSnapshotUpdate groupsTbl tbl deltaRows =
   let scheduled = scheduledPredicate "q."
       inFlight = inFlightPredicate "q."
       emptied = "hp.priority IS NULL"
+      readyCount = [text|CASE WHEN ${emptied} THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END|]
+      due = groupDue readyCount "nd.not_visible_until" "fi.not_visible_until"
    in [text|
     WITH t AS (
       SELECT g0.group_key,
         CASE WHEN ${emptied} THEN 0 ELSE GREATEST(0, g0.job_count + d.count_delta) END AS job_count,
-        CASE WHEN ${emptied} THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
+        ${readyCount} AS ready_count,
         COALESCE(hp.priority, 0) AS min_priority,
         COALESCE(hp.id, 0) AS min_id,
-        nd.not_visible_until AS next_due,
+        ${due} AS next_due,
         fi.not_visible_until AS in_flight_until
       FROM (
         ${deltaRows}

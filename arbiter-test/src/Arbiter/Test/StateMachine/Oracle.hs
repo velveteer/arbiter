@@ -18,7 +18,7 @@ module Arbiter.Test.StateMachine.Oracle
 
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyPoliciesTable, arbiterConcurrencyTable)
 import Arbiter.Core.Job.Schema (jobQueueGroupsTable, jobQueueTable)
-import Arbiter.Core.Job.Schema.Groups (groupAggregates, inFlightPredicate)
+import Arbiter.Core.Job.Schema.Groups (groupSummary)
 import Arbiter.Core.Job.Types (defaultMaxAttempts)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitPoliciesTable, arbiterRateLimitsTable)
 import Data.Foldable (traverse_)
@@ -186,7 +186,7 @@ driftViolations schema table withConn = withConn $ \conn -> do
     tbl = jobQueueTable schema table
     groupsTbl = jobQueueGroupsTable schema table
     -- NOW() is evaluated once per statement. A past stored in_flight_until reads
-    -- as free, as in the claim.
+    -- as free, as in the claim. A lapsed lease can leave a ready group due early.
     oracleSql =
       "SELECT group_name, drift FROM (SELECT COALESCE(summary.group_key, expected.group_key) AS group_name, concat_ws(', '"
         <> ", CASE WHEN summary.group_key IS NULL THEN 'missing summary row' END"
@@ -195,16 +195,14 @@ driftViolations schema table withConn = withConn $ \conn -> do
         <> ", CASE WHEN summary.min_id IS DISTINCT FROM expected.min_id THEN 'min_id' END"
         <> ", CASE WHEN summary.job_count IS DISTINCT FROM expected.job_count THEN 'job_count' END"
         <> ", CASE WHEN summary.ready_count IS DISTINCT FROM expected.ready_count THEN 'ready_count' END"
-        <> ", CASE WHEN summary.next_due IS DISTINCT FROM expected.next_due THEN 'next_due' END"
+        <> ", CASE WHEN summary.next_due IS DISTINCT FROM expected.next_due AND NOT COALESCE(expected.in_flight_until IS NULL AND summary.ready_count > 0 AND summary.next_due <= NOW() AND summary.next_due < COALESCE(expected.next_due, 'infinity'), FALSE) THEN 'next_due' END"
         <> ", CASE WHEN summary.in_flight_until IS DISTINCT FROM expected.in_flight_until THEN 'in_flight_until' END"
         <> ") AS drift FROM (SELECT group_key, min_priority, min_id, job_count, ready_count, next_due"
         <> ", CASE WHEN in_flight_until > NOW() THEN in_flight_until END AS in_flight_until FROM "
         <> groupsTbl
         <> " WHERE job_count > 0) summary FULL OUTER JOIN (SELECT group_key, "
-        <> groupAggregates ""
-        <> ", MAX(not_visible_until) FILTER (WHERE "
-        <> inFlightPredicate ""
-        <> ") AS in_flight_until FROM "
+        <> groupSummary
+        <> " FROM "
         <> tbl
         <> " WHERE group_key IS NOT NULL GROUP BY group_key) expected ON summary.group_key = expected.group_key) compared WHERE drift <> ''"
 

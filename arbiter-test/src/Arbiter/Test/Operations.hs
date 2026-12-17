@@ -31,7 +31,7 @@ import Arbiter.Core.Sql.Query (Piece (..), Query (..), mkQuery)
 import Arbiter.Core.Sql.Tree qualified as TreeTmpl
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Monad (void)
+import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson qualified as Aeson
 import Data.Foldable (for_, traverse_)
@@ -124,26 +124,32 @@ operationsSpec mkMessage mkResult runM = do
           outcome <- timeout 10_000_000 (runM env action)
           putMVar release ()
           outcome <$ wait holding
+      backendPid = execQuery "SELECT pg_backend_pid() AS pid" [] (col "pid" CInt4)
       -- Run the first action in a transaction that commits once the second waits on it.
       commitOnceWaitedOn :: env -> m a -> m b -> IO (a, b)
       commitOnceWaitedOn env first second = do
         held <- newEmptyMVar
+        started <- newEmptyMVar
         release <- newEmptyMVar
         let holder = runM env . withDbTransaction $ do
               result <- first
-              pids <- execQuery "SELECT pg_backend_pid() AS pid" [] (col "pid" CInt4)
-              liftIO (putMVar held (head pids) >> takeMVar release)
+              backendPid >>= liftIO . putMVar held
+              liftIO (takeMVar release)
               pure result
-            waitedOn pid =
+            waiter = runM env . withDbTransaction $ do
+              backendPid >>= liftIO . putMVar started
+              second
+            waits holders waiters =
               or
                 <$> execQuery
-                  "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))) AS waiting"
-                  [pval CInt4 pid]
+                  "SELECT ? = ANY(pg_blocking_pids(?)) AS waiting"
+                  [pval CInt4 pid | pid <- holders <> waiters]
                   (col "waiting" CBool)
         withAsync holder $ \holding -> do
-          pid <- takeMVar held
-          withAsync (runM env second) $ \waiting -> do
-            waitUntil 10_000 (runM env (waitedOn pid))
+          holders <- takeMVar held
+          withAsync waiter $ \waiting -> do
+            waiters <- takeMVar started
+            waitUntil 10_000 (runM env (waits holders waiters))
             putMVar release ()
             (,) <$> wait holding <*> wait waiting
       -- Move a group's other jobs ahead of this one.
@@ -818,8 +824,9 @@ operationsSpec mkMessage mkResult runM = do
           map primaryKey claimed `shouldBe` [primaryKey other]
 
     it "skips a group whose leases changed after its snapshot" $ \env -> do
-      let pausePoint = "summary.job_count > 0"
-          pauseLock = "(SELECT pg_advisory_xact_lock(7788110)::text)"
+      schemaName <- runM env getSchema
+      let pausePoint = "next_due <= NOW()"
+          pauseLock = "(SELECT pg_advisory_xact_lock(hashtext('" <> schemaName <> "'), 1)::text)"
           pausing = \case
             Lit literal -> Lit (T.replace pausePoint (pausePoint <> " AND " <> pauseLock <> " IS NOT NULL") literal)
             hole -> hole
@@ -828,14 +835,78 @@ operationsSpec mkMessage mkResult runM = do
             void $ execQuery ("SELECT " <> pauseLock <> " AS locked") [] (col "locked" CText)
             length held <$ liftIO (threadDelay 400_000)
           pausedClaim = do
-            schemaName <- getSchema
             let table = HL.queueTable @payload @m
                 ungated = Claim.ClaimAdmission {Claim.admitConcurrent = False, Claim.admitRateLimited = False}
                 claim = Claim.claimJobsBatchedSQL schemaName table ungated 1 1 60 UUID.nil
             length <$> MA.executeQuery (mkQuery (map pausing (qPieces claim)) (qParams claim) (jobRowCodec table))
       runM env $ void (HL.insertJob (defaultGroupedJob "grp-late-commit" (mkMessage "only")))
+      lapsed <- runM env (HL.claimNextVisibleJobs 1 0.2) :: IO [JobRead payload]
+      length lapsed `shouldBe` 1
+      threadDelay 400_000
       commitOnceWaitedOn env lateCommit pausedClaim `shouldReturn` (1, 0)
       length <$> claimJobs env 1 `shouldReturn` 1
+
+    for_ [("ready", False), ("due", True)] $ \(kind, lapse) ->
+      it ("claims behind more " <> kind <> " groups than its candidate window while one transaction writes to them") $ \env -> do
+        let keys = ["grp-busy-" <> T.pack (show n) | n <- [10 .. 24 :: Int]]
+            urgent key = setPriority (-1) (defaultGroupedJob key (mkMessage key))
+        Just other <- runM env (HL.insertJob (defaultGroupedJob "grp-behind" (mkMessage "behind")))
+        when lapse $ do
+          held <- runM env (HL.claimNextVisibleJobs 1 3) :: IO [JobRead payload]
+          map primaryKey held `shouldBe` [primaryKey other]
+        runM env $ void (HL.insertJobsBatch (map urgent keys))
+        when lapse $ do
+          held <- runM env (HL.claimNextVisibleJobs (length keys) 0.2) :: IO [JobRead payload]
+          length held `shouldBe` length keys
+          threadDelay 3_200_000
+        inserted <- newEmptyMVar
+        finish <- newEmptyMVar
+        let producer = runM env . withDbTransaction $ do
+              void (HL.insertJobsBatch (map urgent keys))
+              liftIO (putMVar inserted () >> takeMVar finish)
+        withAsync producer $ \producing -> do
+          takeMVar inserted
+          claimed <- claimJobs env 1
+          putMVar finish ()
+          wait producing
+          map primaryKey claimed `shouldBe` [primaryKey other]
+
+  describe "a group behind a crashed claim that cannot be retried" $ do
+    let claimedAfterCrash env key tries extra crash = do
+          Just first <- runM env (HL.insertJob (setMaxAttempts (Just tries) (defaultGroupedJob key (mkMessage "crashed"))))
+          Just next <- runM env (HL.insertJob (defaultGroupedJob key (mkMessage "next")))
+          traverse_ (runM env . HL.insertJob) extra
+          held <- runM env (HL.claimNextVisibleJobs 1 4) :: IO [JobRead payload]
+          map primaryKey held `shouldBe` [primaryKey first]
+          crash first
+          claimJobs env 1 >>= (`shouldBe` []) . map primaryKey
+          threadDelay 4_200_000
+          claimed <- claimJobs env 1
+          map primaryKey claimed `shouldBe` [primaryKey next]
+
+    it "is claimed once the lease lapses out of attempts" $ \env ->
+      claimedAfterCrash env "grp-stranded-spent" 1 [] (const (pure ()))
+
+    it "is claimed once the lease of a cancelled job lapses" $ \env ->
+      claimedAfterCrash env "grp-stranded-cancelled" 5 [] $ \held ->
+        runM env (HL.forceCancelJob @payload (primaryKey held)) `shouldReturn` 1
+
+    it "is claimed when its ready work arrives after the crash" $ \env -> do
+      let key = "grp-stranded-late"
+          insertInto = runM env . HL.insertJob . setMaxAttempts (Just 1) . defaultGroupedJob key . mkMessage
+      Just first <- insertInto "crashed"
+      held <- runM env (HL.claimNextVisibleJobs 1 4) :: IO [JobRead payload]
+      map primaryKey held `shouldBe` [primaryKey first]
+      Just next <- insertInto "next"
+      threadDelay 4_200_000
+      claimed <- claimJobs env 1
+      map primaryKey claimed `shouldBe` [primaryKey next]
+
+    it "is claimed ahead of its own scheduled work" $ \env -> do
+      now <- getCurrentTime
+      let key = "grp-stranded-scheduled"
+          later = setNotVisibleUntil (Just (addUTCTime 3600 now)) (defaultGroupedJob key (mkMessage "later"))
+      claimedAfterCrash env key 1 [later] (const (pure ()))
 
   describe "a lapsed lease left behind by a later claim in its group" $ do
     let refused env stale =

@@ -531,7 +531,7 @@ reconcileTriggerFunctions conn schemaName table admission =
 -- | The version stamped on the trigger functions this release installs. Raise it
 -- with any change to a trigger function generator.
 triggerFunctionsVersion :: Int
-triggerFunctionsVersion = 2
+triggerFunctionsVersion = 3
 
 -- | The comment marking a trigger function's version.
 triggerFunctionsMarker :: Int -> Text
@@ -1102,7 +1102,7 @@ jobQueueMigrationsForTable schemaName tableName admission =
       , script "create-group-retried-index" createJobQueueGroupRetriedIndexSQL
       , script "create-grouped-due-index" createJobQueueGroupedDueIndexSQL
       , script "create-group-in-flight-index" createJobQueueGroupInFlightIndexSQL
-      , script "create-groups-trigger-functions-v13" createGroupsTriggerFunctionsSQL
+      , script "create-groups-trigger-functions-v14" createGroupsTriggerFunctionsSQL
       , script "create-groups-triggers" createGroupsTriggersSQL
       , script "add-kind-column" addKindColumnSQL
       ]
