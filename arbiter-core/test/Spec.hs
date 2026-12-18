@@ -297,8 +297,10 @@ main = hspec $ do
       let rendered = squished (claimSQL concurrencyOnly)
       rendered
         `shouldSatisfy` T.isInfixOf
-          "AND job.attempts > 0 ORDER BY job.attempts DESC, job.priority ASC, job.id ASC LIMIT 10"
-      rendered `shouldSatisfy` T.isInfixOf "AND job.attempts = 0 ORDER BY job.priority ASC, job.id ASC LIMIT 10"
+          "AND job.attempts > 0 ORDER BY job.attempts DESC, job.priority ASC, job.id ASC LIMIT 1 ) UNION ALL ( SELECT job.concurrency_key, job.claimed_by, job.attempts, job.priority, job.id"
+      rendered
+        `shouldSatisfy` T.isInfixOf "merged.id FROM ( ( SELECT job.concurrency_key, job.claimed_by, job.attempts, job.priority, job.id"
+      rendered `shouldSatisfy` T.isInfixOf ") gated_head WHERE"
 
     it "judges every gate in one materialized pass over the locked rows" $ do
       let rendered = squished (claimSQL bothGates)

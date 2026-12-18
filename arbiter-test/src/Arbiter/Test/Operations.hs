@@ -124,6 +124,21 @@ operationsSpec mkMessage mkResult runM = do
           outcome <- timeout 10_000_000 (runM env action)
           putMVar release ()
           outcome <$ wait holding
+      -- Run an action, up to 10s, while another transaction holds a job's row lock.
+      whileRowLocked :: env -> Int64 -> m a -> IO (Maybe a)
+      whileRowLocked env jobId action = do
+        held <- newEmptyMVar
+        release <- newEmptyMVar
+        let holder = runM env . withDbTransaction $ do
+              schemaName <- getSchema
+              let tbl = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
+              void $ execQuery ("SELECT id FROM " <> tbl <> " WHERE id = ? FOR UPDATE") [pval CInt8 jobId] (col "id" CInt8)
+              liftIO (putMVar held () >> takeMVar release)
+        withAsync holder $ \holding -> do
+          takeMVar held
+          outcome <- timeout 10_000_000 (runM env action)
+          putMVar release ()
+          outcome <$ wait holding
       backendPid = execQuery "SELECT pg_backend_pid() AS pid" [] (col "pid" CInt4)
       -- Run the first action in a transaction that commits once the second waits on it.
       commitOnceWaitedOn :: env -> m a -> m b -> IO (a, b)
@@ -297,6 +312,43 @@ operationsSpec mkMessage mkResult runM = do
       later `shouldBe` 0
       byStatus <- runM env (HL.countArchiveFiltered @payload [byJob, Ops.FilterStatus Ready])
       byStatus `shouldBe` 0
+
+  describe "a claim beside a group whose next job another transaction holds" $ do
+    let grouped key name prio = setPriority prio (defaultGroupedJob key (mkMessage name))
+        batchedIds = fmap (map primaryKey . concatMap NE.toList)
+    it "gives a one-job claim the next group" $ \env -> do
+      Just locked <- runM env (HL.insertJob (grouped "head-held" "held" (-5)))
+      Just free <- runM env (HL.insertJob (grouped "head-free" "free" 0))
+      whileRowLocked env (primaryKey locked) (map primaryKey <$> HL.claimNextVisibleJobs @payload 1 60)
+        `shouldReturn` Just [primaryKey free]
+    it "gives a one-job claim an ungrouped job" $ \env -> do
+      Just locked <- runM env (HL.insertJob (grouped "head-held" "held" (-5)))
+      Just free <- runM env (HL.insertJob (setPriority 0 (defaultJob (mkMessage "ungrouped"))))
+      whileRowLocked env (primaryKey locked) (map primaryKey <$> HL.claimNextVisibleJobs @payload 1 60)
+        `shouldReturn` Just [primaryKey free]
+    it "gives a batched claim the next group" $ \env -> do
+      Just locked <- runM env (HL.insertJob (grouped "head-held" "held" (-5)))
+      Just free <- runM env (HL.insertJob (grouped "head-free" "free" 0))
+      whileRowLocked env (primaryKey locked) (batchedIds (HL.claimNextVisibleJobsBatched @payload 2 1 60))
+        `shouldReturn` Just [primaryKey free]
+    it "takes no later job of that group" $ \env -> do
+      Just locked <- runM env (HL.insertJob (grouped "head-held" "first" (-5)))
+      Just _later <- runM env (HL.insertJob (grouped "head-held" "second" (-5)))
+      whileRowLocked env (primaryKey locked) (batchedIds (HL.claimNextVisibleJobsBatched @payload 2 1 60))
+        `shouldReturn` Just []
+      map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey locked]
+    it "stops a group's batch at a later job another transaction holds" $ \env -> do
+      Just first <- runM env (HL.insertJob (grouped "batch-held" "first" 0))
+      Just second <- runM env (HL.insertJob (grouped "batch-held" "second" 0))
+      Just _third <- runM env (HL.insertJob (grouped "batch-held" "third" 0))
+      whileRowLocked env (primaryKey second) (batchedIds (HL.claimNextVisibleJobsBatched @payload 3 1 60))
+        `shouldReturn` Just [primaryKey first]
+    it "still runs a group's ready job ahead of its scheduled first job" $ \env -> do
+      now <- getCurrentTime
+      Just _scheduled <-
+        runM env (HL.insertJob (setNotVisibleUntil (Just (addUTCTime 3600 now)) (grouped "head-sched" "scheduled" (-5))))
+      Just ready <- runM env (HL.insertJob (grouped "head-sched" "ready" 0))
+      runM env (batchedIds (HL.claimNextVisibleJobsBatched @payload 2 1 60)) `shouldReturn` [primaryKey ready]
 
   describe "claimNextVisibleJobs" $ do
     it "claims jobs in priority order" $ \env -> do

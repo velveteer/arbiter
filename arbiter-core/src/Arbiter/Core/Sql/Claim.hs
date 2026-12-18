@@ -40,16 +40,30 @@ data ClaimAdmission = ClaimAdmission
   }
   deriving stock (Eq, Show)
 
--- | Per-group rank of candidate rows (alias @candidate@), which each gate's group cut ranks by.
-grpRankExpr :: Text
-grpRankExpr =
+-- | The locked rows (alias @candidate@) in the order every gate judges them: each group
+-- at its slot's place, and a group's rows in claim order. @grp_rank@ is a grouped row's
+-- rank in its group.
+rankedCandidates :: Text
+rankedCandidates =
   [text|
-    CASE WHEN candidate.group_key IS NOT NULL
-         THEN ROW_NUMBER() OVER (
-                PARTITION BY candidate.group_key ORDER BY candidate.priority ASC, candidate.id ASC
-              )
-         END AS grp_rank
+    (
+      SELECT candidate.*,
+             CASE WHEN candidate.group_key IS NOT NULL
+                  THEN ROW_NUMBER() OVER (
+                         PARTITION BY candidate.group_key
+                         ORDER BY candidate.attempts DESC, candidate.priority ASC, candidate.id ASC
+                       )
+                  END AS grp_rank,
+             COALESCE(slot.min_priority, candidate.priority) AS slot_priority,
+             COALESCE(slot.min_id, candidate.id) AS slot_id
+      FROM locked candidate
+      LEFT JOIN eligible_heads slot ON slot.group_key = candidate.group_key
+    ) candidate
   |]
+
+-- | The judging order of 'rankedCandidates'.
+judgedOrder :: Text
+judgedOrder = "candidate.slot_priority ASC, candidate.slot_id ASC, candidate.grp_rank ASC"
 
 -- | The cost of the job row @alias@, floored at 0 and capped at @maxExpr@.
 clampedCost :: Text -> Text -> Text
@@ -60,12 +74,12 @@ clampedCostExpr :: Text
 clampedCostExpr = clampedCost "candidate" "bucket.max_tokens"
 
 -- | A group's claimable rows in claim order: the two index-served head runs,
--- merged with retried rows first. Projects @extras@, @priority@ and @id@ over alias @job@.
+-- merged with retried rows first. Projects @extras@, @attempts@, @priority@ and @id@ over alias @job@.
 groupHeadBatch :: Text -> Text -> [Text] -> Text -> Text
 groupHeadBatch tbl groupKey extras limit =
   let claimable = claimablePred "job"
       runCols = T.intercalate ", " (map ("job." <>) (extras <> ["attempts", "priority", "id"]))
-      mergedCols = T.intercalate ", " (map ("merged." <>) (extras <> ["priority", "id"]))
+      mergedCols = T.intercalate ", " (map ("merged." <>) (extras <> ["attempts", "priority", "id"]))
    in [text|
     SELECT ${mergedCols}
     FROM (
@@ -93,21 +107,15 @@ groupHeadBatch tbl groupKey extras limit =
     LIMIT ${limit}
   |]
 
--- | The batch a gated group would take, reduced to the row the group cut ranks first,
--- and the headroom check on that row.
-gatedHeadPred :: Text -> Text -> Text -> Text -> Text
-gatedHeadPred tbl groupKey batchLimit headGate =
-  let headBatch = groupHeadBatch tbl groupKey ["concurrency_key", "claimed_by"] batchLimit
+-- | The headroom check on the row a claim of the group takes first.
+gatedHeadPred :: Text -> Text -> Text -> Text
+gatedHeadPred tbl groupKey headGate =
+  let headBatch = groupHeadBatch tbl groupKey ["concurrency_key", "claimed_by"] "1"
    in [text|
     EXISTS (
       SELECT 1
       FROM (
-        SELECT head_batch.concurrency_key, head_batch.claimed_by
-        FROM (
-          ${headBatch}
-        ) head_batch
-        ORDER BY head_batch.priority ASC, head_batch.id ASC
-        LIMIT 1
+        ${headBatch}
       ) gated_head
       WHERE ${headGate}
     )
@@ -151,10 +159,13 @@ groupSource groupsTbl tbl headGate limit found order =
 -- A group whose leases changed after this claim's snapshot is skipped,
 -- because the claim reads its job rows as of that snapshot. A group is also skipped, before
 -- it takes a slot, unless this claim locks every lapsed or cleared lease in it. A row it
--- cannot lock may be one its holder is extending.
-groupCandidateCtes :: Text -> Text -> Text -> Text -> Text
-groupCandidateCtes groupsTbl tbl overfetch headGate =
+-- cannot lock may be one its holder is extending. A group is also skipped when another
+-- transaction holds its first row in claim order, which keeps its later rows waiting.
+-- First rows are locked in slot order, at most one per slot.
+groupCandidateCtes :: Text -> Text -> Text -> Text -> Text -> Text
+groupCandidateCtes groupsTbl tbl overfetch batchBudget headGate =
   let claimable = claimablePred "job"
+      firstRow = groupHeadBatch tbl "head.group_key" [] "1"
       lapsed = lapsedLeasePred "lapsed"
       source = groupSource groupsTbl tbl headGate overfetch
       ready = source "ready_count > 0 AND in_flight_until IS NULL" "min_priority ASC, min_id ASC"
@@ -204,6 +215,18 @@ groupCandidateCtes groupsTbl tbl overfetch headGate =
           AND ${lapsed}
           AND lapsed.id NOT IN (SELECT id FROM lapsed_held)
       )
+    ),
+    startable_groups AS MATERIALIZED (
+      SELECT job.group_key
+      FROM eligible_heads head
+      CROSS JOIN LATERAL (
+        ${firstRow}
+      ) first_row
+      INNER JOIN ${tbl} job ON job.id = first_row.id
+      WHERE ${claimable}
+      ORDER BY head.min_priority ASC, head.min_id ASC
+      FOR UPDATE OF job SKIP LOCKED
+      LIMIT ${batchBudget}
     )
   |]
 
@@ -267,6 +290,7 @@ allocatedSlotCtes batchBudget =
       FROM (
         SELECT group_key, NULL::bigint AS ungrouped_batch, min_priority, min_id
         FROM eligible_heads
+        WHERE group_key IN (SELECT group_key FROM startable_groups)
         UNION ALL
         SELECT NULL::text, batch_num, min_priority, min_id
         FROM ungrouped_batch_info
@@ -285,9 +309,11 @@ idsIn alias source = alias <> ".id = ANY(ARRAY(SELECT id FROM " <> source <> "))
 
 -- | Candidate stage four. Resolves the allocated slots to rows and locks the claimable set.
 -- Each ungrouped pool locks as many rows as its allocated batches hold, skipping locked rows.
+-- A group keeps only the rows ahead of its first row this claim could not lock.
 lockedCandidateCtes :: Text -> Text -> Text -> Text -> Text
 lockedCandidateCtes tbl batchLimit ungroupedLimit ccGate =
   let claimable = claimablePred "job"
+      groupBatch = groupHeadBatch tbl "target_group.group_key" [] batchLimit
       heldIds = idsIn "job" "ungrouped_allocated"
       selectedIds = idsIn "job" "selected"
       unheld = ccGate <> " AND job.id NOT IN (SELECT id FROM ungrouped_held)"
@@ -295,15 +321,16 @@ lockedCandidateCtes tbl batchLimit ungroupedLimit ccGate =
       due = dueScan tbl unheld "(SELECT due_rows FROM ungrouped_shortfall)"
    in [text|
     grouped_candidates AS (
-      SELECT batch.id, target_group.group_key AS expected_group
+      SELECT batch.id, target_group.group_key AS expected_group, batch.pos
       FROM final_locked_groups target_group
       CROSS JOIN LATERAL (
-        SELECT job.id
-        FROM ${tbl} job
-        WHERE job.group_key = target_group.group_key
-          AND ${claimable}
-        ORDER BY job.attempts DESC, job.priority ASC, job.id ASC
-        LIMIT ${batchLimit}
+        SELECT head_batch.id,
+               ROW_NUMBER() OVER (
+                 ORDER BY head_batch.attempts DESC, head_batch.priority ASC, head_batch.id ASC
+               ) AS pos
+        FROM (
+          ${groupBatch}
+        ) head_batch
       ) batch
     ),
     ungrouped_allocated AS (
@@ -354,8 +381,8 @@ lockedCandidateCtes tbl batchLimit ungroupedLimit ccGate =
       UNION ALL
       SELECT id, expected_group FROM ungrouped_candidates
     ),
-    locked AS (
-      SELECT job.id, job.priority, job.group_key,
+    locked_rows AS (
+      SELECT job.id, job.priority, job.attempts, job.group_key,
              job.concurrency_key, job.claimed_by,
              job.rate_limit_key, job.rate_limit_prefix, job.rate_limit_cost
       FROM selected
@@ -366,6 +393,18 @@ lockedCandidateCtes tbl batchLimit ungroupedLimit ccGate =
       ORDER BY job.priority ASC, job.id ASC
       FOR UPDATE OF job SKIP LOCKED
       LIMIT ${ungroupedLimit}
+    ),
+    locked AS (
+      SELECT held.*
+      FROM locked_rows held
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM grouped_candidates later
+        INNER JOIN grouped_candidates earlier
+          ON earlier.expected_group = later.expected_group AND earlier.pos < later.pos
+        WHERE later.id = held.id
+          AND earlier.id NOT IN (SELECT id FROM locked_rows)
+      )
     )
   |]
 
@@ -458,7 +497,7 @@ judgedCte admission rlPolicies concJoin rlJoin =
               OR (pool.concurrency_key IS NOT NULL
                   AND (candidate.claimed_by IS NOT NULL OR pool.eff_limit IS NULL
                        OR pool.in_flight + SUM((candidate.claimed_by IS NULL)::int) OVER (
-                            PARTITION BY candidate.concurrency_key ORDER BY candidate.priority ASC, candidate.id ASC
+                            PARTITION BY candidate.concurrency_key ORDER BY ${judgedOrder}
                             ROWS UNBOUNDED PRECEDING
                           ) <= pool.eff_limit))) AS conc_ok
           |]
@@ -472,7 +511,7 @@ judgedCte admission rlPolicies concJoin rlJoin =
             CASE WHEN bucket.rate_limit_key IS NOT NULL
                  THEN bucket.max_tokens > 0
                       AND SUM(${clampedCostExpr}) OVER (
-                            PARTITION BY candidate.rate_limit_key ORDER BY candidate.priority ASC, candidate.id ASC
+                            PARTITION BY candidate.rate_limit_key ORDER BY ${judgedOrder}
                             ROWS UNBOUNDED PRECEDING
                           ) <= bucket.available
                  ELSE candidate.rate_limit_key IS NULL
@@ -502,8 +541,8 @@ judgedCte admission rlPolicies concJoin rlJoin =
                 SELECT candidate.id, candidate.priority, candidate.group_key, candidate.claimed_by,
                        candidate.concurrency_key, candidate.rate_limit_key, candidate.rate_limit_prefix,
                        candidate.rate_limit_cost,
-                       ${grpRankExpr}${concRow}${rlRow}
-                FROM locked candidate
+                       candidate.grp_rank${concRow}${rlRow}
+                FROM ${rankedCandidates}
                 ${concJoin}
                 ${rlJoin}
               ) judged_row
@@ -723,8 +762,8 @@ claimJobsBatchedSQL schemaName tableName admission batchSize maxBatches timeoutS
       ccGate = mwhen hasConcurrency [text|AND ${jobHeadroom}|]
       -- Admission precedes the bounded candidate window, so a full key cannot
       -- pin every poll to the same prefix of blocked groups.
-      headGate = mwhen hasConcurrency ("AND " <> gatedHeadPred tbl "candidate_group.group_key" batchLimit headHeadroom)
-      groupCandidates = groupCandidateCtes groupsTbl tbl overfetch headGate
+      headGate = mwhen hasConcurrency ("AND " <> gatedHeadPred tbl "candidate_group.group_key" headHeadroom)
+      groupCandidates = groupCandidateCtes groupsTbl tbl overfetch batchBudget headGate
       ungroupedPool = ungroupedPoolCtes tbl ungroupedLimit batchLimit ccGate
       allocatedSlots = allocatedSlotCtes batchBudget
       lockedCandidates = lockedCandidateCtes tbl batchLimit ungroupedLimit ccGate

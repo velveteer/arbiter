@@ -41,6 +41,7 @@ import Arbiter.Core.Job.Types
   , primaryKey
   , setDedupKey
   , setMaxAttempts
+  , setPriority
   )
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
@@ -737,6 +738,17 @@ concurrencyLimitSpec runM = do
     stalled <- runM env (HL.claimNextVisibleJobsBatched 5 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
     concatMap NE.toList stalled `shouldSatisfy` null
 
+  it "stalls a group behind its retried job's full key, ahead of a more urgent free-key sibling" $ \env -> do
+    seed env 1
+    enqueue env [job "rh" "head"]
+    filled <- claimAs env
+    length filled `shouldBe` 1
+    enqueue env [setPriority 2 (groupedJob "rgrp" "rh" "head"), setPriority 0 (groupedJob "rgrp" "rs" "sib")]
+    markAttempted env (fullKey "rh" "head")
+    stalled <- runM env (HL.claimNextVisibleJobsBatched 5 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
+    concatMap NE.toList stalled `shouldSatisfy` null
+    claimAs env `shouldReturn` []
+
   it "concurrent claimers never exceed the limit, and the key fills to the cap" $ \env -> do
     seed env 5
     enqueue env (replicate 40 (job "race" "a"))
@@ -826,9 +838,23 @@ concurrencyLimitSpec runM = do
     _ <- claimAs env
     inFlight env (fullKey "declpolicy" "gretry") `shouldReturn` Just 1
 
-  it "keeps a group whose batch still has a claimable row under a blocked retry" $ \env -> do
-    -- The batch is taken attempts-first and cut by (priority, id). It yields a
-    -- claim when its lowest-id row is admissible. The gate judges that row.
+  it "gives a key's last slot to a group's retrying job over a more urgent sibling" $ \env -> do
+    seed env 2
+    enqueue env [job "declpolicy" "shared"]
+    filled <- claimAs env
+    length filled `shouldBe` 1
+    Just _urgent <- runM env (HL.insertJob (setPriority 0 (groupedJob "sg" "declpolicy" "shared")))
+    Just retrying <- runM env (HL.insertJob (setPriority 2 (groupedJob "sg" "declpolicy" "shared")))
+    runM env $ do
+      schema <- getSchema
+      void $
+        execStatement
+          ("UPDATE " <> jobQueueTable schema concurrencyTable <> " SET attempts = 1 WHERE id = ?")
+          [pval CInt8 (primaryKey retrying)]
+    claimed <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
+    map primaryKey (concatMap NE.toList claimed) `shouldBe` [primaryKey retrying]
+
+  it "stalls a group behind its retrying job's full key at any batch size" $ \env -> do
     seed env 1
     enqueue env [job "declpolicy" "bhot"]
     filled <- claimAs env
@@ -837,4 +863,4 @@ concurrencyLimitSpec runM = do
     enqueue env [groupedJob "bg" "declpolicy" "bhot"]
     markAttempted env (fullKey "declpolicy" "bhot")
     claimed <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
-    map payload (concatMap NE.toList claimed) `shouldBe` [CLPayload "declpolicy:bfree"]
+    map payload (concatMap NE.toList claimed) `shouldBe` []
