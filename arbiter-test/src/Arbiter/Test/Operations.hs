@@ -313,7 +313,19 @@ operationsSpec mkMessage mkResult runM = do
       byStatus <- runM env (HL.countArchiveFiltered @payload [byJob, Ops.FilterStatus Ready])
       byStatus `shouldBe` 0
 
-  describe "a claim beside a group whose next job another transaction holds" $ do
+  describe "a group among other work" $ do
+    it "ranks at the job it runs next, not its most urgent job" $ \env -> do
+      Just retrying <- runM env (HL.insertJob (setPriority 10 (defaultGroupedJob "rank-retry" (mkMessage "retrying"))))
+      Just _urgent <- runM env (HL.insertJob (setPriority 0 (defaultGroupedJob "rank-retry" (mkMessage "urgent"))))
+      Just ungrouped <- runM env (HL.insertJob (setPriority 1 (defaultJob (mkMessage "ungrouped"))))
+      runM env $ do
+        schemaName <- getSchema
+        let tbl = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
+        void $ execStatement ("UPDATE " <> tbl <> " SET attempts = 1 WHERE id = ?") [pval CInt8 (primaryKey retrying)]
+      map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey ungrouped]
+      map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey retrying]
+
+  describe "a claim beside a group whose first job is held or scheduled" $ do
     let grouped key name prio = setPriority prio (defaultGroupedJob key (mkMessage name))
         batchedIds = fmap (map primaryKey . concatMap NE.toList)
     it "gives a one-job claim the next group" $ \env -> do

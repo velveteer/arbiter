@@ -20,6 +20,7 @@ module Arbiter.Test.Worker
   , statementCommand
   ) where
 
+import Arbiter.Core.Codec (Col (..), col, pval)
 import Arbiter.Core.Exceptions
   ( JobException (..)
   , JobGoneException (..)
@@ -75,6 +76,7 @@ import Arbiter.Core.MonadArbiter
   , ResultOf
   , executeStatement
   , getListener
+  , getSchema
   , withDbTransaction
   )
 import Arbiter.Core.Operations qualified as Ops
@@ -124,10 +126,10 @@ import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.Types (Identifier (..))
 import Test.Hspec
 import UnliftIO (atomically, bracket, newEmptyMVar, putMVar, takeMVar, try)
-import UnliftIO.Async (concurrently_, withAsync)
+import UnliftIO.Async (concurrently_, race, wait, withAsync)
 
 import Arbiter.Test.Poll (bumpRef, waitUntil)
-import Arbiter.Test.Setup (listenerConnectionCount, quietHubLog, terminateBackendsMatching, withConn)
+import Arbiter.Test.Setup (execQuery, listenerConnectionCount, quietHubLog, terminateBackendsMatching, withConn)
 import Arbiter.Test.Worker.Backend (TestBackend (..))
 import Arbiter.Test.Worker.ConnectionRecovery (connectionRecoverySpec)
 import Arbiter.Test.Worker.Cron (cronSpec)
@@ -241,6 +243,27 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         completed <- readIORef completedRef
         length completed `shouldBe` 3
         completed `shouldMatchList` [mkSimple "Job 1", mkSimple "Job 2", mkSimple "Job 3"]
+
+    it "claims again soon after a held row leaves its claim empty" $ \env -> do
+      completedRef <- newIORef (0 :: Int)
+      config <- mkConfig $ \_job -> liftIO (bumpRef completedRef)
+      Just inserted <- runM env $ HL.insertJob (defaultJob (mkSimple "held"))
+      held <- newEmptyMVar
+      release <- newEmptyMVar
+      let holder = runM env . withDbTransaction $ do
+            schemaName <- getSchema
+            let tbl = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
+            void $
+              execQuery ("SELECT id FROM " <> tbl <> " WHERE id = ? FOR UPDATE") [pval CInt8 (primaryKey inserted)] (col "id" CInt8)
+            liftIO (putMVar held () >> takeMVar release)
+      withAsync holder $ \holding -> do
+        race (wait holding) (takeMVar held) >>= either (const (expectationFailure "the lock holder ended early")) pure
+        withAsync (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 60}) $ \_ -> do
+          threadDelay strayWakeMicros
+          readIORef completedRef `shouldReturn` 0
+          putMVar release ()
+          wait holding
+          waitUntil 5_000 $ (== 1) <$> readIORef completedRef
 
     it "respects worker count concurrency limit" $ \env -> do
       activeRef <- newIORef (0 :: Int)

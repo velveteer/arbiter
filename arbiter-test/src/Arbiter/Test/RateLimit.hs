@@ -28,6 +28,7 @@ import Arbiter.Core.Job.Types
   , payloadKeys
   , primaryKey
   , setDedupKey
+  , setPriority
   )
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema)
 import Arbiter.Core.Operations qualified as Ops
@@ -189,6 +190,17 @@ rateLimitSpec runM = do
     enqueue env (replicate 10 (job "burst"))
     kept <- claim env
     length kept `shouldBe` 3
+
+  it "charges a key only for the jobs it admits" $ \env ->
+    flip finally (clearOverride env) $ do
+      setOverride env 3 0
+      enqueue env [costJob "drained" 3, costJob "spare" 0]
+      length <$> claim env `shouldReturn` 2
+      Just _refused <- runM env (HL.insertJob (setPriority 0 (defaultGroupedJob "cut" (RLPayload "drained" 1))))
+      Just _cut <- runM env (HL.insertJob (setPriority 0 (defaultGroupedJob "cut" (RLPayload "spare" 3))))
+      Just later <- runM env (HL.insertJob (setPriority 1 (costJob "spare" 1)))
+      claimed <- runM env (HL.claimNextVisibleJobsBatched 2 10 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
+      map primaryKey (concatMap NE.toList claimed) `shouldBe` [primaryKey later]
 
   it "keeps a separate bucket per key" $ \env -> do
     enqueue env (replicate 5 (job "iso-a") <> replicate 5 (job "iso-b"))

@@ -13,12 +13,12 @@ import UnliftIO.STM qualified as STM
 import Arbiter.Worker.WorkerState (WorkerState (..))
 
 -- | Loop until 'ShuttingDown'. Per iteration wait on notification, poll timer,
--- wake trigger, or state change. Fires @action Nothing@ once at startup if the
+-- wake trigger, or state change. @pollDelay@ is read afresh for each wait. Fires @action Nothing@ once at startup if the
 -- state is 'Running'.
 runNotificationConsumer
   :: (MonadUnliftIO m)
   => STM.STM WorkerState
-  -> NominalDiffTime
+  -> STM.STM NominalDiffTime
   -> STM.TVar (Maybe Notification)
   -> STM.STM ()
   -> (Maybe Notification -> m ())
@@ -28,8 +28,6 @@ runNotificationConsumer readState pollDelay notifVar wakeTrigger action = do
   when (state == Running) (action Nothing)
   loop
   where
-    pollMicros = micros pollDelay
-
     loop = nextCommand >>= step
 
     step = \case
@@ -39,7 +37,8 @@ runNotificationConsumer readState pollDelay notifVar wakeTrigger action = do
       TimerExpired -> action Nothing *> loop
 
     nextCommand = do
-      delayVar <- STM.registerDelay pollMicros
+      delay <- STM.atomically pollDelay
+      delayVar <- STM.registerDelay (micros delay)
       STM.atomically $ do
         status <- readState
         case status of

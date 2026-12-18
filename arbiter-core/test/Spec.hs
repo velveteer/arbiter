@@ -300,13 +300,17 @@ main = hspec $ do
           "AND job.attempts > 0 ORDER BY job.attempts DESC, job.priority ASC, job.id ASC LIMIT 1 ) UNION ALL ( SELECT job.concurrency_key, job.claimed_by, job.attempts, job.priority, job.id"
       rendered
         `shouldSatisfy` T.isInfixOf "merged.id FROM ( ( SELECT job.concurrency_key, job.claimed_by, job.attempts, job.priority, job.id"
-      rendered `shouldSatisfy` T.isInfixOf ") gated_head WHERE"
+      rendered
+        `shouldSatisfy` T.isInfixOf "ORDER BY merged.attempts DESC, merged.priority ASC, merged.id ASC LIMIT 1 ) gated_head WHERE"
+      rendered `shouldSatisfy` (not . T.isInfixOf "ORDER BY head_batch.priority ASC, head_batch.id ASC")
 
     it "judges every gate in one materialized pass over the locked rows" $ do
       let rendered = squished (claimSQL bothGates)
+      rendered `shouldSatisfy` T.isPrefixOf "WITH RECURSIVE "
+      rendered `shouldSatisfy` T.isInfixOf "judged_walk AS ( SELECT 0::bigint AS ord"
       rendered `shouldSatisfy` T.isInfixOf "judged AS MATERIALIZED ("
       rendered `shouldSatisfy` T.isInfixOf "admitted AS ( SELECT id FROM judged WHERE conc_admit AND rl_admit )"
-      rendered `shouldSatisfy` (not . T.isInfixOf "JOIN judged")
+      rendered `shouldSatisfy` (not . T.isInfixOf "JOIN judged ")
 
     it "range-scans the ungrouped due branch without a redundant null test" $ do
       let rendered = squished (claimSQL noGates)

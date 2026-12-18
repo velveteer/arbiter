@@ -13,6 +13,8 @@ import Control.Monad (when)
 import Data.Bifunctor (first)
 import Data.Foldable (for_, traverse_)
 import Data.List.NonEmpty (NonEmpty (..))
+import Data.Maybe (fromMaybe)
+import Data.Time (NominalDiffTime)
 import UnliftIO.STM qualified as STM
 
 import Arbiter.Worker.Config
@@ -41,6 +43,8 @@ runDispatcher
 runDispatcher config workerCapacity statements workQueue notifVar = do
   claimGate <- newFailureGate
   deadLetterGate <- newFailureGate
+  probeGate <- newFailureGate
+  retryDelay <- STM.newTVarIO Nothing
   let
     getFreeWorkers :: STM.STM (Maybe Int)
     getFreeWorkers = do
@@ -55,15 +59,32 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
             first (map (:| [])) <$> Ops.claimJobsCached statements freeWorkers
           BatchedJobsMode _ _ ->
             Ops.claimJobsBatchedCached statements freeWorkers
-      for_ eJobs $ \(jobs, rejected) -> do
-        pushWork workQueue jobs
-        traverse_ deadLetter rejected
-        -- An all-poison claim proved the queue has rows, so claim again while still running.
-        when (null jobs && not (null rejected)) $ do
-          state <- STM.atomically (readEffectiveState config)
-          when (state == Running) claimOnWakeup
+      case eJobs of
+        Left _ -> STM.atomically (STM.writeTVar retryDelay Nothing)
+        Right (jobs, rejected) -> do
+          pushWork workQueue jobs
+          traverse_ deadLetter rejected
+          if null jobs && null rejected
+            then retrySoonIfClaimable
+            else STM.atomically (STM.writeTVar retryDelay Nothing)
+          -- An all-poison claim proved the queue has rows, so claim again while still running.
+          when (null jobs && not (null rejected)) $ do
+            state <- STM.atomically (readEffectiveState config)
+            when (state == Running) claimOnWakeup
       -- Pulse on every attempt, including a failed claim.
       STM.atomically (pulseHeartbeat config)
+
+    retrySoonIfClaimable :: m ()
+    retrySoonIfClaimable = do
+      claimable <-
+        tryReported (logConfig config) Error probeGate "Dispatcher claimable check" (Ops.hasClaimableWork statements)
+      STM.atomically . STM.modifyTVar' retryDelay $ \previous ->
+        case claimable of
+          Right True -> Just (min (pollInterval config) (maybe contendedRetryDelay (* 2) previous))
+          _ -> Nothing
+
+    nextPollDelay :: STM.STM NominalDiffTime
+    nextPollDelay = fromMaybe (pollInterval config) <$> STM.readTVar retryDelay
 
     deadLetter :: Ops.RejectedRow payload -> m ()
     deadLetter rejected@(row, err) = do
@@ -77,7 +98,12 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
 
   runNotificationConsumer
     (readEffectiveState config)
-    (pollInterval config)
+    nextPollDelay
     notifVar
     (awaitFinished workQueue)
     (const claimOnWakeup)
+
+-- | The first wait before claiming again after an empty claim beside claimable work.
+-- Each further empty claim doubles it, up to the poll interval.
+contendedRetryDelay :: NominalDiffTime
+contendedRetryDelay = 0.05

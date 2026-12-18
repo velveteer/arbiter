@@ -57,8 +57,8 @@ createJobQueueGroupKeyIndexSQL schemaName tableName =
     (Just "group_key IS NOT NULL")
 
 -- | Partial index over @(group_key, attempts DESC, priority, id)@ for retried rows,
--- read by the claim's group head gate. Retried rows rank ahead of the rest. The
--- gate merges this run with the @(group_key, priority, id)@ scan.
+-- read wherever a claim takes a group's rows in claim order. Retried rows rank ahead of
+-- the rest. The claim merges this run with the @(group_key, priority, id)@ scan.
 createJobQueueGroupRetriedIndexSQL :: SchemaName -> TableName -> Text
 createJobQueueGroupRetriedIndexSQL schemaName tableName =
   indexSQL

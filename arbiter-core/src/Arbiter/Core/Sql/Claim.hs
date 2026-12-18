@@ -8,6 +8,7 @@
 module Arbiter.Core.Sql.Claim
   ( ClaimAdmission (..)
   , claimJobsBatchedSQL
+  , claimableWorkSQL
   , clampedCost
   , concHeadroomPred
   , groupHeadBatch
@@ -40,9 +41,9 @@ data ClaimAdmission = ClaimAdmission
   }
   deriving stock (Eq, Show)
 
--- | The locked rows (alias @candidate@) in the order every gate judges them: each group
--- at its slot's place, and a group's rows in claim order. @grp_rank@ is a grouped row's
--- rank in its group.
+-- | The locked rows (alias @candidate@) with the keys every gate orders them by: each
+-- group at its slot's place, and a group's rows in claim order. @grp_rank@ is a grouped
+-- row's rank in its group.
 rankedCandidates :: Text
 rankedCandidates =
   [text|
@@ -54,8 +55,8 @@ rankedCandidates =
                          ORDER BY candidate.attempts DESC, candidate.priority ASC, candidate.id ASC
                        )
                   END AS grp_rank,
-             COALESCE(slot.min_priority, candidate.priority) AS slot_priority,
-             COALESCE(slot.min_id, candidate.id) AS slot_id
+             COALESCE(slot.head_priority, candidate.priority) AS slot_priority,
+             COALESCE(slot.head_id, candidate.id) AS slot_id
       FROM locked candidate
       LEFT JOIN eligible_heads slot ON slot.group_key = candidate.group_key
     ) candidate
@@ -161,11 +162,12 @@ groupSource groupsTbl tbl headGate limit found order =
 -- it takes a slot, unless this claim locks every lapsed or cleared lease in it. A row it
 -- cannot lock may be one its holder is extending. A group is also skipped when another
 -- transaction holds its first row in claim order, which keeps its later rows waiting.
--- First rows are locked in slot order, at most one per slot.
+-- A group's head is its first row in claim order, which places the group among the slots.
+-- Heads are locked in slot order, at most one per slot.
 groupCandidateCtes :: Text -> Text -> Text -> Text -> Text -> Text
 groupCandidateCtes groupsTbl tbl overfetch batchBudget headGate =
   let claimable = claimablePred "job"
-      firstRow = groupHeadBatch tbl "head.group_key" [] "1"
+      headRow = groupHeadBatch tbl "eligible.group_key" [] "1"
       lapsed = lapsedLeasePred "lapsed"
       source = groupSource groupsTbl tbl headGate overfetch
       ready = source "ready_count > 0 AND in_flight_until IS NULL" "min_priority ASC, min_id ASC"
@@ -199,15 +201,10 @@ groupCandidateCtes groupsTbl tbl overfetch batchBudget headGate =
       FOR UPDATE OF lapsed SKIP LOCKED
     ),
     eligible_heads AS (
-      SELECT eligible.group_key, head.min_priority, head.min_id
+      SELECT eligible.group_key, head.priority AS head_priority, head.id AS head_id
       FROM eligible_groups eligible
       CROSS JOIN LATERAL (
-        SELECT job.priority AS min_priority, job.id AS min_id
-        FROM ${tbl} job
-        WHERE job.group_key = eligible.group_key
-          AND ${claimable}
-        ORDER BY job.priority ASC, job.id ASC
-        LIMIT 1
+        ${headRow}
       ) head
       WHERE NOT EXISTS (
         SELECT 1 FROM ${tbl} lapsed
@@ -217,14 +214,12 @@ groupCandidateCtes groupsTbl tbl overfetch batchBudget headGate =
       )
     ),
     startable_groups AS MATERIALIZED (
-      SELECT job.group_key
+      SELECT head.group_key
       FROM eligible_heads head
-      CROSS JOIN LATERAL (
-        ${firstRow}
-      ) first_row
-      INNER JOIN ${tbl} job ON job.id = first_row.id
-      WHERE ${claimable}
-      ORDER BY head.min_priority ASC, head.min_id ASC
+      INNER JOIN ${tbl} job ON job.id = head.head_id
+      WHERE job.group_key = head.group_key
+        AND ${claimable}
+      ORDER BY head.head_priority ASC, head.head_id ASC
       FOR UPDATE OF job SKIP LOCKED
       LIMIT ${batchBudget}
     )
@@ -288,7 +283,7 @@ allocatedSlotCtes batchBudget =
     allocated_slots AS (
       SELECT slot.group_key, slot.ungrouped_batch
       FROM (
-        SELECT group_key, NULL::bigint AS ungrouped_batch, min_priority, min_id
+        SELECT group_key, NULL::bigint AS ungrouped_batch, head_priority AS min_priority, head_id AS min_id
         FROM eligible_heads
         WHERE group_key IN (SELECT group_key FROM startable_groups)
         UNION ALL
@@ -480,74 +475,133 @@ admitExpr admission =
   T.intercalate " AND " $
     ["conc_admit" | admitConcurrent admission] <> ["rl_admit" | admitRateLimited admission]
 
--- | Every rendered gate's verdict on every locked row in one windowed pass. A row
--- carries its rank in its group, its own admission per gate, the group cut per gate,
--- and the cost its key admits. Emits @judged@.
+-- | Every rendered gate's verdict on every locked row, decided one row at a time in
+-- judging order. A row is admitted when each gate it meets has room after the rows
+-- admitted before it and no earlier row of its group was refused. A group's first refused
+-- row cuts the rest of the group, by the gates that refused it. Emits @judged@ with each
+-- row's admission per gate and the cost its key admits.
 judgedCte :: ClaimAdmission -> Text -> Text -> Text -> Text
 judgedCte admission rlPolicies concJoin rlJoin =
   let cc = admitConcurrent admission
       rl = admitRateLimited admission
       admit = admitExpr admission
-      concRow =
+      concInput =
         mwhen
           cc
           [text|,
             (pool.concurrency_key IS NOT NULL) AS pool_held,
-            (candidate.concurrency_key IS NULL
-              OR (pool.concurrency_key IS NOT NULL
-                  AND (candidate.claimed_by IS NOT NULL OR pool.eff_limit IS NULL
-                       OR pool.in_flight + SUM((candidate.claimed_by IS NULL)::int) OVER (
-                            PARTITION BY candidate.concurrency_key ORDER BY ${judgedOrder}
-                            ROWS UNBOUNDED PRECEDING
-                          ) <= pool.eff_limit))) AS conc_ok
+            pool.in_flight AS pool_in_flight,
+            pool.eff_limit AS pool_limit
           |]
-      rlRow =
+      rlInput =
         mwhen
           rl
           [text|,
             (bucket.rate_limit_key IS NOT NULL) AS bucket_held,
             bucket.max_tokens, bucket.refill_amount, bucket.refill_interval, bucket.available,
             ${clampedCostExpr} AS clamped_cost,
-            CASE WHEN bucket.rate_limit_key IS NOT NULL
-                 THEN bucket.max_tokens > 0
-                      AND SUM(${clampedCostExpr}) OVER (
-                            PARTITION BY candidate.rate_limit_key ORDER BY ${judgedOrder}
-                            ROWS UNBOUNDED PRECEDING
-                          ) <= bucket.available
-                 ELSE candidate.rate_limit_key IS NULL
-                      OR NOT EXISTS (
-                        SELECT 1 FROM ${rlPolicies} policy WHERE policy.prefix_id = candidate.rate_limit_prefix
-                      )
-            END AS rl_ok
+            (candidate.rate_limit_key IS NULL
+              OR NOT EXISTS (
+                SELECT 1 FROM ${rlPolicies} policy WHERE policy.prefix_id = candidate.rate_limit_prefix
+              )) AS rl_unpoliced
           |]
-      concCut = mwhen cc ", MIN(CASE WHEN NOT conc_ok THEN grp_rank END) OVER (PARTITION BY group_key) AS conc_cut"
-      rlCut = mwhen rl ", MIN(CASE WHEN NOT rl_ok THEN grp_rank END) OVER (PARTITION BY group_key) AS rl_cut"
-      concAdmit = mwhen cc ", (conc_ok AND (grp_rank IS NULL OR conc_cut IS NULL OR grp_rank < conc_cut)) AS conc_admit"
-      rlAdmit = mwhen rl ", (rl_ok AND (grp_rank IS NULL OR rl_cut IS NULL OR grp_rank < rl_cut)) AS rl_admit"
+      concRoom
+        | cc =
+            [text|
+              step_row.concurrency_key IS NULL
+              OR (step_row.pool_held
+                  AND (step_row.claimed_by IS NOT NULL OR step_row.pool_limit IS NULL
+                       OR step_row.pool_in_flight + seen.conc_before + 1 <= step_row.pool_limit))
+            |]
+        | otherwise = "TRUE"
+      rlRoom
+        | rl =
+            [text|
+              CASE WHEN step_row.bucket_held
+                   THEN step_row.max_tokens > 0 AND seen.rl_before + step_row.clamped_cost <= step_row.available
+                   ELSE step_row.rl_unpoliced
+              END
+            |]
+        | otherwise = "TRUE"
+      concCounts
+        | cc = "step_row.concurrency_key IS NOT NULL AND step_row.claimed_by IS NULL"
+        | otherwise = "FALSE"
+      rlCounts
+        | rl = "step_row.rate_limit_key IS NOT NULL AND step_row.bucket_held"
+        | otherwise = "FALSE"
+      rlBefore
+        | rl = "COALESCE((walk.rl_used ->> step_row.rate_limit_key)::float8, 0)"
+        | otherwise = "0::float8"
+      rlSpent
+        | rl = "to_jsonb(seen.rl_before + step_row.clamped_cost)"
+        | otherwise = "'0'::jsonb"
+      rlKey
+        | rl = "step_row.rate_limit_key"
+        | otherwise = "NULL::text"
+      concBefore
+        | cc = "COALESCE((walk.conc_used ->> step_row.concurrency_key)::bigint, 0)"
+        | otherwise = "0::bigint"
+      concKey
+        | cc = "step_row.concurrency_key"
+        | otherwise = "NULL::text"
       keyCost =
         mwhen
           rl
           [text|,
-            SUM(CASE WHEN ${admit} THEN clamped_cost ELSE 0 END) OVER (PARTITION BY rate_limit_key) AS key_admitted_cost
+            SUM(CASE WHEN ${admit} THEN judged_input.clamped_cost ELSE 0 END)
+              OVER (PARTITION BY judged_input.rate_limit_key) AS key_admitted_cost
           |]
    in [text|
+        judged_input AS MATERIALIZED (
+          SELECT candidate.id, candidate.priority, candidate.group_key, candidate.claimed_by,
+                 candidate.concurrency_key, candidate.rate_limit_key, candidate.rate_limit_prefix,
+                 candidate.rate_limit_cost, candidate.grp_rank,
+                 ROW_NUMBER() OVER (ORDER BY ${judgedOrder}, candidate.id ASC) AS ord${concInput}${rlInput}
+          FROM ${rankedCandidates}
+          ${concJoin}
+          ${rlJoin}
+        ),
+        judged_walk AS (
+          SELECT 0::bigint AS ord, '{}'::jsonb AS conc_used, '{}'::jsonb AS rl_used, '{}'::jsonb AS cuts,
+                 NULL::boolean AS conc_admit, NULL::boolean AS rl_admit
+          UNION ALL
+          SELECT step_row.ord,
+                 CASE WHEN verdict.conc_admit AND verdict.rl_admit AND ${concCounts}
+                      THEN jsonb_set(walk.conc_used, ARRAY[${concKey}], to_jsonb(seen.conc_before + 1))
+                      ELSE walk.conc_used
+                 END,
+                 CASE WHEN verdict.conc_admit AND verdict.rl_admit AND ${rlCounts}
+                      THEN jsonb_set(walk.rl_used, ARRAY[${rlKey}], ${rlSpent})
+                      ELSE walk.rl_used
+                 END,
+                 CASE WHEN NOT (verdict.conc_admit AND verdict.rl_admit)
+                           AND step_row.group_key IS NOT NULL AND seen.cut IS NULL
+                      THEN walk.cuts || jsonb_build_object(
+                             step_row.group_key,
+                             jsonb_build_object('conc', NOT room.conc_room, 'rl', NOT room.rl_room)
+                           )
+                      ELSE walk.cuts
+                 END,
+                 verdict.conc_admit, verdict.rl_admit
+          FROM judged_walk walk
+          INNER JOIN judged_input step_row ON step_row.ord = walk.ord + 1
+          CROSS JOIN LATERAL (
+            SELECT ${concBefore} AS conc_before,
+                   ${rlBefore} AS rl_before,
+                   walk.cuts -> step_row.group_key AS cut
+          ) seen
+          CROSS JOIN LATERAL (
+            SELECT (${concRoom}) AS conc_room, (${rlRoom}) AS rl_room
+          ) room
+          CROSS JOIN LATERAL (
+            SELECT room.conc_room AND NOT COALESCE((seen.cut ->> 'conc')::boolean, FALSE) AS conc_admit,
+                   room.rl_room AND NOT COALESCE((seen.cut ->> 'rl')::boolean, FALSE) AS rl_admit
+          ) verdict
+        ),
         judged AS MATERIALIZED (
-          SELECT judged_admit.*${keyCost}
-          FROM (
-            SELECT judged_cut.*${concAdmit}${rlAdmit}
-            FROM (
-              SELECT judged_row.*${concCut}${rlCut}
-              FROM (
-                SELECT candidate.id, candidate.priority, candidate.group_key, candidate.claimed_by,
-                       candidate.concurrency_key, candidate.rate_limit_key, candidate.rate_limit_prefix,
-                       candidate.rate_limit_cost,
-                       candidate.grp_rank${concRow}${rlRow}
-                FROM ${rankedCandidates}
-                ${concJoin}
-                ${rlJoin}
-              ) judged_row
-            ) judged_cut
-          ) judged_admit
+          SELECT judged_input.*, walk.conc_admit, walk.rl_admit${keyCost}
+          FROM judged_input
+          INNER JOIN judged_walk walk ON walk.ord = judged_input.ord
         ),
       |]
 
@@ -667,8 +721,11 @@ claimStatement admission tbl concTbl timeout ctes claimant =
         mwhen
           (admitConcurrent admission)
           ("OR job.concurrency_key IN (SELECT concurrency_key FROM voided_counts)" :: Text)
+      withKeyword
+        | admitConcurrent admission || admitRateLimited admission = "WITH RECURSIVE" :: Text
+        | otherwise = "WITH"
    in [sql|
-        WITH
+        ${withKeyword}
         ${ctes}
         ${claimed},
         ${voidedCounts}
@@ -733,6 +790,23 @@ claimedCte admission tbl timeout claimant
   where
     decisionIds = idsIn "job" "decision"
     admittedIds = idsIn "job" "admitted"
+
+-- | Whether the queue holds a group or an ungrouped job a claim could take, ignoring row
+-- locks and admission gates.
+claimableWorkSQL :: SchemaName -> TableName -> Query Bool
+claimableWorkSQL schemaName tableName =
+  let tbl = jobQueueTable schemaName tableName
+      groupsTbl = jobQueueGroupsTable schemaName tableName
+      ready = readyScan tbl "" "1"
+      due = dueScan tbl "" "1"
+   in [sql|
+        SELECT (
+          EXISTS (SELECT 1 FROM ${groupsTbl} WHERE ready_count > 0 AND in_flight_until IS NULL)
+          OR EXISTS (SELECT 1 FROM ${groupsTbl} WHERE next_due <= NOW())
+          OR EXISTS (${ready})
+          OR EXISTS (${due})
+        ) AS @{claimable :: CBool}
+      |]
 
 -- | Group candidates fetched per batch of budget, ahead of the admission filters.
 groupOverfetchFactor :: Int

@@ -33,7 +33,7 @@ _ <- Arb.insertJob (Arb.defaultGroupedJob "account-42" (Withdraw 50))
 
 ```haskell
 -- Later jobs in the group wait while the first is in flight, backing off, rate
--- limited, or parked by throwRetryableAfter. A job scheduled for later at insert
--- does not hold the group.
+-- limited, held by a full concurrency key, or parked by throwRetryableAfter. A job
+-- scheduled for later at insert does not hold the group.
 _ <- Arb.insertJob (Arb.setNotVisibleUntil (Just later) (Arb.defaultGroupedJob "account-42" Reconcile))
 ```

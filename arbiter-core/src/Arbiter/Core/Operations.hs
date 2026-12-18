@@ -37,6 +37,7 @@ module Arbiter.Core.Operations
   , noStagedCapacities
   , claimJobsCached
   , claimJobsBatchedCached
+  , hasClaimableWork
   , RejectedRow
   , deadLetterRejected
 
@@ -1004,6 +1005,11 @@ claimJobsCached
 claimJobsCached statements maxJobs =
   decodeClaimed <$> MA.executeQueryPrepared (claimFor statements maxJobs)
 
+-- | Whether the queue holds work a claim could take, over a pool's staged statements.
+-- False when the check returns no row.
+hasClaimableWork :: (MonadArbiter m) => JobStatements -> m Bool
+hasClaimableWork statements = or <$> MA.executeQueryPrepared (claimableWork statements)
+
 -- | Dead-letter a claim's rejected rows and keep the decoded jobs. A row whose move
 -- fails stays claimed until its visibility timeout, so the next claim retries it.
 deadLetterRest :: (MonadArbiter m) => (a, [RejectedRow payload]) -> m a
@@ -1092,6 +1098,8 @@ data JobStatements = JobStatements
   -- ^ Jobs per claim batch.
   , claimFor :: Int -> Q.Query (JobRead (Stored Value))
   -- ^ The claim at a capacity, with this pool's claimant bound.
+  , claimableWork :: Q.Query Bool
+  -- ^ Whether the queue holds work a claim could take.
   , statementsAck :: AckStatements
   -- ^ The pool's ack statements.
   }
@@ -1115,6 +1123,7 @@ mkJobStatements schemaName tableName batchSize poolSize timeout workerId =
   JobStatements
     { claimBatchSize = batchSize
     , claimFor = \capacity -> IntMap.findWithDefault (renderClaim capacity) capacity claims
+    , claimableWork = Claim.claimableWorkSQL schemaName tableName
     , statementsAck = mkAckStatements schemaName tableName
     }
   where

@@ -738,17 +738,6 @@ concurrencyLimitSpec runM = do
     stalled <- runM env (HL.claimNextVisibleJobsBatched 5 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
     concatMap NE.toList stalled `shouldSatisfy` null
 
-  it "stalls a group behind its retried job's full key, ahead of a more urgent free-key sibling" $ \env -> do
-    seed env 1
-    enqueue env [job "rh" "head"]
-    filled <- claimAs env
-    length filled `shouldBe` 1
-    enqueue env [setPriority 2 (groupedJob "rgrp" "rh" "head"), setPriority 0 (groupedJob "rgrp" "rs" "sib")]
-    markAttempted env (fullKey "rh" "head")
-    stalled <- runM env (HL.claimNextVisibleJobsBatched 5 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
-    concatMap NE.toList stalled `shouldSatisfy` null
-    claimAs env `shouldReturn` []
-
   it "concurrent claimers never exceed the limit, and the key fills to the cap" $ \env -> do
     seed env 5
     enqueue env (replicate 40 (job "race" "a"))
@@ -859,8 +848,22 @@ concurrencyLimitSpec runM = do
     enqueue env [job "declpolicy" "bhot"]
     filled <- claimAs env
     length filled `shouldBe` 1
-    enqueue env [groupedJob "bg" "declpolicy" "bfree"]
-    enqueue env [groupedJob "bg" "declpolicy" "bhot"]
+    enqueue env [setPriority 0 (groupedJob "bg" "declpolicy" "bfree")]
+    enqueue env [setPriority 2 (groupedJob "bg" "declpolicy" "bhot")]
     markAttempted env (fullKey "declpolicy" "bhot")
+    for_ [1, 2, 5] $ \size -> do
+      claimed <- runM env (HL.claimNextVisibleJobsBatched size 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
+      map payload (concatMap NE.toList claimed) `shouldBe` []
+    claimAs env `shouldReturn` []
+
+  it "gives a key's last slot to a group's batch ahead of a later ungrouped job" $ \env -> do
+    seed env 2
+    enqueue env [job "declpolicy" "slot"]
+    filled <- claimAs env
+    length filled `shouldBe` 1
+    Just first <- runM env (HL.insertJob (setPriority 0 (groupedJob "og" "declpolicy" "ofree")))
+    Just second <- runM env (HL.insertJob (setPriority 5 (groupedJob "og" "declpolicy" "slot")))
+    Just _later <- runM env (HL.insertJob (setPriority 1 (job "declpolicy" "slot")))
     claimed <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
-    map payload (concatMap NE.toList claimed) `shouldBe` []
+    Set.fromList (map primaryKey (concatMap NE.toList claimed))
+      `shouldBe` Set.fromList [primaryKey first, primaryKey second]

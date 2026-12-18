@@ -167,7 +167,9 @@ data WorkerConfig m payload = WorkerConfig
   -- 'manualWorkerConfig' and 'batchedWorkerConfig'.
   , pollInterval :: NominalDiffTime
   -- ^ Longest wait in seconds between dispatcher polls. A NOTIFY or a freed
-  -- worker wakes the dispatcher sooner. Default: @5@.
+  -- worker wakes the dispatcher sooner. After a claim comes back empty while the
+  -- queue holds claimable work, the next poll comes after 50 ms, doubling up to
+  -- this interval. Default: @5@.
   , visibilityTimeout :: NominalDiffTime
   -- ^ The lease length: seconds a claim holds its job before another worker can claim it.
   -- Must be greater than 'jobHeartbeatInterval'. Default: @60@.
