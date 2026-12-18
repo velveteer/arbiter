@@ -187,7 +187,7 @@ heartbeatTickMicros = 1_500_000
 slowSuccessHookMicros :: Int
 slowSuccessHookMicros = 400_000
 
--- | How long the spawn transaction stays open after the ack.
+-- | How long the spawn transaction stays open after the spawn.
 spawnHoldMicros :: Int
 spawnHoldMicros = 300_000
 
@@ -2198,7 +2198,6 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       concurrently_
         ( runM env $ withDbTransaction $ do
             void $ HL.spawnChildren job (defaultJob (mkSimple "sp18-child") :| [])
-            void $ HL.ackJob job
             liftIO $ putMVar spawnHeld ()
             liftIO $ threadDelay spawnHoldMicros
         )

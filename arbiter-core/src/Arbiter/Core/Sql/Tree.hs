@@ -26,7 +26,6 @@ module Arbiter.Core.Sql.Tree
   , resumeJobSQL
   , beginSpawnSQL
   , spawnedAlreadySQL
-  , rollupIdsSQL
   , getParentIdsSQL
   , advisoryXactLockAncestorsSQL
   , advisoryXactLockManySQL
@@ -448,15 +447,6 @@ beginSpawnSQL schemaName tableName jobId cseq =
         WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8}
           AND NOT suspended AND claimed_by IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM ${tbl} child WHERE child.parent_id = #{jobId :: CInt8})
-      |]
-
--- | Which of the given ids carry a rollup finalizer's @parent_state@.
-rollupIdsSQL :: SchemaName -> TableName -> [Int64] -> Query Int64
-rollupIdsSQL schemaName tableName ids =
-  let tbl = jobQueueTable schemaName tableName
-   in [sql|
-        SELECT @{id :: CInt8} FROM ${tbl}
-        WHERE id = ANY(#{ids :: [CInt8]}) AND parent_state IS NOT NULL
       |]
 
 -- | Whether a job has already spawned a round under the given claim token.

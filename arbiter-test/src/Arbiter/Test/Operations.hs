@@ -1126,6 +1126,101 @@ operationsSpec mkMessage mkResult runM = do
     suspendsFor "suspends it through ackJob" (fmap fromIntegral . HL.ackJob)
     suspendsFor "suspends it through ackJobsBatch" (fmap length . HL.ackJobsBatch . pure)
 
+  describe "acking a parent twice" $ do
+    let children = defaultJob (mkMessage "twice-a") :| [defaultJob (mkMessage "twice-b")]
+        ackOne = fmap fromIntegral . HL.ackJob
+        spawnThen ack held = withDbTransaction (HL.spawnChildren held children >> ack held)
+        claimedParent env = do
+          void $ runM env (HL.insertJob (defaultJob (mkMessage "twice-parent")))
+          [held] <- claimJobs env 1
+          pure held
+        finishes env held = do
+          kids <- claimJobs env 5
+          map payload kids `shouldMatchList` [mkMessage "twice-a", mkMessage "twice-b"]
+          for_ kids $ \kid -> runM env (HL.ackJob kid) `shouldReturn` 1
+          [final] <- claimJobs env 5
+          primaryKey final `shouldBe` primaryKey held
+          runM env (HL.ackJob final) `shouldReturn` 1
+          runM env (HL.countJobs @payload) `shouldReturn` 0
+        refusedBy name ack = do
+          it (name <> " refuses the second while its children run") $ \env -> do
+            held <- claimedParent env
+            runM env (spawnThen ack held) `shouldReturn` (1 :: Int)
+            runM env (ack held) `shouldReturn` 0
+            assertSuspended env (primaryKey held)
+            runM env (HL.setVisibilityTimeoutBatch 60 [held]) `shouldReturn` [JobSuspended (primaryKey held)]
+            finishes env held
+          it (name <> " refuses a second that waited on the first") $ \env -> do
+            held <- claimedParent env
+            commitOnceWaitedOn env (spawnThen ack held) (ack held) `shouldReturn` (1, 0)
+            assertSuspended env (primaryKey held)
+            finishes env held
+          it (name <> " refuses the second once the children finished") $ \env -> do
+            held <- claimedParent env
+            runM env (spawnThen ack held) `shouldReturn` 1
+            kids <- claimJobs env 5
+            length <$> runM env (HL.ackJobsBatch kids) `shouldReturn` 2
+            runM env (ack held) `shouldReturn` 0
+            map primaryKey <$> claimJobs env 5 `shouldReturn` [primaryKey held]
+    refusedBy "ackJob" ackOne
+    refusedBy "ackJobsBatch" (fmap length . HL.ackJobsBatch . pure)
+
+    it "refuses a DLQ move, retry or nack under the acked claim" $ \env -> do
+      held <- claimedParent env
+      runM env (spawnThen ackOne held) `shouldReturn` 1
+      runM env (HL.moveToDLQ "late" held) `shouldReturn` 0
+      runM env (HL.updateJobForRetry 0 "late" held) `shouldReturn` 0
+      runM env (HL.nackJob held) `shouldReturn` 0
+      finishes env held
+
+    it "refuses a DLQ move that waited on the ack" $ \env -> do
+      held <- claimedParent env
+      commitOnceWaitedOn env (spawnThen ackOne held) (HL.moveToDLQ "late" held) `shouldReturn` (1, 0)
+      dlqAll env `shouldReturn` []
+      finishes env held
+
+  describe "a refused DLQ move of a parent" $ do
+    let leavesNoError name move = it (name <> " saves no child error on it") $ \env -> do
+          Right (parent :| [_child]) <-
+            runM env
+              $ HL.insertJobTree
+              $ JT.rollup
+                (defaultJob (mkMessage "refused-parent"))
+                (JT.leaf (defaultJob (mkMessage "refused-child")) :| [])
+          [failing] <- claimJobs env 1
+          runM env (HL.moveToDLQ "boom" failing) `shouldReturn` 1
+          [stale] <- claimJobs env 1
+          primaryKey stale `shouldBe` primaryKey parent
+          runM env (HL.setVisibilityTimeout 0 stale) `shouldReturn` 1
+          [live] <- claimJobs env 1
+          runM env (HL.setVisibilityTimeout 0 live) `shouldReturn` 1
+          runM env (move stale) `shouldReturn` 0
+          [dead] <- dlqAll env
+          Just restored <- runM env (HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey dead))
+          [again] <- claimJobs env 1
+          primaryKey again `shouldBe` primaryKey restored
+          runM env (HL.ackJob again) `shouldReturn` 1
+          [final] <- claimJobs env 1
+          primaryKey final `shouldBe` primaryKey parent
+          schemaName <- runM env getSchema
+          seen <- runM env (Ops.readChildResultsRaw schemaName (HL.queueTable @payload @m) (primaryKey final))
+          Ops.mergeRawChildResults seen `shouldBe` Map.empty
+    leavesNoError "moveToDLQ" (HL.moveToDLQ "late")
+    leavesNoError "moveToDLQBatch" (\job -> HL.moveToDLQBatch [(job, "late")])
+    leavesNoError "an exhausted sweep's move" $ \job -> do
+      schemaName <- getSchema
+      Ops.moveToDLQFields
+        Ops.TakeLocks
+        Tmpl.MoveIfExhausted
+        schemaName
+        (HL.queueTable @payload @m)
+        "late"
+        Ops.DLQMoveTarget
+          { Ops.moveJobId = primaryKey job
+          , Ops.moveClaimSeq = claimSeq job + 1
+          , Ops.moveParentId = Nothing
+          }
+
   describe "a replace-dedup that waits on a finalizer gaining children" $ do
     let keyed name = setDedupKey (Just (ReplaceDuplicate "replace-race")) (defaultJob (mkMessage name))
         replaceOne = length <$> HL.insertJob (keyed "replacement")
@@ -1308,7 +1403,7 @@ operationsSpec mkMessage mkResult runM = do
 
     it "leaves a finalizer a DLQ retry re-suspended out of the beat" $ \env -> do
       -- Window 1. A woken finalizer whose child comes back from the DLQ is
-      -- re-suspended under the claim it still holds.
+      -- re-suspended, which ends the claim.
       Right (parent :| [child]) <-
         runM env
           $ HL.insertJobTree
@@ -1332,7 +1427,9 @@ operationsSpec mkMessage mkResult runM = do
       assertSuspended env (primaryKey parent)
 
       runM env (HL.setVisibilityTimeoutBatch 120 [claimedParent])
-        >>= (`shouldBe` [JobReclaimed (primaryKey parent) (claimSeq claimedParent) (claimSeq claimedParent + 1)])
+        >>= (`shouldBe` [JobSuspended (primaryKey parent)])
+      runM env (HL.ackJob claimedParent) `shouldReturn` 0
+      assertSuspended env (primaryKey parent)
 
     it "re-suspends a finalizer in retry backoff when a DLQ retry restores its child" $ \env -> do
       Right (parent :| [_child]) <-
@@ -1350,6 +1447,24 @@ operationsSpec mkMessage mkResult runM = do
       [dlqChild] <- dlqAll env
       Just _ <- runM env (HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey dlqChild))
       assertSuspended env (primaryKey parent)
+
+    it "runs a finalizer again when one batch ack settles it with its last child" $ \env -> do
+      Right (parent :| [_child]) <-
+        runM env
+          $ HL.insertJobTree
+          $ JT.rollup
+            (defaultJob (mkMessage "SameBatchFinalizer"))
+            (JT.leaf (defaultJob (mkMessage "SameBatchChild")) :| [])
+      [failing] <- claimJobs env 1
+      runM env (HL.moveToDLQ "boom" failing) `shouldReturn` 1
+      [claimedParent] <- claimJobs env 1
+      primaryKey claimedParent `shouldBe` primaryKey parent
+      [dlqChild] <- dlqAll env
+      Just _ <- runM env (HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey dlqChild))
+      [claimedChild] <- claimJobs env 1
+      sort <$> runM env (HL.ackJobsBatch [claimedParent, claimedChild])
+        `shouldReturn` sort [primaryKey parent, primaryKey claimedChild]
+      map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey parent]
 
     it "refuses a flagged job to a lapsed claim carrying the same worker id" $ \env -> do
       let owner = UUID.nil
@@ -1665,20 +1780,22 @@ operationsSpec mkMessage mkResult runM = do
       runM env (HL.setVisibilityTimeout 3600 held) `shouldReturn` 0
       (notVisibleUntil <$>) <$> getJob env (primaryKey inserted) `shouldReturn` (notVisibleUntil <$> before')
 
-    it "an extend under the suspended finalizer's own token leaves it without a deadline" $ \env -> do
+    it "an extend under the suspended finalizer's current token leaves it without a deadline" $ \env -> do
       held <- suspendedFinalizer env "pin-susp-extend"
-      runM env (HL.setVisibilityTimeout 3600 held) `shouldReturn` 0
+      Just reread <- getJob env (primaryKey held)
+      runM env (HL.setVisibilityTimeout 3600 reread) `shouldReturn` 0
       (notVisibleUntil =<<) <$> getJob env (primaryKey held) `shouldReturn` Nothing
 
-    it "a retry under the suspended finalizer's own token leaves it without a deadline" $ \env -> do
+    it "a retry under the suspended finalizer's current token leaves it without a deadline" $ \env -> do
       held <- suspendedFinalizer env "pin-susp-retry"
-      runM env (HL.updateJobForRetry 3600 "boom" held) `shouldReturn` 0
+      Just reread <- getJob env (primaryKey held)
+      runM env (HL.updateJobForRetry 3600 "boom" reread) `shouldReturn` 0
       (notVisibleUntil =<<) <$> getJob env (primaryKey held) `shouldReturn` Nothing
       assertSuspended env (primaryKey held)
 
-    it "a batch extend under the suspended finalizer's own token leaves it without a deadline" $ \env -> do
+    it "a batch extend under the suspended finalizer's own token is refused" $ \env -> do
       held <- suspendedFinalizer env "pin-susp-beat"
-      void $ runM env (HL.setVisibilityTimeoutBatch 3600 [held])
+      runM env (HL.setVisibilityTimeoutBatch 3600 [held]) `shouldReturn` [JobSuspended (primaryKey held)]
       (notVisibleUntil =<<) <$> getJob env (primaryKey held) `shouldReturn` Nothing
 
   describe "Tree locks" $
@@ -2309,7 +2426,6 @@ operationsSpec mkMessage mkResult runM = do
             { Ops.moveJobId = primaryKey inserted
             , Ops.moveClaimSeq = claimSeq (head claimed)
             , Ops.moveParentId = Nothing
-            , Ops.moveRollup = False
             }
       moved `shouldBe` 0
       dlqAll env >>= (`shouldBe` [])

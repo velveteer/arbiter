@@ -7,6 +7,7 @@
 -- DLQ SQL templates.
 module Arbiter.Core.Sql.DLQ
   ( DLQMove (..)
+  , movableRollupsSQL
   , moveToDLQSQL
   , selectExhaustedJobsSQL
   , retryFromDLQSQL
@@ -62,13 +63,28 @@ sweepableGuard =
         AND (not_visible_until IS NULL OR not_visible_until <= NOW())
       |]
 
+-- | The rollup finalizers among these that a move under the given tokens will take.
+movableRollupsSQL :: SchemaName -> TableName -> DLQMove -> [Int64] -> [Int64] -> Query Int64
+movableRollupsSQL schemaName tableName move ids cseqs =
+  let tbl = jobQueueTable schemaName tableName
+      exhausted = stillExhausted move
+   in [sql|
+        SELECT @{id :: CInt8} FROM ${tbl}
+        WHERE (id, claim_seq) IN (SELECT * FROM unnest(#{ids :: [CInt8]}::bigint[], #{cseqs :: [CInt8]}::bigint[]))
+          AND parent_state IS NOT NULL ${exhausted}
+      |]
+
+-- | The re-check a 'MoveIfExhausted' adds.
+stillExhausted :: DLQMove -> Text
+stillExhausted move = mwhen (move == MoveIfExhausted) [text|AND ${sweepableGuard}|]
+
 -- | Move a job to the DLQ in one statement. Copy the carried job columns
 -- ('Arbiter.Core.Sql.Jobs.dlqCarriedCols') and the failure message.
 moveToDLQSQL :: SchemaName -> TableName -> DLQMove -> Int64 -> Int64 -> Text -> Query Int64
 moveToDLQSQL schemaName tableName move jobId cseq errorMsg =
   let tbl = jobQueueTable schemaName tableName
       dlqTbl = jobQueueDLQTable schemaName tableName
-      exhausted = mwhen (move == MoveIfExhausted) [text|AND ${sweepableGuard}|]
+      exhausted = stillExhausted move
    in [sql|
         WITH deleted_job AS (
           DELETE FROM ${tbl}
@@ -84,13 +100,12 @@ moveToDLQSQL schemaName tableName move jobId cseq errorMsg =
       |]
 
 -- | Up to @limit@ visible, unsuspended, uncancelled jobs with no attempts left.
-selectExhaustedJobsSQL :: SchemaName -> TableName -> Int -> Query (Int64, Int64, Maybe Int64, Bool)
+selectExhaustedJobsSQL :: SchemaName -> TableName -> Int -> Query (Int64, Int64, Maybe Int64)
 selectExhaustedJobsSQL schemaName tableName limit =
   let tbl = jobQueueTable schemaName tableName
       lim = intLiteral limit
    in [sql|
-        SELECT @{id :: CInt8}, @{claim_seq :: CInt8}, @{parent_id :: Maybe CInt8},
-               (parent_state IS NOT NULL) AS @{is_rollup :: CBool}
+        SELECT @{id :: CInt8}, @{claim_seq :: CInt8}, @{parent_id :: Maybe CInt8}
         FROM ${tbl}
         WHERE ${sweepableGuard}
         ORDER BY id ASC

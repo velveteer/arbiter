@@ -585,7 +585,8 @@ insertBatchSource schemaName tableName batchSrc =
     MA.executeQuery (Tmpl.insertJobsBatchSQL schemaName tableName batchSrc) >>= traverse typedRow
 
 -- | Insert children under a job this worker holds, making it a rollup finalizer.
--- Ack it in the same transaction.
+-- Settle it in the same transaction: the worker acks it after a transactional handler, a
+-- batched handler acks it through its callbacks, and any other caller acks it with 'ackJob'.
 spawnChildren
   :: forall m payload
    . (JobPayload payload, MonadArbiter m)
@@ -1394,23 +1395,19 @@ moveToDLQ
   -- ^ Error message (the final error that caused the DLQ move)
   -> JobRead payload
   -> m Int64
-moveToDLQ locks schemaName tableName errorMsg job = withDbTransaction $ do
-  held <- holdTreeLocks locks (lockJobsParentsAndTrees schemaName tableName [(jobId, parentId job)])
-  rollup <- not . null <$> rollupIdsNow schemaName tableName [jobId]
-  fst
-    <$> moveToDLQFieldsInner
-      (LocksHeld held)
-      Tmpl.MoveNow
-      schemaName
-      tableName
-      errorMsg
-      DLQMoveTarget {moveJobId = jobId, moveClaimSeq = claimSeq job, moveParentId = parentId job, moveRollup = rollup}
-  where
-    jobId = primaryKey job
+moveToDLQ locks schemaName tableName errorMsg job =
+  moveToDLQFields
+    locks
+    Tmpl.MoveNow
+    schemaName
+    tableName
+    errorMsg
+    DLQMoveTarget {moveJobId = primaryKey job, moveClaimSeq = claimSeq job, moveParentId = parentId job}
 
--- | The ids among these whose current row is a rollup finalizer.
-rollupIdsNow :: (MonadArbiter m) => SchemaName -> TableName -> [Int64] -> m [Int64]
-rollupIdsNow schemaName tableName ids = MA.executeQueryPrepared (Tmpl.rollupIdsSQL schemaName tableName ids)
+-- | The rollup finalizers among these rows that the move will take. The caller holds the rows.
+movableRollups :: (MonadArbiter m) => SchemaName -> TableName -> Tmpl.DLQMove -> [(Int64, Int64)] -> m [Int64]
+movableRollups schemaName tableName move targets =
+  MA.executeQueryPrepared (Tmpl.movableRollupsSQL schemaName tableName move (map fst targets) (map snd targets))
 
 -- | The fields of a job that 'moveToDLQFields' moves.
 data DLQMoveTarget = DLQMoveTarget
@@ -1419,8 +1416,6 @@ data DLQMoveTarget = DLQMoveTarget
   -- ^ Claim token (for the optimistic move check)
   , moveParentId :: !(Maybe Int64)
   -- ^ Parent id, if a child
-  , moveRollup :: !Bool
-  -- ^ Whether the job is a rollup finalizer
   }
 
 -- | 'moveToDLQ' driven by scalar fields, for callers without a typed 'JobRead'.
@@ -1460,11 +1455,12 @@ moveToDLQFieldsInner
   -> Text
   -> DLQMoveTarget
   -> m (Int64, Int64)
-moveToDLQFieldsInner locks move schemaName tableName errorMsg DLQMoveTarget {moveJobId = jobId, moveClaimSeq = cseq, moveParentId = mParentId, moveRollup = rollup} = do
+moveToDLQFieldsInner locks move schemaName tableName errorMsg DLQMoveTarget {moveJobId = jobId, moveClaimSeq = cseq, moveParentId = mParentId} = do
   held <- holdTreeLocks locks (lockJobsParentsAndTrees schemaName tableName [(jobId, mParentId)])
   if treeLocked held jobId then moveLocked held else pure (0, 0)
   where
     moveLocked held = do
+      rollup <- not . null <$> movableRollups schemaName tableName move [(jobId, cseq)]
       when rollup $ snapshotTreeRollups schemaName tableName jobId
       rows <- countOr0 (Tmpl.moveToDLQSQL schemaName tableName move jobId cseq errorMsg)
       if rows > 0
@@ -1524,16 +1520,15 @@ moveToDLQBatch
   -> m Int64
 moveToDLQBatch _ _ [] = pure 0
 moveToDLQBatch schemaName tableName jobsWithErrors = withDbTransaction $ do
-  let requestedIds = map (primaryKey . fst) jobsWithErrors
   -- Every row the move will lock, plus the trees, in one descending pass.
   held <- lockJobsParentsAndTrees schemaName tableName [(primaryKey job, parentId job) | (job, _) <- jobsWithErrors]
-  rollupIds <- Set.fromList <$> rollupIdsNow schemaName tableName requestedIds
   let lockedJobs = filter (treeLocked held . primaryKey . fst) jobsWithErrors
       (jobs, msgs) = unzip lockedJobs
       ids = map primaryKey jobs
       cseqs = map claimSeq jobs
+  rollupIds <- Set.fromList <$> movableRollups schemaName tableName Tmpl.MoveNow (zip ids cseqs)
   -- Before the move, which takes a named rollup's results with it.
-  for_ (filter (treeLocked held) (Set.toAscList rollupIds)) $ snapshotTreeRollups schemaName tableName
+  for_ (Set.toAscList rollupIds) $ snapshotTreeRollups schemaName tableName
   moved <- Set.fromList <$> MA.executeQuery (Tmpl.moveToDLQBatchSQL schemaName tableName ids cseqs msgs)
   let movedJobs = filter (flip Set.member moved . primaryKey . fst) lockedJobs
   for_ movedJobs $ \(job, _) ->
@@ -2833,10 +2828,10 @@ sweepExhaustedForQueue
   -> m Int64
 sweepExhaustedForQueue schemaName tableName = withDbTransaction $ do
   exhausted <- MA.executeQuery (Tmpl.selectExhaustedJobsSQL schemaName tableName exhaustedSweepBatch)
-  held <- lockJobsParentsAndTrees schemaName tableName [(jobId, mParentId) | (jobId, _, mParentId, _) <- exhausted]
+  held <- lockJobsParentsAndTrees schemaName tableName [(jobId, mParentId) | (jobId, _, mParentId) <- exhausted]
   sum <$> traverse (moveOne held) exhausted
   where
-    moveOne held (jobId, cseq, mParentId, rollup) =
+    moveOne held (jobId, cseq, mParentId) =
       fromRight 0
         <$> tryAny
           ( uncurry (+)
@@ -2846,7 +2841,7 @@ sweepExhaustedForQueue schemaName tableName = withDbTransaction $ do
                 schemaName
                 tableName
                 sweepError
-                DLQMoveTarget {moveJobId = jobId, moveClaimSeq = cseq, moveParentId = mParentId, moveRollup = rollup}
+                DLQMoveTarget {moveJobId = jobId, moveClaimSeq = cseq, moveParentId = mParentId}
           )
     sweepError = "max attempts exceeded (reaper sweep)"
 

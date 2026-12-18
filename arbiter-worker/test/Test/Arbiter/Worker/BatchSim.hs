@@ -182,12 +182,11 @@ statement rows run = do
   now <- getMonotonicTime
   atomically (stateTVar rows (run now))
 
--- | Ack: delete a row with no children, and re-suspend one that spawned.
+-- | Ack: delete the row the token still matches.
 ackRow :: Job -> Statement Bool
 ackRow job _ rows = case Map.lookup (jobId job) rows of
   Just row
-    | rowSeq row == jobSeq job ->
-        (True, if rowSuspended row then rows else Map.delete (jobId job) rows)
+    | rowSeq row == jobSeq job -> (True, Map.delete (jobId job) rows)
   _ -> (False, rows)
 
 -- | Dead-letter: delete the row the token still matches.
@@ -219,7 +218,7 @@ releaseRow job _ rows = case Map.lookup (jobId job) rows of
 handedBack :: Job -> Row -> Int
 handedBack job row = min (max (jobAttempt job - 1) (max (rowAttempts row - 1) 0)) (rowAttempts row)
 
--- | Spawn: settle the row suspended when the token matches.
+-- | Spawn: settle the row suspended and end the claim when the token matches.
 spawnRow :: Job -> Statement Bool
 spawnRow job _ rows = case Map.lookup (jobId job) rows of
   Just row
@@ -228,7 +227,13 @@ spawnRow job _ rows = case Map.lookup (jobId job) rows of
         ( True
         , Map.insert
             (jobId job)
-            row {rowHolder = Nothing, rowLease = Nothing, rowSuspended = True, rowAttempts = handedBack job row}
+            row
+              { rowSeq = rowSeq row + 1
+              , rowHolder = Nothing
+              , rowLease = Nothing
+              , rowSuspended = True
+              , rowAttempts = handedBack job row
+              }
             rows
         )
   _ -> (False, rows)
@@ -253,7 +258,7 @@ extendRow job now rows = case Map.lookup (jobId job) rows of
   Nothing -> (JobGone (jobId job), rows)
   Just row
     | rowFlagged row, rowHolder row == Just Us, rowSeq row == jobSeq job + cancelBump -> (JobCancelled (jobId job), rows)
-    | rowSuspended row, rowSeq row == jobSeq job -> (JobSuspended (jobId job), rows)
+    | rowSuspended row -> (JobSuspended (jobId job), rows)
     | rowSeq row /= jobSeq job -> (JobReclaimed (jobId job) (fromIntegral (jobSeq job)) (fromIntegral (rowSeq row)), rows)
     | otherwise ->
         (VisibilityExtended (jobId job), Map.insert (jobId job) row {rowLease = Just (addTime leaseTimeout now)} rows)

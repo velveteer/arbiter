@@ -33,9 +33,9 @@ import Arbiter.Core.Sql.Tree (lockedByIdsCte, wakeParentCte)
 import Arbiter.Core.SqlLiterals (attemptsLeftSQL)
 
 -- | Parent-aware ack. Deletes a childless job, suspends one whose children are still
--- running, and wakes a suspended parent whose last child left the queue. Returns 1,
--- or 0 for a job gone, reclaimed or cancelled. When @archiveEnabled@, the deleted row
--- is teed into the archive per-row on @archive_for@.
+-- running, and wakes a suspended parent whose last child left the queue. The suspend ends
+-- the claim. Returns 1, or 0 for a job gone, reclaimed, cancelled or already acked. When
+-- @archiveEnabled@, the deleted row is teed into the archive per-row on @archive_for@.
 smartAckJobSQL :: SchemaName -> TableName -> Bool -> Int64 -> Int64 -> Query Int64
 smartAckJobSQL schemaName tableName archiveEnabled =
   let tbl = jobQueueTable schemaName tableName
@@ -53,7 +53,7 @@ smartAckJobSQL schemaName tableName archiveEnabled =
         ${archived}
         suspend AS (
           UPDATE ${tbl}
-          SET suspended = TRUE, not_visible_until = NULL, claimed_by = NULL,
+          SET suspended = TRUE, not_visible_until = NULL, claimed_by = NULL, claim_seq = claim_seq + 1,
               attempts = GREATEST(attempts - 1, 0), updated_at = NOW()
           WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8}
             AND NOT EXISTS (SELECT 1 FROM ack)
@@ -68,10 +68,11 @@ smartAckJobSQL schemaName tableName archiveEnabled =
       |]
 
 -- | Set-based smart ack over @unnest@ed @(id, claim_seq)@ arrays. Deletes leaves,
--- suspends finalizers that still have children, and wakes parents whose last
--- child completed. The wake check excludes acked children explicitly. Returns the
--- ids acked or suspended. Gone or reclaimed jobs are absent. Locks rows in descending id order.
--- The caller holds the parent locks.
+-- suspends finalizers that still have children, ending their claims, and wakes parents
+-- whose last child completed. A finalizer acked with its last children is left ready
+-- instead. The wake check excludes acked children explicitly. Returns the ids acked,
+-- suspended or left ready. Gone, already acked or reclaimed jobs are absent. Locks rows in
+-- descending id order. The caller holds the parent locks.
 smartAckJobsBatchSQL :: SchemaName -> TableName -> Bool -> [Int64] -> [Int64] -> Query Int64
 smartAckJobsBatchSQL schemaName tableName archiveEnabled =
   let tbl = jobQueueTable schemaName tableName
@@ -98,7 +99,11 @@ smartAckJobsBatchSQL schemaName tableName archiveEnabled =
         ${archived}
         suspend AS (
           UPDATE ${tbl} job
-          SET suspended = TRUE, not_visible_until = NULL, claimed_by = NULL,
+          SET suspended = EXISTS (
+                SELECT 1 FROM ${tbl} child
+                WHERE child.parent_id = job.id AND NOT EXISTS (SELECT 1 FROM ack acked WHERE acked.id = child.id)
+              ),
+              not_visible_until = NULL, claimed_by = NULL, claim_seq = job.claim_seq + 1,
               attempts = GREATEST(job.attempts - 1, 0), updated_at = NOW()
           FROM input input_row
           WHERE job.id = input_row.id AND job.claim_seq = input_row.cseq

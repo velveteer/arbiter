@@ -360,8 +360,9 @@ claimNextVisibleJobsBatched batchSize maxBatches timeout =
     Ops.claimNextVisibleJobsBatched schemaName tableName batchSize maxBatches timeout
 
 -- | Ack a completed job, deleting it or suspending it when its children are still
--- running. Returns 1, or 0 for a job that is gone, was reclaimed, or whose lapsed claim
--- was voided by a later claim in its group or by a suspend.
+-- running. Either way the claim is over. Returns 1, or 0 for a job that is gone, was
+-- already acked or reclaimed, or whose lapsed claim was voided by a later claim in its
+-- group or by a suspend.
 ackJob
   :: forall payload m
    . (MonadArbiter m)
@@ -370,7 +371,7 @@ ackJob
 ackJob job = onJob job $ \schemaName tableName -> Ops.ackJob schemaName tableName job
 
 -- | 'ackJob' over a batch from one queue in one statement, returning the ids acked.
--- Gone, reclaimed or voided jobs are absent.
+-- Gone, already acked, reclaimed or voided jobs are absent.
 ackJobsBatch
   :: forall payload m
    . (MonadArbiter m)
@@ -485,8 +486,8 @@ setVisibilityTimeoutBatch timeout jobs =
               Nothing -> JobGone jobId
               Just actual
                 | cancelled, heldHere, actual == expected + Ops.cancelTokenBump -> JobCancelled jobId
-                | actual /= expected -> JobReclaimed jobId expected actual
                 | suspended -> JobSuspended jobId
+                | actual /= expected -> JobReclaimed jobId expected actual
                 | heartbeated -> VisibilityExtended jobId
                 | otherwise -> VisibilityUnchanged jobId
 
@@ -497,9 +498,10 @@ data SetVisibilityResult
   | -- | Job no longer exists (was deleted/acked).
     JobGone JobId
   | -- | The job's claim is no longer this one. Another worker claimed it, or its lease
-    -- lapsed and it was suspended, rescheduled, replaced through its dedup key, deferred by
-    -- a rate limit, or left behind by a later claim in its group. Carries this claim's
-    -- token, then the row's current token.
+    -- lapsed and it was suspended and resumed, rescheduled, replaced through its dedup key,
+    -- deferred by a rate limit, or left behind by a later claim in its group. Also reported
+    -- for a parent its ack suspended and its children woke. Carries this claim's token, then
+    -- the row's current token.
     JobReclaimed JobId ClaimSeq ClaimSeq
   | -- | Job was force-cancel-flagged.
     JobCancelled JobId
@@ -1395,9 +1397,11 @@ insertJobTree
   -> m (Either Text (NonEmpty (JobRead payload)))
 insertJobTree tree = onQueue @payload $ \schemaName tableName -> JT.insertJobTree schemaName tableName tree
 
--- | Insert children under a claimed job, making it a rollup finalizer. Ack it in the
--- same transaction. Throws 'Arbiter.Core.Exceptions.JobGoneException' when the claim is
--- gone, and 'Arbiter.Core.Exceptions.JobScopedFailure' with 'Arbiter.Core.Exceptions.Retryable'
+-- | Insert children under a claimed job, making it a rollup finalizer. Settle it in the
+-- same transaction: the worker acks it after a transactional handler, a batched handler
+-- acks it through its callbacks, and any other caller acks it with 'ackJob'. Throws
+-- 'Arbiter.Core.Exceptions.JobGoneException' when the claim is gone, and
+-- 'Arbiter.Core.Exceptions.JobScopedFailure' with 'Arbiter.Core.Exceptions.Retryable'
 -- on a dedup conflict or a second spawn in the same round.
 spawnChildren
   :: forall payload m
