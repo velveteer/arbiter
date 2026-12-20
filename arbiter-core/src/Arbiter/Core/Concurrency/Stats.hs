@@ -10,6 +10,7 @@ module Arbiter.Core.Concurrency.Stats
   ( ConcurrencyPolicyView (..)
   , ConcurrencyKeyView (..)
   , ConcurrencyPolicyUpdate (..)
+  , unchangedConcurrencyPolicy
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.:), (.:!), (.:?), (.=))
@@ -75,11 +76,16 @@ instance FromJSON ConcurrencyKeyView where
 
 -- | A patch over a concurrency policy's override limit. 'Nothing' leaves it unchanged,
 -- @Just Nothing@ clears the override (reverts to the default), and @Just (Just v)@ sets it.
+-- Build one by record update of 'unchangedConcurrencyPolicy'.
 data ConcurrencyPolicyUpdate = ConcurrencyPolicyUpdate
   { overrideLimit :: Maybe (Maybe Int32)
   -- ^ The per-key limit override, in jobs.
   }
   deriving stock (Eq, Generic, Show)
+
+-- | The patch that changes nothing.
+unchangedConcurrencyPolicy :: ConcurrencyPolicyUpdate
+unchangedConcurrencyPolicy = ConcurrencyPolicyUpdate {overrideLimit = Nothing}
 
 instance ToJSON ConcurrencyPolicyUpdate where
   toJSON = Aeson.genericToJSON patchOptions

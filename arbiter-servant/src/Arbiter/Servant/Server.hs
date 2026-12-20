@@ -26,6 +26,7 @@ module Arbiter.Servant.Server
   , ServesRegistry
   ) where
 
+import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (ConcurrencyPolicyUpdate))
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Health qualified as Health
 import Arbiter.Core.HighLevel qualified as HL
@@ -39,6 +40,7 @@ import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistryTables (..), SpecName, SpecPayload, SpecResult)
 import Arbiter.Core.Queues qualified as Queues
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..))
+import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (RateLimitPolicyUpdate))
 import Arbiter.Core.Sql.DLQ (DLQMove (MoveIfHeld))
 import Arbiter.Core.Sql.Jobs (ArchiveSortColumn, DLQSortColumn, JobFilter (..), JobSortColumn, SortDir)
 import Arbiter.Core.Trace (withPublishSpan)
@@ -174,6 +176,10 @@ dlqJobNotFound = err404 {errBody = "DLQ job not found"}
 -- | 404 for an archive id that matches no row.
 archivedJobNotFound :: ServerError
 archivedJobNotFound = err404 {errBody = "Archived job not found"}
+
+-- | 404 for a queue with no @arbiter_queues@ row.
+queueRowNotFound :: ServerError
+queueRowNotFound = err404 {errBody = "Queue row not found"}
 
 -- | 404 for a rate-limit prefix that matches no policy.
 rateLimitPolicyNotFound :: ServerError
@@ -578,9 +584,8 @@ dlqServer table config =
     , deleteDLQBatch = deleteBatchHandler config (`Ops.deleteDLQJobsBatch` table)
     , retryDLQBatch = \(BatchRetryRequest dlqIds) ->
         retriedResponse config (\schemaName -> Ops.retryFromDLQBatch schemaName table dlqIds)
-    , retryDLQMatching = \mParentId mJobId mGroupKey mKind mPayload mError ->
-        retriedResponse config $ \schemaName ->
-          Ops.retryDLQFiltered schemaName table (dlqFilters mParentId mJobId mGroupKey mKind mPayload mError)
+    , retryDLQMatching = \mParentId mJobId mGroupKey mKind mPayload mError mAll ->
+        retryDLQMatchingHandler table config (dlqFilters mParentId mJobId mGroupKey mKind mPayload mError) (mAll == Just True)
     }
 
 -- | List DLQ jobs with pagination and composable filters.
@@ -613,6 +618,14 @@ dlqFilters mParentId mJobId mGroupKey mKind mPayload mError =
   catMaybes $
     listingFilters mParentId mGroupKey mKind mPayload
       <> [FilterJobId <$> mJobId, FilterErrorText <$> nonBlank mError]
+
+-- | Retry the DLQ jobs the filters match, or every one. 400 unless the request asks for
+-- exactly one of the two.
+retryDLQMatchingHandler
+  :: (MonadArbiter m) => Text -> ArbiterServerConfig m -> [JobFilter] -> Bool -> Handler BatchRetryResponse
+retryDLQMatchingHandler table config filters wholeDLQ = do
+  when (null filters /= wholeDLQ) $ throwError (badRequest "Send at least one filter, or all=true with no filter")
+  retriedResponse config $ \schemaName -> Ops.retryDLQFiltered schemaName table filters
 
 -- | Run a DLQ retry and report how many trees it restored.
 retriedResponse :: ArbiterServerConfig m -> (Text -> m Int64) -> Handler BatchRetryResponse
@@ -717,12 +730,12 @@ reEnqueueArchiveHandler
   -> ArbiterServerConfig m
   -> Int64
   -> Maybe (PayloadEdit payload)
-  -> Handler NoContent
+  -> Handler (JobResponse (Job.JobRead payload))
 reEnqueueArchiveHandler tableName config archiveId edit = do
   let schemaName = serverSchema config
       reEnqueue = Ops.reEnqueueFromArchiveWithPayload schemaName tableName archiveId (editPayload <$> edit)
-  NoContent
-    <$ orNotFound config archivedJobNotFound (withDbTransaction (reEnqueue >>= traverse (Ops.typedRow @payload)))
+  JobResponse
+    <$> orNotFound config archivedJobNotFound (withDbTransaction (reEnqueue >>= traverse (Ops.typedRow @payload)))
 
 -- | Purge one archived job by its archive primary key.
 deleteArchiveHandler
@@ -789,9 +802,9 @@ tableServer table config =
     , dlq = dlqServer @payload table config
     , archive = archiveServer @payload table config
     , stats = statsServer @payload table config
-    , listKinds = pure (kindsFor @payload)
+    , listKinds = pure KindsResponse {kinds = kindsFor @payload}
     , listGroups = listGroupsHandler table config
-    , getDetails = runDb config (Ops.getQueue (serverSchema config) table)
+    , getDetails = orNotFound config queueRowNotFound (Ops.getQueue (serverSchema config) table)
     , pauseQueue = setQueuePausedHandler config table True
     , resumeQueue = setQueuePausedHandler config table False
     , setDLQRetention = setDLQRetentionHandler config table
@@ -1032,7 +1045,7 @@ setDLQRetentionHandler
   -> DLQRetentionRequest
   -> Handler NoContent
 setDLQRetentionHandler config queue (DLQRetentionRequest retention) = do
-  when (any (<= 0) retention) $ throwError (badRequest "retentionSeconds must be positive")
+  when (any (<= 0) retention) $ throwError (badRequest "dlqRetentionSeconds must be positive")
   NoContent <$ runDb config (Ops.setQueueDLQRetention (serverSchema config) queue (realToFrac <$> retention))
 
 -- | Flip the @paused@ flag for a queue, creating its @arbiter_queues@ row when missing.

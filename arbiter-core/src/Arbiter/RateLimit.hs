@@ -32,7 +32,8 @@ module Arbiter.RateLimit
     -- * Management and observability views
   , RateLimitPolicyView (..)
   , RateLimitBucketView (..)
-  , RateLimitPolicyUpdate (..)
+  , RateLimitPolicyUpdate (overrideMaxTokens, overrideRefillAmount, overrideInterval)
+  , unchangedRateLimitPolicy
 
     -- * Operations
   , addRateLimitTokens
@@ -78,5 +79,6 @@ import Arbiter.Core.RateLimit.Stats
   ( RateLimitBucketView (..)
   , RateLimitPolicyUpdate (..)
   , RateLimitPolicyView (..)
+  , unchangedRateLimitPolicy
   )
 import Arbiter.Core.Selector (Selector)

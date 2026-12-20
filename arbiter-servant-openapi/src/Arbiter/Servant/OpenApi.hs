@@ -23,6 +23,8 @@ module Arbiter.Servant.OpenApi
 
 import Arbiter.Core.Backoff (Jitter, RetryBackoff (..), defaultBackoff, jitterToText, strategyNames)
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (ConcurrencyKey))
+import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
+import Arbiter.Core.CronSchedule (overlapPolicyName)
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Dedup (DedupKey (IgnoreDuplicate))
@@ -36,6 +38,7 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.Job.Types.Internal (JobRecord (Job))
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (RateLimitKey))
+import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (..))
 import Arbiter.Core.Sql.Jobs
   ( ArchiveSortColumn
   , DLQSortColumn
@@ -49,6 +52,7 @@ import Arbiter.Core.Sql.Jobs
 import Arbiter.Core.Worker (WorkerHealth, workerHealthToText)
 import Arbiter.Servant.API (ArbiterAPI, Throws')
 import Arbiter.Servant.Types
+import Arbiter.Servant.Types.Internal (AckRequest (..), ClaimRequest (..), ExtendRequest (..), FailRequest (..))
 import Control.Applicative ((<|>))
 import Data.Aeson (ToJSON (..), Value (Null))
 import Data.Char (isAsciiLower, isDigit, ord, toUpper)
@@ -289,7 +293,7 @@ jobEventSchema =
   where
     props =
       [ ("event", Inline (stringEnum ["job_inserted", "job_updated", "job_deleted", "job_dlq", "connected", "disabled"]))
-      , ("table", Inline mempty {_schemaType = Just OpenApiString, _schemaDescription = Just "The queue name."})
+      , ("queueName", Inline mempty {_schemaType = Just OpenApiString, _schemaDescription = Just "The queue name."})
       ,
         ( "jobId"
         , Inline
@@ -511,6 +515,9 @@ instance ToSchema JobStatus where
 instance ToSchema WorkerHealth where
   declareNamedSchema = pure . NamedSchema (Just "WorkerHealth") . enumSchema workerHealthToText
 
+instance ToSchema OverlapPolicy where
+  declareNamedSchema = pure . NamedSchema (Just "OverlapPolicy") . enumSchema overlapPolicyName
+
 instance ToSchema HealthStatus where
   declareNamedSchema = pure . NamedSchema (Just "HealthStatus") . enumSchema healthStatusToText
 
@@ -690,6 +697,22 @@ instance ToSchema ClaimRequest where
         <$> optWithin claimJobsRange (Just defaultClaimJobs) (opt @Int "maxJobs")
         <*> optWithin leaseSecondsRange (Just defaultLeaseSeconds) (opt @Double "leaseSeconds")
 
+instance ToSchema DLQRetentionRequest where
+  declareNamedSchema _ =
+    closedSchema "DLQRetentionRequest" (DLQRetentionRequest <$> opt @Double "dlqRetentionSeconds")
+
+instance ToSchema QueueRow where
+  declareNamedSchema _ =
+    closedSchema "QueueRow" $
+      QueueRow
+        <$> prop @Text "queueName"
+        <*> prop @Bool "paused"
+        <*> opt @UTCTime "pausedAt"
+        <*> opt @Value "metadata"
+        <*> prop @UTCTime "createdAt"
+        <*> prop @UTCTime "updatedAt"
+        <*> (fmap realToFrac <$> opt @Double "dlqRetentionSeconds")
+
 instance ToSchema AddTokensRequest where
   declareNamedSchema _ = closedSchema "AddTokensRequest" (AddTokensRequest <$> prop @Double "tokens")
 
@@ -819,7 +842,6 @@ generic proxy = orNull <$> genericDeclareNamedSchema defaultSchemaOptions proxy
       | field `elem` _schemaRequired schema = ref
       | otherwise = nullable ref
 
-instance ToSchema QueueRow where declareNamedSchema = generic
 instance ToSchema WorkerRow where declareNamedSchema = generic
 instance ToSchema CronScheduleRow where declareNamedSchema = generic
 instance ToSchema CronScheduleUpdate where declareNamedSchema = generic
@@ -834,6 +856,7 @@ instance ToSchema BatchRetryResponse where declareNamedSchema = generic
 instance ToSchema StatsResponse where declareNamedSchema = generic
 instance ToSchema AllStatsResponse where declareNamedSchema = generic
 instance ToSchema QueuesResponse where declareNamedSchema = generic
+instance ToSchema KindsResponse where declareNamedSchema = generic
 instance ToSchema CronSchedulesResponse where declareNamedSchema = generic
 instance ToSchema WorkersResponse where declareNamedSchema = generic
 instance ToSchema RateLimitPoliciesResponse where declareNamedSchema = generic
@@ -845,7 +868,6 @@ instance ToSchema ConcurrencyReconcileResponse where declareNamedSchema = generi
 instance ToSchema HealthResponse where declareNamedSchema = generic
 instance ToSchema LivenessResponse where declareNamedSchema = generic
 instance ToSchema RescheduleRequest where declareNamedSchema = generic
-instance ToSchema DLQRetentionRequest where declareNamedSchema = generic
 instance ToSchema AddTokensResponse where declareNamedSchema = generic
 instance ToSchema PruneResponse where declareNamedSchema = generic
 

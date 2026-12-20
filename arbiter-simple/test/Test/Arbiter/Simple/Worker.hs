@@ -15,7 +15,7 @@ module Test.Arbiter.Simple.Worker
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (defaultJob, setGroupKey)
 import Arbiter.Core.MonadArbiter (JobHandler)
-import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
+import Arbiter.Core.QueueRegistry (Queue, QueueWithResult)
 import Arbiter.Test.Fixtures (QueueAPayload (..), QueueBPayload (..), WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup (addQueueTable, cleanupData, cleanupOnce, createPoolOf, createSharedPool, setupOnce)

@@ -3,7 +3,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
-import Arbiter.Core.CronSchedule (CronScheduleUpdate (..))
+import Arbiter.Core.CronSchedule (CronScheduleUpdate (..), OverlapPolicy (SkipOverlap))
 import Arbiter.Core.Job.Archive (ArchiveJob (..))
 import Arbiter.Core.Job.DLQ (DLQJob (..))
 import Arbiter.Core.Job.Status (JobStatus (InFlight))
@@ -11,11 +11,13 @@ import Arbiter.Core.Job.Types (JobRead, PayloadKeys (..), defaultJob)
 import Arbiter.Core.Job.Types.Internal (JobRecord (..))
 import Arbiter.Core.Operations (QueueStats (..))
 import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.Queues (QueueRow (..))
 import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (..))
 import Arbiter.Servant.Types
   ( ApiJobWithStatus (..)
   , ArchiveResponse
   , DLQResponse
+  , DLQRetentionRequest (..)
   , ExtendResponse (..)
   , FailRequest (..)
   , FailResponse (..)
@@ -23,6 +25,7 @@ import Arbiter.Servant.Types
   , JobLease (..)
   , JobsResponse (..)
   , Page (..)
+  , toFailRequest
   )
 import Data.Aeson (Object, ToJSON, Value (Array, Object, String), toJSON)
 import Data.Aeson.Key (fromText, toText)
@@ -113,12 +116,7 @@ main =
                 @?= ([], [])
           , testCase "FailRequest" $
               keyDrift
-                FailRequest
-                  { frLease = JobLease {jlClaimSeq = 1, jlClaimedBy = UUID.nil}
-                  , frError = "x"
-                  , frRetryAfter = Just 1
-                  , frRetryable = True
-                  }
+                (toFailRequest JobLease {jlClaimSeq = 1, jlClaimedBy = UUID.nil} "x") {frRetryAfter = Just 1}
                 @?= ([], [])
           , testCase "FailResponse" $ keyDrift (JobRetried 1) @?= ([], [])
           , testCase "ExtendResponse" $ keyDrift ExtendResponse {leaseSeconds = 1} @?= ([], [])
@@ -131,6 +129,19 @@ main =
                   }
                 @?= ([], [])
           , testCase "ConcurrencyPolicyUpdate" $ keyDrift ConcurrencyPolicyUpdate {overrideLimit = Just (Just 1)} @?= ([], [])
+          , testCase "DLQRetentionRequest" $ keyDrift DLQRetentionRequest {retentionSeconds = Nothing} @?= ([], [])
+          , testCase "QueueRow" $
+              keyDrift
+                QueueRow
+                  { queueName = "q"
+                  , paused = False
+                  , pausedAt = Nothing
+                  , metadata = Nothing
+                  , createdAt = epoch
+                  , updatedAt = epoch
+                  , dlqRetention = Nothing
+                  }
+                @?= ([], [])
           , testCase "QueueStats" $
               keyDrift
                 QueueStats
@@ -155,7 +166,7 @@ main =
               keyDrift
                 CronScheduleUpdate
                   { overrideExpression = Just (Just "x")
-                  , overrideOverlap = Just (Just "x")
+                  , overrideOverlap = Just (Just SkipOverlap)
                   , overrideTimezone = Just (Just "x")
                   , enabled = Just True
                   }

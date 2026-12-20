@@ -432,7 +432,7 @@
                         "type": "string"
                     },
                     "defaultOverlap": {
-                        "type": "string"
+                        "$ref": "#/components/schemas/OverlapPolicy"
                     },
                     "defaultTimezone": {
                         "nullable": true,
@@ -491,8 +491,18 @@
                         "type": "string"
                     },
                     "overrideOverlap": {
-                        "nullable": true,
-                        "type": "string"
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/OverlapPolicy"
+                            },
+                            {
+                                "enum": [
+                                    null
+                                ],
+                                "nullable": true,
+                                "type": "object"
+                            }
+                        ]
                     },
                     "overrideTimezone": {
                         "nullable": true,
@@ -541,8 +551,18 @@
                         "type": "string"
                     },
                     "overrideOverlap": {
-                        "nullable": true,
-                        "type": "string"
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/OverlapPolicy"
+                            },
+                            {
+                                "enum": [
+                                    null
+                                ],
+                                "nullable": true,
+                                "type": "object"
+                            }
+                        ]
                     },
                     "overrideTimezone": {
                         "nullable": true,
@@ -651,12 +671,15 @@
             },
             "DLQRetentionRequest": {
                 "properties": {
-                    "retentionSeconds": {
+                    "dlqRetentionSeconds": {
                         "format": "double",
                         "nullable": true,
                         "type": "number"
                     }
                 },
+                "required": [
+                    "dlqRetentionSeconds"
+                ],
                 "type": "object"
             },
             "DedupKey": {
@@ -1605,6 +1628,20 @@
                 ],
                 "type": "object"
             },
+            "KindsResponse": {
+                "properties": {
+                    "kinds": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "kinds"
+                ],
+                "type": "object"
+            },
             "LivenessResponse": {
                 "properties": {
                     "alive": {
@@ -1639,6 +1676,13 @@
                     "failed"
                 ],
                 "type": "object"
+            },
+            "OverlapPolicy": {
+                "enum": [
+                    "skip",
+                    "allow"
+                ],
+                "type": "string"
             },
             "PayloadEdit_AnyJson": {
                 "properties": {
@@ -1769,8 +1813,8 @@
                     "createdAt": {
                         "$ref": "#/components/schemas/UTCTime"
                     },
-                    "dlqRetention": {
-                        "multipleOf": 1.0e-12,
+                    "dlqRetentionSeconds": {
+                        "format": "double",
                         "nullable": true,
                         "type": "number"
                     },
@@ -1815,8 +1859,11 @@
                 "required": [
                     "queueName",
                     "paused",
+                    "pausedAt",
+                    "metadata",
                     "createdAt",
-                    "updatedAt"
+                    "updatedAt",
+                    "dlqRetentionSeconds"
                 ],
                 "type": "object"
             },
@@ -2629,7 +2676,7 @@
                                         "message": {
                                             "type": "string"
                                         },
-                                        "table": {
+                                        "queueName": {
                                             "description": "The queue name.",
                                             "type": "string"
                                         }
@@ -2951,7 +2998,7 @@
         },
         "/api/queues/queue/archive/{id}/reenqueue": {
             "post": {
-                "description": "Inserts a new job. The archive entry stays.",
+                "description": "Inserts a new job and returns it. The archive entry stays.",
                 "operationId": "queuePostArchiveByIdReenqueue",
                 "parameters": [
                     {
@@ -2977,7 +3024,14 @@
                     "description": "Optional. A payload replaces the stored payload, and the kind, rate-limit and concurrency columns come from it again. An empty body keeps the stored payload."
                 },
                 "responses": {
-                    "204": {
+                    "200": {
+                        "content": {
+                            "application/json;charset=utf-8": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/JobResponse_AnyJson"
+                                }
+                            }
+                        },
                         "description": ""
                     },
                     "400": {
@@ -3029,7 +3083,6 @@
         },
         "/api/queues/queue/details": {
             "get": {
-                "description": "Null when the queue has no row. Migrations create one for each queue.",
                 "operationId": "queueGetDetails",
                 "responses": {
                     "200": {
@@ -3041,6 +3094,9 @@
                             }
                         },
                         "description": ""
+                    },
+                    "404": {
+                        "description": "The queue has no row. Migrations create one for each queue."
                     }
                 },
                 "summary": "Show a queue's pause state and DLQ retention",
@@ -3183,7 +3239,7 @@
         },
         "/api/queues/queue/dlq-retention": {
             "put": {
-                "description": "The reaper deletes the queue's DLQ jobs that failed more than retentionSeconds ago. A null retentionSeconds keeps them. Every worker pool sharing the schema applies it.",
+                "description": "The reaper deletes the queue's DLQ jobs that failed more than dlqRetentionSeconds ago. A null dlqRetentionSeconds keeps them. Every worker pool sharing the schema applies it.",
                 "operationId": "queuePutDlqRetention",
                 "requestBody": {
                     "content": {
@@ -3199,7 +3255,7 @@
                         "description": ""
                     },
                     "400": {
-                        "description": "retentionSeconds is not positive. Invalid `body`."
+                        "description": "dlqRetentionSeconds is absent or not positive. Invalid `body`."
                     }
                 },
                 "summary": "Set a queue's DLQ retention",
@@ -3278,7 +3334,7 @@
         },
         "/api/queues/queue/dlq/retry-matching": {
             "post": {
-                "description": "Retries every job the filters match, oldest first, as batch-retry does. With no filters it retries the whole DLQ. The payload and error filters search the payload and the last error.",
+                "description": "Retries every job the filters match, oldest first, as batch-retry does. To retry the whole DLQ, send all=true and no filters. The payload and error filters search the payload and the last error.",
                 "operationId": "queuePostDlqRetryMatching",
                 "parameters": [
                     {
@@ -3334,6 +3390,14 @@
                         "schema": {
                             "type": "string"
                         }
+                    },
+                    {
+                        "in": "query",
+                        "name": "all",
+                        "required": false,
+                        "schema": {
+                            "type": "boolean"
+                        }
                     }
                 ],
                 "responses": {
@@ -3348,7 +3412,7 @@
                         "description": ""
                     },
                     "400": {
-                        "description": "Invalid `error` or `payload` or `kind` or `group_key` or `job_id` or `parent_id`"
+                        "description": "The request has no filter and no all=true, or it has both. Invalid `all` or `error` or `payload` or `kind` or `group_key` or `job_id` or `parent_id`."
                     }
                 },
                 "summary": "Retry every matching dead-lettered job",
@@ -4279,10 +4343,7 @@
                         "content": {
                             "application/json;charset=utf-8": {
                                 "schema": {
-                                    "items": {
-                                        "type": "string"
-                                    },
-                                    "type": "array"
+                                    "$ref": "#/components/schemas/KindsResponse"
                                 }
                             }
                         },

@@ -1,14 +1,11 @@
--- | Cron schedule declarations and worker integration.
+-- | Cron builders and worker integration. The registry declares the schedules.
 module Arbiter.Worker.Cron
-  ( -- * Schedules
-    CronJob (..)
+  ( -- * Builders
+    CronBuilder (..)
+  , QueueCron
+  , queueCronJobs
   , OverlapPolicy (..)
-  , BackfillPolicy (..)
   , TickKind (..)
-  , cronJob
-  , cronJobInTimezone
-  , overlapPolicyToText
-  , overlapPolicyFromText
 
     -- * Schedule updates
   , validateCronScheduleUpdate
@@ -21,6 +18,11 @@ module Arbiter.Worker.Cron
     -- * Testing internals
 
     -- | Exposed for the arbiter test suites. Not covered by the PVP.
+  , CronJob (..)
+  , BackfillPolicy (..)
+  , cronJob
+  , cronJobInTimezone
+  , validateCronJobs
   , formatMinute
   , resolveTZ
   , matchesInTimezone
@@ -50,8 +52,10 @@ import Arbiter.Worker.Cron.Scheduler
   )
 import Arbiter.Worker.Cron.Types
   ( BackfillPolicy (..)
+  , CronBuilder (..)
   , CronJob (..)
   , OverlapPolicy (..)
+  , QueueCron
   , TickKind (..)
   , cronJob
   , cronJobInTimezone
@@ -60,10 +64,10 @@ import Arbiter.Worker.Cron.Types
   , matchesInTimezone
   , nextRunFromExpression
   , nextRunInTimezone
-  , overlapPolicyFromText
-  , overlapPolicyToText
+  , queueCronJobs
   , resolveTZ
   , truncateToMinute
   , updateCronScheduleChecked
+  , validateCronJobs
   , validateCronScheduleUpdate
   )

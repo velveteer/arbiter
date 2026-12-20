@@ -36,17 +36,21 @@ module Arbiter.Servant.Types
   , GroupsResponse
 
     -- * Leases
-  , ClaimRequest (..)
+  , ClaimRequest (maxJobs, leaseSeconds)
+  , defaultClaimRequest
   , claimJobsRange
   , defaultClaimJobs
   , leaseSecondsRange
   , defaultLeaseSeconds
   , ClaimResponse (..)
   , JobLease (..)
-  , AckRequest (..)
-  , ExtendRequest (..)
+  , AckRequest (arLease, arResult)
+  , toAckRequest
+  , ExtendRequest (erLease, erSeconds)
+  , toExtendRequest
   , ExtendResponse (..)
-  , FailRequest (..)
+  , FailRequest (frLease, frError, frRetryAfter, frRetryable)
+  , toFailRequest
   , FailResponse (..)
   , retryAfterSecondsRange
 
@@ -54,6 +58,7 @@ module Arbiter.Servant.Types
   , StatsResponse (..)
   , AllStatsResponse (..)
   , QueuesResponse (..)
+  , KindsResponse (..)
 
     -- * Maintenance
   , MaintenanceResponse (..)
@@ -82,17 +87,21 @@ module Arbiter.Servant.Types
 
     -- * Re-exported core types
   , CronScheduleRow (..)
-  , CronScheduleUpdate (..)
+  , CronScheduleUpdate (overrideExpression, overrideOverlap, overrideTimezone, enabled)
+  , unchangedCronSchedule
+  , OverlapPolicy (..)
   , QueueOverview (..)
   , QueueStats (..)
   , QueueRow (..)
   , WorkerRow (..)
   , RateLimitPolicyView (..)
   , RateLimitBucketView (..)
-  , RateLimitPolicyUpdate (..)
+  , RateLimitPolicyUpdate (overrideMaxTokens, overrideRefillAmount, overrideInterval)
+  , unchangedRateLimitPolicy
   , ConcurrencyPolicyView (..)
   , ConcurrencyKeyView (..)
-  , ConcurrencyPolicyUpdate (..)
+  , ConcurrencyPolicyUpdate (overrideLimit)
+  , unchangedConcurrencyPolicy
   , PgDbHealth (..)
   , GroupSummary (..)
   ) where
@@ -102,8 +111,14 @@ import Arbiter.Core.Concurrency.Stats
   ( ConcurrencyKeyView (..)
   , ConcurrencyPolicyUpdate (..)
   , ConcurrencyPolicyView (..)
+  , unchangedConcurrencyPolicy
   )
-import Arbiter.Core.CronSchedule (CronScheduleRow (..), CronScheduleUpdate (..))
+import Arbiter.Core.CronSchedule
+  ( CronScheduleRow (..)
+  , CronScheduleUpdate (..)
+  , OverlapPolicy (..)
+  , unchangedCronSchedule
+  )
 import Arbiter.Core.Enum (enumFromText)
 import Arbiter.Core.Health (PgDbHealth (..))
 import Arbiter.Core.Job.Archive qualified as Archive
@@ -116,6 +131,7 @@ import Arbiter.Core.RateLimit.Stats
   ( RateLimitBucketView (..)
   , RateLimitPolicyUpdate (..)
   , RateLimitPolicyView (..)
+  , unchangedRateLimitPolicy
   )
 import Arbiter.Core.Worker (WorkerRow (..))
 import Data.Aeson
@@ -129,13 +145,12 @@ import Data.Aeson
   , pairs
   , withObject
   , withText
-  , (.!=)
   , (.:)
   , (.:?)
   , (.=)
   )
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.Types (Object, Pair, Parser)
+import Data.Aeson.Types (Object, Parser)
 import Data.ByteString.Lazy.Char8 qualified as LBS8
 import Data.Char (isSpace)
 import Data.Int (Int32, Int64)
@@ -144,10 +159,11 @@ import Data.Proxy (Proxy (..))
 import Data.String (IsString)
 import Data.Text (Text, unpack)
 import Data.Time.Clock (UTCTime)
-import Data.UUID.Types (UUID)
 import GHC.Generics (Generic, Generically (..))
 import GHC.TypeLits (KnownNat, Nat, natVal)
 import Servant.API (Accept (..), FromHttpApiData, JSON, MimeRender (..), MimeUnrender (..), ToHttpApiData)
+
+import Arbiter.Servant.Types.Internal
 
 -- | A job row plus its SQL-derived status, for the list and detail endpoints.
 data ApiJobWithStatus payload = ApiJobWithStatus
@@ -326,16 +342,6 @@ leaseSecondsRange = (1, 3600)
 defaultLeaseSeconds :: Double
 defaultLeaseSeconds = 60
 
--- | A consumer's request to lease visible jobs.
-data ClaimRequest = ClaimRequest
-  { maxJobs :: Maybe Int
-  -- ^ Jobs to claim. See 'defaultClaimJobs' and 'claimJobsRange'.
-  , leaseSeconds :: Maybe Double
-  -- ^ Lease length in seconds. See 'defaultLeaseSeconds' and 'leaseSecondsRange'.
-  }
-  deriving stock (Eq, Generic, Show)
-  deriving (FromJSON, ToJSON) via Generically ClaimRequest
-
 -- | Jobs returned by one claim. Each job contains the lease fields required for
 -- finalization.
 newtype ClaimResponse payload = ClaimResponse
@@ -343,55 +349,6 @@ newtype ClaimResponse payload = ClaimResponse
   }
   deriving stock (Eq, Generic, Show)
   deriving (FromJSON, ToJSON) via Generically (ClaimResponse payload)
-
--- | Proof that the caller still holds a claimed job.
-data JobLease = JobLease
-  { jlClaimSeq :: Int64
-  , jlClaimedBy :: UUID
-  }
-  deriving stock (Eq, Show)
-
-instance FromJSON JobLease where
-  parseJSON = withObject "JobLease" $ \obj ->
-    JobLease <$> obj .: "claimSeq" <*> obj .: "claimedBy"
-
--- | Shared JSON fields for a lease. Request encoders append request-specific fields.
-jobLeasePairs :: JobLease -> [Pair]
-jobLeasePairs lease = ["claimSeq" .= jlClaimSeq lease, "claimedBy" .= jlClaimedBy lease]
-
-instance ToJSON JobLease where
-  toJSON = object . jobLeasePairs
-
--- | A lease and an optional stored result. An absent result performs a plain ack.
-data AckRequest result = AckRequest
-  { arLease :: JobLease
-  -- ^ The lease. Its fields are flattened into the object.
-  , arResult :: Maybe result
-  }
-  deriving stock (Eq, Show)
-
-instance (FromJSON result) => FromJSON (AckRequest result) where
-  parseJSON = withObject "AckRequest" $ \obj ->
-    AckRequest <$> parseJSON (Object obj) <*> obj .:? "result"
-
-instance (ToJSON result) => ToJSON (AckRequest result) where
-  toJSON req = object (jobLeasePairs (arLease req) <> foldMap (\stored -> ["result" .= stored]) (arResult req))
-
--- | A lease plus the window to hide the job for, counted from now.
-data ExtendRequest = ExtendRequest
-  { erLease :: JobLease
-  -- ^ The lease. Its fields are flattened into the object.
-  , erSeconds :: Double
-  -- ^ Clamped to 'leaseSecondsRange'.
-  }
-  deriving stock (Eq, Show)
-
-instance FromJSON ExtendRequest where
-  parseJSON = withObject "ExtendRequest" $ \obj ->
-    ExtendRequest <$> parseJSON (Object obj) <*> obj .: "leaseSeconds"
-
-instance ToJSON ExtendRequest where
-  toJSON req = object (jobLeasePairs (erLease req) <> ["leaseSeconds" .= erSeconds req])
 
 -- | The lease that an extend set.
 newtype ExtendResponse = ExtendResponse
@@ -404,33 +361,6 @@ newtype ExtendResponse = ExtendResponse
 -- | Bounds on the retry delay a consumer can ask for.
 retryAfterSecondsRange :: (Double, Double)
 retryAfterSecondsRange = (0, realToFrac maxRetryDelay)
-
--- | A lease and the failure to record for its job.
-data FailRequest = FailRequest
-  { frLease :: JobLease
-  -- ^ The lease. Its fields are flattened into the object.
-  , frError :: Text
-  , frRetryAfter :: Maybe Double
-  -- ^ Retry delay in seconds, in place of the backoff. Clamped to 'retryAfterSecondsRange'.
-  , frRetryable :: Bool
-  -- ^ 'False' sends the job straight to the DLQ. A request that omits it means 'True'.
-  }
-  deriving stock (Eq, Show)
-
-instance FromJSON FailRequest where
-  parseJSON = withObject "FailRequest" $ \obj ->
-    FailRequest
-      <$> parseJSON (Object obj)
-      <*> obj .: "error"
-      <*> obj .:? "retryAfterSeconds"
-      <*> obj .:? "retryable" .!= True
-
-instance ToJSON FailRequest where
-  toJSON req =
-    object $
-      jobLeasePairs (frLease req)
-        <> ["error" .= frError req, "retryable" .= frRetryable req]
-        <> foldMap (\delay -> ["retryAfterSeconds" .= delay]) (frRetryAfter req)
 
 -- | Where a failure report left the job.
 data FailResponse
@@ -514,9 +444,15 @@ newtype RescheduleRequest = RescheduleRequest
 -- | Request body for setting a queue's DLQ retention.
 newtype DLQRetentionRequest = DLQRetentionRequest
   { retentionSeconds :: Maybe Double
+  -- ^ 'Nothing' keeps the DLQ jobs. The JSON key is required.
   }
-  deriving stock (Eq, Generic, Show)
-  deriving (FromJSON, ToJSON) via Generically DLQRetentionRequest
+  deriving stock (Eq, Show)
+
+instance FromJSON DLQRetentionRequest where
+  parseJSON = withObject "DLQRetentionRequest" $ \obj -> DLQRetentionRequest <$> obj .: "dlqRetentionSeconds"
+
+instance ToJSON DLQRetentionRequest where
+  toJSON request = object ["dlqRetentionSeconds" .= retentionSeconds request]
 
 -- | Tokens to add to one rate-limit bucket.
 newtype AddTokensRequest = AddTokensRequest
@@ -573,6 +509,13 @@ newtype QueuesResponse = QueuesResponse
   }
   deriving stock (Eq, Generic, Show)
   deriving (FromJSON, ToJSON) via Generically QueuesResponse
+
+-- | The kinds a queue's payload type can carry.
+newtype KindsResponse = KindsResponse
+  { kinds :: [Text]
+  }
+  deriving stock (Eq, Generic, Show)
+  deriving (FromJSON, ToJSON) via Generically KindsResponse
 
 -- | Request body for batch job insert.
 newtype BatchInsertRequest payload = BatchInsertRequest

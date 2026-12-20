@@ -33,6 +33,7 @@ import Arbiter.Worker.Config
   , transactionalWorkerConfig
   , workerId
   )
+import Arbiter.Worker.Cron (QueueCron)
 import Arbiter.Worker.Heartbeat (PoolGuard, newHeartbeatGuard)
 import Arbiter.Worker.Heartbeat.Guard (Batch (..), guardBatch, leaseExpiredReason, reclaimedReason, runHeartbeatGuard)
 import Arbiter.Worker.Logger (LogConfig (..), LogDestination (..), defaultLogConfig, silentLogConfig)
@@ -142,6 +143,7 @@ withJobsHeartbeat guard startTime jobs pending action = do
 deadlineSpec
   :: forall payload m env
    . ( Eq payload
+     , QueueCron m payload
      , QueueOperation m payload
      , ResultOf m payload ~ ()
      )

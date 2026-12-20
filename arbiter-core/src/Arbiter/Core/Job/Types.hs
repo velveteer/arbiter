@@ -77,7 +77,16 @@ module Arbiter.Core.Job.Types
   , toTraceContext
 
     -- * Observability
-  , ObservabilityHooks (..)
+  , ObservabilityHooks
+    ( onJobClaimed
+    , onJobSuccess
+    , onJobFailure
+    , onJobRetry
+    , onJobFailedAndMovedToDLQ
+    , onJobCancelled
+    , onJobUnavailable
+    , onJobHeartbeat
+    )
   , defaultObservabilityHooks
   , hoistObservabilityHooks
   , andThen

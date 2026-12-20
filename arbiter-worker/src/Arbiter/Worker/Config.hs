@@ -16,8 +16,6 @@ module Arbiter.Worker.Config
       , livenessFile
       , gracefulShutdownTimeout
       , logConfig
-      , cronJobs
-      , retiredCronJobs
       , workerHost
       , workerMetadata
       , workerStaleThreshold
@@ -37,7 +35,13 @@ module Arbiter.Worker.Config
   , validateWorkerConfig
 
     -- * Maintenance configuration
-  , MaintenanceConfig (..)
+  , MaintenanceConfig
+    ( maintenanceInterval
+    , maintenanceSparseInterval
+    , maintenanceBucketIdle
+    , maintenanceTimeout
+    , onMaintenance
+    )
   , defaultMaintenanceConfig
   , withMaintenanceReport
   , validateMaintenanceConfig
@@ -92,8 +96,6 @@ import UnliftIO (MonadUnliftIO)
 import UnliftIO.STM (TMVar, TVar, newEmptyTMVarIO, newTVarIO)
 import UnliftIO.STM qualified as STM
 
-import Arbiter.Worker.Cron.Types (CronJob)
-import Arbiter.Worker.Cron.Types qualified as Cron
 import Arbiter.Worker.Logger (LogConfig, defaultLogConfig)
 import Arbiter.Worker.WorkerState (WorkerState (..))
 
@@ -196,13 +198,6 @@ data WorkerConfig m payload = WorkerConfig
   , logConfig :: LogConfig
   -- ^ Structured JSON log destination, level, and additional context.
   -- Default: @Info@ to stdout. A run adds a @worker_id@ context pair.
-  , cronJobs :: [CronJob payload]
-  -- ^ Cron schedules. A non-empty list gives the pool a scheduler thread, which reads
-  -- the @cron_schedules@ table each tick for runtime overrides. Default: @[]@.
-  , retiredCronJobs :: [Text]
-  -- ^ Names of cron schedules removed from 'cronJobs'. Each pool start deletes their
-  -- rows that belong to this pool's queue. A name also in 'cronJobs' fails validation.
-  -- Default: @[]@.
   , configWorkerId :: UUID
   , workerHost :: Maybe Text
   -- ^ Hostname recorded in the worker registry. Default: this machine's hostname.
@@ -343,8 +338,6 @@ fieldInvariants config =
     <*> waived (livenessFile config)
     <*> traverse (nonNegative "gracefulShutdownTimeout") (gracefulShutdownTimeout config)
     <*> waived (logConfig config)
-    <*> waived (cronJobs config)
-    <*> waived (retiredCronJobs config)
     <*> waived (configWorkerId config)
     <*> waived (workerHost config)
     <*> waived (workerMetadata config)
@@ -359,11 +352,6 @@ crossFieldInvariants config =
     *> require
       (workerHeartbeatInterval config < workerStaleThreshold config)
       "workerHeartbeatInterval must be less than workerStaleThreshold"
-    *> require
-      (null stillDeclared)
-      ("retiredCronJobs names a schedule in cronJobs: " <> T.intercalate ", " stillDeclared)
-  where
-    stillDeclared = filter (`elem` map Cron.name (cronJobs config)) (retiredCronJobs config)
 
 newtype Validation a = Validation (Either (NonEmpty Text) a)
   deriving newtype (Functor)
@@ -566,8 +554,6 @@ mkDefaultConfig workerCnt mode = do
       , livenessFile = Just livenessPath
       , gracefulShutdownTimeout = Just defaultGracefulShutdownTimeout
       , logConfig = defaultLogConfig
-      , cronJobs = []
-      , retiredCronJobs = []
       , configWorkerId = uuid
       , workerHost = Just (T.pack host)
       , workerMetadata = Nothing

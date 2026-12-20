@@ -8,7 +8,10 @@
 -- orchestration lives in "Arbiter.Worker.MultiQueue".
 module Arbiter.Worker.Pool
   ( runWorkerPool
-  , throwIfInvalid
+  , throwIfInvalidPool
+
+    -- * Testing internals
+  , runWorkerPoolWithCron
   ) where
 
 import Arbiter.Core.Enum (showText)
@@ -62,7 +65,7 @@ import Arbiter.Worker.ChannelHandlers
   )
 import Arbiter.Worker.Config
 import Arbiter.Worker.Cron.Scheduler (runCronScheduler)
-import Arbiter.Worker.Cron.Types (CronJob (..))
+import Arbiter.Worker.Cron.Types (CronJob (..), QueueCron, queueCronJobs, validateCronJobs)
 import Arbiter.Worker.Dispatcher
 import Arbiter.Worker.Heartbeat (PoolGuard, newHeartbeatGuard, runHeartbeatGuard)
 import Arbiter.Worker.Logger
@@ -73,9 +76,10 @@ import Arbiter.Worker.Settlement (poolEffects, poolMode)
 import Arbiter.Worker.WorkQueue (WorkQueue, busyCount, inFlight, newWorkQueue, queuedCount)
 import Arbiter.Worker.WorkerState (isShuttingDown)
 
--- | Throw 'WorkerConfigException' for an invalid config.
-throwIfInvalid :: (MonadIO m) => WorkerConfig n payload -> m ()
-throwIfInvalid = either (liftIO . E.throwIO . WorkerConfigException) pure . validateWorkerConfig
+-- | Throw 'WorkerConfigException' for an invalid config or cron schedule.
+throwIfInvalidPool :: (MonadIO m) => [CronJob payload] -> WorkerConfig n payload -> m ()
+throwIfInvalidPool cronJobs config =
+  either (liftIO . E.throwIO . WorkerConfigException) pure (validateWorkerConfig config >> validateCronJobs cronJobs)
 
 -- | The span shape for claims made by a pool.
 poolSpanShape :: WorkerConfig m payload -> ConsumeShape
@@ -90,13 +94,27 @@ poolSpanShape = toConsumeShape . handlerBatchSize
 runWorkerPool
   :: forall payload m
    . ( EncodeJobResult (ResultOf m payload)
+     , QueueCron m payload
      , QueueOperation m payload
      )
   => WorkerConfig m payload
   -> m ()
-runWorkerPool cfg = do
+runWorkerPool = runWorkerPoolWithCron (queueCronJobs @payload @m)
+
+-- | 'runWorkerPool' with the given cron schedules in place of the registry's. For tests.
+-- A schedule fires only when its row exists, and a migration deletes the rows of
+-- schedules the registry does not declare.
+runWorkerPoolWithCron
+  :: forall payload m
+   . ( EncodeJobResult (ResultOf m payload)
+     , QueueOperation m payload
+     )
+  => [CronJob payload]
+  -> WorkerConfig m payload
+  -> m ()
+runWorkerPoolWithCron cronJobs cfg = do
   let config = cfg {logConfig = withIdentity ("worker_id" .= workerId cfg) (logConfig cfg)}
-  throwIfInvalid config
+  throwIfInvalidPool cronJobs config
   (`finally` resetRuntime config) $ do
     let workerCap = workerCount config
         queueName = Arb.queueTable @payload @m
@@ -123,14 +141,10 @@ runWorkerPool cfg = do
       (Just True)
       (registerSelf config schemaName queueName)
       >>= traverse_ (atomically . writePause config)
-    tryWarn
-      (logConfig config)
-      "Retiring cron schedules failed"
-      (Ops.retireCronSchedules schemaName queueName (retiredCronJobs config))
 
     dispatcherNotifVar <- newTVarIO Nothing
     cronRunVar <- newTVarIO False
-    let handlers = poolChannels config guard schemaName queueName dispatcherNotifVar cronRunVar
+    let handlers = poolChannels config cronJobs guard schemaName queueName dispatcherNotifVar cronRunVar
 
     evalContT $ do
       withLivenessFile config
@@ -160,8 +174,8 @@ runWorkerPool cfg = do
       crons <-
         sequence
           [ spawn "Cron scheduler" $
-              runCronScheduler (logConfig config) (workerStateVar config) cronRunVar schemaName queueName (cronJobs config)
-          | not (null (cronJobs config))
+              runCronScheduler (logConfig config) (workerStateVar config) cronRunVar schemaName queueName cronJobs
+          | not (null cronJobs)
           ]
 
       let threads = dispatcher : jobGuard : heartbeat : crons <> workers
@@ -184,24 +198,25 @@ runWorkerPool cfg = do
 poolChannels
   :: (MonadIO m)
   => WorkerConfig n payload
+  -> [CronJob payload]
   -> PoolGuard payload
   -> SchemaName
   -> Text
   -> TVar (Maybe Listen.Notification)
   -> TVar Bool
   -> [(ByteString, Listen.Notification -> m ())]
-poolChannels config guard schemaName queueName dispatcherNotifVar cronRunVar =
+poolChannels config cronJobs guard schemaName queueName dispatcherNotifVar cronRunVar =
   [ (createChannel, atomically . writeTVar dispatcherNotifVar . Just)
   , (pauseChannel, handlePauseNotif config)
   , (cancelChannel, handleCancelNotif config guard)
   ]
-    <> [(cronRunChannel, handleCronRunNotif cronNames cronRunVar) | not (null (cronJobs config))]
+    <> [(cronRunChannel, handleCronRunNotif cronNames cronRunVar) | not (null cronJobs)]
   where
     createChannel = TE.encodeUtf8 (Schema.notificationChannelForTable queueName)
     pauseChannel = TE.encodeUtf8 (Schema.pauseNotifyChannel schemaName queueName)
     cancelChannel = TE.encodeUtf8 (Schema.cancelNotifyChannel schemaName queueName)
     cronRunChannel = TE.encodeUtf8 (Schema.cronRunNotifyChannel schemaName)
-    cronNames = Set.fromList (map name (cronJobs config))
+    cronNames = Set.fromList (map name cronJobs)
 
 -- | Flip 'listenerReadyVar' once the pool's channels are subscribed. Runs
 -- alongside the pool. Startup does not wait on it.

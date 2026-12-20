@@ -29,7 +29,8 @@ module Arbiter.Concurrency
     -- * Management and observability views
   , ConcurrencyPolicyView (..)
   , ConcurrencyKeyView (..)
-  , ConcurrencyPolicyUpdate (..)
+  , ConcurrencyPolicyUpdate (overrideLimit)
+  , unchangedConcurrencyPolicy
 
     -- * Operations
   , updateConcurrencyPolicyOverrides
@@ -63,6 +64,7 @@ import Arbiter.Core.Concurrency.Stats
   ( ConcurrencyKeyView (..)
   , ConcurrencyPolicyUpdate (..)
   , ConcurrencyPolicyView (..)
+  , unchangedConcurrencyPolicy
   )
 import Arbiter.Core.HighLevel
   ( clearConcurrencyLimit

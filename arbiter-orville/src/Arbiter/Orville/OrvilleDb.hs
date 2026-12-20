@@ -9,7 +9,7 @@
 --
 -- O.withTransaction $ do
 --   O.insertEntity ordersTable order
---   ArbO.runOrvilleDb \@MyRegistry ArbO.OrvilleEnv {ArbO.schema = "arbiter", ArbO.listener = Nothing} $
+--   ArbO.runOrvilleDb \@MyRegistry (ArbO.toOrvilleEnv "arbiter") $
 --     Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 -- @
 --
@@ -17,7 +17,8 @@
 module Arbiter.Orville.OrvilleDb
   ( -- * Database monad
     OrvilleDb (..)
-  , OrvilleEnv (..)
+  , OrvilleEnv (schema, listener)
+  , toOrvilleEnv
   , runOrvilleDb
 
     -- * Connection options
@@ -50,6 +51,10 @@ data OrvilleEnv (registry :: JobPayloadRegistry) = OrvilleEnv
   , listener :: Maybe Listener
   -- ^ A listener such as @Arbiter.LibPQ.newLibPQListener@ from arbiter-libpq. 'Nothing' for poll-only.
   }
+
+-- | A poll-only env over this schema. Set 'listener' by record update.
+toOrvilleEnv :: SchemaName -> OrvilleEnv registry
+toOrvilleEnv schemaName = OrvilleEnv {schema = schemaName, listener = Nothing}
 
 -- | The Orville database monad. Handlers run in the base monad.
 newtype OrvilleDb (registry :: JobPayloadRegistry) m a = OrvilleDb

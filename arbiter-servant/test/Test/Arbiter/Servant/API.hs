@@ -87,7 +87,7 @@ import Test.Hspec.Wai.Internal (runWaiSession)
 
 import Arbiter.Servant (ArbiterServerConfig (..), arbiterApp, createArbiterServer)
 import Arbiter.Servant.Types
-  ( AckRequest (..)
+  ( AckRequest (arResult)
   , ApiJobWithStatus (..)
   , ApiJobWrite (..)
   , ArchiveResponse
@@ -97,17 +97,20 @@ import Arbiter.Servant.Types
   , BatchRetryResponse (..)
   , ClaimResponse (ClaimResponse)
   , DLQResponse
-  , ExtendRequest (..)
   , FailRequest (..)
   , GroupSummary (..)
   , GroupsResponse
   , JobLease (..)
   , JobResponse (..)
   , JobsResponse (..)
+  , KindsResponse (..)
   , MaintenanceResponse (..)
   , Page (..)
   , StatsResponse (..)
   , WorkersResponse (..)
+  , toAckRequest
+  , toExtendRequest
+  , toFailRequest
   )
 
 -- | Clock slack for a server-stamped time.
@@ -146,7 +149,7 @@ failPath = jobVerbPath "fail"
 
 -- | A retryable failure that takes the default backoff.
 toFailure :: JobRead ServantTestPayload -> Text -> FailRequest
-toFailure job msg = FailRequest {frLease = jobLease job, frError = msg, frRetryAfter = Nothing, frRetryable = True}
+toFailure job msg = toFailRequest (jobLease job) msg
 
 jobVerbPath :: Text -> JobRead ServantTestPayload -> ByteString
 jobVerbPath verb job =
@@ -542,8 +545,8 @@ spec connStr = do
     it "GET /api/queues/arbiter_servant_test/kinds lists every label the payload carries" $ do
       resp <- get "/api/queues/arbiter_servant_test/kinds"
       liftIO $ do
-        body :: [Text] <- decodeBody resp
-        body `shouldBe` ["TestMessage", "TestCalculation"]
+        body <- decodeBody resp
+        kinds body `shouldBe` ["TestMessage", "TestCalculation"]
 
     it "GET /api/queues/arbiter_servant_test/jobs sort_by/sort_dir changes ordering" $ do
       ids <- liftIO $ do
@@ -946,6 +949,21 @@ spec connStr = do
         remaining :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow)
         map (payload . jobSnapshot) remaining `shouldBe` [TestMessage "rm3"]
 
+    it "POST /api/queues/arbiter_servant_test/dlq/retry-matching takes either filters or all=true" $ do
+      liftIO $ do
+        Just job <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "kept"))
+        void . runSimpleDb mkEnv $ HL.moveToDLQ "boom" job
+      let retryMatching query = post ("/api/queues/arbiter_servant_test/dlq/retry-matching" <> query) ""
+      retryMatching "" `shouldRespondWith` 400
+      retryMatching "?error=" `shouldRespondWith` 400
+      retryMatching "?all=false" `shouldRespondWith` 400
+      retryMatching "?all=true&error=boom" `shouldRespondWith` 400
+      retryMatching "?all=true" `shouldRespondWith` jsonMatch [aesonQQ|{ "retried": 1 }|]
+
+    it "PUT /api/queues/arbiter_servant_test/dlq-retention refuses a body with no retention" $
+      request "PUT" "/api/queues/arbiter_servant_test/dlq-retention" [("Content-Type", "application/json")] "{}"
+        `shouldRespondWith` 400
+
     it "PUT /api/queues/arbiter_servant_test/dlq-retention sets and clears the retention" $ do
       let retention body =
             request
@@ -954,11 +972,11 @@ spec connStr = do
               [("Content-Type", "application/json")]
               (encode (body :: Value))
           storedRetention = liftIO (fmap Q.dlqRetention <$> runSimpleDb mkEnv (HL.getQueue "arbiter_servant_test"))
-      retention [aesonQQ|{ "retentionSeconds": 3600 }|] `shouldRespondWith` 204
+      retention [aesonQQ|{ "dlqRetentionSeconds": 3600 }|] `shouldRespondWith` 204
       storedRetention >>= liftIO . (`shouldBe` Just (Just 3600))
-      retention [aesonQQ|{ "retentionSeconds": null }|] `shouldRespondWith` 204
+      retention [aesonQQ|{ "dlqRetentionSeconds": null }|] `shouldRespondWith` 204
       storedRetention >>= liftIO . (`shouldBe` Just Nothing)
-      retention [aesonQQ|{ "retentionSeconds": 0 }|] `shouldRespondWith` 400
+      retention [aesonQQ|{ "dlqRetentionSeconds": 0 }|] `shouldRespondWith` 400
 
     it "POST /api/queues/arbiter_servant_test/dlq/:id/retry moves job back to main queue" $ do
       -- Insert a job, then move it to DLQ
@@ -1195,11 +1213,14 @@ spec connStr = do
           runSimpleDb mkEnv $ Ops.getArchiveJobById testSchema testTable (primaryKey jobRead)
         pure $ archivePrimaryKey archived
 
-      postJson
-        (rowPath "archive" archiveId "reenqueue")
-        (encode [aesonQQ|{"payload": {"tag": "TestCalculation", "contents": [4, 5]}}|])
-        `shouldRespondWith` 204
-      post (rowPath "archive" archiveId "reenqueue") "" `shouldRespondWith` 204
+      edited <-
+        postJson
+          (rowPath "archive" archiveId "reenqueue")
+          (encode [aesonQQ|{"payload": {"tag": "TestCalculation", "contents": [4, 5]}}|])
+      liftIO $ do
+        created :: JobResponse (JobRead ServantTestPayload) <- decodeBody edited
+        payload (job created) `shouldBe` TestCalculation 4 5
+      post (rowPath "archive" archiveId "reenqueue") "" `shouldRespondWith` 200
 
       resp <- get (queuePath "jobs")
       liftIO $ do
@@ -1623,7 +1644,7 @@ spec connStr = do
 
       claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
       let child = head claimed
-          body = encode AckRequest {arLease = jobLease child, arResult = Just ["done" :: Text]}
+          body = encode (toAckRequest (jobLease child)) {arResult = Just ["done" :: Text]}
 
       postJson (ackPath child) body `shouldRespondWith` 204
 
@@ -1754,7 +1775,7 @@ spec connStr = do
       job <- claimOne (defaultJob (TestMessage "extend race"))
       failedAt <- liftIO getCurrentTime
       let failing = postJson (failPath job) (encode ((toFailure job "busy") {frRetryAfter = Just 600}))
-          extending = postJson (jobVerbPath "extend" job) (encode ExtendRequest {erLease = jobLease job, erSeconds = 30})
+          extending = postJson (jobVerbPath "extend" job) (encode (toExtendRequest (jobLease job) 30))
 
       (_, extended) <- liftIO $ racedOnRow (primaryKey job) failing extending
 
@@ -1765,7 +1786,7 @@ spec connStr = do
 
     it "POST /:id/extend reports the lease it set" $ do
       job <- claimOne (defaultJob (TestMessage "extend me"))
-      let extend seconds = postJson (jobVerbPath "extend" job) (encode ExtendRequest {erLease = jobLease job, erSeconds = seconds})
+      let extend seconds = postJson (jobVerbPath "extend" job) (encode (toExtendRequest (jobLease job) seconds))
 
       extend 120 `shouldRespondWith` jsonMatch [aesonQQ|{"leaseSeconds": 120}|]
       extend 7200 `shouldRespondWith` jsonMatch [aesonQQ|{"leaseSeconds": 3600}|]
@@ -1815,8 +1836,8 @@ spec connStr = do
           pure ()
 
     it "GET /api/cron/schedules returns seeded schedules" $ do
-      seedCron "list-a" "0 3 * * *" "SkipOverlap"
-      seedCron "list-b" "*/5 * * * *" "AllowOverlap"
+      seedCron "list-a" "0 3 * * *" CS.SkipOverlap
+      seedCron "list-b" "*/5 * * * *" CS.AllowOverlap
 
       resp <- get "/api/cron/schedules"
       liftIO $ do
@@ -1829,7 +1850,7 @@ spec connStr = do
           Nothing -> fail "Failed to decode response"
 
     it "PATCH /api/cron/schedules/:name with empty body is a no-op" $ do
-      seedCron "test-cron" "* * * * *" "AllowOverlap"
+      seedCron "test-cron" "* * * * *" CS.AllowOverlap
 
       let fields
             CS.CronScheduleRow
@@ -1861,7 +1882,7 @@ spec connStr = do
           Just afterRow -> fields afterRow `shouldBe` beforeFields
 
     it "PATCH /api/cron/schedules/:name updates expression override" $ do
-      seedCron "expr-test" "* * * * *" "AllowOverlap"
+      seedCron "expr-test" "* * * * *" CS.AllowOverlap
 
       resp <-
         request
@@ -1877,7 +1898,7 @@ spec connStr = do
           Nothing -> fail "Failed to decode response"
 
     it "PATCH /api/cron/schedules/:name clears override with null" $ do
-      seedCron "clear-test" "* * * * *" "AllowOverlap"
+      seedCron "clear-test" "* * * * *" CS.AllowOverlap
 
       -- Set an override first
       _ <-
@@ -1902,7 +1923,7 @@ spec connStr = do
           Nothing -> fail "Failed to decode response"
 
     it "PATCH /api/cron/schedules/:name can disable a schedule" $ do
-      seedCron "disable-test" "* * * * *" "AllowOverlap"
+      seedCron "disable-test" "* * * * *" CS.AllowOverlap
 
       resp <-
         request
@@ -1918,7 +1939,7 @@ spec connStr = do
           Nothing -> fail "Failed to decode response"
 
     it "PATCH /api/cron/schedules/:name rejects invalid cron expression" $ do
-      seedCron "bad-expr" "* * * * *" "AllowOverlap"
+      seedCron "bad-expr" "* * * * *" CS.AllowOverlap
 
       resp <-
         request
@@ -1930,7 +1951,7 @@ spec connStr = do
       liftIO $ simpleStatus resp `shouldBe` status400
 
     it "PATCH /api/cron/schedules/:name updates timezone override" $ do
-      seedCron "tz-test" "0 9 * * *" "SkipOverlap"
+      seedCron "tz-test" "0 9 * * *" CS.SkipOverlap
 
       resp <-
         request
@@ -1947,7 +1968,7 @@ spec connStr = do
           Nothing -> fail "Failed to decode response"
 
     it "PATCH /api/cron/schedules/:name rejects invalid timezone" $ do
-      seedCron "bad-tz" "* * * * *" "AllowOverlap"
+      seedCron "bad-tz" "* * * * *" CS.AllowOverlap
 
       resp <-
         request
@@ -1959,7 +1980,7 @@ spec connStr = do
       liftIO $ simpleStatus resp `shouldBe` status400
 
     it "POST /api/cron/schedules/:name/run stamps a run request" $ do
-      seedCron "run-me" "0 3 * * *" "SkipOverlap"
+      seedCron "run-me" "0 3 * * *" CS.SkipOverlap
 
       resp <- request "POST" "/api/cron/schedules/run-me/run" [] ""
 
@@ -1969,7 +1990,7 @@ spec connStr = do
         CS.runRequestedAt row `shouldSatisfy` isJust
 
     it "POST /api/cron/schedules/:name/run 409s a schedule with a run pending" $ do
-      seedCron "run-twice" "0 3 * * *" "SkipOverlap"
+      seedCron "run-twice" "0 3 * * *" CS.SkipOverlap
       first <- request "POST" "/api/cron/schedules/run-twice/run" [] ""
       second <- request "POST" "/api/cron/schedules/run-twice/run" [] ""
 
@@ -1984,7 +2005,7 @@ spec connStr = do
       liftIO $ simpleStatus resp `shouldBe` status404
 
     it "POST /api/cron/schedules/:name/run 409s a disabled schedule" $ do
-      seedCron "run-disabled" "0 3 * * *" "SkipOverlap"
+      seedCron "run-disabled" "0 3 * * *" CS.SkipOverlap
       _ <-
         request
           "PATCH"
@@ -2000,7 +2021,7 @@ spec connStr = do
         CS.runRequestedAt row `shouldBe` Nothing
 
     it "PATCH /api/cron/schedules/:name rejects invalid overlap policy" $ do
-      seedCron "bad-overlap" "* * * * *" "AllowOverlap"
+      seedCron "bad-overlap" "* * * * *" CS.AllowOverlap
 
       resp <-
         request
@@ -2026,19 +2047,16 @@ spec connStr = do
       get "/api/queues"
         `shouldRespondWith` jsonMatch [aesonQQ|{ "queues": ["arbiter_servant_test"] }|]
 
-    it "GET /api/queues/:queue/details returns null before any state, then the row" $ do
+    it "GET /api/queues/:queue/details returns 404 before any state, then the row" $ do
       -- No arbiter_queues row exists yet.
-      noneResp <- get "/api/queues/arbiter_servant_test/details"
-      liftIO $ do
-        body :: Maybe Q.QueueRow <- decodeBody noneResp
-        body `shouldBe` Nothing
+      get "/api/queues/arbiter_servant_test/details" `shouldRespondWith` 404
 
       -- Pausing creates the row lazily.
       post "/api/queues/arbiter_servant_test/pause" "" `shouldRespondWith` 204
       someResp <- get "/api/queues/arbiter_servant_test/details"
       liftIO $ do
-        body :: Maybe Q.QueueRow <- decodeBody someResp
-        fmap Q.paused body `shouldBe` Just True
+        body <- decodeBody someResp
+        Q.paused body `shouldBe` True
 
     it "POST /api/queues/:queue/pause then resume flips the paused flag" $ do
       post "/api/queues/arbiter_servant_test/pause" "" `shouldRespondWith` 204

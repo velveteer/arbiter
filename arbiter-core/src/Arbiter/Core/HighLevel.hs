@@ -150,7 +150,9 @@ module Arbiter.Core.HighLevel
   , getCronScheduleByName
   , updateCronScheduleUnchecked
   , CronScheduleRow (..)
-  , CronScheduleUpdate (..)
+  , CronScheduleUpdate (overrideExpression, overrideOverlap, overrideTimezone, enabled)
+  , unchangedCronSchedule
+  , OverlapPolicy (..)
 
     -- * Global gate
   , runGated
@@ -185,7 +187,12 @@ import UnliftIO (MonadUnliftIO)
 import Arbiter.Core.Admission (AdmissionPolicy (..))
 import Arbiter.Core.Concurrency.Spec (ConcurrencyPolicy (..))
 import Arbiter.Core.Concurrency.Stats (ConcurrencyKeyView, ConcurrencyPolicyUpdate (..), ConcurrencyPolicyView)
-import Arbiter.Core.CronSchedule (CronScheduleRow (..), CronScheduleUpdate (..))
+import Arbiter.Core.CronSchedule
+  ( CronScheduleRow (..)
+  , CronScheduleUpdate (..)
+  , OverlapPolicy (..)
+  , unchangedCronSchedule
+  )
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Schema (SchemaName, TableName)

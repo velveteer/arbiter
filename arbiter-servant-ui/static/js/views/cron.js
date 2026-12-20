@@ -8,8 +8,8 @@ import { toast } from '../store.js';
 import { submitForm, useArm, useBusy, useDetail, useSort, useView } from '../use.js';
 /** @import { Schema } from '../../../types/client' */
 
-// Display text for an overlap policy. The wire value stays as declared.
-const overlapLabel = (v) => ({ SkipOverlap: 'Skip overlap', AllowOverlap: 'Allow overlap' })[v] ?? v ?? EMPTY;
+// Display text for an overlap policy.
+const overlapLabel = (v) => ({ skip: 'Skip overlap', allow: 'Allow overlap' })[v] ?? v ?? EMPTY;
 
 // A human description of a cron expression, or '' when it does not parse.
 function cronText(expr) {
@@ -90,7 +90,7 @@ export const CronView = {
       name: '',
       expr: '',
       exprOn: false,
-      overlap: 'SkipOverlap',
+      overlap: 'skip',
       overlapOn: false,
       tz: '',
       tzOn: false,
@@ -184,7 +184,7 @@ export const CronView = {
       Object.assign(disabling, { open: true, name: s.name });
     }
 
-    // A pool that serves the queue claims the request later. SkipOverlap drops it while a job
+    // A pool that serves the queue claims the request later. The skip policy drops it while a job
     // is active. Thus this reports the request, not a finished run.
     const runNow = (s) =>
       busy.run(
@@ -192,7 +192,7 @@ export const CronView = {
         async () => {
           try {
             await api.runCron(s.name);
-            toast(`Run requested for ${s.name}` + (overlap(s) === 'SkipOverlap' ? ' (skipped if a job is already running)' : ''), 'info');
+            toast(`Run requested for ${s.name}` + (overlap(s) === 'skip' ? ' (skipped if a job is already running)' : ''), 'info');
           } finally {
             await view.reload();
           }
@@ -302,8 +302,8 @@ export const CronView = {
             <label class="form-check-label" for="cronOverlapOn">Overlap policy</label>
           </div>
           <select class="form-select form-select-sm" v-model="edit.overlap" :disabled="!edit.overlapOn">
-            <option value="SkipOverlap">Skip overlap</option>
-            <option value="AllowOverlap">Allow overlap</option>
+            <option value="skip">Skip overlap</option>
+            <option value="allow">Allow overlap</option>
           </select>
           <small class="edit-hint" v-if="!edit.overlapOn">default {{ overlapLabel(edit.def.overlap) }}</small>
         </div>

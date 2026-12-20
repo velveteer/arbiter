@@ -21,7 +21,7 @@ import Arbiter.Core.Job.Types
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (JobHandler)
-import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
+import Arbiter.Core.QueueRegistry (Queue, QueueWithResult)
 import Arbiter.Test.Poll (waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup (addQueueTable, cleanupData, setupOnce, withConn)
 import Arbiter.Worker (mergedChildResults)

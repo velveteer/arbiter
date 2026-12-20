@@ -89,7 +89,7 @@ export function provideKinds(queue) {
   const load = () =>
     (req ??= api.kinds(queue).then(
       (k) => {
-        list.value = k;
+        list.value = k.kinds;
       },
       () => {
         req = null;

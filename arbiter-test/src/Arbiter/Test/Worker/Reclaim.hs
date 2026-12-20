@@ -16,6 +16,7 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.MonadArbiter (ResultOf)
 import Arbiter.Worker.Config (WorkerConfig (..), transactionalWorkerConfig)
+import Arbiter.Worker.Cron (QueueCron)
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Monad (void, when)
@@ -45,6 +46,7 @@ alwaysFailing = 999
 reclaimSpec
   :: forall payload m env
    . ( Eq payload
+     , QueueCron m payload
      , QueueOperation m payload
      , ResultOf m payload ~ ()
      )

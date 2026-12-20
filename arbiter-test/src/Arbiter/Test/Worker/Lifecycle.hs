@@ -62,9 +62,9 @@ import Arbiter.Worker.Config
   , transactionalWorkerConfig
   , workerId
   )
-import Arbiter.Worker.Cron (OverlapPolicy (AllowOverlap), cronJob)
+import Arbiter.Worker.Cron (OverlapPolicy (AllowOverlap), QueueCron, cronJob)
 import Arbiter.Worker.Logger (silentLogConfig)
-import Arbiter.Worker.Pool (runWorkerPool)
+import Arbiter.Worker.Pool (runWorkerPool, runWorkerPoolWithCron)
 import Arbiter.Worker.Reaper (runReaperOp)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
@@ -119,6 +119,7 @@ import Arbiter.Test.Worker.Rows (reclaimJob, updateJob)
 lifecycleSpec
   :: forall payload m env
    . ( Eq payload
+     , QueueCron m payload
      , QueueOperation m payload
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ Maybe [Text]
@@ -404,7 +405,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         void $ runM env $ HL.insertJob (defaultJob (mkSimple "claimed-at-shutdown"))
 
         config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult handler))
-        let cfg = config {workerCount = 1, gracefulShutdownTimeout = Just 10, cronJobs = [idleCron]}
+        let cfg = config {workerCount = 1, gracefulShutdownTimeout = Just 10}
             claimWaiting =
               withConn connStr $ \conn -> do
                 [Only waiting] <-
@@ -417,7 +418,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         withConn connStr $ \lockConn -> do
           PG.begin lockConn
           execute_ lockConn ("LOCK TABLE " <> queueTable <> " IN ACCESS EXCLUSIVE MODE")
-          withLinkedAsync (runM env $ runWorkerPool cfg) $ \worker -> do
+          withLinkedAsync (runM env $ runWorkerPoolWithCron [idleCron] cfg) $ \worker -> do
             waitUntil 10_000 claimWaiting
             shutdownWorkerPool cfg
             threadDelay shutdownSignalMicros
@@ -1801,7 +1802,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
     describe "Cron schedule defaults" $ do
       it "leaves an unchanged schedule's updated_at alone" $ \env -> do
-        let upsert expr = Ops.upsertCronDefault schema "cron-steady" table expr "AllowOverlap" Nothing True
+        let upsert expr = Ops.upsertCronDefault schema "cron-steady" table expr AllowOverlap Nothing True
             readBack = runM env $ Ops.getCronScheduleByName schema "cron-steady"
         void $ runM env (upsert "* * * * *")
         Just first <- readBack
@@ -1815,7 +1816,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
       it "registers a schedule with initiallyEnabled False as disabled" $ \env -> do
         void
           $ runM env
-          $ Ops.upsertCronDefault schema "cron-suspended" table "* * * * *" "AllowOverlap" Nothing False
+          $ Ops.upsertCronDefault schema "cron-suspended" table "* * * * *" AllowOverlap Nothing False
         Just CS.CronScheduleRow {CS.enabled = isEnabled} <-
           runM env $ Ops.getCronScheduleByName schema "cron-suspended"
         isEnabled `shouldBe` False
@@ -1824,31 +1825,19 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         let readBack = runM env $ Ops.getCronScheduleByName schema "cron-resurrected"
         void
           $ runM env
-          $ Ops.upsertCronDefault schema "cron-resurrected" table "* * * * *" "AllowOverlap" Nothing True
+          $ Ops.upsertCronDefault schema "cron-resurrected" table "* * * * *" AllowOverlap Nothing True
         void
           $ runM env
-          $ Ops.upsertCronDefault schema "cron-resurrected" table "*/5 * * * *" "AllowOverlap" Nothing False
+          $ Ops.upsertCronDefault schema "cron-resurrected" table "*/5 * * * *" AllowOverlap Nothing False
         Just CS.CronScheduleRow {CS.enabled = isEnabled} <- readBack
         isEnabled `shouldBe` True
-
-      it "deletes its queue's retired schedules on pool start, and no other queue's" $ \env -> do
-        let seed (name, queue) = Ops.upsertCronDefault schema name queue "0 3 * * *" "AllowOverlap" Nothing True
-            handler :: JobRead payload -> m ()
-            handler _job = pure ()
-            names = map CS.name <$> runM env (Ops.listCronSchedules schema Nothing)
-        runM env $ traverse_ seed [("cron-retired", table), ("cron-kept", table), ("cron-elsewhere", "other_queue")]
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult handler))
-        let cfg = config {workerCount = 1, retiredCronJobs = ["cron-retired", "cron-elsewhere"]}
-        withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
-          waitUntil 10_000 (notElem "cron-retired" <$> names)
-        names `shouldReturn` ["cron-elsewhere", "cron-kept"]
 
     describe "Cron queue filter" $ do
       it "filters cron schedules by queue" $ \env -> do
         let otherQueue = "other_queue"
         runM env $ do
-          void $ Ops.upsertCronDefault schema "cron-here" table "* * * * *" "AllowOverlap" Nothing True
-          void $ Ops.upsertCronDefault schema "cron-elsewhere" otherQueue "* * * * *" "AllowOverlap" Nothing True
+          void $ Ops.upsertCronDefault schema "cron-here" table "* * * * *" AllowOverlap Nothing True
+          void $ Ops.upsertCronDefault schema "cron-elsewhere" otherQueue "* * * * *" AllowOverlap Nothing True
 
         hereOnly <- runM env $ Ops.listCronSchedules schema (Just table)
         map CS.name hereOnly `shouldContain` ["cron-here"]

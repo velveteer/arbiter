@@ -5,8 +5,8 @@ module Arbiter.Core.Backoff
   ( RetryBackoff (..)
   , BackoffStrategy (..)
   , Jitter (..)
-  , ExponentialConfig (..)
-  , LinearConfig (..)
+  , ExponentialConfig (exponentialInitial, exponentialBase, exponentialCap)
+  , LinearConfig (linearIncrement, linearCap)
   , exponentialBackoff
   , linearBackoff
   , constantBackoff

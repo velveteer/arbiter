@@ -58,15 +58,16 @@ import Arbiter.Worker.Config
   , validateMaintenanceConfig
   , workerStateVar
   )
+import Arbiter.Worker.Cron.Types (QueueCron, queueCronJobs)
 import Arbiter.Worker.EnabledQueues (WorkerPoolSelectionException (..), requestedQueues)
 import Arbiter.Worker.Logger (LogLevel (..), tryLog, withIdentity, (.=))
-import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalid)
+import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalidPool)
 import Arbiter.Worker.Reaper (reaperLoop)
 import Arbiter.Worker.Retry (spawnRetried)
 import Arbiter.Worker.WorkerState (WorkerState (ShuttingDown))
 
 -- | What a pool's payload needs to run.
-type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), QueueOperation m payload)
+type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), QueueCron m payload, QueueOperation m payload)
 
 -- | One config, a tuple of them, or a record of them, at most one per queue:
 --
@@ -300,6 +301,10 @@ foldMapWorkerPools
   -> r
 foldMapWorkerPools summarize pools = mconcat [summarize cfg | NamedWorkerPool _ cfg <- poolList pools]
 
+-- | Throw 'WorkerConfigException' for an invalid pool config or cron schedule.
+throwIfInvalidNamed :: (MonadIO n) => NamedWorkerPool m -> n ()
+throwIfInvalidNamed (NamedWorkerPool _ (cfg :: WorkerConfig m payload)) = throwIfInvalidPool (queueCronJobs @payload @m) cfg
+
 -- | One pool with its queue name, for the runtime plumbing.
 data NamedWorkerPool m
   = forall payload.
@@ -387,7 +392,7 @@ runSelectedWorkerPools
   -> m ()
 runSelectedWorkerPools enabled pools = do
   selected <- either (liftIO . E.throwIO) pure (selectPools enabled (poolList pools))
-  traverse_ (\(NamedWorkerPool _ cfg) -> throwIfInvalid cfg) selected
+  traverse_ throwIfInvalidNamed selected
   throwIfInvalidMaintenance maintenance
   runPools maintenance selected
   where
@@ -469,18 +474,18 @@ poolConfigFor :: [NamedWorkerPool m] -> PoolConfig
 poolConfigFor selected =
   defaultPoolConfig
     { poolSize =
-        sum [poolConnections cfg | NamedWorkerPool _ cfg <- selected]
+        sum (map poolConnections selected)
           + reaperConnections
           + listenerConnections
           + gaugeConnections
     }
 
 -- | Pool connections one enabled worker pool needs.
-poolConnections :: WorkerConfig m payload -> Int
-poolConnections cfg =
+poolConnections :: NamedWorkerPool m -> Int
+poolConnections (NamedWorkerPool _ (cfg :: WorkerConfig m payload)) =
   connectionsPerWorker * workerCount cfg
     + backgroundConnections
-    + (if null (cronJobs cfg) then 0 else cronConnections)
+    + (if null (queueCronJobs @payload @m) then 0 else cronConnections)
 
 -- | The pools @ARBITER_ENABLED_QUEUES@ selects, or every pool when it is unset or
 -- blank. Throws for a bad selection or an invalid selected config.
@@ -493,7 +498,7 @@ selectFromEnvironment pools = do
   requested <- requestedQueues (Proxy @(RegistryOf m))
   let listed = poolList pools
   selected <- either E.throwIO pure (selectPools (fromMaybe (map workerPoolName listed) requested) listed)
-  traverse_ (\(NamedWorkerPool _ cfg) -> throwIfInvalid cfg) selected
+  traverse_ throwIfInvalidNamed selected
   pure selected
 
 -- | The named pools, in pool order. Fails for a name with no pool, or when nothing is

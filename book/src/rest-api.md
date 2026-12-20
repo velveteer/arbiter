@@ -159,7 +159,7 @@ Per queue, under `/arbiter/api/queues/:queue/`:
 | `DELETE` | `dlq/:id` | Delete an entry |
 | `POST` | `dlq/batch-delete` | Delete many |
 | `POST` | `dlq/batch-retry` | Retry many |
-| `POST` | `dlq/retry-matching` | Retry what the `dlq` filters match |
+| `POST` | `dlq/retry-matching` | Retry what the `dlq` filters match, or every job with `all=true` |
 | `GET` | `archive` | List archived jobs |
 | `POST` | `archive/:id/reenqueue` | Enqueue again, optionally with a new payload |
 | `DELETE` | `archive/:id` | Delete an entry |
@@ -170,7 +170,7 @@ Per queue, under `/arbiter/api/queues/:queue/`:
 | `GET` | `details` | Pause state and DLQ retention |
 | `POST` | `pause` | Pause the queue |
 | `POST` | `resume` | Resume the queue |
-| `PUT` | `dlq-retention` | Set DLQ retention. `{"retentionSeconds": null}` keeps entries |
+| `PUT` | `dlq-retention` | Set DLQ retention. `{"dlqRetentionSeconds": null}` keeps entries |
 
 Global, under `/arbiter/api/`:
 

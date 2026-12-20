@@ -57,14 +57,10 @@ module Arbiter.Worker
   , maintenanceOpName
 
     -- * Cron
-  , CronJob (..)
+  , CronBuilder (..)
+  , QueueCron
   , OverlapPolicy (..)
-  , BackfillPolicy (..)
   , TickKind (..)
-  , cronJob
-  , cronJobInTimezone
-  , overlapPolicyToText
-  , overlapPolicyFromText
   , validateCronScheduleUpdate
   , updateCronScheduleChecked
   ) where
@@ -98,14 +94,10 @@ import Arbiter.Worker.Config
   , workerId
   )
 import Arbiter.Worker.Cron.Types
-  ( BackfillPolicy (..)
-  , CronJob (..)
+  ( CronBuilder (..)
   , OverlapPolicy (..)
+  , QueueCron
   , TickKind (..)
-  , cronJob
-  , cronJobInTimezone
-  , overlapPolicyFromText
-  , overlapPolicyToText
   , updateCronScheduleChecked
   , validateCronScheduleUpdate
   )

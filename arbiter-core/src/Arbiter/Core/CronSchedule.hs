@@ -13,6 +13,13 @@ module Arbiter.Core.CronSchedule
   ( -- * Types
     CronScheduleRow (..)
   , CronScheduleUpdate (..)
+  , unchangedCronSchedule
+
+    -- * Overlap policy
+  , OverlapPolicy (..)
+  , overlapPolicyName
+  , overlapPolicyToText
+  , overlapPolicyFromText
 
     -- * Effective values
   , effectiveExpression
@@ -27,6 +34,10 @@ module Arbiter.Core.CronSchedule
   , addQueueNameColumnSQL
   , addRunRequestedColumnSQL
   , addLastManualRunColumnSQL
+  , reconcileCronSchedulesSQL
+
+    -- * Declarations
+  , CronDeclaration (..)
   ) where
 
 import Control.Applicative ((<|>))
@@ -45,26 +56,33 @@ import Data.Text qualified as T
 import Data.Time (UTCTime)
 import GHC.Generics (Generic)
 
+import Arbiter.Core.Cron.Spec
+  ( CronDeclaration (..)
+  , OverlapPolicy (..)
+  , overlapPolicyFromText
+  , overlapPolicyName
+  , overlapPolicyToText
+  )
 import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Json (patchOptions)
-import Arbiter.Core.SqlLiterals (addColumnSQL, sharedTable)
+import Arbiter.Core.SqlLiterals (addColumnSQL, sharedTable, textLiteral)
 
 -- | A row from the @cron_schedules@ table.
 data CronScheduleRow = CronScheduleRow
   { name :: Text
-  -- ^ Schedule name.
+  -- ^ Schedule name, unique in the schema.
   , queueName :: Text
   -- ^ The queue the schedule inserts into.
   , defaultExpression :: Text
   -- ^ Code-defined cron expression.
-  , defaultOverlap :: Text
-  -- ^ Code-defined overlap policy: @SkipOverlap@ or @AllowOverlap@.
+  , defaultOverlap :: OverlapPolicy
+  -- ^ Code-defined overlap policy.
   , defaultTimezone :: Maybe Text
   -- ^ Code-defined IANA tz name. 'Nothing' means UTC.
   , overrideExpression :: Maybe Text
   -- ^ User override. 'Nothing' uses the default.
-  , overrideOverlap :: Maybe Text
-  -- ^ User override: @SkipOverlap@ or @AllowOverlap@. 'Nothing' uses the default.
+  , overrideOverlap :: Maybe OverlapPolicy
+  -- ^ User override. 'Nothing' uses the default.
   , overrideTimezone :: Maybe Text
   -- ^ User override. 'Nothing' uses the default. To force UTC when the default is
   -- not UTC, set to @\"UTC\"@.
@@ -91,7 +109,7 @@ effectiveExpression :: CronScheduleRow -> Text
 effectiveExpression CronScheduleRow {defaultExpression = def, overrideExpression = mOvr} = fromMaybe def mOvr
 
 -- | The override overlap policy if set, else the default.
-effectiveOverlap :: CronScheduleRow -> Text
+effectiveOverlap :: CronScheduleRow -> OverlapPolicy
 effectiveOverlap CronScheduleRow {defaultOverlap = def, overrideOverlap = mOvr} = fromMaybe def mOvr
 
 -- | The override timezone if set, else the default. 'Nothing' means UTC.
@@ -100,10 +118,11 @@ effectiveTimezone CronScheduleRow {defaultTimezone = mDef, overrideTimezone = mO
 
 -- | A patch over a cron schedule's overrides. 'Nothing' leaves a field unchanged,
 -- @Just Nothing@ clears the override back to the default, @Just (Just v)@ sets it.
+-- Build one by record update of 'unchangedCronSchedule'.
 data CronScheduleUpdate = CronScheduleUpdate
   { overrideExpression :: Maybe (Maybe Text)
   -- ^ The cron expression override.
-  , overrideOverlap :: Maybe (Maybe Text)
+  , overrideOverlap :: Maybe (Maybe OverlapPolicy)
   -- ^ The overlap policy override.
   , overrideTimezone :: Maybe (Maybe Text)
   -- ^ The timezone override.
@@ -111,6 +130,16 @@ data CronScheduleUpdate = CronScheduleUpdate
   -- ^ The enabled flag. @Just@ sets it.
   }
   deriving stock (Eq, Generic, Show)
+
+-- | The patch that changes nothing.
+unchangedCronSchedule :: CronScheduleUpdate
+unchangedCronSchedule =
+  CronScheduleUpdate
+    { overrideExpression = Nothing
+    , overrideOverlap = Nothing
+    , overrideTimezone = Nothing
+    , enabled = Nothing
+    }
 
 instance ToJSON CronScheduleUpdate where
   toJSON = genericToJSON patchOptions
@@ -179,3 +208,44 @@ addRunRequestedColumnSQL schemaName =
 addLastManualRunColumnSQL :: SchemaName -> Text
 addLastManualRunColumnSQL schemaName =
   addColumnSQL (cronSchedulesTable schemaName) "last_manual_run_at TIMESTAMPTZ"
+
+-- | Write each declared schedule's defaults and queue into its row, then delete the
+-- rows of schedules no queue declares. A kept row keeps its overrides and enabled state.
+reconcileCronSchedulesSQL :: SchemaName -> [(Text, CronDeclaration)] -> Text
+reconcileCronSchedulesSQL schemaName declared =
+  upsert <> "DELETE FROM " <> tbl <> " WHERE name <> ALL (ARRAY[" <> T.intercalate ", " names <> "]::text[]);"
+  where
+    tbl = cronSchedulesTable schemaName
+    names = map (textLiteral . declaredName . snd) declared
+    upsert
+      | null declared = ""
+      | otherwise =
+          "INSERT INTO "
+            <> tbl
+            <> " (name, queue_name, default_expression, default_overlap, default_timezone, enabled) VALUES "
+            <> T.intercalate ", " (map row declared)
+            <> " ON CONFLICT (name) DO UPDATE SET queue_name = EXCLUDED.queue_name,"
+            <> " default_expression = EXCLUDED.default_expression, default_overlap = EXCLUDED.default_overlap,"
+            <> " default_timezone = EXCLUDED.default_timezone, updated_at = NOW()"
+            <> " WHERE ("
+            <> tbl
+            <> ".queue_name, "
+            <> tbl
+            <> ".default_expression, "
+            <> tbl
+            <> ".default_overlap, "
+            <> tbl
+            <> ".default_timezone) IS DISTINCT FROM (EXCLUDED.queue_name, EXCLUDED.default_expression,"
+            <> " EXCLUDED.default_overlap, EXCLUDED.default_timezone); "
+    row (queue, decl) =
+      "("
+        <> T.intercalate
+          ", "
+          [ textLiteral (declaredName decl)
+          , textLiteral queue
+          , textLiteral (declaredExpression decl)
+          , textLiteral (overlapPolicyToText (declaredOverlap decl))
+          , maybe "NULL" textLiteral (declaredTimezone decl)
+          , if declaredEnabled decl then "TRUE" else "FALSE"
+          ]
+        <> ")"

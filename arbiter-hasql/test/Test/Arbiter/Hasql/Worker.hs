@@ -14,7 +14,7 @@ module Test.Arbiter.Hasql.Worker
 
 import Arbiter.Core.Listen (withChannels)
 import Arbiter.Core.MonadArbiter (JobHandler, getListener)
-import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
+import Arbiter.Core.QueueRegistry (Queue, QueueWithResult)
 import Arbiter.Test.Fixtures (QueueAPayload (..), QueueBPayload (..), WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil)
 import Arbiter.Test.Setup (addQueueTable, cleanupOnce, execute_, quietHubLog, setupOnce, withConn)

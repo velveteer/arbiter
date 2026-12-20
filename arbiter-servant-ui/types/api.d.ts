@@ -311,7 +311,7 @@ export interface paths {
         put?: never;
         /**
          * Run an archived job again
-         * @description Inserts a new job. The archive entry stays.
+         * @description Inserts a new job and returns it. The archive entry stays.
          */
         post: operations["queuePostArchiveByIdReenqueue"];
         delete?: never;
@@ -347,10 +347,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Show a queue's pause state and DLQ retention
-         * @description Null when the queue has no row. Migrations create one for each queue.
-         */
+        /** Show a queue's pause state and DLQ retention */
         get: operations["queueGetDetails"];
         put?: never;
         post?: never;
@@ -390,7 +387,7 @@ export interface paths {
         get?: never;
         /**
          * Set a queue's DLQ retention
-         * @description The reaper deletes the queue's DLQ jobs that failed more than retentionSeconds ago. A null retentionSeconds keeps them. Every worker pool sharing the schema applies it.
+         * @description The reaper deletes the queue's DLQ jobs that failed more than dlqRetentionSeconds ago. A null dlqRetentionSeconds keeps them. Every worker pool sharing the schema applies it.
          */
         put: operations["queuePutDlqRetention"];
         post?: never;
@@ -451,7 +448,7 @@ export interface paths {
         put?: never;
         /**
          * Retry every matching dead-lettered job
-         * @description Retries every job the filters match, oldest first, as batch-retry does. With no filters it retries the whole DLQ. The payload and error filters search the payload and the last error.
+         * @description Retries every job the filters match, oldest first, as batch-retry does. To retry the whole DLQ, send all=true and no filters. The payload and error filters search the payload and the last error.
          */
         post: operations["queuePostDlqRetryMatching"];
         delete?: never;
@@ -1189,7 +1186,7 @@ export interface components {
         CronScheduleRow: {
             createdAt: components["schemas"]["UTCTime"];
             defaultExpression: string;
-            defaultOverlap: string;
+            defaultOverlap: components["schemas"]["OverlapPolicy"];
             defaultTimezone?: string | null;
             enabled: boolean;
             lastCheckedAt?: components["schemas"]["UTCTime"] | (never | null);
@@ -1197,7 +1194,7 @@ export interface components {
             lastManualRunAt?: components["schemas"]["UTCTime"] | (never | null);
             name: string;
             overrideExpression?: string | null;
-            overrideOverlap?: string | null;
+            overrideOverlap?: components["schemas"]["OverlapPolicy"] | (never | null);
             overrideTimezone?: string | null;
             queueName: string;
             runRequestedAt?: components["schemas"]["UTCTime"] | (never | null);
@@ -1206,7 +1203,7 @@ export interface components {
         CronScheduleUpdate: {
             enabled?: boolean | null;
             overrideExpression?: string | null;
-            overrideOverlap?: string | null;
+            overrideOverlap?: components["schemas"]["OverlapPolicy"] | (never | null);
             overrideTimezone?: string | null;
         };
         /** @description A schedule row plus the next tick it fires at. It is null when the schedule is disabled or has no next tick. */
@@ -1230,7 +1227,7 @@ export interface components {
         };
         DLQRetentionRequest: {
             /** Format: double */
-            retentionSeconds?: number | null;
+            dlqRetentionSeconds: number | null;
         };
         DedupKey: {
             key: string;
@@ -1412,6 +1409,9 @@ export interface components {
             pausedParents: number[];
             total: number;
         };
+        KindsResponse: {
+            kinds: string[];
+        };
         LivenessResponse: {
             alive: boolean;
         };
@@ -1421,6 +1421,8 @@ export interface components {
                 [key: string]: number;
             };
         };
+        /** @enum {string} */
+        OverlapPolicy: "skip" | "allow";
         PayloadEdit_AnyJson: {
             payload: components["schemas"]["AnyJson"];
         };
@@ -1459,10 +1461,11 @@ export interface components {
         };
         QueueRow: {
             createdAt: components["schemas"]["UTCTime"];
-            dlqRetention?: number | null;
-            metadata?: components["schemas"]["AnyJson"] | (never | null);
+            /** Format: double */
+            dlqRetentionSeconds: number | null;
+            metadata: components["schemas"]["AnyJson"] | (never | null);
             paused: boolean;
-            pausedAt?: components["schemas"]["UTCTime"] | (never | null);
+            pausedAt: components["schemas"]["UTCTime"] | (never | null);
             queueName: string;
             updatedAt: components["schemas"]["UTCTime"];
         };
@@ -1881,7 +1884,7 @@ export interface operations {
                         jobId?: number;
                         message?: string;
                         /** @description The queue name. */
-                        table?: string;
+                        queueName?: string;
                     };
                 };
             };
@@ -2082,11 +2085,13 @@ export interface operations {
             };
         };
         responses: {
-            204: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json;charset=utf-8": components["schemas"]["JobResponse_AnyJson"];
+                };
             };
             /** @description Invalid `body` */
             400: {
@@ -2151,6 +2156,13 @@ export interface operations {
                     "application/json;charset=utf-8": components["schemas"]["QueueRow"];
                 };
             };
+            /** @description The queue has no row. Migrations create one for each queue. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     queueGetDlq: {
@@ -2209,7 +2221,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description retentionSeconds is not positive. Invalid `body`. */
+            /** @description dlqRetentionSeconds is absent or not positive. Invalid `body`. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2287,6 +2299,7 @@ export interface operations {
                 kind?: string;
                 payload?: string;
                 error?: string;
+                all?: boolean;
             };
             header?: never;
             path?: never;
@@ -2302,7 +2315,7 @@ export interface operations {
                     "application/json;charset=utf-8": components["schemas"]["BatchRetryResponse"];
                 };
             };
-            /** @description Invalid `error` or `payload` or `kind` or `group_key` or `job_id` or `parent_id` */
+            /** @description The request has no filter and no all=true, or it has both. Invalid `all` or `error` or `payload` or `kind` or `group_key` or `job_id` or `parent_id`. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -3022,7 +3035,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json;charset=utf-8": string[];
+                    "application/json;charset=utf-8": components["schemas"]["KindsResponse"];
                 };
             };
         };

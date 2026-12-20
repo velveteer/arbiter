@@ -1,15 +1,20 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE UndecidableInstances #-}
 
--- | Cron declarations, validation, and timezone calculations.
+-- | Cron builders, the schedules a worker reads from the registry, validation, and
+-- timezone calculations.
 module Arbiter.Worker.Cron.Types
-  ( CronJob (..)
+  ( CronBuilder (..)
+  , QueueCron
+  , queueCronJobs
+  , validateCronJobs
+  , CronJob (name, cronExpression, overlap, backfill, timezone, initiallyEnabled, builder)
   , OverlapPolicy (..)
   , BackfillPolicy (..)
   , TickKind (..)
   , cronJob
   , cronJobInTimezone
-  , overlapPolicyToText
-  , overlapPolicyFromText
   , validateCronScheduleUpdate
   , updateCronScheduleChecked
   , resolveTZ
@@ -22,16 +27,20 @@ module Arbiter.Worker.Cron.Types
   , oneMinute
   ) where
 
+import Arbiter.Core.CronSchedule (OverlapPolicy (..))
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (JobWrite)
-import Arbiter.Core.MonadArbiter (MonadArbiter)
+import Arbiter.Core.MonadArbiter (MonadArbiter (..))
+import Arbiter.Core.QueueRegistry (CronDeclaration (..), CronSpec, KnownSchedule (..), ScheduleName, SchedulesFor)
 import Control.Applicative ((<|>))
 import Control.Monad (join, unless)
 import Data.Either (isRight)
+import Data.Foldable (toList, traverse_)
 import Data.Int (Int64)
 import Data.List (find, unfoldr)
 import Data.Maybe (isJust)
+import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
@@ -50,16 +59,9 @@ import Data.Time
 import Data.Time.Zones (LocalToUTCResult (..), TZ, localTimeToUTCFull, utcToLocalTimeTZ)
 import Data.Time.Zones.All (fromTZName, tzByLabel)
 import GHC.Generics (Generic)
+import GHC.TypeLits (Symbol)
 import System.Cron (CronSchedule, nextMatch, parseCronSchedule, scheduleMatches)
 import System.Cron.Types qualified as Cron
-
--- | Cron tick overlap policy.
-data OverlapPolicy
-  = -- | At most one pending or running job per schedule.
-    SkipOverlap
-  | -- | One job per tick. Concurrent execution of prior ticks is allowed.
-    AllowOverlap
-  deriving stock (Eq, Generic, Show)
 
 -- | Bound on replay of missed ticks. Applies at startup and mid-flight.
 data BackfillPolicy
@@ -78,24 +80,11 @@ data TickKind
     Replay
   deriving stock (Eq, Generic, Show)
 
--- | Convert an 'OverlapPolicy' to its text representation.
-overlapPolicyToText :: OverlapPolicy -> Text
-overlapPolicyToText SkipOverlap = "SkipOverlap"
-overlapPolicyToText AllowOverlap = "AllowOverlap"
-
--- | Parse an 'OverlapPolicy' from text.
-overlapPolicyFromText :: Text -> Maybe OverlapPolicy
-overlapPolicyFromText "SkipOverlap" = Just SkipOverlap
-overlapPolicyFromText "AllowOverlap" = Just AllowOverlap
-overlapPolicyFromText _ = Nothing
-
--- | Check a cron patch before it is written. At tick time a bad override stops
--- firing or falls back to the default.
+-- | Check a cron patch before it is written. At tick time a bad override stops firing.
 validateCronScheduleUpdate :: CS.CronScheduleUpdate -> Either Text ()
 validateCronScheduleUpdate
-  CS.CronScheduleUpdate {CS.overrideExpression = mExpr, CS.overrideOverlap = mOverlap, CS.overrideTimezone = mTz} = do
+  CS.CronScheduleUpdate {CS.overrideExpression = mExpr, CS.overrideTimezone = mTz} = do
     check mExpr (isRight . parseCronSchedule) "Invalid cron expression"
-    check mOverlap (isJust . overlapPolicyFromText) "Invalid overlap policy: must be SkipOverlap or AllowOverlap"
     check mTz (isJust . resolveTZ) "Invalid timezone: must be an IANA tz name (e.g. America/New_York)"
     where
       check field ok message = unless (all ok (join field)) (Left message)
@@ -106,15 +95,74 @@ validateCronScheduleUpdate
 updateCronScheduleChecked
   :: (MonadArbiter m)
   => Text
+  -- ^ Schedule name
   -> CS.CronScheduleUpdate
   -> m (Either Text Int64)
 updateCronScheduleChecked scheduleName upd =
   traverse (const (HL.updateCronScheduleUnchecked scheduleName upd)) (validateCronScheduleUpdate upd)
 
--- | A cron schedule. Built with 'cronJob', or 'cronJobInTimezone' for a non-UTC one.
+-- | The job a registry schedule inserts on each tick. Write one instance for each
+-- schedule, keyed by the queue's payload type and the schedule name. A schedule with
+-- no instance is a compile error where its queue's worker runs.
+--
+-- @
+-- instance CronBuilder ReportPayload "nightly-report" where
+--   buildCron _kind tick = defaultJob (GenerateReport (utctDay tick))
+-- @
+class CronBuilder payload (name :: Symbol) where
+  -- | Build the job for a tick. Receives the tick kind and the tick time.
+  buildCron :: TickKind -> UTCTime -> JobWrite payload
+
+-- | A builder for every schedule in a list.
+class CronBuilders payload (schedules :: [CronSpec]) where
+  cronJobsFor :: Proxy schedules -> [CronJob payload]
+
+instance CronBuilders payload '[] where
+  cronJobsFor _ = []
+
+instance
+  (CronBuilder payload (ScheduleName spec), CronBuilders payload rest, KnownSchedule spec)
+  => CronBuilders payload (spec ': rest)
+  where
+  cronJobsFor _ =
+    declaredCronJob (scheduleDeclaration (Proxy @spec)) (buildCron @payload @(ScheduleName spec))
+      : cronJobsFor (Proxy @rest)
+
+-- | A builder for every schedule the registry gives a payload type's queue.
+type QueueCron m payload = CronBuilders payload (SchedulesFor payload (RegistryOf m))
+
+-- | The schedules the registry gives a payload type's queue, with their builders.
+queueCronJobs :: forall payload m. (QueueCron m payload) => [CronJob payload]
+queueCronJobs = cronJobsFor (Proxy @(SchedulesFor payload (RegistryOf m)))
+
+-- | A declared schedule with its builder.
+declaredCronJob :: CronDeclaration -> (TickKind -> UTCTime -> JobWrite payload) -> CronJob payload
+declaredCronJob decl build =
+  CronJob
+    { name = declaredName decl
+    , cronExpression = declaredExpression decl
+    , overlap = declaredOverlap decl
+    , backfill = maybe NoBackfill (Backfill . fromIntegral) (declaredBackfillSeconds decl)
+    , timezone = declaredTimezone decl
+    , initiallyEnabled = declaredEnabled decl
+    , builder = build
+    }
+
+-- | Check that each schedule's expression parses and its timezone is known.
+validateCronJobs :: [CronJob payload] -> Either Text ()
+validateCronJobs = traverse_ check
+  where
+    check cron = do
+      unless (isRight (parseCronSchedule (cronExpression cron))) $
+        Left ("Cron schedule " <> name cron <> " has an invalid expression: " <> cronExpression cron)
+      unless (all (isJust . resolveTZ) (timezone cron)) $
+        Left ("Cron schedule " <> name cron <> " has an unknown timezone: " <> T.concat (toList (timezone cron)))
+
+-- | A cron schedule at runtime. The registry declares it and a 'CronBuilder' builds its
+-- jobs. 'cronJob' and 'cronJobInTimezone' build one directly for tests.
 data CronJob payload = CronJob
   { name :: Text
-  -- ^ Name for logs and dedup keys.
+  -- ^ Name for logs and dedup keys, unique in the registry.
   , cronExpression :: Text
   -- ^ The cron expression the schedule row stores.
   , overlap :: OverlapPolicy

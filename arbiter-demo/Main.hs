@@ -37,7 +37,7 @@ import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
+import Data.Time (NominalDiffTime, addUTCTime, getCurrentTime)
 import GHC.Generics (Generic)
 import Hasql.Connection qualified as Hasql
 import Network.Wai.Handler.Warp
@@ -114,9 +114,10 @@ demoApp mDevDir config =
 
 -- | Demo registry with multiple queues
 type DemoRegistry =
-  '[ Arb.Queue "demo_queue" DemoPayload
-   , Arb.Queue "email_queue" EmailPayload
+  '[ Arb.Queue "demo_queue" DemoPayload `Arb.WithCron` '[Arb.Schedule "demo-ticker" "* * * * *" Arb.AllowOverlap]
+   , Arb.Queue "email_queue" EmailPayload `Arb.WithCron` '[Arb.Schedule "email-digest" "*/2 * * * *" Arb.SkipOverlap]
    , Arb.Queue "notifications" NotificationPayload
+       `Arb.WithCron` '[Arb.Schedule "notif-broadcast" "*/3 * * * *" Arb.AllowOverlap]
    , Arb.Queue "bulk_queue" BulkPayload
    , Arb.QueueWithResult "pipeline" PipelinePayload [Text]
    ]
@@ -205,9 +206,9 @@ runDemo tel = do
   putStrLn "Creating worker configs..."
   workers <-
     DemoWorkers
-      <$> simpleWorker demoTuning [demoTicker]
-      <*> simpleWorker emailTuning [emailDigest]
-      <*> simpleWorker notifyTuning [notifBroadcast]
+      <$> simpleWorker demoTuning
+      <*> simpleWorker emailTuning
+      <*> simpleWorker notifyTuning
       <*> mkBulkWorker
       <*> mkPipelineWorker
   putStrLn "Workers configured"
@@ -310,45 +311,24 @@ data WorkerTuning = WorkerTuning
 simpleWorker
   :: (Arb.ResultOf DemoM payload ~ ())
   => WorkerTuning
-  -> [Worker.CronJob payload]
   -> IO (Worker.WorkerConfig DemoM payload)
-simpleWorker tuning crons = do
+simpleWorker tuning = do
   cfg <-
     Worker.transactionalWorkerConfig (tuneWorkers tuning) (\_conn _job -> liftIO $ simulateWork (tuneMeanWork tuning))
-  pure (polling (tunePoll tuning) cfg) {Worker.cronJobs = crons}
+  pure (polling (tunePoll tuning) cfg)
 
 -- | Poll at @interval@ seconds with no liveness file.
 polling :: NominalDiffTime -> Worker.WorkerConfig m payload -> Worker.WorkerConfig m payload
 polling interval cfg = cfg {Worker.pollInterval = interval, Worker.livenessFile = Nothing}
 
--- | 'cronJob' for a literal expression. A bad expression is a crash.
-mustCron
-  :: Text -> Text -> Worker.OverlapPolicy -> (Worker.TickKind -> UTCTime -> Arb.JobWrite payload) -> Worker.CronJob payload
-mustCron name expr policy = either error id . Worker.cronJob name expr policy
+instance Worker.CronBuilder DemoPayload "demo-ticker" where
+  buildCron _ tickTime = Arb.defaultJob (TestMessage $ "tick:" <> Enum.showText tickTime)
 
-demoTicker :: Worker.CronJob DemoPayload
-demoTicker =
-  mustCron
-    "demo-ticker"
-    "* * * * *" -- every minute
-    Worker.AllowOverlap
-    (\_ tickTime -> Arb.defaultJob (TestMessage $ "tick:" <> Enum.showText tickTime))
+instance Worker.CronBuilder EmailPayload "email-digest" where
+  buildCron _ _ = Arb.defaultJob (SendEmail "scheduled-digest")
 
-emailDigest :: Worker.CronJob EmailPayload
-emailDigest =
-  mustCron
-    "email-digest"
-    "*/2 * * * *" -- every 2 minutes
-    Worker.SkipOverlap
-    (\_ _ -> Arb.defaultJob (SendEmail "scheduled-digest"))
-
-notifBroadcast :: Worker.CronJob NotificationPayload
-notifBroadcast =
-  mustCron
-    "notif-broadcast"
-    "*/3 * * * *" -- every 3 minutes
-    Worker.AllowOverlap
-    (\_ tickTime -> Arb.defaultJob (PushNotification $ "broadcast:" <> Enum.showText tickTime))
+instance Worker.CronBuilder NotificationPayload "notif-broadcast" where
+  buildCron _ tickTime = Arb.defaultJob (PushNotification $ "broadcast:" <> Enum.showText tickTime)
 
 -- | Drains the burst queue. Many workers claim large batches with a near-zero
 -- handler. Sized by BURST_WORKERS and BURST_BATCH.

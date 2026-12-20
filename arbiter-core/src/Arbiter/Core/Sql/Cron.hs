@@ -10,7 +10,6 @@ module Arbiter.Core.Sql.Cron
   , listCronSchedulesSQL
   , getCronScheduleByNameSQL
   , updateCronScheduleSQL
-  , retireCronSchedulesSQL
   , touchCronCheckedSQL
   , tryFireCronGateSQL
   , tryAcquireCronLeaderSQL
@@ -27,7 +26,13 @@ import Data.Time (UTCTime)
 import NeatInterpolation (text)
 
 import Arbiter.Core.Codec (codecColumns, cronScheduleRowCodec, joinColumns)
-import Arbiter.Core.CronSchedule (CronScheduleRow, CronScheduleUpdate (..), cronSchedulesTable)
+import Arbiter.Core.CronSchedule
+  ( CronScheduleRow
+  , CronScheduleUpdate (..)
+  , OverlapPolicy
+  , cronSchedulesTable
+  , overlapPolicyToText
+  )
 import Arbiter.Core.Job.Schema (SchemaName, cronRunNotifyChannel)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, rows)
@@ -47,9 +52,10 @@ cronReadColumns = joinColumns (map readCol (codecColumns cronScheduleRowCodec))
 -- | Upsert a cron schedule's default values, preserving @override_*@ columns on conflict.
 -- An unchanged schedule is left alone. @initialEnabled@ applies only to a row this
 -- statement creates. An existing row keeps the enabled state it already has.
-upsertCronDefaultSQL :: SchemaName -> Text -> Text -> Text -> Text -> Maybe Text -> Bool -> Query ()
-upsertCronDefaultSQL schemaName name queueName defaultExpr defaultOv defaultTz initialEnabled =
+upsertCronDefaultSQL :: SchemaName -> Text -> Text -> Text -> OverlapPolicy -> Maybe Text -> Bool -> Query ()
+upsertCronDefaultSQL schemaName name queueName defaultExpr overlap defaultTz initialEnabled =
   let tbl = cronSchedulesTable schemaName
+      defaultOv = overlapPolicyToText overlap
    in [sql|
         INSERT INTO ${tbl} (name, queue_name, default_expression, default_overlap, default_timezone, enabled)
         VALUES (#{name :: CText}, #{queueName :: CText}, #{defaultExpr :: CText},
@@ -66,7 +72,7 @@ upsertCronDefaultSQL schemaName name queueName defaultExpr defaultOv defaultTz i
       |]
 
 -- | List cron schedules ordered by name, optionally filtered by queue.
-listCronSchedulesSQL :: SchemaName -> Maybe Text -> Query CronScheduleRow
+listCronSchedulesSQL :: SchemaName -> Maybe Text -> Query (Either Text CronScheduleRow)
 listCronSchedulesSQL schemaName queue =
   let tbl = cronSchedulesTable schemaName
    in rows
@@ -78,7 +84,7 @@ listCronSchedulesSQL schemaName queue =
         |]
 
 -- | Get a single cron schedule by name.
-getCronScheduleByNameSQL :: SchemaName -> Text -> Query CronScheduleRow
+getCronScheduleByNameSQL :: SchemaName -> Text -> Query (Either Text CronScheduleRow)
 getCronScheduleByNameSQL schemaName name =
   let tbl = cronSchedulesTable schemaName
    in rows cronScheduleRowCodec [sql|SELECT ${cronReadColumns} FROM ${tbl} WHERE name = #{name :: CText}|]
@@ -108,7 +114,7 @@ updateCronScheduleSQL
         setExpression = isJust mExpression
         expression = join mExpression
         setOverlap = isJust mOverlap
-        overlap = join mOverlap
+        overlap = overlapPolicyToText <$> join mOverlap
         setTimezone = isJust mTimezone
         timezone = join mTimezone
      in Just
@@ -130,15 +136,6 @@ updateCronScheduleSQL
               updated_at = NOW()
           WHERE name = #{name :: CText}
         |]
-
--- | Delete the named cron schedules that belong to a queue.
-retireCronSchedulesSQL :: SchemaName -> Text -> [Text] -> Query ()
-retireCronSchedulesSQL schemaName queueName names =
-  let tbl = cronSchedulesTable schemaName
-   in [sql|
-        DELETE FROM ${tbl}
-        WHERE queue_name = #{queueName :: CText} AND name = ANY(#{names :: [CText]})
-      |]
 
 -- | Set @last_checked_at@ to the caller-supplied watermark for the given
 -- schedule names. The watermark is the minute boundary the scheduler finished
@@ -201,7 +198,7 @@ requestCronRunSQL schemaName name =
       |]
 
 -- | Claim a pending run request, clearing the flag and returning the claimed row.
-claimCronRunSQL :: SchemaName -> Text -> Query CronScheduleRow
+claimCronRunSQL :: SchemaName -> Text -> Query (Either Text CronScheduleRow)
 claimCronRunSQL schemaName name =
   let tbl = cronSchedulesTable schemaName
    in rows
