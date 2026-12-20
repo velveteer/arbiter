@@ -1017,10 +1017,12 @@ setupQueue simpleEnv totalJobs flavor = withBenchConn $ \conn -> do
         | otherwise = do
             runSimpleDb simpleEnv $ void $ HL.insertJobsBatch_ (mkJobs offset)
             go (offset + chunkSize)
-  -- Disable triggers for the bulk load, then rebuild the summary in one pass.
+  -- Disable triggers for the bulk load, then rebuild the summary in one pass. The rebuild
+  -- plans from the loaded table's statistics, not the last trial's.
   execute_ conn ("ALTER TABLE " <> benchSchema <> ".bench_queue DISABLE TRIGGER USER")
   go 0
   execute_ conn ("ALTER TABLE " <> benchSchema <> ".bench_queue ENABLE TRIGGER USER")
+  execute_ conn ("ANALYZE " <> benchSchema <> ".bench_queue")
   runSimpleDb simpleEnv $ void HL.refreshAllGroupsFully
 
   execute_ conn ("ANALYZE " <> benchSchema <> ".bench_queue")
