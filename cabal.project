@@ -20,12 +20,6 @@ allow-newer:
   base,
   template-haskell
 
--- cronic is not on Hackage yet. Remove this stanza once it is published.
-source-repository-package
-  type: git
-  location: https://github.com/velveteer/cronic.git
-  tag: 4ab8dedc5f995d95396ba5dd3ce899a64bd7fc51
-
 multi-repl: True
 tests: True
 benchmarks: True
