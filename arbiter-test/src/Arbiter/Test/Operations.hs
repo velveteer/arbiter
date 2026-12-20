@@ -935,6 +935,32 @@ operationsSpec mkMessage mkResult runM = do
           wait producing
           map primaryKey claimed `shouldBe` [primaryKey other]
 
+    for_ [("ready", False), ("due", True)] $ \(kind, due) ->
+      it ("claims behind more " <> kind <> " groups than its candidate window while one transaction holds their heads") $ \env -> do
+        now <- getCurrentTime
+        let keys = ["grp-head-held-" <> T.pack (show n) | n <- [10 .. 24 :: Int]]
+            visibleAt offset = if due then setNotVisibleUntil (Just (addUTCTime offset now)) else id
+            held key = visibleAt (-60) (setPriority (-1) (defaultGroupedJob key (mkMessage key)))
+        runM env $ void (HL.insertJobsBatch (map held keys))
+        Just other <- runM env (HL.insertJob (visibleAt (-30) (defaultGroupedJob "grp-behind-heads" (mkMessage "behind"))))
+        locked <- newEmptyMVar
+        finish <- newEmptyMVar
+        let holder = runM env . withDbTransaction $ do
+              schemaName <- getSchema
+              let jobs = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
+              rows <-
+                execQuery
+                  ("SELECT id FROM " <> jobs <> " WHERE group_key LIKE 'grp-head-held-%' FOR UPDATE")
+                  []
+                  (col "id" CInt8)
+              liftIO (putMVar locked (length rows) >> takeMVar finish)
+        withAsync holder $ \holding -> do
+          takeMVar locked `shouldReturn` length keys
+          claimed <- claimJobs env 1
+          putMVar finish ()
+          wait holding
+          map primaryKey claimed `shouldBe` [primaryKey other]
+
   describe "a group behind a crashed claim that cannot be retried" $ do
     let claimedAfterCrash env key tries extra crash = do
           Just first <- runM env (HL.insertJob (setMaxAttempts (Just tries) (defaultGroupedJob key (mkMessage "crashed"))))
