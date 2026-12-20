@@ -619,9 +619,29 @@ export interface paths {
         put?: never;
         /**
          * Extend a held lease
-         * @description Sets the lease to expire leaseSeconds from now.
+         * @description Sets the lease to expire leaseSeconds from now. The server limits the value and returns the one it used.
          */
         post: operations["queuePostJobsByIdExtend"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/queues/queue/jobs/{id}/fail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fail a held job
+         * @description Records the error. The job retries after retryAfterSeconds, or after the backoff of the job when it is absent. A job with no attempts left goes to the DLQ. So does a job whose retryable is false. The response gives the outcome.
+         */
+        post: operations["queuePostJobsByIdFail"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1227,6 +1247,31 @@ export interface components {
              */
             leaseSeconds: number;
         };
+        ExtendResponse: {
+            /**
+             * Format: double
+             * @description Clamped to 1 to 3600.
+             */
+            leaseSeconds: number;
+        };
+        FailRequest: {
+            /** Format: int64 */
+            claimSeq: number;
+            claimedBy: components["schemas"]["UUID"];
+            error: string;
+            /**
+             * Format: double
+             * @description Clamped to 0 to 31536000.
+             */
+            retryAfterSeconds?: number | null;
+            retryable?: boolean;
+        };
+        FailResponse: {
+            /** @enum {string} */
+            outcome: "retry" | "dlq";
+            /** Format: int64 */
+            retryAfterSeconds?: number | null;
+        };
         GroupSummary: {
             groupKey: string;
             headBlocked: boolean;
@@ -1275,6 +1320,7 @@ export interface components {
             archiveFor: number | null;
             /** Format: int32 */
             attempts: number;
+            backoff: components["schemas"]["RetryBackoff"] | (never | null);
             /** Format: int64 */
             claimSeq: number;
             claimedBy: components["schemas"]["UUID"] | (never | null);
@@ -1308,6 +1354,7 @@ export interface components {
         JobWrite_AnyJson: {
             /** Format: int32 */
             archiveFor?: number | null;
+            backoff?: components["schemas"]["RetryBackoff"] | (never | null);
             dedupKey?: components["schemas"]["DedupKey"] | (never | null);
             groupKey?: string | null;
             /** Format: int32 */
@@ -1322,6 +1369,7 @@ export interface components {
             archiveFor: number | null;
             /** Format: int32 */
             attempts: number;
+            backoff: components["schemas"]["RetryBackoff"] | (never | null);
             /** Format: int64 */
             claimSeq: number;
             claimedBy: components["schemas"]["UUID"] | (never | null);
@@ -1514,6 +1562,23 @@ export interface components {
         };
         RescheduleRequest: {
             runAt: components["schemas"]["UTCTime"];
+        };
+        /** @description Times are in seconds. exponential needs initial, base and cap, linear needs increment and cap, constant needs delay. The default jitter is equal. */
+        RetryBackoff: {
+            /** Format: double */
+            base?: number | null;
+            /** Format: double */
+            cap?: number | null;
+            /** Format: double */
+            delay?: number | null;
+            /** Format: double */
+            increment?: number | null;
+            /** Format: double */
+            initial?: number | null;
+            /** @enum {string} */
+            jitter?: "none" | "full" | "equal";
+            /** @enum {string} */
+            strategy: "exponential" | "linear" | "constant";
         };
         StatsResponse: {
             stats: components["schemas"]["QueueStats"];
@@ -2568,11 +2633,59 @@ export interface operations {
             };
         };
         responses: {
-            204: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json;charset=utf-8": components["schemas"]["ExtendResponse"];
+                };
+            };
+            /** @description Invalid `body` */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description `id` not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description This lease does not hold the job, a registered worker holds it, the job is suspended, or the job was force-cancelled. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    queuePostJobsByIdFail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json;charset=utf-8": components["schemas"]["FailRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json;charset=utf-8": components["schemas"]["FailResponse"];
+                };
             };
             /** @description Invalid `body` */
             400: {

@@ -16,7 +16,11 @@ import Arbiter.Servant.Types
   ( ApiJobWithStatus (..)
   , ArchiveResponse
   , DLQResponse
+  , ExtendResponse (..)
+  , FailRequest (..)
+  , FailResponse (..)
   , GroupsResponse
+  , JobLease (..)
   , JobsResponse (..)
   , Page (..)
   )
@@ -34,6 +38,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime (..), fromGregorian)
+import Data.UUID.Types qualified as UUID
 import Test.Tasty (defaultMain, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
 
@@ -106,6 +111,17 @@ main =
                   , dlqChildCounts = mempty
                   }
                 @?= ([], [])
+          , testCase "FailRequest" $
+              keyDrift
+                FailRequest
+                  { frLease = JobLease {jlClaimSeq = 1, jlClaimedBy = UUID.nil}
+                  , frError = "x"
+                  , frRetryAfter = Just 1
+                  , frRetryable = True
+                  }
+                @?= ([], [])
+          , testCase "FailResponse" $ keyDrift (JobRetried 1) @?= ([], [])
+          , testCase "ExtendResponse" $ keyDrift ExtendResponse {leaseSeconds = 1} @?= ([], [])
           , testCase "RateLimitPolicyUpdate" $
               keyDrift
                 RateLimitPolicyUpdate

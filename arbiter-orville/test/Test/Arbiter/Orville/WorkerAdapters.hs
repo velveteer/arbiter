@@ -76,7 +76,7 @@ spec connStr =
           hooks :: ObservabilityHooks Base WorkerTestPayload
           hooks =
             defaultObservabilityHooks
-              { onJobSuccess = \job _ _ -> liftIO $ atomicModifyIORef' successRef $ \seen -> (payload job : seen, ())
+              { onJobSuccess = \job _ -> liftIO $ atomicModifyIORef' successRef $ \seen -> (payload job : seen, ())
               }
 
         void . run env $ HL.insertJobsBatch [defaultJob (SimpleTask "a"), defaultJob (SimpleTask "b")]

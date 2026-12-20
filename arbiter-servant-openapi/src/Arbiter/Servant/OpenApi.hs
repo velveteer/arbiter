@@ -21,6 +21,7 @@ module Arbiter.Servant.OpenApi
   , openApiServer
   ) where
 
+import Arbiter.Core.Backoff (Jitter, RetryBackoff (..), defaultBackoff, jitterToText, strategyNames)
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (ConcurrencyKey))
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
@@ -521,6 +522,25 @@ instance ToSchema DedupKey where
         <$> prop @Text "key"
         <*> inlineProp @Text "strategy" (stringEnum ["ignore", "replace"])
 
+instance ToSchema RetryBackoff where
+  declareNamedSchema _ = do
+    NamedSchema name schema <-
+      objectSchema "RetryBackoff" ["strategy"] $
+        (\_strategy _initial _base _cap _increment _delay jitter -> defaultBackoff {backoffJitter = jitter})
+          <$> inlineProp @Text "strategy" (stringEnum strategyNames)
+          <*> opt @Double "initial"
+          <*> opt @Double "base"
+          <*> opt @Double "cap"
+          <*> opt @Double "increment"
+          <*> opt @Double "delay"
+          <*> inlineProp @Jitter "jitter" (enumSchema jitterToText (Proxy @Jitter))
+    pure . NamedSchema name $
+      schema
+        { _schemaDescription =
+            Just
+              "Times are in seconds. exponential needs initial, base and cap, linear needs increment and cap, constant needs delay. The default jitter is equal."
+        }
+
 instance ToSchema RateLimitKey where
   declareNamedSchema _ = admissionKeySchema RateLimitKey "RateLimitKey"
 
@@ -559,6 +579,7 @@ jobFields =
     <*> opt @UUID "claimedBy"
     <*> prop @Int64 "claimSeq"
     <*> opt @Int32 "archiveFor"
+    <*> opt @RetryBackoff "backoff"
     <*> ( PayloadKeys
             <$> opt @Text "kind"
             <*> opt @RateLimitKey "rateLimit"
@@ -592,6 +613,7 @@ instance (ToSchema payload) => ToSchema (ApiJobWrite payload) where
         <*> opt @DedupKey "dedupKey"
         <*> opt @Int32 "maxAttempts"
         <*> opt @Int32 "archiveFor"
+        <*> opt @RetryBackoff "backoff"
 
 instance (ToSchema payload) => ToSchema (DLQ.DLQJob payload) where
   declareNamedSchema _ =
@@ -629,6 +651,26 @@ instance ToSchema ExtendRequest where
     closedSchema
       "ExtendRequest"
       (ExtendRequest <$> leaseFields <*> within leaseSecondsRange Nothing (prop @Double "leaseSeconds"))
+
+instance ToSchema FailRequest where
+  declareNamedSchema _ =
+    objectSchema "FailRequest" (leaseRequired <> ["error"]) $
+      FailRequest
+        <$> leaseFields
+        <*> prop @Text "error"
+        <*> optWithin retryAfterSecondsRange Nothing (opt @Double "retryAfterSeconds")
+        <*> prop @Bool "retryable"
+
+instance ToSchema ExtendResponse where
+  declareNamedSchema _ =
+    closedSchema "ExtendResponse" (ExtendResponse <$> within leaseSecondsRange Nothing (prop @Double "leaseSeconds"))
+
+instance ToSchema FailResponse where
+  declareNamedSchema _ =
+    objectSchema "FailResponse" ["outcome"] $
+      (\_outcome -> maybe JobDeadLettered JobRetried)
+        <$> inlineProp @Text "outcome" (stringEnum ["retry", "dlq"])
+        <*> opt @Int64 "retryAfterSeconds"
 
 -- | Lease fields at the top level of the request body.
 leaseFields :: Fields JobLease

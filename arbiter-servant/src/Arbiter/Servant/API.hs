@@ -215,15 +215,26 @@ data JobsAPI payload result mode = JobsAPI
           :> ReqBody '[JSON] JobLease
           :> PostNoContent
   -- ^ @POST \/queues\/:queue\/jobs\/:id\/nack@
+  , failClaimedJob
+      :: mode
+        :- Summary "Fail a held job"
+          :> Description
+               "Records the error. The job retries after retryAfterSeconds, or after the backoff of the job when it is absent. A job with no attempts left goes to the DLQ. So does a job whose retryable is false. The response gives the outcome."
+          :> Throws 409 LeaseRefusal
+          :> Capture "id" Int64
+          :> "fail"
+          :> ReqBody '[JSON] FailRequest
+          :> Post '[JSON] FailResponse
+  -- ^ @POST \/queues\/:queue\/jobs\/:id\/fail@
   , extendClaimedJob
       :: mode
         :- Summary "Extend a held lease"
-          :> Description "Sets the lease to expire leaseSeconds from now."
+          :> Description "Sets the lease to expire leaseSeconds from now. The server limits the value and returns the one it used."
           :> Throws 409 LeaseRefusal
           :> Capture "id" Int64
           :> "extend"
           :> ReqBody '[JSON] ExtendRequest
-          :> PostNoContent
+          :> Post '[JSON] ExtendResponse
   -- ^ @POST \/queues\/:queue\/jobs\/:id\/extend@
   , promoteJob
       :: mode

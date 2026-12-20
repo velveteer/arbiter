@@ -1,3 +1,4 @@
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Job records, the enqueue setters, and the lifecycle hook types.
@@ -38,6 +39,7 @@ module Arbiter.Core.Job.Types
   , claimedBy
   , claimSeq
   , archiveFor
+  , backoff
   , payloadKeys
   , defaultJob
   , defaultGroupedJob
@@ -49,9 +51,12 @@ module Arbiter.Core.Job.Types
   , setMaxAttempts
   , setTraceContext
   , setArchiveFor
+  , setBackoff
   , mapPayload
   , defaultMaxAttempts
   , minMaxAttempts
+  , jobMaxAttempts
+  , jobRetryDelay
   , dayRetention
   , isRollup
 
@@ -76,12 +81,14 @@ module Arbiter.Core.Job.Types
   , defaultObservabilityHooks
   , hoistObservabilityHooks
   , andThen
-  , ClaimTime
-  , CurrentTime
-  , StartTime
-  , EndTime
-  , ErrorMsg
-  , BackoffDelay
+  , ClaimEvent (..)
+  , SuccessEvent (..)
+  , FailureEvent (..)
+  , RetryEvent (..)
+  , DeadLetterEvent (..)
+  , CancelEvent (..)
+  , UnavailableEvent (..)
+  , HeartbeatEvent (..)
 
     -- * Internal
 
@@ -110,13 +117,15 @@ import Data.Aeson.Types (Pair)
 import Data.Bifunctor qualified as Bi
 import Data.ByteString.Lazy qualified as BL
 import Data.Int (Int32, Int64)
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (NominalDiffTime, UTCTime)
 import GHC.Generics (Generic)
 import UnliftIO (MonadUnliftIO, withRunInIO)
 
+import Arbiter.Core.Backoff (RetryBackoff, defaultBackoff)
+import Arbiter.Core.Backoff qualified as Backoff
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey, HasConcurrency, RegistryConcurrencyPolicies)
 import Arbiter.Core.Job.Dedup (DedupKey (..), dedupParts)
 import Arbiter.Core.Job.Kind (HasKind (..), constructorKind, constructorKinds)
@@ -128,6 +137,7 @@ import Arbiter.Core.Job.Types.Internal
   , Stored (..)
   , archiveFor
   , attempts
+  , backoff
   , claimSeq
   , claimedBy
   , dedupKey
@@ -188,6 +198,14 @@ defaultMaxAttempts = 10
 minMaxAttempts :: Int32
 minMaxAttempts = 1
 
+-- | The job's own attempt budget, or the default.
+jobMaxAttempts :: JobRead payload -> Int32
+jobMaxAttempts job = fromMaybe defaultMaxAttempts (maxAttempts job)
+
+-- | The wait before a failed job's next attempt, from its own backoff or the default.
+jobRetryDelay :: JobRead payload -> IO NominalDiffTime
+jobRetryDelay job = Backoff.retryDelay (fromMaybe defaultBackoff (backoff job)) (attempts job)
+
 -- | 24h in seconds, a convenience value for 'setArchiveFor'.
 dayRetention :: Int32
 dayRetention = 86400
@@ -236,6 +254,7 @@ instance (FromJSON payload) => FromJSON (JobRead payload) where
       <*> obj .:? "claimedBy"
       <*> obj .: "claimSeq"
       <*> obj .:? "archiveFor"
+      <*> obj .:? "backoff"
       <*> (PayloadKeys <$> obj .:? "kind" <*> obj .:? "rateLimit" <*> obj .:? "concurrency")
 
 instance (ToJSON payload) => ToJSON (JobRead payload) where
@@ -274,6 +293,7 @@ jobReadFields job =
   , "claimedBy" .= claimedBy job
   , "claimSeq" .= claimSeq job
   , "archiveFor" .= archiveFor job
+  , "backoff" .= backoff job
   , "kind" .= jobKind (payloadKeys job)
   , "rateLimit" .= jobRateLimitKey (payloadKeys job)
   , "concurrency" .= jobConcurrencyKey (payloadKeys job)
@@ -304,6 +324,7 @@ defaultJob value =
     , claimedBy = Nothing
     , claimSeq = 0
     , archiveFor = Nothing
+    , backoff = Nothing
     , payloadKeys = ()
     }
 
@@ -344,6 +365,10 @@ setTraceContext value job = job {traceContext = value}
 setArchiveFor :: Maybe Int32 -> JobWrite payload -> JobWrite payload
 setArchiveFor value job = job {archiveFor = value}
 
+-- | Set the retry backoff. 'Nothing' takes 'defaultBackoff'.
+setBackoff :: Maybe RetryBackoff -> JobWrite payload -> JobWrite payload
+setBackoff value job = job {backoff = value}
+
 -- | Transform a job's payload without changing its stored metadata.
 mapPayload
   :: (payload -> payload')
@@ -366,23 +391,65 @@ type JobId = Int64
 -- | The token identifying one claim of a job.
 type ClaimSeq = Int64
 
--- | When the worker thread received the job's batch.
-type ClaimTime = UTCTime
+-- | What 'onJobClaimed' reports.
+newtype ClaimEvent = ClaimEvent
+  { startedAt :: UTCTime
+  -- ^ When the worker thread received the job's batch.
+  }
+  deriving stock (Eq, Show)
 
--- | The worker's clock reading after the extend landed.
-type CurrentTime = UTCTime
+-- | What 'onJobSuccess' reports.
+data SuccessEvent = SuccessEvent
+  { startedAt :: UTCTime
+  -- ^ When the worker thread received the job's batch.
+  , finishedAt :: UTCTime
+  -- ^ When the ack committed.
+  }
+  deriving stock (Eq, Show)
 
--- | When the worker thread received the job's batch.
-type StartTime = UTCTime
+-- | What 'onJobFailure' reports.
+data FailureEvent = FailureEvent
+  { errorMessage :: Text
+  , startedAt :: UTCTime
+  -- ^ When the worker thread received the job's batch.
+  , finishedAt :: UTCTime
+  -- ^ When the handler failed the job.
+  }
+  deriving stock (Eq, Show)
 
--- | For a success, when the ack committed. For a failure, when the handler failed the job.
-type EndTime = UTCTime
+-- | What 'onJobRetry' reports.
+newtype RetryEvent = RetryEvent
+  { retryDelay :: NominalDiffTime
+  -- ^ How long the job waits before the next attempt.
+  }
+  deriving stock (Eq, Show)
 
--- | A failure message.
-type ErrorMsg = Text
+-- | What 'onJobFailedAndMovedToDLQ' reports.
+newtype DeadLetterEvent = DeadLetterEvent
+  { errorMessage :: Text
+  }
+  deriving stock (Eq, Show)
 
--- | How long to wait before the next attempt.
-type BackoffDelay = NominalDiffTime
+-- | What 'onJobCancelled' reports.
+newtype CancelEvent = CancelEvent
+  { errorMessage :: Text
+  }
+  deriving stock (Eq, Show)
+
+-- | What 'onJobUnavailable' reports.
+newtype UnavailableEvent = UnavailableEvent
+  { errorMessage :: Text
+  }
+  deriving stock (Eq, Show)
+
+-- | What 'onJobHeartbeat' reports.
+data HeartbeatEvent = HeartbeatEvent
+  { startedAt :: UTCTime
+  -- ^ When the worker thread received the job's batch.
+  , extendedAt :: UTCTime
+  -- ^ The worker's clock reading after the extend landed.
+  }
+  deriving stock (Eq, Show)
 
 -- | Callbacks fired at each point of a job's lifecycle, for metrics, logging or tracing.
 -- The worker catches an exception thrown inside one and logs it at Warning.
@@ -390,68 +457,65 @@ data ObservabilityHooks m payload = ObservabilityHooks
   { onJobClaimed
       :: (JobPayload payload)
       => JobRead payload
-      -> ClaimTime
+      -> ClaimEvent
       -> m ()
   -- ^ Called when a worker thread starts a claimed job.
   , onJobSuccess
       :: (JobPayload payload)
       => JobRead payload
-      -> StartTime
-      -> EndTime
+      -> SuccessEvent
       -> m ()
   -- ^ Called when the job's ack or spawn commits. In batched mode this can occur while the
   -- handler runs.
   , onJobFailure
       :: (JobPayload payload)
       => JobRead payload
-      -> ErrorMsg
-      -> StartTime
-      -> EndTime
+      -> FailureEvent
       -> m ()
   -- ^ Called after a job handler fails and the job was retried or dead-lettered.
   -- A deliberate cancel reports through 'onJobCancelled'.
   , onJobRetry
       :: (JobPayload payload)
       => JobRead payload
-      -> BackoffDelay
+      -> RetryEvent
       -> m ()
   -- ^ Called when a failed job is successfully scheduled for retry.
   , onJobFailedAndMovedToDLQ
       :: (JobPayload payload)
       => JobRead payload
-      -> ErrorMsg
+      -> DeadLetterEvent
       -> m ()
   -- ^ Called when a worker moves a job to the dead-letter queue after a handler failure.
   -- A reaper sweep or an undecodable row fires no hook.
   , onJobCancelled
       :: (JobPayload payload)
       => JobRead payload
-      -> ErrorMsg
+      -> CancelEvent
       -> m ()
   -- ^ Called when a handler or an operator force-cancel cancelled the job. It also fires
   -- when no rows were deleted.
   , onJobUnavailable
       :: (JobPayload payload)
       => JobRead payload
-      -> ErrorMsg
+      -> UnavailableEvent
       -> m ()
   -- ^ Called when a claimed job went away mid-flight and will not be retried here.
   , onJobHeartbeat
       :: (JobPayload payload)
       => JobRead payload
-      -> CurrentTime
-      -> StartTime
+      -> HeartbeatEvent
       -> m ()
   -- ^ Called after each landed extend, on its own thread. It can overlap an earlier
   -- call for the same job and run after the handler has finished.
   }
 
--- | No-op hooks. Override fields to add observability:
+-- | No-op hooks. Override fields to add observability. The example needs
+-- @OverloadedRecordDot@:
 --
 -- @
 -- myHooks = defaultObservabilityHooks
---   { onJobSuccess = \\job startTime endTime -> do
---       let duration = diffUTCTime endTime startTime
+--   { onJobSuccess = \\job event -> do
+--       let duration = diffUTCTime event.finishedAt event.startedAt
 --       logInfo $ "Job " \<\> show (primaryKey job) \<\> " took " \<\> show duration
 --   }
 -- @
@@ -459,13 +523,13 @@ defaultObservabilityHooks :: (Applicative m) => ObservabilityHooks m payload
 defaultObservabilityHooks =
   ObservabilityHooks
     { onJobClaimed = \_ _ -> pure ()
-    , onJobSuccess = \_ _ _ -> pure ()
-    , onJobFailure = \_ _ _ _ -> pure ()
+    , onJobSuccess = \_ _ -> pure ()
+    , onJobFailure = \_ _ -> pure ()
     , onJobRetry = \_ _ -> pure ()
     , onJobFailedAndMovedToDLQ = \_ _ -> pure ()
     , onJobCancelled = \_ _ -> pure ()
     , onJobUnavailable = \_ _ -> pure ()
-    , onJobHeartbeat = \_ _ _ -> pure ()
+    , onJobHeartbeat = \_ _ -> pure ()
     }
 
 -- | Hooks written in @m@, run in @n@ through the given natural transformation.
@@ -473,14 +537,14 @@ defaultObservabilityHooks =
 hoistObservabilityHooks :: (forall a. m a -> n a) -> ObservabilityHooks m payload -> ObservabilityHooks n payload
 hoistObservabilityHooks nat hooks =
   ObservabilityHooks
-    { onJobClaimed = \job claimTime -> nat (onJobClaimed hooks job claimTime)
-    , onJobSuccess = \job start end -> nat (onJobSuccess hooks job start end)
-    , onJobFailure = \job msg start end -> nat (onJobFailure hooks job msg start end)
-    , onJobRetry = \job delay -> nat (onJobRetry hooks job delay)
-    , onJobFailedAndMovedToDLQ = \job msg -> nat (onJobFailedAndMovedToDLQ hooks job msg)
-    , onJobCancelled = \job msg -> nat (onJobCancelled hooks job msg)
-    , onJobUnavailable = \job msg -> nat (onJobUnavailable hooks job msg)
-    , onJobHeartbeat = \job now start -> nat (onJobHeartbeat hooks job now start)
+    { onJobClaimed = \job event -> nat (onJobClaimed hooks job event)
+    , onJobSuccess = \job event -> nat (onJobSuccess hooks job event)
+    , onJobFailure = \job event -> nat (onJobFailure hooks job event)
+    , onJobRetry = \job event -> nat (onJobRetry hooks job event)
+    , onJobFailedAndMovedToDLQ = \job event -> nat (onJobFailedAndMovedToDLQ hooks job event)
+    , onJobCancelled = \job event -> nat (onJobCancelled hooks job event)
+    , onJobUnavailable = \job event -> nat (onJobUnavailable hooks job event)
+    , onJobHeartbeat = \job event -> nat (onJobHeartbeat hooks job event)
     }
 
 -- | Run both hooks at each lifecycle point, left before right. The right one runs
@@ -488,14 +552,14 @@ hoistObservabilityHooks nat hooks =
 instance (MonadUnliftIO m) => Semigroup (ObservabilityHooks m payload) where
   left <> right =
     ObservabilityHooks
-      { onJobClaimed = \job claimTime -> onJobClaimed left job claimTime `andThen` onJobClaimed right job claimTime
-      , onJobSuccess = \job start end -> onJobSuccess left job start end `andThen` onJobSuccess right job start end
-      , onJobFailure = \job msg start end -> onJobFailure left job msg start end `andThen` onJobFailure right job msg start end
-      , onJobRetry = \job delay -> onJobRetry left job delay `andThen` onJobRetry right job delay
-      , onJobFailedAndMovedToDLQ = \job msg -> onJobFailedAndMovedToDLQ left job msg `andThen` onJobFailedAndMovedToDLQ right job msg
-      , onJobCancelled = \job msg -> onJobCancelled left job msg `andThen` onJobCancelled right job msg
-      , onJobUnavailable = \job msg -> onJobUnavailable left job msg `andThen` onJobUnavailable right job msg
-      , onJobHeartbeat = \job now start -> onJobHeartbeat left job now start `andThen` onJobHeartbeat right job now start
+      { onJobClaimed = \job event -> onJobClaimed left job event `andThen` onJobClaimed right job event
+      , onJobSuccess = \job event -> onJobSuccess left job event `andThen` onJobSuccess right job event
+      , onJobFailure = \job event -> onJobFailure left job event `andThen` onJobFailure right job event
+      , onJobRetry = \job event -> onJobRetry left job event `andThen` onJobRetry right job event
+      , onJobFailedAndMovedToDLQ = \job event -> onJobFailedAndMovedToDLQ left job event `andThen` onJobFailedAndMovedToDLQ right job event
+      , onJobCancelled = \job event -> onJobCancelled left job event `andThen` onJobCancelled right job event
+      , onJobUnavailable = \job event -> onJobUnavailable left job event `andThen` onJobUnavailable right job event
+      , onJobHeartbeat = \job event -> onJobHeartbeat left job event `andThen` onJobHeartbeat right job event
       }
 
 instance (MonadUnliftIO m) => Monoid (ObservabilityHooks m payload) where

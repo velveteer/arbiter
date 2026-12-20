@@ -702,6 +702,72 @@
                 ],
                 "type": "object"
             },
+            "ExtendResponse": {
+                "properties": {
+                    "leaseSeconds": {
+                        "description": "Clamped to 1 to 3600.",
+                        "format": "double",
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "leaseSeconds"
+                ],
+                "type": "object"
+            },
+            "FailRequest": {
+                "properties": {
+                    "claimSeq": {
+                        "format": "int64",
+                        "maximum": 9223372036854775807,
+                        "minimum": -9223372036854775808,
+                        "type": "integer"
+                    },
+                    "claimedBy": {
+                        "$ref": "#/components/schemas/UUID"
+                    },
+                    "error": {
+                        "type": "string"
+                    },
+                    "retryAfterSeconds": {
+                        "description": "Clamped to 0 to 31536000.",
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "retryable": {
+                        "type": "boolean"
+                    }
+                },
+                "required": [
+                    "claimSeq",
+                    "claimedBy",
+                    "error"
+                ],
+                "type": "object"
+            },
+            "FailResponse": {
+                "properties": {
+                    "outcome": {
+                        "enum": [
+                            "retry",
+                            "dlq"
+                        ],
+                        "type": "string"
+                    },
+                    "retryAfterSeconds": {
+                        "format": "int64",
+                        "maximum": 9223372036854775807,
+                        "minimum": -9223372036854775808,
+                        "nullable": true,
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "outcome"
+                ],
+                "type": "object"
+            },
             "GroupSummary": {
                 "properties": {
                     "groupKey": {
@@ -933,6 +999,20 @@
                         "minimum": -2147483648,
                         "type": "integer"
                     },
+                    "backoff": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/RetryBackoff"
+                            },
+                            {
+                                "enum": [
+                                    null
+                                ],
+                                "nullable": true,
+                                "type": "object"
+                            }
+                        ]
+                    },
                     "claimSeq": {
                         "format": "int64",
                         "maximum": 9223372036854775807,
@@ -1138,6 +1218,7 @@
                     "claimedBy",
                     "claimSeq",
                     "archiveFor",
+                    "backoff",
                     "kind",
                     "rateLimit",
                     "concurrency",
@@ -1154,6 +1235,20 @@
                         "minimum": -2147483648,
                         "nullable": true,
                         "type": "integer"
+                    },
+                    "backoff": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/RetryBackoff"
+                            },
+                            {
+                                "enum": [
+                                    null
+                                ],
+                                "nullable": true,
+                                "type": "object"
+                            }
+                        ]
                     },
                     "dedupKey": {
                         "anyOf": [
@@ -1223,6 +1318,20 @@
                         "maximum": 2147483647,
                         "minimum": -2147483648,
                         "type": "integer"
+                    },
+                    "backoff": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/RetryBackoff"
+                            },
+                            {
+                                "enum": [
+                                    null
+                                ],
+                                "nullable": true,
+                                "type": "object"
+                            }
+                        ]
                     },
                     "claimSeq": {
                         "format": "int64",
@@ -1426,6 +1535,7 @@
                     "claimedBy",
                     "claimSeq",
                     "archiveFor",
+                    "backoff",
                     "kind",
                     "rateLimit",
                     "concurrency",
@@ -2032,6 +2142,56 @@
                 },
                 "required": [
                     "runAt"
+                ],
+                "type": "object"
+            },
+            "RetryBackoff": {
+                "description": "Times are in seconds. exponential needs initial, base and cap, linear needs increment and cap, constant needs delay. The default jitter is equal.",
+                "properties": {
+                    "base": {
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "cap": {
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "delay": {
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "increment": {
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "initial": {
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "jitter": {
+                        "enum": [
+                            "none",
+                            "full",
+                            "equal"
+                        ],
+                        "type": "string"
+                    },
+                    "strategy": {
+                        "enum": [
+                            "exponential",
+                            "linear",
+                            "constant"
+                        ],
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "strategy"
                 ],
                 "type": "object"
             },
@@ -3689,7 +3849,7 @@
         },
         "/api/queues/queue/jobs/{id}/extend": {
             "post": {
-                "description": "Sets the lease to expire leaseSeconds from now.",
+                "description": "Sets the lease to expire leaseSeconds from now. The server limits the value and returns the one it used.",
                 "operationId": "queuePostJobsByIdExtend",
                 "parameters": [
                     {
@@ -3714,7 +3874,14 @@
                     }
                 },
                 "responses": {
-                    "204": {
+                    "200": {
+                        "content": {
+                            "application/json;charset=utf-8": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/ExtendResponse"
+                                }
+                            }
+                        },
                         "description": ""
                     },
                     "400": {
@@ -3728,6 +3895,59 @@
                     }
                 },
                 "summary": "Extend a held lease",
+                "tags": [
+                    "queue"
+                ]
+            }
+        },
+        "/api/queues/queue/jobs/{id}/fail": {
+            "post": {
+                "description": "Records the error. The job retries after retryAfterSeconds, or after the backoff of the job when it is absent. A job with no attempts left goes to the DLQ. So does a job whose retryable is false. The response gives the outcome.",
+                "operationId": "queuePostJobsByIdFail",
+                "parameters": [
+                    {
+                        "in": "path",
+                        "name": "id",
+                        "required": true,
+                        "schema": {
+                            "format": "int64",
+                            "maximum": 9223372036854775807,
+                            "minimum": -9223372036854775808,
+                            "type": "integer"
+                        }
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json;charset=utf-8": {
+                            "schema": {
+                                "$ref": "#/components/schemas/FailRequest"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json;charset=utf-8": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/FailResponse"
+                                }
+                            }
+                        },
+                        "description": ""
+                    },
+                    "400": {
+                        "description": "Invalid `body`"
+                    },
+                    "404": {
+                        "description": "`id` not found"
+                    },
+                    "409": {
+                        "description": "This lease does not hold the job, a registered worker holds it, the job is suspended, or the job was force-cancelled."
+                    }
+                },
+                "summary": "Fail a held job",
                 "tags": [
                     "queue"
                 ]

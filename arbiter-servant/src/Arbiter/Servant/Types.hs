@@ -45,6 +45,10 @@ module Arbiter.Servant.Types
   , JobLease (..)
   , AckRequest (..)
   , ExtendRequest (..)
+  , ExtendResponse (..)
+  , FailRequest (..)
+  , FailResponse (..)
+  , retryAfterSecondsRange
 
     -- * Queues and stats
   , StatsResponse (..)
@@ -93,6 +97,7 @@ module Arbiter.Servant.Types
   , GroupSummary (..)
   ) where
 
+import Arbiter.Core.Backoff (RetryBackoff, maxRetryDelay)
 import Arbiter.Core.Concurrency.Stats
   ( ConcurrencyKeyView (..)
   , ConcurrencyPolicyUpdate (..)
@@ -124,6 +129,7 @@ import Data.Aeson
   , pairs
   , withObject
   , withText
+  , (.!=)
   , (.:)
   , (.:?)
   , (.=)
@@ -175,6 +181,7 @@ instance (ToJSON payload) => ToJSON (ApiJobWrite payload) where
       , "dedupKey" .= Arb.dedupKey job
       , "maxAttempts" .= Arb.maxAttempts job
       , "archiveFor" .= Arb.archiveFor job
+      , "backoff" .= Arb.backoff job
       ]
 
 instance (FromJSON payload) => FromJSON (ApiJobWrite payload) where
@@ -187,6 +194,7 @@ instance (FromJSON payload) => FromJSON (ApiJobWrite payload) where
       <*> obj .:? "dedupKey"
       <*> obj .:? "maxAttempts"
       <*> obj .:? "archiveFor"
+      <*> obj .:? "backoff"
 
 -- | A job write from the fields the REST API accepts. A missing priority keeps the
 -- default.
@@ -203,9 +211,11 @@ mkApiJobWrite
   -- ^ Max attempts
   -> Maybe Int32
   -- ^ Archive retention
+  -> Maybe RetryBackoff
   -> ApiJobWrite payload
-mkApiJobWrite payload group priority visibleAt dedup attempts retention =
+mkApiJobWrite payload group priority visibleAt dedup attempts retention backoff =
   ApiJobWrite
+    . Arb.setBackoff backoff
     . Arb.setArchiveFor retention
     . Arb.setMaxAttempts attempts
     . Arb.setDedupKey dedup
@@ -382,6 +392,66 @@ instance FromJSON ExtendRequest where
 
 instance ToJSON ExtendRequest where
   toJSON req = object (jobLeasePairs (erLease req) <> ["leaseSeconds" .= erSeconds req])
+
+-- | The lease that an extend set.
+newtype ExtendResponse = ExtendResponse
+  { leaseSeconds :: Double
+  -- ^ Seconds from now to the end of the lease, after the clamp to 'leaseSecondsRange'.
+  }
+  deriving stock (Eq, Generic, Show)
+  deriving (FromJSON, ToJSON) via Generically ExtendResponse
+
+-- | Bounds on the retry delay a consumer can ask for.
+retryAfterSecondsRange :: (Double, Double)
+retryAfterSecondsRange = (0, realToFrac maxRetryDelay)
+
+-- | A lease and the failure to record for its job.
+data FailRequest = FailRequest
+  { frLease :: JobLease
+  -- ^ The lease. Its fields are flattened into the object.
+  , frError :: Text
+  , frRetryAfter :: Maybe Double
+  -- ^ Retry delay in seconds, in place of the backoff. Clamped to 'retryAfterSecondsRange'.
+  , frRetryable :: Bool
+  -- ^ 'False' sends the job straight to the DLQ. A request that omits it means 'True'.
+  }
+  deriving stock (Eq, Show)
+
+instance FromJSON FailRequest where
+  parseJSON = withObject "FailRequest" $ \obj ->
+    FailRequest
+      <$> parseJSON (Object obj)
+      <*> obj .: "error"
+      <*> obj .:? "retryAfterSeconds"
+      <*> obj .:? "retryable" .!= True
+
+instance ToJSON FailRequest where
+  toJSON req =
+    object $
+      jobLeasePairs (frLease req)
+        <> ["error" .= frError req, "retryable" .= frRetryable req]
+        <> foldMap (\delay -> ["retryAfterSeconds" .= delay]) (frRetryAfter req)
+
+-- | Where a failure report left the job.
+data FailResponse
+  = -- | The job retries after this many seconds.
+    JobRetried Int64
+  | -- | The job is in the DLQ.
+    JobDeadLettered
+  deriving stock (Eq, Show)
+
+instance FromJSON FailResponse where
+  parseJSON = withObject "FailResponse" $ \obj -> do
+    outcome <- obj .: "outcome"
+    case outcome :: Text of
+      "retry" -> JobRetried <$> obj .: "retryAfterSeconds"
+      "dlq" -> pure JobDeadLettered
+      _ -> fail "outcome must be retry or dlq"
+
+instance ToJSON FailResponse where
+  toJSON response = object $ case response of
+    JobRetried seconds -> ["outcome" .= ("retry" :: Text), "retryAfterSeconds" .= seconds]
+    JobDeadLettered -> ["outcome" .= ("dlq" :: Text)]
 
 -- | Rows each maintenance operation touched, and the operations that raised. An
 -- operation in neither was skipped.

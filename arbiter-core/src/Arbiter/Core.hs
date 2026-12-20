@@ -8,6 +8,18 @@ module Arbiter.Core
   , module Arbiter.Core.MonadArbiter
   , module Arbiter.Core.QueueRegistry
 
+    -- * Retry backoff
+  , RetryBackoff (..)
+  , BackoffStrategy (..)
+  , Jitter (..)
+  , ExponentialConfig (..)
+  , LinearConfig (..)
+  , exponentialBackoff
+  , linearBackoff
+  , constantBackoff
+  , withJitter
+  , defaultBackoff
+
     -- * High-level operations
 
     -- | The admin row records share field names with each other and with 'Job'.
@@ -51,6 +63,18 @@ module Arbiter.Core
   , newListener
   ) where
 
+import Arbiter.Core.Backoff
+  ( BackoffStrategy (..)
+  , ExponentialConfig (..)
+  , Jitter (..)
+  , LinearConfig (..)
+  , RetryBackoff (..)
+  , constantBackoff
+  , defaultBackoff
+  , exponentialBackoff
+  , linearBackoff
+  , withJitter
+  )
 import Arbiter.Core.CronSchedule
   ( effectiveExpression
   , effectiveOverlap

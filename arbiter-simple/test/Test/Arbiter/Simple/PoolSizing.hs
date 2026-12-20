@@ -16,7 +16,6 @@ import Arbiter.Worker
   ( poolConfigForWorkers
   , runWorkerPoolsIn
   )
-import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config
   ( WorkerConfig (..)
   , batchedWorkerConfig
@@ -118,7 +117,7 @@ spec connStr = do
             handler _conn _job = liftIO $ bumpRef ref
         config <- transactionalWorkerConfig sizedWorkers handler
         sizedRef <- newIORef (Nothing :: Maybe PoolConfig)
-        let pools = config {pollInterval = 0.2, jitter = NoJitter}
+        let pools = config {pollInterval = 0.2}
             sizedWorkerRun =
               runWorkerPoolsIn
                 ( \poolCfg body -> do

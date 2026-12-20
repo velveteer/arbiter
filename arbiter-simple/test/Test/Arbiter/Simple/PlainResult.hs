@@ -25,7 +25,6 @@ import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
 import Arbiter.Test.Poll (waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup (addQueueTable, cleanupData, setupOnce, withConn)
 import Arbiter.Worker (mergedChildResults)
-import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
   , WorkerConfig (..)
@@ -100,7 +99,7 @@ spec connStr =
             traverse_
               (\name -> void $ HL.insertJob (setArchiveFor (Just dayRetention) $ defaultJob (NoResultTask name)))
               ["a", "b", "c"]
-          withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1, jitter = NoJitter}) $ \_ ->
+          withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1}) $ \_ ->
             waitUntil 10_000 $ (== 3) <$> readIORef ackedRef
           readIORef ackedRef >>= (`shouldBe` 3)
           runSimpleDb env (HL.countJobs @NoResultPayload) `shouldReturn` 0
@@ -136,7 +135,7 @@ spec connStr =
           void
             $ runSimpleDb env
             $ HL.insertJob (setArchiveFor (Just dayRetention) $ defaultJob (PlainResultTask "archived"))
-          withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1, jitter = NoJitter}) $ \_ ->
+          withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1}) $ \_ ->
             waitUntil 10_000 $ do
               arch <- runSimpleDb env $ HL.listArchiveJobs @PlainResultPayload 100 0
               pure (any ((== PlainResultTask "archived") . payload . Archive.jobSnapshot) arch)
@@ -173,7 +172,7 @@ spec connStr =
             $ HL.insertJobTree
             $ defaultJob (PlainResultTask "parent")
               <~~ (defaultJob (PlainResultTask "kid1") :| [defaultJob (PlainResultTask "kid2")])
-          withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1, jitter = NoJitter}) $ \_ ->
+          withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1}) $ \_ ->
             waitUntil 10_000 $ isJust <$> readIORef mergedRef
           readIORef mergedRef >>= (`shouldBe` Just ["from-kid1", "from-kid2"])
       it "a spawn round reads only the children it spawned" $ do
@@ -200,7 +199,7 @@ spec connStr =
                     PlainResultTask name -> ackWith cbs job ["from-" <> name]
           cfg <- batchedWorkerConfig 1 10 handler
           void $ runSimpleDb env $ HL.insertJob (defaultJob (PlainResultTask "acc-root"))
-          withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1, jitter = NoJitter}) $ \_ ->
+          withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1}) $ \_ ->
             waitUntil 15_000 $ isJust <$> readIORef mergedRef
           readIORef mergedRef >>= (`shouldBe` Just ["from-acc-b"])
   where

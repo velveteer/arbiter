@@ -37,7 +37,7 @@ import Arbiter.Core.Job.Types (JobRead, Stored)
 import Arbiter.Core.Sql.Insert (RowEdit (..), editJoin)
 import Arbiter.Core.Sql.Jobs (countWhereSQL, dlqCarriedCols, jobReadColumns, requeuedCols, requeuedValsEditing)
 import Arbiter.Core.Sql.QQ (sql)
-import Arbiter.Core.Sql.Query (Query, mwhen, rows)
+import Arbiter.Core.Sql.Query (Query, rows)
 import Arbiter.Core.Sql.Tree (childDescendantsCte, lockedByIdsCte)
 import Arbiter.Core.SqlLiterals (attemptsSpentSQL, intLiteral, lockGroupKeyOnConflictSQL)
 
@@ -45,10 +45,12 @@ import Arbiter.Core.SqlLiterals (attemptsSpentSQL, intLiteral, lockGroupKeyOnCon
 allDLQColumns :: Text
 allDLQColumns = joinColumns (codecColumns (dlqRowCodec ""))
 
--- | Whether a DLQ move re-checks the attempt budget it was selected on.
+-- | What a DLQ move checks in addition to the claim token.
 data DLQMove
   = -- | Move the job without a re-check.
     MoveNow
+  | -- | Move the job only while its claim is not released.
+    MoveIfHeld
   | -- | Move the job only while it is still unsuspended, uncancelled, visible and out of attempts.
     MoveIfExhausted
   deriving stock (Eq, Show)
@@ -67,16 +69,19 @@ sweepableGuard =
 movableRollupsSQL :: SchemaName -> TableName -> DLQMove -> [Int64] -> [Int64] -> Query Int64
 movableRollupsSQL schemaName tableName move ids cseqs =
   let tbl = jobQueueTable schemaName tableName
-      exhausted = stillExhausted move
+      guard = moveGuard move
    in [sql|
         SELECT @{id :: CInt8} FROM ${tbl}
         WHERE (id, claim_seq) IN (SELECT * FROM unnest(#{ids :: [CInt8]}::bigint[], #{cseqs :: [CInt8]}::bigint[]))
-          AND parent_state IS NOT NULL ${exhausted}
+          AND parent_state IS NOT NULL ${guard}
       |]
 
--- | The re-check a 'MoveIfExhausted' adds.
-stillExhausted :: DLQMove -> Text
-stillExhausted move = mwhen (move == MoveIfExhausted) [text|AND ${sweepableGuard}|]
+-- | The condition that a move adds to the claim token.
+moveGuard :: DLQMove -> Text
+moveGuard move = case move of
+  MoveNow -> ""
+  MoveIfHeld -> "AND claimed_by IS NOT NULL"
+  MoveIfExhausted -> [text|AND ${sweepableGuard}|]
 
 -- | Move a job to the DLQ in one statement. Copy the carried job columns
 -- ('Arbiter.Core.Sql.Jobs.dlqCarriedCols') and the failure message.
@@ -84,11 +89,11 @@ moveToDLQSQL :: SchemaName -> TableName -> DLQMove -> Int64 -> Int64 -> Text -> 
 moveToDLQSQL schemaName tableName move jobId cseq errorMsg =
   let tbl = jobQueueTable schemaName tableName
       dlqTbl = jobQueueDLQTable schemaName tableName
-      exhausted = stillExhausted move
+      guard = moveGuard move
    in [sql|
         WITH deleted_job AS (
           DELETE FROM ${tbl}
-          WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8} ${exhausted}
+          WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8} ${guard}
           RETURNING *
         ),
         inserted_dlq AS (

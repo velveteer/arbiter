@@ -1,5 +1,6 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE UndecidableInstances #-}
 
@@ -38,6 +39,7 @@ import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistryTables (..), SpecName, SpecPayload, SpecResult)
 import Arbiter.Core.Queues qualified as Queues
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..))
+import Arbiter.Core.Sql.DLQ (DLQMove (MoveIfHeld))
 import Arbiter.Core.Sql.Jobs (ArchiveSortColumn, DLQSortColumn, JobFilter (..), JobSortColumn, SortDir)
 import Arbiter.Core.Trace (withPublishSpan)
 import Arbiter.Worker (runMaintenancePass, storeEncodedResult)
@@ -311,6 +313,7 @@ jobsServer table config =
     , resumeJob = resumeJobHandler table config
     , ackClaimedJob = ackClaimedJobHandler @result table config
     , nackClaimedJob = nackClaimedJobHandler table config
+    , failClaimedJob = failClaimedJobHandler table config
     , extendClaimedJob = extendClaimedJobHandler table config
     }
 
@@ -841,7 +844,7 @@ claimJobsHandler
 claimJobsHandler tableName config req = liftIO $ do
   let schemaName = serverSchema config
       wanted = clamp claimJobsRange (fromMaybe defaultClaimJobs (maxJobs req))
-      leaseSecs = realToFrac (clamp leaseSecondsRange (fromMaybe defaultLeaseSeconds (leaseSeconds req)))
+      leaseSecs = realToFrac (clamp leaseSecondsRange (fromMaybe defaultLeaseSeconds req.leaseSeconds))
   claimant <- UUID.nextRandom
   claimed <- runDb config $ do
     mQueue <- Ops.getQueue schemaName tableName
@@ -879,7 +882,7 @@ ackClaimedJobHandler tableName config jobId req =
     withDbTransaction $ do
       rows <- Ops.ackJob schemaName tableName job
       when (rows > 0) $ storeEncodedResult job (arResult req >>= encodeJobResult)
-      pure rows
+      pure (landed NoContent rows)
 
 -- | Restore the attempt used by a claim. The job becomes available when its
 -- lease expires.
@@ -893,7 +896,43 @@ nackClaimedJobHandler
   -> Handler NoContent
 nackClaimedJobHandler tableName config jobId lease =
   withHeldJob tableName config jobId lease $ \schemaName job ->
-    Ops.nackJob schemaName tableName Nothing job
+    landed NoContent <$> Ops.nackJob schemaName tableName Nothing job
+
+-- | Record a held job's failure. Retry it, or move it to the DLQ when it is permanent
+-- or out of attempts.
+failClaimedJobHandler
+  :: forall m
+   . (MonadArbiter m)
+  => Text
+  -> ArbiterServerConfig m
+  -> Int64
+  -> FailRequest
+  -> Handler FailResponse
+failClaimedJobHandler tableName config jobId req =
+  withHeldJob tableName config jobId (frLease req) settle
+  where
+    settle schemaName job
+      | Job.suspended job = pure Nothing
+      | not (frRetryable req) || Job.attempts job >= Job.jobMaxAttempts job =
+          landed JobDeadLettered
+            <$> Ops.moveToDLQFields
+              Ops.TakeLocks
+              MoveIfHeld
+              schemaName
+              tableName
+              (frError req)
+              Ops.DLQMoveTarget
+                { Ops.moveJobId = Job.primaryKey job
+                , Ops.moveClaimSeq = Job.claimSeq job
+                , Ops.moveParentId = Job.parentId job
+                }
+      | otherwise = do
+          delay <- case frRetryAfter req of
+            Just seconds -> pure (realToFrac (clamp retryAfterSecondsRange seconds))
+            Nothing -> liftIO (Job.jobRetryDelay job)
+          let seconds = ceiling delay
+          landed (JobRetried seconds)
+            <$> Ops.updateJobForRetry schemaName tableName (fromIntegral seconds) (frError req) job
 
 -- | Set a held HTTP lease to end the requested time from now.
 extendClaimedJobHandler
@@ -903,25 +942,32 @@ extendClaimedJobHandler
   -> ArbiterServerConfig m
   -> Int64
   -> ExtendRequest
-  -> Handler NoContent
+  -> Handler ExtendResponse
 extendClaimedJobHandler tableName config jobId req =
   withHeldJob tableName config jobId (erLease req) $ \schemaName job ->
-    Ops.setVisibilityTimeout schemaName tableName (realToFrac (clamp leaseSecondsRange (erSeconds req))) job
+    landed (ExtendResponse granted) <$> Ops.setVisibilityTimeout schemaName tableName (realToFrac granted) job
+  where
+    granted = clamp leaseSecondsRange (erSeconds req)
+
+-- | The reply to a write that touched a row.
+landed :: reply -> Int64 -> Maybe reply
+landed reply rowsAffected = reply <$ guard (rowsAffected > 0)
 
 -- | Finalize the job identified by a lease. Refuse a lease that the caller no
 -- longer holds or a lease held by a registered worker. Each statement checks the claim
--- sequence and writes no change after a lease is lost.
+-- sequence and writes no change after a lease is lost. 'Nothing' from @finalize@ means
+-- that it wrote no row.
 withHeldJob
-  :: forall (payload :: Type) m
+  :: forall (payload :: Type) reply m
    . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
   -> JobLease
-  -> (Text -> Job.JobRead (Job.Stored payload) -> m Int64)
-  -> Handler NoContent
+  -> (Text -> Job.JobRead (Job.Stored payload) -> m (Maybe reply))
+  -> Handler reply
 withHeldJob tableName config jobId lease finalize =
-  noContentOr
+  either throwError pure
     =<< runDb config (Ops.getJobById @_ @payload schemaName tableName jobId >>= maybe (pure notFound) finalizeHeld)
   where
     schemaName = serverSchema config
@@ -935,10 +981,10 @@ withHeldJob tableName config jobId lease finalize =
           if pooled
             then pure (refuse "Job is held by a registered worker")
             else decide job <$> finalize schemaName job
-    decide job rowsAffected
-      | rowsAffected > 0 = Right ()
-      | Job.suspended job = refuse "Job is suspended"
-      | otherwise = refuse "Lease no longer held"
+    decide job = maybe (Left (lost job)) Right
+    lost job
+      | Job.suspended job = conflict "Job is suspended"
+      | otherwise = conflict "Lease no longer held"
 
 -- | Maintenance API handler.
 maintenanceServer

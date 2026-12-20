@@ -6,6 +6,7 @@
 
 module Test.Arbiter.Servant.API (spec) where
 
+import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, withJitter)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyPoliciesTable)
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Exceptions (ParsingException (..))
@@ -28,11 +29,13 @@ import Arbiter.Core.Job.Types
   , defaultJob
   , groupKey
   , jobKind
+  , lastError
   , notVisibleUntil
   , payload
   , payloadKeys
   , primaryKey
   , setArchiveFor
+  , setBackoff
   , setDedupKey
   , setMaxAttempts
   , setNotVisibleUntil
@@ -47,10 +50,10 @@ import Arbiter.Simple (createSimpleEnvWithPool, runSimpleDb)
 import Arbiter.Test.RateLimit (RLPayload (..), RLReg, rateLimitTable, setupRateLimitPolicy)
 import Arbiter.Test.Setup (cleanupData, createSharedPool, setupOnce, truncateToMicros)
 import Arbiter.Worker.Logger (LogConfig (..), LogDestination (..), defaultLogConfig)
-import Control.Concurrent (forkIO, killThread)
-import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
-import Control.Exception (finally)
-import Control.Monad (void)
+import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Exception (SomeException, finally, throwIO, try)
+import Control.Monad (unless, void)
 import Data.Aeson (FromJSON, ToJSON, Value (..), decode, encode, object, toJSON, (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.QQ.Simple (aesonQQ)
@@ -74,7 +77,7 @@ import Data.Time (NominalDiffTime, addUTCTime, getCurrentTime)
 import Data.UUID.Types qualified as UUID
 import Database.PostgreSQL.Simple qualified as PG
 import GHC.Generics (Generic)
-import Network.HTTP.Types (status200, status204, status400, status404, status409)
+import Network.HTTP.Types (Status, status200, status204, status400, status404, status409)
 import Network.Wai (defaultRequest, pathInfo, requestMethod, responseToStream)
 import Network.Wai.Internal (ResponseReceived (..))
 import System.Timeout (timeout)
@@ -94,6 +97,8 @@ import Arbiter.Servant.Types
   , BatchRetryResponse (..)
   , ClaimResponse (ClaimResponse)
   , DLQResponse
+  , ExtendRequest (..)
+  , FailRequest (..)
   , GroupSummary (..)
   , GroupsResponse
   , JobLease (..)
@@ -136,6 +141,13 @@ ackPath = jobVerbPath "ack"
 nackPath :: JobRead ServantTestPayload -> ByteString
 nackPath = jobVerbPath "nack"
 
+failPath :: JobRead ServantTestPayload -> ByteString
+failPath = jobVerbPath "fail"
+
+-- | A retryable failure that takes the default backoff.
+toFailure :: JobRead ServantTestPayload -> Text -> FailRequest
+toFailure job msg = FailRequest {frLease = jobLease job, frError = msg, frRetryAfter = Nothing, frRetryable = True}
+
 jobVerbPath :: Text -> JobRead ServantTestPayload -> ByteString
 jobVerbPath verb job =
   TE.encodeUtf8 $
@@ -152,6 +164,14 @@ rowPath collection rowId verb = queuePath (collection <> "/" <> T.pack (show row
 -- | How long the event-stream test waits for each chunk.
 streamChunkTimeoutMicros :: Int
 streamChunkTimeoutMicros = 5_000_000
+
+-- | How often a racing test looks for blocked requests.
+lockPollMicros :: Int
+lockPollMicros = 5_000
+
+-- | How long a racing test waits for its requests to block.
+raceTimeoutMicros :: Int
+raceTimeoutMicros = 10_000_000
 
 -- | A row ID that no test inserts.
 absentJobId :: Int64
@@ -236,6 +256,36 @@ spec connStr = do
               )
               (PG.Only jobId)
           pure marked
+
+      awaitBlocked :: Int -> IO ()
+      awaitBlocked wanted = do
+        [PG.Only blocked] <-
+          withResource sharedPool $ \conn ->
+            PG.query_
+              conn
+              "SELECT count(*)::int FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
+        unless (blocked >= wanted) $ threadDelay lockPollMicros >> awaitBlocked wanted
+
+      -- The statuses of two requests that both wait on one row's lock, in order.
+      racedOnRow :: Int64 -> WaiSession () SResponse -> WaiSession () SResponse -> IO (Status, Status)
+      racedOnRow jobId firstRequest secondRequest = do
+        let start session answer = void . forkIO $ try (runWaiSession session app) >>= putMVar answer
+            statusOf answer = either (throwIO @SomeException) (pure . simpleStatus) =<< takeMVar answer
+        firstAnswer <- newEmptyMVar
+        secondAnswer <- newEmptyMVar
+        blocked <- withResource sharedPool $ \conn -> PG.withTransaction conn $ do
+          _ :: [PG.Only Int64] <-
+            PG.query
+              conn
+              (fromString . T.unpack $ "SELECT id FROM " <> Schema.jobQueueTable testSchema testTable <> " WHERE id = ? FOR UPDATE")
+              (PG.Only jobId)
+          timeout raceTimeoutMicros $ do
+            start firstRequest firstAnswer
+            awaitBlocked 1
+            start secondRequest secondAnswer
+            awaitBlocked 2
+        blocked `shouldBe` Just ()
+        (,) <$> statusOf firstAnswer <*> statusOf secondAnswer
 
       corruptPayload :: Text -> Text -> Int64 -> IO ()
       corruptPayload tbl idColumn jobId =
@@ -1613,6 +1663,112 @@ spec connStr = do
         Just back :: Maybe (JobRead (Stored ServantTestPayload)) <-
           runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (primaryKey job)
         attempts back `shouldBe` attempts job - 1
+
+    let claimOne write = do
+          liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob write
+          head . decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
+        stored :: JobRead ServantTestPayload -> WaiSession () (Maybe (JobRead (Stored ServantTestPayload)))
+        stored job = liftIO $ runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (primaryKey job)
+        deadLettered = do
+          page :: DLQResponse ServantTestPayload <- liftIO . decodeBody =<< get (queuePath "dlq")
+          pure [(primaryKey snapshot, lastError snapshot) | DLQJob {jobSnapshot = snapshot} <- pageItems page]
+
+    it "POST /:id/fail records the error and spends the attempt" $ do
+      job <- claimOne (defaultJob (TestMessage "fail me"))
+
+      postJson (failPath job) (encode (toFailure job "boom")) `shouldRespondWith` 200
+
+      Just back <- stored job
+      liftIO $ do
+        lastError back `shouldBe` Just "boom"
+        attempts back `shouldBe` attempts job
+        claimedBy back `shouldBe` Nothing
+
+    it "POST /:id/fail retries after the backoff the job was enqueued with" $ do
+      postJson
+        (queuePath "jobs")
+        ( encode
+            (ApiJobWrite (setBackoff (Just (withJitter NoJitter (constantBackoff 600))) (defaultJob (TestMessage "own backoff"))))
+        )
+        `shouldRespondWith` 200
+      job <- head . decodeClaim <$> postJson (queuePath "claim") "{\"maxJobs\":1}"
+      failedAt <- liftIO getCurrentTime
+
+      postJson (failPath job) (encode (toFailure job "boom")) `shouldRespondWith` 200
+
+      Just back <- stored job
+      liftIO $ notVisibleUntil back `shouldSatisfy` maybe False (>= addUTCTime (600 - clockSlack) failedAt)
+
+    it "POST /:id/fail retries after the delay it carries" $ do
+      job <- claimOne (defaultJob (TestMessage "fail later"))
+      failedAt <- liftIO getCurrentTime
+
+      postJson (failPath job) (encode ((toFailure job "busy") {frRetryAfter = Just 600}))
+        `shouldRespondWith` jsonMatch [aesonQQ|{"outcome": "retry", "retryAfterSeconds": 600}|]
+
+      Just back <- stored job
+      liftIO $ notVisibleUntil back `shouldSatisfy` maybe False (>= addUTCTime (600 - clockSlack) failedAt)
+
+    it "POST /:id/fail dead-letters the last attempt with its error" $ do
+      job <- claimOne (setMaxAttempts (Just 1) (defaultJob (TestMessage "last try")))
+
+      postJson (failPath job) (encode (toFailure job "boom")) `shouldRespondWith` 200
+
+      moved <- deadLettered
+      liftIO $ moved `shouldBe` [(primaryKey job, Just "boom")]
+
+    it "POST /:id/fail dead-letters a failure that is not retryable" $ do
+      job <- claimOne (defaultJob (TestMessage "corrupt"))
+
+      postJson (failPath job) (encode ((toFailure job "corrupt") {frRetryable = False}))
+        `shouldRespondWith` jsonMatch [aesonQQ|{"outcome": "dlq"}|]
+
+      moved <- deadLettered
+      liftIO $ moved `shouldBe` [(primaryKey job, Just "corrupt")]
+
+    it "POST /:id/fail refuses a lease that already reported" $ do
+      job <- claimOne (defaultJob (TestMessage "fail twice"))
+      let body = encode (toFailure job "boom")
+
+      postJson (failPath job) body `shouldRespondWith` 200
+      postJson (failPath job) body `shouldRespondWith` 409
+
+    it "POST /:id/fail records one of two reports that race on a lease" $ do
+      job <- claimOne (defaultJob (TestMessage "fail race"))
+      let body = encode (toFailure job "boom")
+
+      statuses <- liftIO $ racedOnRow (primaryKey job) (postJson (failPath job) body) (postJson (failPath job) body)
+
+      liftIO $ statuses `shouldBe` (status200, status409)
+
+    it "POST /:id/fail keeps a job that a racing report already released" $ do
+      job <- claimOne (defaultJob (TestMessage "fail race to the DLQ"))
+      let report retryable = postJson (failPath job) (encode ((toFailure job "boom") {frRetryable = retryable}))
+
+      statuses <- liftIO $ racedOnRow (primaryKey job) (report True) (report False)
+
+      moved <- deadLettered
+      liftIO $ (statuses, moved) `shouldBe` ((status200, status409), [])
+
+    it "POST /:id/extend keeps the retry time of a racing failure report" $ do
+      job <- claimOne (defaultJob (TestMessage "extend race"))
+      failedAt <- liftIO getCurrentTime
+      let failing = postJson (failPath job) (encode ((toFailure job "busy") {frRetryAfter = Just 600}))
+          extending = postJson (jobVerbPath "extend" job) (encode ExtendRequest {erLease = jobLease job, erSeconds = 30})
+
+      (_, extended) <- liftIO $ racedOnRow (primaryKey job) failing extending
+
+      Just back <- stored job
+      liftIO $ do
+        extended `shouldBe` status409
+        notVisibleUntil back `shouldSatisfy` maybe False (>= addUTCTime (600 - clockSlack) failedAt)
+
+    it "POST /:id/extend reports the lease it set" $ do
+      job <- claimOne (defaultJob (TestMessage "extend me"))
+      let extend seconds = postJson (jobVerbPath "extend" job) (encode ExtendRequest {erLease = jobLease job, erSeconds = seconds})
+
+      extend 120 `shouldRespondWith` jsonMatch [aesonQQ|{"leaseSeconds": 120}|]
+      extend 7200 `shouldRespondWith` jsonMatch [aesonQQ|{"leaseSeconds": 3600}|]
 
     it "POST /maintenance runs a pass" $ do
       response <- post "/api/maintenance" ""

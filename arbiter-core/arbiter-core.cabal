@@ -48,6 +48,7 @@ library
     Arbiter.Concurrency
     Arbiter.Core
     Arbiter.Core.Admission
+    Arbiter.Core.Backoff
     Arbiter.Core.Backend
     Arbiter.Core.Codec
     Arbiter.Core.Concurrency.Schema
@@ -124,6 +125,7 @@ library
     , hs-opentelemetry-propagator-w3c  >=1.0  && <1.1
     , mtl                              >=2.2  && <2.4
     , neat-interpolation               >=0.5  && <0.6
+    , random                           >=1.2  && <1.4
     , resource-pool                    >=0.4  && <0.6
     , selective                        >=0.5  && <0.8
     , stm                              >=2.5  && <2.6
@@ -139,6 +141,7 @@ test-suite arbiter-core-tests
   type:           exitcode-stdio-1.0
   hs-source-dirs: test
   main-is:        Spec.hs
+  other-modules:  Test.Arbiter.Core.Backoff
   build-depends:
     , aeson         >=2.2  && <2.4
     , arbiter-core

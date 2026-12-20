@@ -65,7 +65,8 @@ module Arbiter.Core.Codec
   ) where
 
 import Control.Applicative.Free.Final (Ap, liftAp, runAp, runAp_)
-import Data.Aeson (Value)
+import Data.Aeson (Value, parseJSON, toJSON)
+import Data.Aeson.Types (parseMaybe)
 import Data.Int (Int32, Int64)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -74,6 +75,7 @@ import Data.Time (UTCTime)
 import Data.UUID.Types (UUID)
 
 import Arbiter.Core.Admission (splitPrefixedSuffix)
+import Arbiter.Core.Backoff (RetryBackoff)
 import Arbiter.Core.Concurrency.Spec (toConcurrencyKey)
 import Arbiter.Core.Concurrency.Stats (ConcurrencyKeyView (..), ConcurrencyPolicyView (..))
 import Arbiter.Core.CronSchedule (CronScheduleRow (..))
@@ -310,6 +312,7 @@ jobCodecWith idColumn queueName =
     <*> ro (ncol "claimed_by" CUuid)
     <*> ro (col "claim_seq" CInt8)
     <*> lmap (JT.archiveFor . sourceJob) (rwN "archive_for" CInt4)
+    <*> backoffCodec
     <*> lmap (\source -> (sourceEncoded source, sourceColumns source)) payloadWriteCodec
 
 -- | Decoder for a main-table job row.
@@ -321,6 +324,10 @@ traceCodec =
   toTraceContext
     <$> lmap (fmap JT.traceparent . JT.traceContext . sourceJob) (rwN "traceparent" CText)
     <*> lmap ((JT.tracestate =<<) . JT.traceContext . sourceJob) (rwN "tracestate" CText)
+
+-- | A stored backoff that does not decode reads as none.
+backoffCodec :: Codec (JobWriteSource payload) (Maybe RetryBackoff)
+backoffCodec = (parseMaybe parseJSON =<<) <$> lmap (fmap toJSON . JT.backoff . sourceJob) (rwN "backoff" CJsonb)
 
 dedupCodec :: Codec (JobWriteSource payload) (Maybe DedupKey)
 dedupCodec =

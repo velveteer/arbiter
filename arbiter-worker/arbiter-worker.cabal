@@ -45,7 +45,6 @@ library
   hs-source-dirs:  src
   exposed-modules:
     Arbiter.Worker
-    Arbiter.Worker.BackoffStrategy
     Arbiter.Worker.Config
     Arbiter.Worker.Batch
     Arbiter.Worker.Cron
@@ -88,7 +87,6 @@ library
     , io-classes:si-timers  >=1.11 && <1.12
     , monad-logger          >=0.3  && <0.4
     , monad-logger-aeson    >=0.4  && <0.5
-    , random                >=1.2  && <1.4
     , text                  >=1.2  && <2.2
     , time                  >=1.12 && <1.17
     , transformers          >=0.5  && <0.7
@@ -103,7 +101,6 @@ test-suite arbiter-worker-tests
   main-is:        Spec.hs
   ghc-options:    -threaded -rtsopts -with-rtsopts=-N
   other-modules:
-    Test.Arbiter.Worker.BackoffStrategy
     Test.Arbiter.Worker.BatchSim
     Test.Arbiter.Worker.Cron
     Test.Arbiter.Worker.Fixtures

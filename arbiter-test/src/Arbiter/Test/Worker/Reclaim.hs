@@ -61,8 +61,8 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
 
         let hooks =
               defaultObservabilityHooks
-                { onJobSuccess = \_ _ _ -> liftIO $ bumpRef successCalls
-                , onJobFailure = \_ _ _ _ -> liftIO $ bumpRef failureCalls
+                { onJobSuccess = \_ _ -> liftIO $ bumpRef successCalls
+                , onJobFailure = \_ _ -> liftIO $ bumpRef failureCalls
                 , onJobUnavailable = \_ _ -> liftIO $ bumpRef unavailableCalls
                 }
 
@@ -103,8 +103,8 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
 
         let hooks =
               defaultObservabilityHooks
-                { onJobSuccess = \_ _ _ -> liftIO $ bumpRef successCalls
-                , onJobFailure = \_ _ _ _ -> liftIO $ bumpRef failureCalls
+                { onJobSuccess = \_ _ -> liftIO $ bumpRef successCalls
+                , onJobFailure = \_ _ -> liftIO $ bumpRef failureCalls
                 }
 
         void
@@ -174,8 +174,8 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
 
         let hooks =
               defaultObservabilityHooks
-                { onJobSuccess = \_ _ _ -> liftIO $ bumpRef processedCount
-                , onJobFailure = \_ _ _ _ -> liftIO $ bumpRef processedCount
+                { onJobSuccess = \_ _ -> liftIO $ bumpRef processedCount
+                , onJobFailure = \_ _ -> liftIO $ bumpRef processedCount
                 }
 
         runM env $

@@ -40,6 +40,7 @@ import Arbiter.Core.Sql.Stats (allQueueStatsSQL, getQueueStatsSQL)
 import Arbiter.Core.Sql.Tree (lockJobTreesFromRootSQL)
 import Arbiter.Core.Sql.Workers (workerColumnList)
 import Arbiter.Core.Worker (WorkerHealth (Live), workerHealthFromText)
+import Test.Arbiter.Core.Backoff qualified as Backoff
 
 -- | A short tag per parameter. Tests assert the encoders and their order.
 paramTags :: [SomeParam] -> [Text]
@@ -183,6 +184,8 @@ noGates = ClaimAdmission {admitRateLimited = False, admitConcurrent = False}
 
 main :: IO ()
 main = hspec $ do
+  Backoff.spec
+
   describe "job status decoding" $ do
     it "accepts a known status" $
       jobStatusFromText "ready" `shouldBe` Right Ready

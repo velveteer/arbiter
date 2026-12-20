@@ -560,7 +560,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         successRef <- newIORef ([] :: [payload])
         let hooks =
               defaultObservabilityHooks
-                { onJobSuccess = \job _ _ -> liftIO $ atomicModifyIORef' successRef $ \seen -> (payload job : seen, ())
+                { onJobSuccess = \job _ -> liftIO $ atomicModifyIORef' successRef $ \seen -> (payload job : seen, ())
                 }
         let batchHandler jobs cbs = do
               let batchJobs = toList jobs

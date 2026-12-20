@@ -23,6 +23,7 @@ module Arbiter.Core.Job.Schema
   , addClaimedByColumnSQL
   , addCancelRequestedAtColumnSQL
   , addArchiveForColumnSQL
+  , addBackoffColumnSQL
   , setMaxAttemptsDefaultSQL
 
     -- * Index creation SQL
@@ -315,6 +316,11 @@ addClaimSeqColumnSQL schemaName tableName =
 addKindColumnSQL :: SchemaName -> TableName -> Text
 addKindColumnSQL schemaName tableName =
   addJobColumnsSQL schemaName tableName ["kind TEXT"]
+
+-- | Add the retry backoff to a queue's three job tables.
+addBackoffColumnSQL :: SchemaName -> TableName -> Text
+addBackoffColumnSQL schemaName tableName =
+  addJobColumnsSQL schemaName tableName ["backoff JSONB"]
 
 -- | Idempotent migration adding the @claimed_by@ column to a queue's job and DLQ tables.
 addClaimedByColumnSQL :: SchemaName -> TableName -> Text

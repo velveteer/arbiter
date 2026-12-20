@@ -69,6 +69,7 @@ import Arbiter.Core.Job.Schema
   ( SchemaName
   , TableName
   , addArchiveForColumnSQL
+  , addBackoffColumnSQL
   , addCancelRequestedAtColumnSQL
   , addClaimSeqColumnSQL
   , addClaimedByColumnSQL
@@ -1105,6 +1106,7 @@ jobQueueMigrationsForTable schemaName tableName admission =
       , script "create-groups-trigger-functions-v14" createGroupsTriggerFunctionsSQL
       , script "create-groups-triggers" createGroupsTriggersSQL
       , script "add-kind-column" addKindColumnSQL
+      , script "add-backoff-column" addBackoffColumnSQL
       ]
     concurrencyTriggers
       | tableConcurrency admission =

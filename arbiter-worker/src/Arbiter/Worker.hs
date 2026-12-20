@@ -26,7 +26,6 @@ module Arbiter.Worker
   , WorkerConfigException (..)
   , WorkerPoolCrashed (..)
   , validateWorkerConfig
-  , module Arbiter.Worker.BackoffStrategy
 
     -- * Batch callbacks
   , BatchCallbacks (..)
@@ -72,7 +71,6 @@ module Arbiter.Worker
 
 import Arbiter.Core.JobResult
 
-import Arbiter.Worker.BackoffStrategy
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
   , HandlerMode (..)

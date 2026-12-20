@@ -12,8 +12,6 @@ module Arbiter.Worker.Config
       , jobHeartbeatInterval
       , maxJobDuration
       , workerHeartbeatInterval
-      , backoffStrategy
-      , jitter
       , observabilityHooks
       , livenessFile
       , gracefulShutdownTimeout
@@ -94,7 +92,6 @@ import UnliftIO (MonadUnliftIO)
 import UnliftIO.STM (TMVar, TVar, newEmptyTMVarIO, newTVarIO)
 import UnliftIO.STM qualified as STM
 
-import Arbiter.Worker.BackoffStrategy (BackoffStrategy, Jitter (..), exponentialBackoff)
 import Arbiter.Worker.Cron.Types (CronJob)
 import Arbiter.Worker.Cron.Types qualified as Cron
 import Arbiter.Worker.Logger (LogConfig, defaultLogConfig)
@@ -184,10 +181,6 @@ data WorkerConfig m payload = WorkerConfig
   -- touches the optional liveness file, and reconciles pause state from the DB.
   -- Unless the pool is paused, a beat also waits for a dispatcher claim attempt or a
   -- lease extend. Keep it well below 'workerStaleThreshold'. Default: @10@.
-  , backoffStrategy :: BackoffStrategy
-  -- ^ Retry backoff strategy. Default: @exponentialBackoff 2 1048576@.
-  , jitter :: Jitter
-  -- ^ Jitter strategy for retry delays. Default: 'EqualJitter'.
   , observabilityHooks :: ObservabilityHooks m payload
   -- ^ Callbacks for metrics or tracing.
   -- Default: 'Arbiter.Core.Job.Types.defaultObservabilityHooks'.
@@ -345,8 +338,6 @@ fieldInvariants config =
     <*> positive "jobHeartbeatInterval" (jobHeartbeatInterval config)
     <*> traverse (positive "maxJobDuration") (maxJobDuration config)
     <*> positive "workerHeartbeatInterval" (workerHeartbeatInterval config)
-    <*> waived (backoffStrategy config)
-    <*> waived (jitter config)
     <*> waived (observabilityHooks config)
     <*> waived (workerRuntime config)
     <*> waived (livenessFile config)
@@ -514,14 +505,6 @@ defaultJobHeartbeatInterval = 30
 defaultWorkerHeartbeatInterval :: NominalDiffTime
 defaultWorkerHeartbeatInterval = 10
 
--- | Base of the default exponential backoff.
-defaultBackoffBase :: Double
-defaultBackoffBase = 2.0
-
--- | Cap of the default exponential backoff.
-defaultBackoffCap :: NominalDiffTime
-defaultBackoffCap = 1_048_576
-
 -- | Time in-flight jobs get to finish at shutdown.
 defaultGracefulShutdownTimeout :: NominalDiffTime
 defaultGracefulShutdownTimeout = 30
@@ -571,8 +554,6 @@ mkDefaultConfig workerCnt mode = do
       , jobHeartbeatInterval = defaultJobHeartbeatInterval
       , maxJobDuration = Nothing
       , workerHeartbeatInterval = defaultWorkerHeartbeatInterval
-      , backoffStrategy = exponentialBackoff defaultBackoffBase defaultBackoffCap
-      , jitter = EqualJitter
       , observabilityHooks = defaultObservabilityHooks
       , workerRuntime =
           WorkerRuntime

@@ -466,6 +466,7 @@ requeuedColumnNames =
   , "traceparent"
   , "tracestate"
   , "archive_for"
+  , "backoff"
   , "kind"
   , "rate_limit_key"
   , "rate_limit_prefix"

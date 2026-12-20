@@ -292,6 +292,17 @@ export function gateLabel(g, empty = EMPTY) {
   return g ? g.prefix + ':' + g.suffix : empty;
 }
 
+// exponential 30s ×2, cap 1h / linear +30s, cap 10m / constant 1m, with the jitter last.
+export function backoffLabel(b, empty = 'default') {
+  if (!b) return empty;
+  const shape = {
+    exponential: () => `${formatDuration(b.initial)} ×${b.base}, cap ${formatDuration(b.cap)}`,
+    linear: () => `+${formatDuration(b.increment)}, cap ${formatDuration(b.cap)}`,
+    constant: () => formatDuration(b.delay),
+  }[b.strategy]();
+  return `${b.strategy} ${shape}, jitter ${b.jitter}`;
+}
+
 export const PERCENT = 100;
 
 // Fill percents where the color bands change.

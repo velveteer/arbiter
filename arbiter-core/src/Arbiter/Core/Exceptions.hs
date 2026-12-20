@@ -79,7 +79,7 @@ instance Exception JobException where
     BranchCancel inner -> displayException inner
 
 -- | Transient failure. The job is retried after the delay in seconds, or with the
--- pool's backoff when there is none.
+-- job's backoff when there is none.
 data JobRetryableException = JobRetryableException Text (Maybe NominalDiffTime)
   deriving stock (Eq, Generic, Show)
 
@@ -181,7 +181,7 @@ instance Exception JobDeadlineExceeded where
 throwRetryable :: (MonadIO m) => Text -> m a
 throwRetryable msg = UE.throwIO (Retryable (JobRetryableException msg Nothing))
 
--- | Fail the job and retry it after a delay in seconds, in place of the pool's backoff.
+-- | Fail the job and retry it after a delay in seconds, in place of the job's backoff.
 -- The failure uses an attempt.
 throwRetryableAfter :: (MonadIO m) => NominalDiffTime -> Text -> m a
 throwRetryableAfter delay msg = UE.throwIO (Retryable (JobRetryableException msg (Just delay)))

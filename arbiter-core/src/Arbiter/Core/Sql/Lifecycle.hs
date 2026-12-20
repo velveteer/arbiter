@@ -149,7 +149,7 @@ extendablePred tbl =
       |]
 
 -- | Extend a job's visibility timeout. Matches on the claim token and does not check
--- the holder. Suspended rows hold no lease. @secs@ at or below 0 clears the lease. A
+-- which worker holds it. Suspended rows hold no lease. A released claim is not extended. @secs@ at or below 0 clears the lease. A
 -- cancel-flagged row's lease can be cleared but not extended. A cleared lease stays
 -- cleared, and 'extendablePred' limits the extension of a lapsed one.
 -- Waits for the group summary after updating the row, in the triggers' lock order, and
@@ -160,7 +160,7 @@ setVisibilityTimeoutSQL schemaName tableName secs jobId cseq =
       groupsTbl = jobQueueGroupsTable schemaName tableName
       leaseUntil = leaseDeadline secs
       extendable = extendablePred tbl
-      extending = mwhen (secs > 0) [sql|AND job.cancel_requested_at IS NULL AND ${extendable}|]
+      extending = mwhen (secs > 0) [sql|AND job.claimed_by IS NOT NULL AND job.cancel_requested_at IS NULL AND ${extendable}|]
    in [sql|
         WITH updated AS (
           UPDATE ${tbl} job
@@ -266,7 +266,8 @@ setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
         LEFT JOIN ${tbl} job ON job.id = input_job.id
       |]
 
--- | Park a failed job for its retry backoff. Matches on the claim token.
+-- | Park a failed job for its retry backoff. Matches on the claim token of a claim
+-- that is not released.
 updateJobForRetrySQL :: SchemaName -> TableName -> Int64 -> Text -> Int64 -> Int64 -> Query ()
 updateJobForRetrySQL schemaName tableName backoff errorMsg jobId cseq =
   let tbl = jobQueueTable schemaName tableName
@@ -277,6 +278,7 @@ updateJobForRetrySQL schemaName tableName backoff errorMsg jobId cseq =
             updated_at = NOW(),
             claimed_by = NULL
         WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8} AND NOT suspended
+          AND claimed_by IS NOT NULL
       |]
 
 -- | Soft nack. Releases the claim and hands back the attempt it consumed, recording no
