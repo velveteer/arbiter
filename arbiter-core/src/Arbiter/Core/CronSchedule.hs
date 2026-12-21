@@ -211,16 +211,18 @@ addLastManualRunColumnSQL schemaName =
 
 -- | Write each declared schedule's defaults and queue into its row. With removal on,
 -- then delete the rows of undeclared schedules. A kept row keeps its overrides and
--- enabled state.
+-- enabled state. 'Nothing' when there is nothing to write.
 reconcileCronSchedulesSQL
   :: SchemaName
   -> Bool
   -- ^ Delete the rows of undeclared schedules
   -> [(Text, CronDeclaration)]
   -- ^ Each declared schedule with its queue
-  -> Text
+  -> Maybe Text
 reconcileCronSchedulesSQL schemaName removeUndeclared declared =
-  upsert <> if removeUndeclared then delete else ""
+  case upsert <> if removeUndeclared then delete else "" of
+    "" -> Nothing
+    statements -> Just statements
   where
     delete = "DELETE FROM " <> tbl <> " WHERE name <> ALL (ARRAY[" <> T.intercalate ", " names <> "]::text[]);"
     tbl = cronSchedulesTable schemaName

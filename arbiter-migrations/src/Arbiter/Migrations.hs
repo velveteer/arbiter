@@ -528,8 +528,9 @@ migrateSchema conn schemaName tableAdmissions config seeds = do
       registerQueues conn schemaName (map fst tableAdmissions)
       reconcileRateLimitPolicies conn schemaName (seedRateLimitPolicies seeds)
       reconcileConcurrencyPolicies conn schemaName (seedConcurrencyPolicies seeds)
-      PG.withTransaction conn $
-        executeSQL conn (reconcileCronSchedulesSQL schemaName (pruneCron config) (seedCronSchedules seeds))
+      traverse_
+        (PG.withTransaction conn . executeSQL conn)
+        (reconcileCronSchedulesSQL schemaName (pruneCron config) (seedCronSchedules seeds))
       reconcileRateLimitDurability conn schemaName (rateLimitDurability config)
       reconcileOptionalTriggers conn schemaName (map fst tableAdmissions) config
       traverse_ (void . dropQueueOn conn schemaName RefuseInUse) (retiredQueues config)
