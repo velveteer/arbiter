@@ -26,6 +26,7 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString.Char8 qualified as BS
 import Data.Foldable (traverse_)
+import Data.Function ((&))
 import Data.HashMap.Strict qualified as HM
 import Data.Int (Int32)
 import Data.List (unfoldr)
@@ -114,10 +115,9 @@ demoApp mDevDir config =
 
 -- | Demo registry with multiple queues
 type DemoRegistry =
-  '[ Arb.Queue "demo_queue" DemoPayload `Arb.WithCron` '[Arb.Schedule "demo-ticker" "* * * * *" Arb.AllowOverlap]
-   , Arb.Queue "email_queue" EmailPayload `Arb.WithCron` '[Arb.Schedule "email-digest" "*/2 * * * *" Arb.SkipOverlap]
+  '[ Arb.Queue "demo_queue" DemoPayload
+   , Arb.Queue "email_queue" EmailPayload
    , Arb.Queue "notifications" NotificationPayload
-       `Arb.WithCron` '[Arb.Schedule "notif-broadcast" "*/3 * * * *" Arb.AllowOverlap]
    , Arb.Queue "bulk_queue" BulkPayload
    , Arb.QueueWithResult "pipeline" PipelinePayload [Text]
    ]
@@ -321,14 +321,23 @@ simpleWorker tuning = do
 polling :: NominalDiffTime -> Worker.WorkerConfig m payload -> Worker.WorkerConfig m payload
 polling interval cfg = cfg {Worker.pollInterval = interval, Worker.livenessFile = Nothing}
 
-instance Worker.CronBuilder DemoPayload "demo-ticker" where
-  buildCron _ tickTime = Arb.defaultJob (TestMessage $ "tick:" <> Enum.showText tickTime)
+instance Arb.HasCron DemoPayload where
+  cronSchedules =
+    [ Arb.schedule "demo-ticker" "* * * * *" (\_ tickTime -> Arb.defaultJob (TestMessage $ "tick:" <> Enum.showText tickTime))
+        & Arb.setOverlap Arb.AllowOverlap
+    ]
 
-instance Worker.CronBuilder EmailPayload "email-digest" where
-  buildCron _ _ = Arb.defaultJob (SendEmail "scheduled-digest")
+instance Arb.HasCron EmailPayload where
+  cronSchedules = [Arb.schedule "email-digest" "*/2 * * * *" (\_ _ -> Arb.defaultJob (SendEmail "scheduled-digest"))]
 
-instance Worker.CronBuilder NotificationPayload "notif-broadcast" where
-  buildCron _ tickTime = Arb.defaultJob (PushNotification $ "broadcast:" <> Enum.showText tickTime)
+instance Arb.HasCron NotificationPayload where
+  cronSchedules =
+    [ Arb.schedule
+        "notif-broadcast"
+        "*/3 * * * *"
+        (\_ tickTime -> Arb.defaultJob (PushNotification $ "broadcast:" <> Enum.showText tickTime))
+        & Arb.setOverlap Arb.AllowOverlap
+    ]
 
 -- | Drains the burst queue. Many workers claim large batches with a near-zero
 -- handler. Sized by BURST_WORKERS and BURST_BATCH.

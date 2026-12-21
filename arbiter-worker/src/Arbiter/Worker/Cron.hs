@@ -1,8 +1,7 @@
--- | Cron builders and worker integration. The registry declares the schedules.
+-- | The worker side of cron. A payload's 'HasCron' instance declares its queue's schedules.
 module Arbiter.Worker.Cron
   ( -- * Builders
-    CronBuilder (..)
-  , QueueCron
+    HasCron (..)
   , queueCronJobs
   , OverlapPolicy (..)
   , TickKind (..)
@@ -39,6 +38,8 @@ module Arbiter.Worker.Cron
   , initCronSchedules
   ) where
 
+import Arbiter.Core.Cron (HasCron (..))
+
 import Arbiter.Worker.Cron.Scheduler
   ( CronLog
   , computeDelayMicros
@@ -52,10 +53,8 @@ import Arbiter.Worker.Cron.Scheduler
   )
 import Arbiter.Worker.Cron.Types
   ( BackfillPolicy (..)
-  , CronBuilder (..)
   , CronJob (..)
   , OverlapPolicy (..)
-  , QueueCron
   , TickKind (..)
   , cronJob
   , cronJobInTimezone

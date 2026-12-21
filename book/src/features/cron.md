@@ -1,55 +1,45 @@
 # Cron Jobs
 
-Declare schedules on a queue in the registry. The registry gives each schedule a name, an expression and an overlap policy.
+A payload type declares its queue's schedules with a `HasCron` instance. Each schedule has a name, an expression and the job it inserts on each tick.
 
 ```haskell
-type AppRegistry =
-  '[ Arb.Queue "reports" ReportPayload
-       `Arb.WithCron`
-         '[ Arb.Schedule "health-check" "*/5 * * * *" Arb.SkipOverlap
-            -- catch up on the last day of missed ticks after downtime
-          , Arb.Schedule "nightly-report" "0 3 * * *" Arb.AllowOverlap `Arb.BackfillSeconds` 86400
-            -- 09:30 New York time, Mon-Fri
-          , Arb.Schedule "market-open" "30 9 * * 1-5" Arb.SkipOverlap `Arb.InTimezone` "America/New_York"
-          , Arb.StartDisabled (Arb.Schedule "weekly-audit" "0 6 * * 1" Arb.SkipOverlap)
-          ]
-   ]
+instance Arb.HasCron ReportPayload where
+  cronSchedules =
+    [ Arb.schedule "health-check" "*/5 * * * *" (\_kind tick -> Arb.defaultJob (RunHealthCheck tick))
+    , Arb.schedule "nightly-report" "0 3 * * *" nightlyReport
+        & Arb.setOverlap Arb.AllowOverlap
+        -- catch up on the last day of missed ticks after downtime
+        & Arb.setBackfill Time.nominalDay
+      -- 09:30 New York time, Mon-Fri
+    , Arb.schedule "market-open" "30 9 * * 1-5" (\_kind tick -> Arb.defaultJob (OpeningBell tick))
+        & Arb.setTimezone "America/New_York"
+    , Arb.schedule "weekly-audit" "0 6 * * 1" (\_kind tick -> Arb.defaultJob (Audit tick))
+        & Arb.startDisabled
+    ]
+    where
+      nightlyReport kind tick =
+        Arb.defaultJob (GenerateReport tick)
+          & Arb.setPriority (if kind == Worker.Replay then 10 else 0)
 ```
 
-Each schedule needs a `CronBuilder` instance. It makes the job for a tick.
+A schedule starts in UTC, skips a tick while the last job is pending or running, and replays no missed tick.
 
-```haskell
-import Arbiter.Worker qualified as Worker
+Migrations write a row for each schedule. A worker for the queue runs the schedules. It needs no cron configuration. A schedule fires once a migration has written its row, so run migrations before deploying a new one.
 
-instance Worker.CronBuilder ReportPayload "health-check" where
-  buildCron _kind tick = Arb.defaultJob (RunHealthCheck tick)
-
-instance Worker.CronBuilder ReportPayload "nightly-report" where
-  buildCron kind tick =
-    Arb.defaultJob (GenerateReport tick)
-      & Arb.setPriority (if kind == Worker.Replay then 10 else 0)
-```
-
-A worker for the queue runs its schedules. It needs no cron configuration. A schedule
-fires once a migration has written its row, so run migrations before deploying a new one.
-
-- A schedule name is unique in the registry. A repeated name is a type error.
-- A schedule with no `CronBuilder` instance is a type error.
-- The pool checks each expression and time zone at start.
+- An invalid expression is a type error.
+- A schedule name is unique in the schema. A repeated name fails the migration.
+- The pool checks each time zone at start.
 - DST: a skipped local time does not run. A repeated one runs once, or twice with `*` in the minute or hour.
 - The [REST API and admin UI](../rest-api.md) override a schedule at run time.
 
-## One Instance for Many Schedules
-
-A builder can be polymorphic in the schedule name. Read the name with `symbolVal`.
-
-```haskell
-instance KnownSymbol name => Worker.CronBuilder ReportPayload name where
-  buildCron _kind tick = Arb.defaultJob (RunTask (Text.pack (symbolVal (Proxy @name))) tick)
-```
+Write the instance in the payload type's module. A migration that cannot see the instance finds no schedules.
 
 ## Removing a Schedule
 
-Delete it from the registry. The next migration deletes its row.
+Delete it from the instance. Its row stays, with its overrides, and no worker fires it. To delete the rows of removed schedules, set `pruneCron` in the migration config:
 
-Schedule types: [`Arbiter.Core.QueueRegistry` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-QueueRegistry.html).
+```haskell
+Mig.runMigrationsForRegistry (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig {Mig.pruneCron = True}
+```
+
+Schedule functions: [`Arbiter.Core.Cron` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-Cron.html).

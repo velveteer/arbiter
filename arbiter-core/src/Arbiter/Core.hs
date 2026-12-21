@@ -42,6 +42,13 @@ module Arbiter.Core
     -- * Exceptions
   , module Arbiter.Core.Exceptions
 
+    -- * Cron schedules
+
+    -- | 'Arbiter.Core.Cron.TickKind' collides with 'Arbiter.Core.Worker.WorkerHealth'.
+    -- Import it from @Arbiter.Core.Cron@ or @Arbiter.Worker@. 'Arbiter.Core.Cron.RegistryCron'
+    -- is in @Arbiter.Core.Cron@.
+  , module Arbiter.Core.Cron
+
     -- * Cron schedule and worker health helpers
   , effectiveExpression
   , effectiveOverlap
@@ -75,6 +82,7 @@ import Arbiter.Core.Backoff
   , linearBackoff
   , withJitter
   )
+import Arbiter.Core.Cron hiding (RegistryCron (..), TickKind (..))
 import Arbiter.Core.CronSchedule
   ( effectiveExpression
   , effectiveOverlap

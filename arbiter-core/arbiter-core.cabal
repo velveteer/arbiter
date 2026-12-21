@@ -54,6 +54,7 @@ library
     Arbiter.Core.Concurrency.Schema
     Arbiter.Core.Concurrency.Spec
     Arbiter.Core.Concurrency.Stats
+    Arbiter.Core.Cron
     Arbiter.Core.Cron.Spec
     Arbiter.Core.CronSchedule
     Arbiter.Core.Enum

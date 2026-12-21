@@ -62,7 +62,7 @@ import Arbiter.Worker.Config
   , transactionalWorkerConfig
   , workerId
   )
-import Arbiter.Worker.Cron (OverlapPolicy (AllowOverlap), QueueCron, cronJob)
+import Arbiter.Worker.Cron (HasCron, OverlapPolicy (AllowOverlap), cronJob)
 import Arbiter.Worker.Logger (silentLogConfig)
 import Arbiter.Worker.Pool (runWorkerPool, runWorkerPoolWithCron)
 import Arbiter.Worker.Reaper (runReaperOp)
@@ -119,7 +119,7 @@ import Arbiter.Test.Worker.Rows (reclaimJob, updateJob)
 lifecycleSpec
   :: forall payload m env
    . ( Eq payload
-     , QueueCron m payload
+     , HasCron payload
      , QueueOperation m payload
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ Maybe [Text]

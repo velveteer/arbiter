@@ -11,16 +11,18 @@
 -- @cabal test arbiter-migrations-tests --test-options=--accept@.
 module Main (main) where
 
-import Arbiter.Core.Job.Schema (eventStreamingChannel)
-import Arbiter.Core.QueueRegistry
-  ( BackfillSeconds
-  , InTimezone
+import Arbiter.Core.Cron
+  ( HasCron (..)
   , OverlapPolicy (..)
-  , Queue
-  , Schedule
-  , StartDisabled
-  , WithCron
+  , schedule
+  , setBackfill
+  , setOverlap
+  , setTimezone
+  , startDisabled
   )
+import Arbiter.Core.Job.Schema (eventStreamingChannel)
+import Arbiter.Core.Job.Types (defaultJob)
+import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTableName)
 import Arbiter.Core.RateLimit.Spec (Durability (Durable), RateLimitPolicy (..))
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
@@ -33,6 +35,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (traverse_)
+import Data.Function ((&))
 import Data.Int (Int64)
 import Data.List (isInfixOf)
 import Data.Maybe (listToMaybe)
@@ -132,14 +135,40 @@ type ExpandedMigrationRegistry =
    , Queue "removed_reconciliation_q" RemovedQueuePayload
    ]
 type DLQSuffixRegistry = '[Queue "events_dlq" MigrationPayload]
-type CronMigrationRegistry =
-  '[ Queue "migration_reconciliation_q" MigrationPayload
-       `WithCron` '[ Schedule "nightly" "0 3 * * *" SkipOverlap `InTimezone` "America/Chicago" `BackfillSeconds` 600
-                   , StartDisabled (Schedule "paused" "0 4 * * *" AllowOverlap)
-                   ]
-   ]
-type ChangedCronMigrationRegistry =
-  '[Queue "migration_reconciliation_q" MigrationPayload `WithCron` '[Schedule "nightly" "30 3 * * *" SkipOverlap]]
+newtype CronPayload = CronPayload Int
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (FromJSON, ToJSON)
+
+instance HasCron CronPayload where
+  cronSchedules =
+    [ schedule "nightly" "0 3 * * *" (\_ _ -> defaultJob (CronPayload 1))
+        & setTimezone "America/Chicago"
+        & setBackfill 600
+    , schedule "paused" "0 4 * * *" (\_ _ -> defaultJob (CronPayload 2))
+        & setOverlap AllowOverlap
+        & startDisabled
+    ]
+
+newtype ChangedCronPayload = ChangedCronPayload Int
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (FromJSON, ToJSON)
+
+instance HasCron ChangedCronPayload where
+  cronSchedules = [schedule "nightly" "30 3 * * *" (\_ _ -> defaultJob (ChangedCronPayload 1))]
+
+newtype DuplicateCronPayload = DuplicateCronPayload Int
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (FromJSON, ToJSON)
+
+instance HasCron DuplicateCronPayload where
+  cronSchedules =
+    [ schedule "nightly" "0 3 * * *" (\_ _ -> defaultJob (DuplicateCronPayload 1))
+    , schedule "nightly" "0 4 * * *" (\_ _ -> defaultJob (DuplicateCronPayload 2))
+    ]
+
+type CronMigrationRegistry = '[Queue "migration_reconciliation_q" CronPayload]
+type ChangedCronMigrationRegistry = '[Queue "migration_reconciliation_q" ChangedCronPayload]
+type DuplicateCronMigrationRegistry = '[Queue "migration_reconciliation_q" DuplicateCronPayload]
 
 reconciliationSchema :: Text
 reconciliationSchema = "arbiter_migration_reconciliation_test"
@@ -357,7 +386,7 @@ migrationReconciliationTests connStr =
           migrate triggerOn
           definitions <- eventTriggerDefinitionsFor conn "notify_job_event_migration_reconciliation_q"
           length (filter (T.isInfixOf "('newer', 'false')") definitions) @?= 1
-    , testCase "seeds the registry's cron schedules and deletes the rows of others" $
+    , testCase "seeds the registry's cron schedules and deletes the rows of others only on request" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           let queue = "migration_reconciliation_q"
               cronRows :: IO [(Text, Text, Text, Text, Maybe Text, Maybe Text, Bool)]
@@ -383,9 +412,21 @@ migrationReconciliationTests connStr =
               \VALUES ('stale', 'pre-migration', '* * * * *', 'AllowOverlap')"
           runMigrationsForRegistry (Proxy @ChangedCronMigrationRegistry) connStr reconciliationSchema triggerOn
             >>= shouldMigrate
+          cronRows
+            >>= ( @?=
+                    [ ("nightly", queue, "30 3 * * *", "SkipOverlap", Nothing, Just "0 5 * * *", False)
+                    , ("paused", queue, "0 4 * * *", "AllowOverlap", Nothing, Nothing, False)
+                    , ("stale", "pre-migration", "* * * * *", "AllowOverlap", Nothing, Nothing, True)
+                    ]
+                )
+          runMigrationsForRegistry (Proxy @ChangedCronMigrationRegistry) connStr reconciliationSchema removeOn
+            >>= shouldMigrate
           cronRows >>= (@?= [("nightly", queue, "30 3 * * *", "SkipOverlap", Nothing, Just "0 5 * * *", False)])
-          migrate triggerOn
+          migrate removeOn
           cronRows >>= (@?= [])
+    , testCase "rejects repeated cron schedule names" $ do
+        result <- runMigrationsForRegistry (Proxy @DuplicateCronMigrationRegistry) connStr reconciliationSchema triggerOn
+        result @?= MigrationError "Arbiter cron schedule names repeat: nightly"
     , testCase "repairs an event trigger with stale arguments" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOn
@@ -458,6 +499,7 @@ migrationReconciliationTests connStr =
     durableConfig = defaultMigrationConfig {rateLimitDurability = Durable}
     triggerOff = defaultMigrationConfig {enableNotifications = False, enableEventStreaming = False}
     triggerOn = defaultMigrationConfig {enableNotifications = True, enableEventStreaming = True}
+    removeOn = triggerOn {pruneCron = True}
     migrate config = runMigrationsForRegistry (Proxy @MigrationRegistry) connStr reconciliationSchema config >>= shouldMigrate
 
 lockSchema :: Text

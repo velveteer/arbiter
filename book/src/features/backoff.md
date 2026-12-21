@@ -23,7 +23,7 @@ Arb.withJitter Arb.NoJitter backoff
 - The job keeps its backoff when it is retried from the DLQ or enqueued again from
   the archive.
 - `nack` skips the backoff and redelivers after the lease. `nackAfter` and
-  `failRetryAfter` take their own delay. See [Error Handling](../features/error-handling.md).
+  `failRetryAfter` take their own delay. See [Error Handling](error-handling.md).
 - For a delay that depends on the error, call `failRetryAfter` on that job. A
   single-job handler can also throw `throwRetryableAfter`. In a batched handler, a
   throw fails every job that is not yet completed.

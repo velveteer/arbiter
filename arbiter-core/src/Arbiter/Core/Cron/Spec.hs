@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | A queue's cron schedule as the registry declares it, and its overlap policy.
+-- | A cron schedule's declared settings, and its overlap policy.
 module Arbiter.Core.Cron.Spec
   ( OverlapPolicy (..)
   , overlapPolicyName
@@ -47,10 +47,10 @@ overlapPolicyToText = \case
 overlapPolicyFromText :: Text -> Either Text OverlapPolicy
 overlapPolicyFromText = enumFromText "overlap policy" overlapPolicyToText
 
--- | A cron schedule a registry declares.
+-- | A cron schedule's name, expression and settings.
 data CronDeclaration = CronDeclaration
   { declaredName :: Text
-  -- ^ Schedule name, unique in the registry.
+  -- ^ Schedule name, unique in the schema.
   , declaredExpression :: Text
   -- ^ Cron expression.
   , declaredOverlap :: OverlapPolicy

@@ -1,15 +1,16 @@
+{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
-{-# OPTIONS_GHC -Wno-orphans #-}
 
 -- | poolConfigForWorkers and runWorkerPoolsIn size the pool to the enabled workers.
 module Test.Arbiter.Simple.PoolSizing (spec) where
 
+import Arbiter.Core.Cron (HasCron (..), schedule)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (defaultJob)
 import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.PoolConfig (PoolConfig, defaultPoolConfig, poolSize)
-import Arbiter.Core.QueueRegistry (OverlapPolicy (SkipOverlap), Queue, Schedule, WithCron)
+import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Test.Fixtures (WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil)
 import Arbiter.Test.Setup (cleanupOnce, setupOnce)
@@ -23,9 +24,9 @@ import Arbiter.Worker.Config
   , transactionalWorkerConfig
   , validateWorkerConfig
   )
-import Arbiter.Worker.Cron (CronBuilder (..))
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
+import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
 import Data.Either (isLeft)
 import Data.Foldable (for_)
@@ -33,6 +34,7 @@ import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Generics (Generic)
 import Test.Hspec (Spec, beforeAll, describe, it, shouldBe, shouldSatisfy)
 import UnliftIO.Async (withAsync)
 
@@ -43,11 +45,14 @@ import Arbiter.Simple
 
 type SizingTestRegistry = '[Queue "arbiter_worker_sizing_test" WorkerTestPayload]
 
-type SizingCronRegistry =
-  '[Queue "arbiter_worker_sizing_test" WorkerTestPayload `WithCron` '[Schedule "sizing-nightly" "0 3 * * *" SkipOverlap]]
+newtype SizingCronPayload = SizingCronPayload Text
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (FromJSON, ToJSON)
 
-instance CronBuilder WorkerTestPayload "sizing-nightly" where
-  buildCron _kind _tick = defaultJob (SimpleTask "nightly")
+instance HasCron SizingCronPayload where
+  cronSchedules = [schedule "sizing-nightly" "0 3 * * *" (\_kind _tick -> defaultJob (SizingCronPayload "nightly"))]
+
+type SizingCronRegistry = '[Queue "arbiter_worker_sizing_test" SizingCronPayload]
 
 testSchema :: Text
 testSchema = "arbiter_worker_sizing_test"
@@ -100,14 +105,14 @@ spec connStr = do
     it "adds a connection for a pool with cron schedules" $ do
       let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
           handler _conn _job = pure ()
-          cronHandler :: JobHandler (SimpleDb SizingCronRegistry IO) WorkerTestPayload ()
+          cronHandler :: JobHandler (SimpleDb SizingCronRegistry IO) SizingCronPayload ()
           cronHandler _conn _job = pure ()
       plainConfig <-
         transactionalWorkerConfig sizedWorkers handler
           :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
       cronConfig <-
         transactionalWorkerConfig sizedWorkers cronHandler
-          :: IO (WorkerConfig (SimpleDb SizingCronRegistry IO) WorkerTestPayload)
+          :: IO (WorkerConfig (SimpleDb SizingCronRegistry IO) SizingCronPayload)
       plain <- poolConfigForWorkers plainConfig
       withCron <- poolConfigForWorkers cronConfig
       poolSize withCron `shouldBe` poolSize plain + 1

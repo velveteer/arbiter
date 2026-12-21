@@ -28,7 +28,7 @@ import Arbiter.Simple (SimpleDb, SimpleEnv, createSimpleEnv, createSimpleEnvWith
 import Arbiter.Worker
   ( BatchCallbacks (..)
   , EncodeJobResult
-  , QueueCron
+  , HasCron
   , WorkerConfig (..)
   , batchedWorkerConfig
   , silentLogConfig
@@ -883,7 +883,7 @@ formatGated results =
 -- | One steady-state window over a gated queue: 10 producers insert, each 10-worker pool acks.
 runGatedSteadyTrial
   :: ( EncodeJobResult (ResultOf m payload)
-     , QueueCron m payload
+     , HasCron payload
      , QueueOperation SimpleM payload
      , QueueOperation m payload
      )
@@ -915,7 +915,7 @@ runGatedSteadyTrial runM producerRunM statsConn cfgs processedCounter table mkJo
 
 -- | What a payload must satisfy to drive the gated benches.
 type GatedPayload payload =
-  ( QueueCron HasqlM payload
+  ( HasCron payload
   , QueueOperation HasqlM payload
   , QueueOperation SimpleM payload
   , ResultOf HasqlM payload ~ ()

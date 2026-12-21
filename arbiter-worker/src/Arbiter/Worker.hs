@@ -57,14 +57,14 @@ module Arbiter.Worker
   , maintenanceOpName
 
     -- * Cron
-  , CronBuilder (..)
-  , QueueCron
+  , HasCron (..)
   , OverlapPolicy (..)
   , TickKind (..)
   , validateCronScheduleUpdate
   , updateCronScheduleChecked
   ) where
 
+import Arbiter.Core.Cron (HasCron (..))
 import Arbiter.Core.JobResult
 
 import Arbiter.Worker.Config
@@ -94,9 +94,7 @@ import Arbiter.Worker.Config
   , workerId
   )
 import Arbiter.Worker.Cron.Types
-  ( CronBuilder (..)
-  , OverlapPolicy (..)
-  , QueueCron
+  ( OverlapPolicy (..)
   , TickKind (..)
   , updateCronScheduleChecked
   , validateCronScheduleUpdate

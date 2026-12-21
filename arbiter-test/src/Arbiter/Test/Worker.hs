@@ -111,7 +111,7 @@ import Arbiter.Worker.Config
   , spawn
   , transactionalWorkerConfig
   )
-import Arbiter.Worker.Cron (QueueCron)
+import Arbiter.Worker.Cron (HasCron)
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Monad (join, void, when)
@@ -225,7 +225,7 @@ statementCommand = void . executeStatement . raw
 workerSpec
   :: forall payload m env
    . ( Eq payload
-     , QueueCron m payload
+     , HasCron payload
      , QueueOperation m payload
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ Maybe [Text]
@@ -2432,7 +2432,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
 -- It terminates other connections on the database whose LISTEN query names the schema.
 listenerSpec
   :: forall payload m env
-   . ( QueueCron m payload
+   . ( HasCron payload
      , QueueOperation m payload
      , ResultOf m payload ~ ()
      )
@@ -2543,8 +2543,8 @@ bumping ref _job = liftIO (bumpRef ref)
 -- with notify on. 'mkFreshEnv' must give an env with a listener.
 multiQueueListenerSpec
   :: forall payloadA payloadB m env
-   . ( QueueCron m payloadA
-     , QueueCron m payloadB
+   . ( HasCron payloadA
+     , HasCron payloadB
      , QueueOperation m payloadA
      , QueueOperation m payloadB
      , ResultOf m payloadA ~ ()

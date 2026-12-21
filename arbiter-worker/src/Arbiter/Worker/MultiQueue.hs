@@ -23,6 +23,7 @@ module Arbiter.Worker.MultiQueue
   , poolConfigForWorkers
   ) where
 
+import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as Arb
@@ -58,7 +59,7 @@ import Arbiter.Worker.Config
   , validateMaintenanceConfig
   , workerStateVar
   )
-import Arbiter.Worker.Cron.Types (QueueCron, queueCronJobs)
+import Arbiter.Worker.Cron.Types (queueCronJobs)
 import Arbiter.Worker.EnabledQueues (WorkerPoolSelectionException (..), requestedQueues)
 import Arbiter.Worker.Logger (LogLevel (..), tryLog, withIdentity, (.=))
 import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalidPool)
@@ -67,7 +68,7 @@ import Arbiter.Worker.Retry (spawnRetried)
 import Arbiter.Worker.WorkerState (WorkerState (ShuttingDown))
 
 -- | What a pool's payload needs to run.
-type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), QueueCron m payload, QueueOperation m payload)
+type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), HasCron payload, QueueOperation m payload)
 
 -- | One config, a tuple of them, or a record of them, at most one per queue:
 --
@@ -303,7 +304,7 @@ foldMapWorkerPools summarize pools = mconcat [summarize cfg | NamedWorkerPool _ 
 
 -- | Throw 'WorkerConfigException' for an invalid pool config or cron schedule.
 throwIfInvalidNamed :: (MonadIO n) => NamedWorkerPool m -> n ()
-throwIfInvalidNamed (NamedWorkerPool _ (cfg :: WorkerConfig m payload)) = throwIfInvalidPool (queueCronJobs @payload @m) cfg
+throwIfInvalidNamed (NamedWorkerPool _ (cfg :: WorkerConfig m payload)) = throwIfInvalidPool (queueCronJobs @payload) cfg
 
 -- | One pool with its queue name, for the runtime plumbing.
 data NamedWorkerPool m
@@ -485,7 +486,7 @@ poolConnections :: NamedWorkerPool m -> Int
 poolConnections (NamedWorkerPool _ (cfg :: WorkerConfig m payload)) =
   connectionsPerWorker * workerCount cfg
     + backgroundConnections
-    + (if null (queueCronJobs @payload @m) then 0 else cronConnections)
+    + (if null (queueCronJobs @payload) then 0 else cronConnections)
 
 -- | The pools @ARBITER_ENABLED_QUEUES@ selects, or every pool when it is unset or
 -- blank. Throws for a bad selection or an invalid selected config.

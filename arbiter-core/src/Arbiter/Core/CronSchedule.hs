@@ -209,12 +209,20 @@ addLastManualRunColumnSQL :: SchemaName -> Text
 addLastManualRunColumnSQL schemaName =
   addColumnSQL (cronSchedulesTable schemaName) "last_manual_run_at TIMESTAMPTZ"
 
--- | Write each declared schedule's defaults and queue into its row, then delete the
--- rows of schedules no queue declares. A kept row keeps its overrides and enabled state.
-reconcileCronSchedulesSQL :: SchemaName -> [(Text, CronDeclaration)] -> Text
-reconcileCronSchedulesSQL schemaName declared =
-  upsert <> "DELETE FROM " <> tbl <> " WHERE name <> ALL (ARRAY[" <> T.intercalate ", " names <> "]::text[]);"
+-- | Write each declared schedule's defaults and queue into its row. With removal on,
+-- then delete the rows of undeclared schedules. A kept row keeps its overrides and
+-- enabled state.
+reconcileCronSchedulesSQL
+  :: SchemaName
+  -> Bool
+  -- ^ Delete the rows of undeclared schedules
+  -> [(Text, CronDeclaration)]
+  -- ^ Each declared schedule with its queue
+  -> Text
+reconcileCronSchedulesSQL schemaName removeUndeclared declared =
+  upsert <> if removeUndeclared then delete else ""
   where
+    delete = "DELETE FROM " <> tbl <> " WHERE name <> ALL (ARRAY[" <> T.intercalate ", " names <> "]::text[]);"
     tbl = cronSchedulesTable schemaName
     names = map (textLiteral . declaredName . snd) declared
     upsert

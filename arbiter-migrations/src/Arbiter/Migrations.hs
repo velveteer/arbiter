@@ -2,8 +2,8 @@
 
 -- | Versioned, tracked migrations for job queue schemas, run once in order.
 -- History lives in a @schema_migrations@ table inside the target schema.
--- Each run also seeds the admission policies and reconciles the rate-limit durability
--- and optional triggers in 'MigrationConfig'.
+-- Each run also seeds the admission policies and cron schedules, and reconciles the
+-- rate-limit durability and optional triggers in 'MigrationConfig'.
 module Arbiter.Migrations
   ( -- * Configuration
     MigrationConfig
@@ -12,6 +12,7 @@ module Arbiter.Migrations
       , rateLimitDurability
       , migrationLockTimeout
       , ddlLockTimeout
+      , pruneCron
       , retiredQueues
       )
   , defaultMigrationConfig
@@ -61,7 +62,7 @@ import Arbiter.Core.Concurrency.Schema
   , upsertConcurrencyPolicyRowSQL
   )
 import Arbiter.Core.Concurrency.Spec (ConcurrencyPolicy (..), registryConcurrencyPolicies, registryConcurrencyTables)
-import Arbiter.Core.Cron.Spec (CronDeclaration)
+import Arbiter.Core.Cron (CronDeclaration (..), RegistryCron (..))
 import Arbiter.Core.CronSchedule
   ( addLastManualRunColumnSQL
   , addQueueNameColumnSQL
@@ -170,6 +171,8 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable (find, traverse_)
 import Data.Int (Int32)
+import Data.List (sort)
+import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, listToMaybe)
 import Data.Proxy (Proxy (..))
@@ -218,6 +221,10 @@ data MigrationConfig = MigrationConfig
   -- before a timed-out one stay applied, and the next run resumes from it. 'Nothing'
   -- (default) runs every script in one transaction and leaves the session's
   -- @lock_timeout@ as it is.
+  , pruneCron :: Bool
+  -- ^ Delete the cron schedule rows that no payload's 'Arbiter.Core.Cron.HasCron'
+  -- instance declares, with their overrides and enabled state. Off, a removed
+  -- schedule keeps its row and no worker fires it. Default: 'False'.
   , retiredQueues :: [TableName]
   -- ^ Queues removed from the registry. Each run drops them as 'dropQueue' does. A
   -- queue the drop refuses stays until a later run. A name also in the registry
@@ -225,7 +232,8 @@ data MigrationConfig = MigrationConfig
   }
   deriving stock (Eq, Show)
 
--- | Notify triggers on, event streaming off, unlogged rate-limit buckets, no lock timeouts.
+-- | Notify triggers on, event streaming off, unlogged rate-limit buckets, no lock
+-- timeouts, no cron schedule removal.
 defaultMigrationConfig :: MigrationConfig
 defaultMigrationConfig =
   MigrationConfig
@@ -234,6 +242,7 @@ defaultMigrationConfig =
     , rateLimitDurability = Unlogged
     , migrationLockTimeout = Nothing
     , ddlLockTimeout = Nothing
+    , pruneCron = False
     , retiredQueues = []
     }
 
@@ -259,6 +268,7 @@ defaultMigrationConfig =
 runMigrationsForRegistry
   :: forall registry
    . ( RegistryAdmissionPolicies registry
+     , RegistryCron registry
      , RegistryTables registry
      )
   => Proxy registry
@@ -284,7 +294,7 @@ runMigrationsForRegistry proxy connStr schemaName config = do
         RegistrySeeds
           { seedRateLimitPolicies = Set.toList (registryRateLimitPolicies @registry)
           , seedConcurrencyPolicies = Set.toList (registryConcurrencyPolicies @registry)
-          , seedCronSchedules = registryCronSchedules proxy
+          , seedCronSchedules = registryCronSchedules @registry
           }
   runMigrationsTrackedForTables connStr schemaName tables config seeds
 
@@ -292,6 +302,7 @@ runMigrationsForRegistry proxy connStr schemaName config = do
 runMigrationsForRegistryOrThrow
   :: forall registry
    . ( RegistryAdmissionPolicies registry
+     , RegistryCron registry
      , RegistryTables registry
      )
   => Proxy registry
@@ -322,12 +333,12 @@ data RegistrySeeds = RegistrySeeds
   , seedConcurrencyPolicies :: [ConcurrencyPolicy]
   -- ^ Concurrency policies to upsert into the policies table.
   , seedCronSchedules :: [(TableName, CronDeclaration)]
-  -- ^ Every cron schedule in the schema, with its queue. The reconcile deletes the
-  -- rows of schedules not in the list.
+  -- ^ Every cron schedule in the schema, with its queue. With
+  -- 'pruneCron' on, the reconcile deletes the rows of schedules not
+  -- in the list.
   }
 
--- | Seeds for a deployment with no admission policies and no cron schedules. The
--- reconcile deletes every cron schedule row in the schema.
+-- | Seeds for a deployment with no admission policies and no cron schedules.
 noRegistrySeeds :: RegistrySeeds
 noRegistrySeeds = RegistrySeeds {seedRateLimitPolicies = [], seedConcurrencyPolicies = [], seedCronSchedules = []}
 
@@ -421,13 +432,17 @@ runMigrationsTrackedForTables
   -- ^ Policy and cron schedule rows to seed
   -> IO (MigrationResult String)
 runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
-  case validateRegistryNames schemaName tables >> traverse_ validateRetired (retiredQueues config) of
+  case validateRegistryNames schemaName tables >> traverse_ validateRetired (retiredQueues config) >> validateCron of
     Left err -> pure (MigrationError (T.unpack err))
     Right () -> bracket (connectPostgreSQL connStr) close $ \conn ->
       withMigrationLock conn schemaName (migrationLockTimeout config) $
         migrateSchema conn schemaName tableAdmissions config seeds
   where
     tables = map fst tableAdmissions
+    validateCron = case repeatedNames (map (declaredName . snd) (seedCronSchedules seeds)) of
+      [] -> Right ()
+      names -> Left ("Arbiter cron schedule names repeat: " <> T.intercalate ", " names)
+    repeatedNames = map NE.head . filter ((> 1) . length) . NE.group . sort
     validateRetired table
       | table `elem` tables = Left ("Arbiter queue is both registered and retired: " <> table)
       | otherwise = validateRegistryNames schemaName [table]
@@ -513,7 +528,8 @@ migrateSchema conn schemaName tableAdmissions config seeds = do
       registerQueues conn schemaName (map fst tableAdmissions)
       reconcileRateLimitPolicies conn schemaName (seedRateLimitPolicies seeds)
       reconcileConcurrencyPolicies conn schemaName (seedConcurrencyPolicies seeds)
-      PG.withTransaction conn $ executeSQL conn (reconcileCronSchedulesSQL schemaName (seedCronSchedules seeds))
+      PG.withTransaction conn $
+        executeSQL conn (reconcileCronSchedulesSQL schemaName (pruneCron config) (seedCronSchedules seeds))
       reconcileRateLimitDurability conn schemaName (rateLimitDurability config)
       reconcileOptionalTriggers conn schemaName (map fst tableAdmissions) config
       traverse_ (void . dropQueueOn conn schemaName RefuseInUse) (retiredQueues config)

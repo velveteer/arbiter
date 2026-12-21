@@ -15,7 +15,7 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.MonadArbiter (ResultOf, withDbTransaction)
 import Arbiter.Worker.Config (WorkerConfig (..), transactionalWorkerConfig)
-import Arbiter.Worker.Cron (QueueCron)
+import Arbiter.Worker.Cron (HasCron)
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Monad (void, when)
@@ -40,7 +40,7 @@ reconnectMicros = 7_000_000
 connectionRecoverySpec
   :: forall payload m env
    . ( Eq payload
-     , QueueCron m payload
+     , HasCron payload
      , QueueOperation m payload
      , ResultOf m payload ~ ()
      )
