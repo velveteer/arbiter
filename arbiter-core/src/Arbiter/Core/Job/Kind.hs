@@ -40,7 +40,7 @@ class HasKind payload where
   kindsFor = unsatisfiable
 
 -- | The error for a 'HasKind' instance with no methods.
-type EmptyKindInstance = 'Text "Derive HasKind through Generically or Defaults"
+type EmptyKindInstance = 'Text "Write kindOf and kindsFor, or derive HasKind through Generically or Defaults"
 
 instance (GKind (Rep payload), Generic payload) => HasKind (Generically payload) where
   kindOf (Generically value) = Just (constructorKind value)

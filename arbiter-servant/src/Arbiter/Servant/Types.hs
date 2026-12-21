@@ -443,7 +443,7 @@ newtype RescheduleRequest = RescheduleRequest
 
 -- | Request body for setting a queue's DLQ retention.
 newtype DLQRetentionRequest = DLQRetentionRequest
-  { retentionSeconds :: Maybe Double
+  { dlqRetentionSeconds :: Maybe Double
   -- ^ 'Nothing' keeps the DLQ jobs. The JSON key is required.
   }
   deriving stock (Eq, Show)
@@ -452,7 +452,7 @@ instance FromJSON DLQRetentionRequest where
   parseJSON = withObject "DLQRetentionRequest" $ \obj -> DLQRetentionRequest <$> obj .: "dlqRetentionSeconds"
 
 instance ToJSON DLQRetentionRequest where
-  toJSON request = object ["dlqRetentionSeconds" .= retentionSeconds request]
+  toJSON request = object ["dlqRetentionSeconds" .= dlqRetentionSeconds request]
 
 -- | Tokens to add to one rate-limit bucket.
 newtype AddTokensRequest = AddTokensRequest

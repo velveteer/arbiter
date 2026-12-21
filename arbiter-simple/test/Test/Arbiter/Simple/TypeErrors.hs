@@ -70,7 +70,7 @@ spec connStr = describe "registry mistakes" $ do
 
   it "rejects an empty HasKind instance" $
     void (evaluate (kindOf (EmptyPayload "x")))
-      `failsWith` "Derive HasKind through Generically or Defaults"
+      `failsWith` "Write kindOf and kindsFor, or derive HasKind through Generically or Defaults"
 
   it "rejects an empty HasRateLimit instance" $
     void (evaluate (rateLimitFor @EmptyPayload))

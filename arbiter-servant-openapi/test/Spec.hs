@@ -129,7 +129,7 @@ main =
                   }
                 @?= ([], [])
           , testCase "ConcurrencyPolicyUpdate" $ keyDrift ConcurrencyPolicyUpdate {overrideLimit = Just (Just 1)} @?= ([], [])
-          , testCase "DLQRetentionRequest" $ keyDrift DLQRetentionRequest {retentionSeconds = Nothing} @?= ([], [])
+          , testCase "DLQRetentionRequest" $ keyDrift DLQRetentionRequest {dlqRetentionSeconds = Nothing} @?= ([], [])
           , testCase "QueueRow" $
               keyDrift
                 QueueRow

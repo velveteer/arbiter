@@ -136,7 +136,6 @@ instance (WorkerPools m pools) => GWorkerPools m (M1 S meta (K1 R pools)) where
   gMapWorkerPools change (M1 (K1 pools)) = M1 (K1 (mapWorkerPools change pools))
   gPoolList (M1 (K1 pools)) = poolList pools
 
--- | The payload types of a record's fields, in field order.
 -- | The payload types of a pool value's type, in pool order.
 type family PoolPayloads (pools :: Type) :: [Type] where
   PoolPayloads (WorkerConfig _m payload) = '[payload]
@@ -150,6 +149,7 @@ type family PoolPayloads (pools :: Type) :: [Type] where
   PoolPayloads (Generically pools) = GPoolPayloads (Rep pools)
   PoolPayloads pools = GPoolPayloads (Rep pools)
 
+-- | The payload types of a record's fields, in field order.
 type family GPoolPayloads (rep :: Type -> Type) :: [Type] where
   GPoolPayloads (M1 _ _ fields) = GPoolPayloads fields
   GPoolPayloads (left :*: right) = Append (GPoolPayloads left) (GPoolPayloads right)
