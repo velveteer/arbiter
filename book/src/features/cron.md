@@ -42,6 +42,16 @@ Migrations write a row for each schedule. A worker for the queue runs the schedu
 
 A payload with no schedules derives `HasCron` through `Defaults`.
 
+## A Schedule from an Env Var
+
+Declare a default, then override it at startup, after migrations. A bad expression returns `Left`.
+
+```haskell
+-- expression :: Text, read from the env var
+Worker.updateCronScheduleChecked "nightly-report"
+  Arb.unchangedCronSchedule {Arb.overrideExpression = Just (Just expression)}
+```
+
 ## Removing a Schedule
 
 Delete it from the instance. Its row stays, with its overrides, and no worker fires it. To delete the rows of removed schedules, set `pruneCron` in the migration config:
