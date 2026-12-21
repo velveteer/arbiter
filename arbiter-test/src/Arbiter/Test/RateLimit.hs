@@ -174,9 +174,9 @@ rateLimitSpec runM = do
             ( HL.updateRateLimitPolicyOverrides
                 "rl"
                 RateLimitPolicyUpdate
-                  { overrideMaxTokens = Just (Just maxTokens)
-                  , overrideRefillAmount = Just (Just refillAmount)
-                  , overrideInterval = Nothing
+                  { patchMaxTokens = Just (Just maxTokens)
+                  , patchRefillAmount = Just (Just refillAmount)
+                  , patchInterval = Nothing
                   }
             )
       clearOverride env =
@@ -186,9 +186,9 @@ rateLimitSpec runM = do
             ( HL.updateRateLimitPolicyOverrides
                 "rl"
                 RateLimitPolicyUpdate
-                  { overrideMaxTokens = Just Nothing
-                  , overrideRefillAmount = Just Nothing
-                  , overrideInterval = Nothing
+                  { patchMaxTokens = Just Nothing
+                  , patchRefillAmount = Just Nothing
+                  , patchInterval = Nothing
                   }
             )
 
@@ -600,7 +600,7 @@ rateLimitSpec runM = do
           env
           ( HL.updateRateLimitPolicyOverrides
               "rl"
-              RateLimitPolicyUpdate {overrideMaxTokens = Just (Just 0), overrideRefillAmount = Nothing, overrideInterval = Nothing}
+              RateLimitPolicyUpdate {patchMaxTokens = Just (Just 0), patchRefillAmount = Nothing, patchInterval = Nothing}
           )
       updated `shouldBe` 1
       enqueue env [job "paused"]

@@ -33,7 +33,7 @@ module Arbiter.RateLimit
     -- * Management and observability views
   , RateLimitPolicyView (..)
   , RateLimitBucketView (..)
-  , RateLimitPolicyUpdate (overrideMaxTokens, overrideRefillAmount, overrideInterval)
+  , RateLimitPolicyUpdate (patchMaxTokens, patchRefillAmount, patchInterval)
   , unchangedRateLimitPolicy
 
     -- * Operations

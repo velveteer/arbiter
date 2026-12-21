@@ -78,14 +78,14 @@ instance FromJSON ConcurrencyKeyView where
 -- @Just Nothing@ clears the override (reverts to the default), and @Just (Just v)@ sets it.
 -- Build one by record update of 'unchangedConcurrencyPolicy'.
 data ConcurrencyPolicyUpdate = ConcurrencyPolicyUpdate
-  { overrideLimit :: Maybe (Maybe Int32)
+  { patchLimit :: Maybe (Maybe Int32)
   -- ^ The per-key limit override, in jobs.
   }
   deriving stock (Eq, Generic, Show)
 
 -- | The patch that changes nothing.
 unchangedConcurrencyPolicy :: ConcurrencyPolicyUpdate
-unchangedConcurrencyPolicy = ConcurrencyPolicyUpdate {overrideLimit = Nothing}
+unchangedConcurrencyPolicy = ConcurrencyPolicyUpdate {patchLimit = Nothing}
 
 instance ToJSON ConcurrencyPolicyUpdate where
   toJSON = Aeson.genericToJSON patchOptions

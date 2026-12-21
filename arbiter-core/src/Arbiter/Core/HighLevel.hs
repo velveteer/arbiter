@@ -615,9 +615,9 @@ setRateLimit :: (MonadArbiter m, RegistryTables (RegistryOf m)) => RateLimitPoli
 setRateLimit policy =
   updateRateLimitPolicyOverrides (policyPrefixOf policy) $
     RateLimitPolicyUpdate
-      { overrideMaxTokens = Just (Just (policyMax policy))
-      , overrideRefillAmount = Just (Just (policyRefill policy))
-      , overrideInterval = Just (Just (realToFrac (policyInterval policy)))
+      { patchMaxTokens = Just (Just (policyMax policy))
+      , patchRefillAmount = Just (Just (policyRefill policy))
+      , patchInterval = Just (Just (realToFrac (policyInterval policy)))
       }
 
 -- | Drop a policy's overrides. Its declared params apply again. Returns rows affected.
@@ -625,9 +625,9 @@ clearRateLimit :: (MonadArbiter m, RegistryTables (RegistryOf m)) => RateLimitPo
 clearRateLimit policy =
   updateRateLimitPolicyOverrides (policyPrefixOf policy) $
     RateLimitPolicyUpdate
-      { overrideMaxTokens = Just Nothing
-      , overrideRefillAmount = Just Nothing
-      , overrideInterval = Just Nothing
+      { patchMaxTokens = Just Nothing
+      , patchRefillAmount = Just Nothing
+      , patchInterval = Just Nothing
       }
 
 -- | List every concurrency policy with its default\/override limit and live key and
@@ -688,12 +688,12 @@ setConcurrencyLimit :: (MonadArbiter m) => ConcurrencyPolicy -> m Int64
 setConcurrencyLimit policy =
   updateConcurrencyPolicyOverrides
     (policyPrefixOf policy)
-    ConcurrencyPolicyUpdate {overrideLimit = Just (Just (cpLimit policy))}
+    ConcurrencyPolicyUpdate {patchLimit = Just (Just (cpLimit policy))}
 
 -- | Drop a concurrency policy's override. Its declared limit applies again. Returns rows affected.
 clearConcurrencyLimit :: (MonadArbiter m) => ConcurrencyPolicy -> m Int64
 clearConcurrencyLimit policy =
-  updateConcurrencyPolicyOverrides (policyPrefixOf policy) ConcurrencyPolicyUpdate {overrideLimit = Just Nothing}
+  updateConcurrencyPolicyOverrides (policyPrefixOf policy) ConcurrencyPolicyUpdate {patchLimit = Just Nothing}
 
 -- | Delete drained concurrency rows with no live job. Returns the number pruned.
 pruneConcurrencyKeys

@@ -697,14 +697,14 @@ listRateLimitBuckets schemaName prefix limit offset =
 
 -- | Set or clear a policy's override params. Returns rows affected (0 if absent).
 updateRateLimitPolicyOverrides :: (MonadArbiter m) => SchemaName -> Text -> RateLimitPolicyUpdate -> m Int64
-updateRateLimitPolicyOverrides schemaName prefix RateLimitPolicyUpdate {overrideMaxTokens = mMax, overrideRefillAmount = mRefill, overrideInterval = mInterval} =
+updateRateLimitPolicyOverrides schemaName prefix RateLimitPolicyUpdate {patchMaxTokens = mMax, patchRefillAmount = mRefill, patchInterval = mInterval} =
   MA.executeStatement
     (Tmpl.updateRateLimitPolicyOverridesSQL schemaName mMax mRefill mInterval prefix)
 
 -- | Apply a concurrency policy's override-limit patch (retunes every key under the prefix).
 -- Returns rows affected.
 updateConcurrencyPolicyOverrides :: (MonadArbiter m) => SchemaName -> Text -> ConcurrencyPolicyUpdate -> m Int64
-updateConcurrencyPolicyOverrides schemaName prefix ConcurrencyPolicyUpdate {overrideLimit = mLim} =
+updateConcurrencyPolicyOverrides schemaName prefix ConcurrencyPolicyUpdate {patchLimit = mLim} =
   MA.executeStatement
     (Tmpl.updateConcurrencyPolicyOverridesSQL schemaName mLim prefix)
 

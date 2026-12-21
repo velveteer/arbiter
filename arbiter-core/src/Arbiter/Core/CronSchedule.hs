@@ -148,7 +148,7 @@ cronScheduleUpdateOptions :: Options
 cronScheduleUpdateOptions = patchOptions {fieldLabelModifier = rowKey}
   where
     rowKey "patchEnabled" = "enabled"
-    rowKey field = "override" <> drop (length ("patch" :: String)) field
+    rowKey field = fieldLabelModifier patchOptions field
 
 instance ToJSON CronScheduleUpdate where
   toJSON = genericToJSON cronScheduleUpdateOptions

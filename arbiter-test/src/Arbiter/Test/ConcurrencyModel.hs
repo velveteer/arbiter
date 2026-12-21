@@ -216,7 +216,7 @@ step run withConn schema (model, overrides, held) operation = do
       evalIO (run (traverse_ (HL.updateJobForRetry 0 "model retry") toRetry))
       done (Map.insert prefix rest held)
     OOverride prefix newLimit -> do
-      let update = ConcurrencyPolicyUpdate {overrideLimit = Just (fromIntegral <$> newLimit)}
+      let update = ConcurrencyPolicyUpdate {patchLimit = Just (fromIntegral <$> newLimit)}
       evalIO (void (run (HL.updateConcurrencyPolicyOverrides prefix update)))
       done held
     OPrune -> do

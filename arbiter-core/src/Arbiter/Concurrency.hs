@@ -30,7 +30,7 @@ module Arbiter.Concurrency
     -- * Management and observability views
   , ConcurrencyPolicyView (..)
   , ConcurrencyKeyView (..)
-  , ConcurrencyPolicyUpdate (overrideLimit)
+  , ConcurrencyPolicyUpdate (patchLimit)
   , unchangedConcurrencyPolicy
 
     -- * Operations

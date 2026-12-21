@@ -123,12 +123,12 @@ main =
           , testCase "RateLimitPolicyUpdate" $
               keyDrift
                 RateLimitPolicyUpdate
-                  { overrideMaxTokens = Just (Just 1)
-                  , overrideRefillAmount = Just (Just 1)
-                  , overrideInterval = Just (Just 1)
+                  { patchMaxTokens = Just (Just 1)
+                  , patchRefillAmount = Just (Just 1)
+                  , patchInterval = Just (Just 1)
                   }
                 @?= ([], [])
-          , testCase "ConcurrencyPolicyUpdate" $ keyDrift ConcurrencyPolicyUpdate {overrideLimit = Just (Just 1)} @?= ([], [])
+          , testCase "ConcurrencyPolicyUpdate" $ keyDrift ConcurrencyPolicyUpdate {patchLimit = Just (Just 1)} @?= ([], [])
           , testCase "DLQRetentionRequest" $ keyDrift DLQRetentionRequest {dlqRetentionSeconds = Nothing} @?= ([], [])
           , testCase "QueueRow" $
               keyDrift

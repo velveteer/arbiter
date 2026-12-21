@@ -158,7 +158,7 @@ concurrencyLimitSpec runM = do
       nackAll env jobs = runM env (traverse_ HL.nackJob jobs)
       overridePolicy env lim =
         void
-          ( runM env (HL.updateConcurrencyPolicyOverrides "declpolicy" ConcurrencyPolicyUpdate {overrideLimit = Just lim})
+          ( runM env (HL.updateConcurrencyPolicyOverrides "declpolicy" ConcurrencyPolicyUpdate {patchLimit = Just lim})
               :: IO Int64
           )
       prune env = runM env HL.pruneConcurrencyKeys :: IO Int64
@@ -372,7 +372,7 @@ concurrencyLimitSpec runM = do
     enqueue env (replicate 6 (job "patch" "a"))
     overridePolicy env (Just 1)
     void
-      ( runM env (HL.updateConcurrencyPolicyOverrides "declpolicy" ConcurrencyPolicyUpdate {overrideLimit = Nothing})
+      ( runM env (HL.updateConcurrencyPolicyOverrides "declpolicy" ConcurrencyPolicyUpdate {patchLimit = Nothing})
           :: IO Int64
       )
     claimed <- claimAs env

@@ -97,11 +97,11 @@ instance FromJSON RateLimitBucketView where
 -- unchanged, @Just Nothing@ clears the override (reverts to the default), and
 -- @Just (Just v)@ sets it. Build one by record update of 'unchangedRateLimitPolicy'.
 data RateLimitPolicyUpdate = RateLimitPolicyUpdate
-  { overrideMaxTokens :: Maybe (Maybe Double)
+  { patchMaxTokens :: Maybe (Maybe Double)
   -- ^ The bucket capacity override, in tokens.
-  , overrideRefillAmount :: Maybe (Maybe Double)
+  , patchRefillAmount :: Maybe (Maybe Double)
   -- ^ The tokens-per-interval override.
-  , overrideInterval :: Maybe (Maybe Double)
+  , patchInterval :: Maybe (Maybe Double)
   -- ^ The refill interval override, in seconds.
   }
   deriving stock (Eq, Generic, Show)
@@ -109,7 +109,7 @@ data RateLimitPolicyUpdate = RateLimitPolicyUpdate
 -- | The patch that changes nothing.
 unchangedRateLimitPolicy :: RateLimitPolicyUpdate
 unchangedRateLimitPolicy =
-  RateLimitPolicyUpdate {overrideMaxTokens = Nothing, overrideRefillAmount = Nothing, overrideInterval = Nothing}
+  RateLimitPolicyUpdate {patchMaxTokens = Nothing, patchRefillAmount = Nothing, patchInterval = Nothing}
 
 instance ToJSON RateLimitPolicyUpdate where
   toJSON = Aeson.genericToJSON patchOptions

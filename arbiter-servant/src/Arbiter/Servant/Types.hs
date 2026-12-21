@@ -96,11 +96,11 @@ module Arbiter.Servant.Types
   , WorkerRow (..)
   , RateLimitPolicyView (..)
   , RateLimitBucketView (..)
-  , RateLimitPolicyUpdate (overrideMaxTokens, overrideRefillAmount, overrideInterval)
+  , RateLimitPolicyUpdate (patchMaxTokens, patchRefillAmount, patchInterval)
   , unchangedRateLimitPolicy
   , ConcurrencyPolicyView (..)
   , ConcurrencyKeyView (..)
-  , ConcurrencyPolicyUpdate (overrideLimit)
+  , ConcurrencyPolicyUpdate (patchLimit)
   , unchangedConcurrencyPolicy
   , PgDbHealth (..)
   , GroupSummary (..)
