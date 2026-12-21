@@ -4,7 +4,6 @@
 -- | The schedules a worker runs, validation, and timezone calculations.
 module Arbiter.Worker.Cron.Types
   ( queueCronJobs
-  , validateCronJobs
   , CronJob (name, cronExpression, overlap, backfill, timezone, initiallyEnabled, builder)
   , OverlapPolicy (..)
   , BackfillPolicy (..)
@@ -39,7 +38,6 @@ import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Control.Applicative ((<|>))
 import Control.Monad (join, unless)
 import Data.Either (isRight)
-import Data.Foldable (toList, traverse_)
 import Data.Int (Int64)
 import Data.List (find, unfoldr)
 import Data.Maybe (isJust)
@@ -112,15 +110,6 @@ declaredCronJob cron =
     }
   where
     decl = cronDeclaration cron
-
--- | Check that each schedule's timezone is known. Expressions are checked when the
--- schedule is built.
-validateCronJobs :: [CronJob payload] -> Either Text ()
-validateCronJobs = traverse_ check
-  where
-    check cron =
-      unless (all (isJust . resolveTZ) (timezone cron)) $
-        Left ("Cron schedule " <> name cron <> " has an unknown timezone: " <> T.concat (toList (timezone cron)))
 
 -- | A cron schedule at runtime, read from a 'HasCron' instance. 'cronJob' and
 -- 'cronJobInTimezone' build one directly for tests.

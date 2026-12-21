@@ -136,6 +136,7 @@ library
     , template-haskell                 >=2.22 && <2.25
     , text                             >=1.2  && <2.2
     , time                             >=1.12 && <1.17
+    , tz                               >=0.1  && <0.2
     , unliftio                         >=0.2  && <0.3
     , unordered-containers             >=0.2  && <0.3
     , uuid-types                       >=1.0  && <1.1

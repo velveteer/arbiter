@@ -30,6 +30,9 @@ The declared limit is the default the migration seeds. To take the limit from IO
 exportPolicy :: ConcurrencyPolicy
 exportPolicy = concurrencyPolicy "vendor-export" 1  -- until the first refresh
 
+data ExportPayload = ExportPayload {exportId :: Text}
+  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasCron) via (Arb.Defaults ExportPayload)
+
 instance HasConcurrency ExportPayload where
   concurrencyFor = globalConcurrency exportPolicy "all"
 
@@ -40,7 +43,7 @@ data VendorJob = RefreshSeats
 instance Arb.HasCron VendorJob where
   cronSchedules = [Arb.schedule "refresh-vendor-seats" "*/5 * * * *" (\_ _ -> Arb.defaultJob RefreshSeats)]
 
-refreshSeats :: Arb.JobHandler m VendorJob ()
+refreshSeats :: Arb.JobHandler (ArbS.SimpleDb AppRegistry IO) VendorJob ()
 refreshSeats _conn _job = do
   seats <- liftIO fetchVendorSeats
   void $ setConcurrencyLimit exportPolicy {cpLimit = seats}

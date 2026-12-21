@@ -3,6 +3,8 @@
 A payload type declares its queue's schedules with a `HasCron` instance. Each schedule has a name, an expression and the job it inserts on each tick.
 
 ```haskell
+import Data.Time.Zones.All (TZLabel (..))  -- from the tz package
+
 data ReportPayload
   = RunHealthCheck UTCTime
   | GenerateReport UTCTime
@@ -19,7 +21,7 @@ instance Arb.HasCron ReportPayload where
         & Arb.setBackfill Time.nominalDay
       -- 09:30 New York time, Mon-Fri
     , Arb.schedule "market-open" "30 9 * * 1-5" (\_kind tick -> Arb.defaultJob (OpeningBell tick))
-        & Arb.setTimezone "America/New_York"
+        & Arb.setTimezone America__New_York
     , Arb.schedule "weekly-audit" "0 6 * * 1" (\_kind tick -> Arb.defaultJob (Audit tick))
         & Arb.startDisabled
     ]
@@ -33,9 +35,8 @@ A schedule starts in UTC, skips a tick while the last job is pending or running,
 
 Migrations write a row for each schedule. A worker for the queue runs the schedules. It needs no cron configuration. A schedule fires once a migration has written its row, so run migrations before deploying a new one.
 
-- An invalid expression is a type error.
+- An invalid expression or time zone is a type error.
 - A schedule name is unique in the schema. A repeated name fails the migration.
-- The pool checks each time zone at start.
 - DST: a skipped local time does not run. A repeated one runs once, or twice with `*` in the minute or hour.
 - The [REST API and admin UI](../rest-api.md) override a schedule at run time.
 

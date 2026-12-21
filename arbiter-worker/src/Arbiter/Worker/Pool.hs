@@ -8,7 +8,7 @@
 -- orchestration lives in "Arbiter.Worker.MultiQueue".
 module Arbiter.Worker.Pool
   ( runWorkerPool
-  , throwIfInvalidPool
+  , throwIfInvalid
 
     -- * Testing internals
   , runWorkerPoolWithCron
@@ -66,7 +66,7 @@ import Arbiter.Worker.ChannelHandlers
   )
 import Arbiter.Worker.Config
 import Arbiter.Worker.Cron.Scheduler (runCronScheduler)
-import Arbiter.Worker.Cron.Types (CronJob (..), queueCronJobs, validateCronJobs)
+import Arbiter.Worker.Cron.Types (CronJob (..), queueCronJobs)
 import Arbiter.Worker.Dispatcher
 import Arbiter.Worker.Heartbeat (PoolGuard, newHeartbeatGuard, runHeartbeatGuard)
 import Arbiter.Worker.Logger
@@ -77,10 +77,9 @@ import Arbiter.Worker.Settlement (poolEffects, poolMode)
 import Arbiter.Worker.WorkQueue (WorkQueue, busyCount, inFlight, newWorkQueue, queuedCount)
 import Arbiter.Worker.WorkerState (isShuttingDown)
 
--- | Throw 'WorkerConfigException' for an invalid config or cron schedule.
-throwIfInvalidPool :: (MonadIO m) => [CronJob payload] -> WorkerConfig n payload -> m ()
-throwIfInvalidPool cronJobs config =
-  either (liftIO . E.throwIO . WorkerConfigException) pure (validateWorkerConfig config >> validateCronJobs cronJobs)
+-- | Throw 'WorkerConfigException' for an invalid config.
+throwIfInvalid :: (MonadIO m) => WorkerConfig n payload -> m ()
+throwIfInvalid config = either (liftIO . E.throwIO . WorkerConfigException) pure (validateWorkerConfig config)
 
 -- | The span shape for claims made by a pool.
 poolSpanShape :: WorkerConfig m payload -> ConsumeShape
@@ -114,7 +113,7 @@ runWorkerPoolWithCron
   -> m ()
 runWorkerPoolWithCron cronJobs cfg = do
   let config = cfg {logConfig = withIdentity ("worker_id" .= workerId cfg) (logConfig cfg)}
-  throwIfInvalidPool cronJobs config
+  throwIfInvalid config
   (`finally` resetRuntime config) $ do
     let workerCap = workerCount config
         queueName = Arb.queueTable @payload @m

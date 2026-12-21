@@ -47,6 +47,7 @@ import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
+import Data.Time.Zones.All (TZLabel (..))
 import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.Migration (MigrationCommand (..))
 import Database.PostgreSQL.Simple.Notification (Notification (..), getNotification)
@@ -149,7 +150,7 @@ newtype CronPayload = CronPayload Int
 instance HasCron CronPayload where
   cronSchedules =
     [ schedule "nightly" "0 3 * * *" (\_ _ -> defaultJob (CronPayload 1))
-        & setTimezone "America/Chicago"
+        & setTimezone America__Chicago
         & setBackfill 600
     , schedule "paused" "0 4 * * *" (\_ _ -> defaultJob (CronPayload 2))
         & setOverlap AllowOverlap

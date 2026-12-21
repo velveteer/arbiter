@@ -21,7 +21,6 @@ module Arbiter.Worker.Cron
   , BackfillPolicy (..)
   , cronJob
   , cronJobInTimezone
-  , validateCronJobs
   , formatMinute
   , resolveTZ
   , matchesInTimezone
@@ -67,6 +66,5 @@ import Arbiter.Worker.Cron.Types
   , resolveTZ
   , truncateToMinute
   , updateCronScheduleChecked
-  , validateCronJobs
   , validateCronScheduleUpdate
   )

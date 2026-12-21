@@ -12,7 +12,7 @@
 --   cronSchedules =
 --     [ schedule "nightly-report" "0 3 * * *" (\_kind tick -> defaultJob (GenerateReport tick))
 --     , schedule "market-open" "30 9 * * 1-5" (\_kind tick -> defaultJob (OpeningBell tick))
---         & setTimezone "America/New_York"
+--         & setTimezone America__New_York
 --     ]
 -- @
 module Arbiter.Core.Cron
@@ -42,7 +42,10 @@ import Data.Kind (Constraint)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8With)
+import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time (NominalDiffTime, UTCTime)
+import Data.Time.Zones.All (TZLabel, toTZName)
 import Data.Type.Bool (If)
 import GHC.Generics (Generic)
 import GHC.TypeError (ErrorMessage (..), Unsatisfiable, unsatisfiable)
@@ -110,10 +113,9 @@ type family CronExpression (expression :: Symbol) :: Constraint where
 setOverlap :: OverlapPolicy -> Cron payload -> Cron payload
 setOverlap overlap = declare (\decl -> decl {declaredOverlap = overlap})
 
--- | Run the schedule in an IANA time zone, such as @America/Chicago@. The pool checks
--- the name at start.
-setTimezone :: Text -> Cron payload -> Cron payload
-setTimezone zone = declare (\decl -> decl {declaredTimezone = Just zone})
+-- | Run the schedule in an IANA time zone, such as 'America__Chicago'.
+setTimezone :: TZLabel -> Cron payload -> Cron payload
+setTimezone zone = declare (\decl -> decl {declaredTimezone = Just (decodeUtf8With lenientDecode (toTZName zone))})
 
 -- | Replay the ticks missed in this window, after downtime. Rounded up to whole seconds.
 setBackfill :: NominalDiffTime -> Cron payload -> Cron payload

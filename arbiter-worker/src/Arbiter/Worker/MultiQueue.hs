@@ -62,7 +62,7 @@ import Arbiter.Worker.Config
 import Arbiter.Worker.Cron.Types (queueCronJobs)
 import Arbiter.Worker.EnabledQueues (WorkerPoolSelectionException (..), requestedQueues)
 import Arbiter.Worker.Logger (LogLevel (..), tryLog, withIdentity, (.=))
-import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalidPool)
+import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalid)
 import Arbiter.Worker.Reaper (reaperLoop)
 import Arbiter.Worker.Retry (spawnRetried)
 import Arbiter.Worker.WorkerState (WorkerState (ShuttingDown))
@@ -292,9 +292,9 @@ foldMapWorkerPools
   -> r
 foldMapWorkerPools summarize pools = mconcat [summarize cfg | NamedWorkerPool _ cfg <- poolList pools]
 
--- | Throw 'WorkerConfigException' for an invalid pool config or cron schedule.
+-- | Throw 'WorkerConfigException' for an invalid pool config.
 throwIfInvalidNamed :: (MonadIO n) => NamedWorkerPool m -> n ()
-throwIfInvalidNamed (NamedWorkerPool _ (cfg :: WorkerConfig m payload)) = throwIfInvalidPool (queueCronJobs @payload) cfg
+throwIfInvalidNamed (NamedWorkerPool _ cfg) = throwIfInvalid cfg
 
 -- | One pool with its queue name, for the runtime plumbing.
 data NamedWorkerPool m
