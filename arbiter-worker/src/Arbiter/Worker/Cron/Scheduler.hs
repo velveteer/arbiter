@@ -19,10 +19,11 @@ import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Schema (SchemaName)
-import Arbiter.Core.Job.Types (DedupKey (IgnoreDuplicate), setDedupKey)
+import Arbiter.Core.Job.Types (DedupKey (IgnoreDuplicate), JobWrite, dedupKey, setDedupKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter, getSchema, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Threads (micros)
+import Control.Applicative ((<|>))
 import Control.Monad (unless, void, when)
 import Control.Monad.IO.Class (MonadIO)
 import Data.Either (fromRight)
@@ -139,7 +140,7 @@ processCronCatchUp cronLog schemaName queueName jobs now = traverse_ processOneC
         mRow <- Ops.getCronScheduleByName schemaName (name cron)
         when (isNothing mRow)
           $ logCron cronLog Warning
-          $ cronLabel cron <> " has no schedule row and does not fire until the pool restarts"
+          $ cronLabel cron <> " has no schedule row and does not fire until a migration writes it"
         completed <- processOne mRow cron
         when completed $ void $ Ops.touchCronChecked schemaName [name cron] currentTick
     processOne mRow cron = case resolveAndParse cron mRow of
@@ -258,9 +259,8 @@ insertCronJob schemaName cron effectiveOv kind tick = do
   -- Gate first. Another pool may have fired this minute.
   fired <- Ops.tryFireCronGate schemaName (name cron) tick
   when fired $ do
-    let key = mkDedupKeyFromParts (name cron) effectiveOv tick
-        jobWrite = setDedupKey (Just (IgnoreDuplicate key)) $ builder cron kind tick
-    void $ HL.insertJob jobWrite
+    let tickKey = IgnoreDuplicate (mkDedupKeyFromParts (name cron) effectiveOv tick)
+    void . HL.insertJob . withScheduleKey cron effectiveOv (Just tickKey) $ builder cron kind tick
   void $ Ops.touchCronChecked schemaName [name cron] tick
   pure fired
 
@@ -296,11 +296,7 @@ processRunRequests cronLog schemaName jobs now = do
         Right Skipped ->
           logCron cronLog Warning $ cronLabel cron <> " run-now skipped, a job is already active"
     fireClaimed cron row = do
-      let key = case CS.effectiveOverlap row of
-            SkipOverlap -> Just (IgnoreDuplicate (skipOverlapKey (name cron)))
-            AllowOverlap -> Nothing
-          jobWrite = setDedupKey key $ builder cron OnSchedule tick
-      inserted <- HL.insertJob jobWrite
+      inserted <- HL.insertJob . withScheduleKey cron (CS.effectiveOverlap row) Nothing $ builder cron OnSchedule tick
       case inserted of
         Just _ -> do
           void $ Ops.touchCronManualRun schemaName (name cron) tick
@@ -330,7 +326,14 @@ logCron cronLog level msg = liftIO $ tryLog (cronLogConfig cronLog) level msg
 tryCron :: (MonadUnliftIO m) => CronLog -> Text -> m a -> m (Either SomeException a)
 tryCron cronLog = tryReportedOn (cronLogConfig cronLog) Error (cronLogGates cronLog)
 
--- | The dedup key for a schedule's tick. An 'AllowOverlap' key includes the UTC tick minute.
+-- | Set the dedup key of a schedule's job. 'SkipOverlap' always uses the schedule's own
+-- key. 'AllowOverlap' keeps the builder's key and uses @fallback@ when there is none.
+withScheduleKey :: CronJob payload -> OverlapPolicy -> Maybe DedupKey -> JobWrite payload -> JobWrite payload
+withScheduleKey cron overlapPolicy fallback job = case overlapPolicy of
+  SkipOverlap -> setDedupKey (Just (IgnoreDuplicate (skipOverlapKey (name cron)))) job
+  AllowOverlap -> setDedupKey (dedupKey job <|> fallback) job
+
+-- | The scheduler's dedup key for a tick. An 'AllowOverlap' key includes the UTC tick minute.
 mkDedupKeyFromParts :: Text -> OverlapPolicy -> UTCTime -> Text
 mkDedupKeyFromParts jobName overlapPolicy tick = case overlapPolicy of
   SkipOverlap -> skipOverlapKey jobName

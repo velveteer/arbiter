@@ -6,7 +6,7 @@ Pick the adapter for your database library. Arbiter joins its connections and tr
 | --- | --- | --- | --- |
 | postgresql-simple | [arbiter-simple](simple.md) | `ArbS.withSimpleDb` | a `Connection` |
 | hasql | [arbiter-hasql](hasql.md) | `ArbH.withHasqlDb` | a `Hasql.Connection` |
-| orville-postgresql | [arbiter-orville](orville.md) | your own `Worker.DbBracket` | no connection, they run in your monad |
+| orville-postgresql | [arbiter-orville](orville.md) | `withOrvilleDb` | no connection, they run in your monad |
 | anything else | [your own](custom.md) | | |
 
 ## Benchmarks

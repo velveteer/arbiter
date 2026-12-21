@@ -2494,7 +2494,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description A replace dedup key matched a job that is in flight, flagged for cancel, or has children. An ignore dedup key matched a job that was deleted before the server could read it. */
+            /** @description A replace dedup key matched a job that is in flight, flagged for cancel, under another parent, or has children. An ignore dedup key matched a job that was deleted before the server could read it. */
             409: {
                 headers: {
                     [name: string]: unknown;

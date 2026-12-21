@@ -37,6 +37,7 @@ Migrations write a row for each schedule. A worker for the queue runs the schedu
 
 - An invalid expression or time zone is a type error.
 - A schedule name is unique in the schema. A repeated name fails the migration.
+- `SkipOverlap` replaces the [dedup key](deduplication.md) of the job with its own. `AllowOverlap` keeps a key that the builder sets.
 - DST: a skipped local time does not run. A repeated one runs once, or twice with `*` in the minute or hour.
 - The [REST API and admin UI](../rest-api.md) override a schedule at run time.
 

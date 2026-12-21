@@ -67,13 +67,16 @@ data TickKind
 -- | A schedule and the job it inserts on each tick. Build one with 'schedule'.
 data Cron payload = Cron
   { cronDeclaration :: CronDeclaration
-  -- ^ The name, expression and settings the migration writes.
+  -- ^ The name, expression and settings. The migration writes all of them except the
+  -- backfill window, which the worker reads from here.
   , cronBuilder :: TickKind -> UTCTime -> JobWrite payload
   -- ^ The job for a tick. Receives the tick kind and the tick time.
   }
 
 -- | A schedule in UTC that skips a tick while the last job is pending or running,
 -- replays no missed tick, and starts enabled. The expression is checked at compile time.
+-- Under 'SkipOverlap' the scheduler replaces the job's dedup key with its own. Under
+-- 'AllowOverlap' it keeps a key the builder sets.
 schedule
   :: forall payload
    . Text

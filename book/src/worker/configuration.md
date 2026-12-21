@@ -16,7 +16,7 @@ env <- ArbS.createSimpleEnvWithConfig (Proxy @AppRegistry) connStr "arbiter" poo
 ArbS.runSimpleDb env (Worker.runWorkerPools workers)
 ```
 
-Application monad: write a `DbBracket`, as [arbiter-orville](../backends/orville.md) shows.
+Orville application monad: use `withOrvilleDb`, as [arbiter-orville](../backends/orville.md) shows. For other application monads, write a [`DbBracket`](https://arbiterq.dev/arbiter-worker/Arbiter-Worker.html#t:DbBracket).
 
 ## Multiple Queues
 

@@ -9,7 +9,7 @@ import Arbiter.Core.CronSchedule (CronScheduleUpdate (..))
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
-import Arbiter.Core.Job.Types (DedupKey (IgnoreDuplicate), JobRead, dedupKey, defaultJob, payload)
+import Arbiter.Core.Job.Types (DedupKey (IgnoreDuplicate), JobRead, dedupKey, defaultJob, payload, setDedupKey)
 import Arbiter.Core.MonadArbiter (withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Worker (WorkerState (ShuttingDown))
@@ -149,6 +149,37 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
 
         jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
         length jobs `shouldBe` 2
+
+      it "AllowOverlap: a tick keeps the builder's dedup key" $ \env -> do
+        let sharedKey = Just (IgnoreDuplicate "sync-42")
+            Right cron =
+              cronJob
+                "own-key"
+                "* * * * *"
+                AllowOverlap
+                (\_ _ -> setDedupKey sharedKey (defaultJob (mkSimple "from-cron")))
+        runM env $ do
+          initCronSchedules silentLogConfig table [cron]
+          void $ HL.insertJob (setDedupKey sharedKey (defaultJob (mkSimple "from-app")))
+          catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)
+
+        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        map payload jobs `shouldBe` [mkSimple "from-app"]
+
+      it "SkipOverlap: a tick replaces the builder's dedup key" $ \env -> do
+        let Right cron =
+              cronJob
+                "skip-own-key"
+                "* * * * *"
+                SkipOverlap
+                (\_ tick -> setDedupKey (Just (IgnoreDuplicate (formatMinute tick))) (defaultJob (mkSimple "skip")))
+        runM env $ do
+          initCronSchedules silentLogConfig table [cron]
+          catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)
+          catchUpAt schema table [cron] (mkTime 2025 6 15 12 1 0)
+
+        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        map dedupKey jobs `shouldBe` [Just (IgnoreDuplicate "arbiter_cron:skip-own-key")]
 
       it "only matching schedules fire when multiple are provided" $ \env -> do
         let Right cjAlways =
@@ -411,6 +442,23 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
 
         outcome <- runM env $ Ops.requestCronRun schema "run-expire"
         outcome `shouldBe` Ops.RunReqStamped
+
+      it "AllowOverlap: a manual run keeps the builder's dedup key" $ \env -> do
+        let sharedKey = Just (IgnoreDuplicate "sync-42")
+            Right cron =
+              cronJob
+                "run-own-key"
+                "0 3 * * *"
+                AllowOverlap
+                (\_ _ -> setDedupKey sharedKey (defaultJob (mkSimple "from-cron")))
+        runM env $ do
+          initCronSchedules silentLogConfig table [cron]
+          void $ HL.insertJob (setDedupKey sharedKey (defaultJob (mkSimple "from-app")))
+          _ <- Ops.requestCronRun schema "run-own-key"
+          runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 0)
+
+        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        map payload jobs `shouldBe` [mkSimple "from-app"]
 
       it "AllowOverlap: a manual run does not suppress a Backfill replay" $ \env -> do
         let Right base =

@@ -403,7 +403,9 @@ insertJobHandler tableName config (ApiJobWrite jobWrite) = do
   either throwError (\fresh -> pure JobResponse {job = fresh}) found
   where
     vanished = conflict "Duplicate job was deleted before it could be read"
-    blocked = conflict "Replace blocked: existing job is actively claimed, force-cancel flagged, or has children"
+    blocked =
+      conflict
+        "Replace blocked: existing job is actively claimed, force-cancel flagged, under another parent, or has children"
 
 -- | Insert multiple jobs in a single batch operation.
 insertJobsBatchHandler
