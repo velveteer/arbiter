@@ -1,10 +1,14 @@
 # arbiter-orville (orville-postgresql)
 
 ```haskell
+-- The schema arbiter uses. Define it once in your app.
+arbiterEnv :: ArbO.OrvilleEnv AppRegistry
+arbiterEnv = ArbO.toOrvilleEnv "arbiter"
+
 -- Enqueue in the same Orville transaction as your own writes
 O.withTransaction $ do
   O.insertEntity ordersTable order
-  ArbO.runOrvilleDb @AppRegistry (ArbO.toOrvilleEnv "arbiter") $
+  ArbO.runOrvilleDb arbiterEnv $
     Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 ```
 
@@ -20,22 +24,25 @@ runAppM :: O.OrvilleState -> AppM a -> IO a
 Worker.runWorkerPoolsIn (withOrvilleDb connStr runAppM) workers
 
 -- AppM is not: the workers run in OrvilleDb over AppM
-listen <- newLibPQListener connStr -- or listener = Nothing to poll
-let arbiterEnv = (ArbO.toOrvilleEnv "arbiter") {ArbO.listener = Just listen}
-Worker.runWorkerPoolsIn (withOrvilleDb connStr (\st -> runAppM st . ArbO.runOrvilleDb arbiterEnv)) workers
+listen <- newLibPQListener connStr -- or use arbiterEnv itself to poll
+let workerEnv = ArbO.withListener listen arbiterEnv
+Worker.runWorkerPoolsIn (withOrvilleDb connStr (\st -> runAppM st . ArbO.runOrvilleDb workerEnv)) workers
 ```
 
 ```haskell
 import Arbiter.Orville.Worker (orvilleBatchedHandler, orvilleHooks)
 
--- A single-job handler runs in AppM inside the worker's Orville transaction.
--- runOrvilleDb adds only the schema. The insert uses AppM's connection and
--- commits or rolls back with the job.
-processOrder :: ArbO.OrvilleEnv AppRegistry -> Arb.JobRead OrderPayload -> AppM ()
-processOrder arbiterEnv job = case Arb.payload job of
+-- A single-job handler receives only the job. It runs in AppM inside the worker's
+-- Orville transaction. To enqueue, it calls runOrvilleDb. The insert uses AppM's
+-- connection and commits or rolls back with the job.
+processOrder :: Arb.JobRead OrderPayload -> AppM ()
+processOrder job = case Arb.payload job of
   ProcessOrder orderId -> do
     recipient <- customerEmail orderId
     void $ ArbO.runOrvilleDb arbiterEnv $ Arb.insertJob (Arb.defaultJob (SendReceipt recipient orderId))
+
+-- Wire it with no adapter
+orderPool <- Worker.transactionalWorkerConfig 5 processOrder
 
 -- Batched and manual handlers, and hooks, written in AppM and adapted
 -- processEmail :: Arb.JobRead EmailPayload -> Worker.BatchCallbacks AppM EmailPayload () -> AppM ()

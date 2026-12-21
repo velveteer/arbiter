@@ -14,6 +14,7 @@ module Arbiter.Core.CronSchedule
     CronScheduleRow (..)
   , CronScheduleUpdate (..)
   , unchangedCronSchedule
+  , cronScheduleUpdateOptions
 
     -- * Overlap policy
   , OverlapPolicy (..)
@@ -43,6 +44,7 @@ module Arbiter.Core.CronSchedule
 import Control.Applicative ((<|>))
 import Data.Aeson
   ( FromJSON (..)
+  , Options (fieldLabelModifier)
   , ToJSON (..)
   , genericToEncoding
   , genericToJSON
@@ -120,13 +122,13 @@ effectiveTimezone CronScheduleRow {defaultTimezone = mDef, overrideTimezone = mO
 -- @Just Nothing@ clears the override back to the default, @Just (Just v)@ sets it.
 -- Build one by record update of 'unchangedCronSchedule'.
 data CronScheduleUpdate = CronScheduleUpdate
-  { overrideExpression :: Maybe (Maybe Text)
+  { patchExpression :: Maybe (Maybe Text)
   -- ^ The cron expression override.
-  , overrideOverlap :: Maybe (Maybe OverlapPolicy)
+  , patchOverlap :: Maybe (Maybe OverlapPolicy)
   -- ^ The overlap policy override.
-  , overrideTimezone :: Maybe (Maybe Text)
+  , patchTimezone :: Maybe (Maybe Text)
   -- ^ The timezone override.
-  , enabled :: Maybe Bool
+  , patchEnabled :: Maybe Bool
   -- ^ The enabled flag. @Just@ sets it.
   }
   deriving stock (Eq, Generic, Show)
@@ -135,15 +137,22 @@ data CronScheduleUpdate = CronScheduleUpdate
 unchangedCronSchedule :: CronScheduleUpdate
 unchangedCronSchedule =
   CronScheduleUpdate
-    { overrideExpression = Nothing
-    , overrideOverlap = Nothing
-    , overrideTimezone = Nothing
-    , enabled = Nothing
+    { patchExpression = Nothing
+    , patchOverlap = Nothing
+    , patchTimezone = Nothing
+    , patchEnabled = Nothing
     }
 
+-- | The JSON encoding of 'CronScheduleUpdate'. Its keys match those of 'CronScheduleRow'.
+cronScheduleUpdateOptions :: Options
+cronScheduleUpdateOptions = patchOptions {fieldLabelModifier = rowKey}
+  where
+    rowKey "patchEnabled" = "enabled"
+    rowKey field = "override" <> drop (length ("patch" :: String)) field
+
 instance ToJSON CronScheduleUpdate where
-  toJSON = genericToJSON patchOptions
-  toEncoding = genericToEncoding patchOptions
+  toJSON = genericToJSON cronScheduleUpdateOptions
+  toEncoding = genericToEncoding cronScheduleUpdateOptions
 
 -- Plain @.:?@ collapses missing and null for @Maybe (Maybe a)@. @.:!@ keeps them apart.
 instance FromJSON CronScheduleUpdate where
@@ -154,10 +163,10 @@ instance FromJSON CronScheduleUpdate where
     enabledPatch <- obj .:? "enabled"
     pure
       CronScheduleUpdate
-        { overrideExpression = expression
-        , overrideOverlap = overlap
-        , overrideTimezone = timezone
-        , enabled = enabledPatch
+        { patchExpression = expression
+        , patchOverlap = overlap
+        , patchTimezone = timezone
+        , patchEnabled = enabledPatch
         }
 
 -- | Qualified table name for the @cron_schedules@ table.

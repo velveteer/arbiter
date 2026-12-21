@@ -96,19 +96,19 @@ updateCronScheduleSQL
   _
   _
   CronScheduleUpdate
-    { overrideExpression = Nothing
-    , overrideOverlap = Nothing
-    , overrideTimezone = Nothing
-    , enabled = Nothing
+    { patchExpression = Nothing
+    , patchOverlap = Nothing
+    , patchTimezone = Nothing
+    , patchEnabled = Nothing
     } = Nothing
 updateCronScheduleSQL
   schemaName
   name
   CronScheduleUpdate
-    { overrideExpression = mExpression
-    , overrideOverlap = mOverlap
-    , overrideTimezone = mTimezone
-    , enabled = mEnabled
+    { patchExpression = mExpression
+    , patchOverlap = mOverlap
+    , patchTimezone = mTimezone
+    , patchEnabled = mEnabled
     } =
     let tbl = cronSchedulesTable schemaName
         setExpression = isJust mExpression

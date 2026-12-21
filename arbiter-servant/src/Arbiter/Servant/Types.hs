@@ -87,7 +87,7 @@ module Arbiter.Servant.Types
 
     -- * Re-exported core types
   , CronScheduleRow (..)
-  , CronScheduleUpdate (overrideExpression, overrideOverlap, overrideTimezone, enabled)
+  , CronScheduleUpdate (patchExpression, patchOverlap, patchTimezone, patchEnabled)
   , unchangedCronSchedule
   , OverlapPolicy (..)
   , QueueOverview (..)

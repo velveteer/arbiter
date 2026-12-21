@@ -24,7 +24,7 @@ module Arbiter.Servant.OpenApi
 import Arbiter.Core.Backoff (Jitter, RetryBackoff (..), defaultBackoff, jitterToText, strategyNames)
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (ConcurrencyKey))
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
-import Arbiter.Core.CronSchedule (overlapPolicyName)
+import Arbiter.Core.CronSchedule (cronScheduleUpdateOptions, overlapPolicyName)
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Dedup (DedupKey (IgnoreDuplicate))
@@ -75,12 +75,14 @@ import Data.OpenApi
   , Response (..)
   , Responses (..)
   , Schema (..)
+  , SchemaOptions
   , Tag (..)
   , TagName
   , ToParamSchema (..)
   , ToSchema (..)
   , declareSchemaRef
   , defaultSchemaOptions
+  , fromAesonOptions
   , genericDeclareNamedSchema
   , setResponseWith
   )
@@ -834,7 +836,16 @@ generic
    . (GToSchema (Rep a), Generic a, Typeable a)
   => Proxy a
   -> Declare (Definitions Schema) NamedSchema
-generic proxy = orNull <$> genericDeclareNamedSchema defaultSchemaOptions proxy
+generic = genericWith defaultSchemaOptions
+
+-- | 'generic' with other schema options.
+genericWith
+  :: forall a
+   . (GToSchema (Rep a), Generic a, Typeable a)
+  => SchemaOptions
+  -> Proxy a
+  -> Declare (Definitions Schema) NamedSchema
+genericWith options proxy = orNull <$> genericDeclareNamedSchema options proxy
   where
     orNull (NamedSchema name schema) =
       NamedSchema name schema {_schemaProperties = InsOrd.mapWithKey (optional schema) (_schemaProperties schema)}
@@ -844,7 +855,9 @@ generic proxy = orNull <$> genericDeclareNamedSchema defaultSchemaOptions proxy
 
 instance ToSchema WorkerRow where declareNamedSchema = generic
 instance ToSchema CronScheduleRow where declareNamedSchema = generic
-instance ToSchema CronScheduleUpdate where declareNamedSchema = generic
+instance ToSchema CronScheduleUpdate where
+  declareNamedSchema = genericWith (fromAesonOptions cronScheduleUpdateOptions)
+
 instance ToSchema PgDbHealth where declareNamedSchema = generic
 instance ToSchema RateLimitPolicyView where declareNamedSchema = generic
 instance ToSchema ConcurrencyPolicyView where declareNamedSchema = generic

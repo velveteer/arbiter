@@ -74,7 +74,7 @@ data BackfillPolicy
 -- | Check a cron patch before it is written. At tick time a bad override stops firing.
 validateCronScheduleUpdate :: CS.CronScheduleUpdate -> Either Text ()
 validateCronScheduleUpdate
-  CS.CronScheduleUpdate {CS.overrideExpression = mExpr, CS.overrideTimezone = mTz} = do
+  CS.CronScheduleUpdate {CS.patchExpression = mExpr, CS.patchTimezone = mTz} = do
     check mExpr (isRight . parseCronSchedule) "Invalid cron expression"
     check mTz (isJust . resolveTZ) "Invalid timezone: must be an IANA tz name (e.g. America/New_York)"
     where

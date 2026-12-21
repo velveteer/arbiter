@@ -19,6 +19,7 @@ module Arbiter.Orville.OrvilleDb
     OrvilleDb (..)
   , OrvilleEnv (schema, listener)
   , toOrvilleEnv
+  , withListener
   , runOrvilleDb
 
     -- * Connection options
@@ -52,9 +53,13 @@ data OrvilleEnv (registry :: JobPayloadRegistry) = OrvilleEnv
   -- ^ A listener such as @Arbiter.LibPQ.newLibPQListener@ from arbiter-libpq. 'Nothing' for poll-only.
   }
 
--- | A poll-only env over this schema. Set 'listener' by record update.
+-- | A poll-only env over this schema. Add a listener with 'withListener'.
 toOrvilleEnv :: SchemaName -> OrvilleEnv registry
 toOrvilleEnv schemaName = OrvilleEnv {schema = schemaName, listener = Nothing}
+
+-- | Set the env's listener. A record update of 'listener' can lose the registry type.
+withListener :: Listener -> OrvilleEnv registry -> OrvilleEnv registry
+withListener newListener env = env {listener = Just newListener}
 
 -- | The Orville database monad. Handlers run in the base monad.
 newtype OrvilleDb (registry :: JobPayloadRegistry) m a = OrvilleDb

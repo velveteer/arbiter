@@ -50,7 +50,7 @@ Declare a default, then override it at startup, after migrations. A bad expressi
 ```haskell
 -- expression :: Text, read from the env var
 Worker.updateCronScheduleChecked "nightly-report"
-  Arb.unchangedCronSchedule {Arb.overrideExpression = Just (Just expression)}
+  Arb.unchangedCronSchedule {Arb.patchExpression = Just (Just expression)}
 ```
 
 ## Removing a Schedule

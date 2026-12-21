@@ -165,10 +165,10 @@ main =
           , testCase "CronScheduleUpdate" $
               keyDrift
                 CronScheduleUpdate
-                  { overrideExpression = Just (Just "x")
-                  , overrideOverlap = Just (Just SkipOverlap)
-                  , overrideTimezone = Just (Just "x")
-                  , enabled = Just True
+                  { patchExpression = Just (Just "x")
+                  , patchOverlap = Just (Just SkipOverlap)
+                  , patchTimezone = Just (Just "x")
+                  , patchEnabled = Just True
                   }
                 @?= ([], [])
           ]

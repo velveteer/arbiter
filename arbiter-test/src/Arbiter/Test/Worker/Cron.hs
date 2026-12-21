@@ -574,10 +574,10 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
               schema
               "run-off"
               CronScheduleUpdate
-                { overrideExpression = Nothing
-                , overrideOverlap = Nothing
-                , overrideTimezone = Nothing
-                , enabled = Just False
+                { patchExpression = Nothing
+                , patchOverlap = Nothing
+                , patchTimezone = Nothing
+                , patchEnabled = Just False
                 }
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 0)
 
@@ -622,10 +622,10 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
               schema
               "disabled-test"
               CronScheduleUpdate
-                { overrideExpression = Nothing
-                , overrideOverlap = Nothing
-                , overrideTimezone = Nothing
-                , enabled = Just False
+                { patchExpression = Nothing
+                , patchOverlap = Nothing
+                , patchTimezone = Nothing
+                , patchEnabled = Just False
                 }
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)
 
@@ -642,10 +642,10 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
               schema
               "override-test"
               CronScheduleUpdate
-                { overrideExpression = Just (Just "0 3 * * *")
-                , overrideOverlap = Nothing
-                , overrideTimezone = Nothing
-                , enabled = Nothing
+                { patchExpression = Just (Just "0 3 * * *")
+                , patchOverlap = Nothing
+                , patchTimezone = Nothing
+                , patchEnabled = Nothing
                 }
           -- A tick at 12:00 does not fire under the 3am override.
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)

@@ -150,7 +150,7 @@ module Arbiter.Core.HighLevel
   , getCronScheduleByName
   , updateCronScheduleUnchecked
   , CronScheduleRow (..)
-  , CronScheduleUpdate (overrideExpression, overrideOverlap, overrideTimezone, enabled)
+  , CronScheduleUpdate (patchExpression, patchOverlap, patchTimezone, patchEnabled)
   , unchangedCronSchedule
   , OverlapPolicy (..)
 
