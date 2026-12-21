@@ -4,7 +4,7 @@
 -- Return a report from a sync, and skip storing it when nothing changed
 data SyncReport = SyncReport {rowsChanged :: Int, notes :: [Text]}
   deriving stock (Eq, Show, Generic)
-  deriving anyclass (ToJSON, FromJSON)
+  deriving (ToJSON, FromJSON) via (Generically SyncReport)
 
 -- mergedChildResults combines children's reports with <>
 instance Semigroup SyncReport where

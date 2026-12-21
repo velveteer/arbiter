@@ -47,6 +47,7 @@ import GHC.Generics (Generic)
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 
 import Arbiter.Core.Cron.Spec (CronDeclaration (..), OverlapPolicy (..))
+import Arbiter.Core.Defaults (Defaults)
 import Arbiter.Core.Job.Types (JobWrite)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry, SpecName, SpecPayload)
 
@@ -123,14 +124,15 @@ startDisabled = declare (\decl -> decl {declaredEnabled = False})
 declare :: (CronDeclaration -> CronDeclaration) -> Cron payload -> Cron payload
 declare change cron = cron {cronDeclaration = change (cronDeclaration cron)}
 
--- | A payload type's cron schedules. Defaults to none. Write the instance in the payload
--- type's module. An instance the migration cannot see counts as no schedules.
+-- | A payload type's cron schedules. Every registry payload needs an instance. Write
+-- it in the payload type's module, or derive one with no schedules through
+-- 'Arbiter.Core.Defaults.Defaults'.
 class HasCron payload where
   -- | The schedules a worker for the payload's queue runs.
   cronSchedules :: [Cron payload]
-  cronSchedules = []
 
-instance {-# OVERLAPPABLE #-} HasCron payload
+instance HasCron (Defaults payload) where
+  cronSchedules = []
 
 -- | Every cron schedule a registry's payloads declare, with its queue.
 class RegistryCron (registry :: JobPayloadRegistry) where

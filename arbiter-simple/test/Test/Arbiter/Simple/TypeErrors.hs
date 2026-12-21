@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# OPTIONS_GHC -fdefer-type-errors -Wno-deferred-type-errors #-}
 
@@ -6,9 +7,14 @@
 -- error deferred, then runs and checks the message GHC recorded.
 module Test.Arbiter.Simple.TypeErrors (spec) where
 
+import Arbiter.Core.Concurrency.Spec (HasConcurrency)
+import Arbiter.Core.Cron (HasCron)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Types (defaultJob)
 import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Control.Exception (TypeError (..), try)
 import Control.Monad (void)
 import Data.Aeson (FromJSON, ToJSON)
@@ -24,10 +30,12 @@ import Arbiter.Simple (SimpleDb, createSimpleEnv, destroySimpleEnv, runSimpleDb)
 newtype EmailPayload = SendEmail Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults EmailPayload)
 
 newtype SmsPayload = SendSms Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults SmsPayload)
 
 type Registry = '[Queue "type_errors_email" EmailPayload]
 

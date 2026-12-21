@@ -3,6 +3,13 @@
 A payload type declares its queue's schedules with a `HasCron` instance. Each schedule has a name, an expression and the job it inserts on each tick.
 
 ```haskell
+data ReportPayload
+  = RunHealthCheck UTCTime
+  | GenerateReport UTCTime
+  | OpeningBell UTCTime
+  | Audit UTCTime
+  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasConcurrency) via (Arb.Defaults ReportPayload)
+
 instance Arb.HasCron ReportPayload where
   cronSchedules =
     [ Arb.schedule "health-check" "*/5 * * * *" (\_kind tick -> Arb.defaultJob (RunHealthCheck tick))
@@ -32,7 +39,7 @@ Migrations write a row for each schedule. A worker for the queue runs the schedu
 - DST: a skipped local time does not run. A repeated one runs once, or twice with `*` in the minute or hour.
 - The [REST API and admin UI](../rest-api.md) override a schedule at run time.
 
-Write the instance in the payload type's module. A migration that cannot see the instance finds no schedules.
+A payload with no schedules derives `HasCron` through `Defaults`.
 
 ## Removing a Schedule
 

@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Golden tests guarding migration checksums against in-place edits.
@@ -11,6 +12,7 @@
 -- @cabal test arbiter-migrations-tests --test-options=--accept@.
 module Main (main) where
 
+import Arbiter.Core.Concurrency.Spec (HasConcurrency)
 import Arbiter.Core.Cron
   ( HasCron (..)
   , OverlapPolicy (..)
@@ -20,11 +22,13 @@ import Arbiter.Core.Cron
   , setTimezone
   , startDisabled
   )
+import Arbiter.Core.Defaults (Defaults (..))
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (eventStreamingChannel)
 import Arbiter.Core.Job.Types (defaultJob)
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTableName)
-import Arbiter.Core.RateLimit.Spec (Durability (Durable), RateLimitPolicy (..))
+import Arbiter.Core.RateLimit.Spec (Durability (Durable), HasRateLimit, RateLimitPolicy (..))
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Control.Concurrent.Async (replicateConcurrently)
 import Control.Exception (SomeException, bracket, bracket_, try)
@@ -124,10 +128,12 @@ registryNameTests =
 newtype MigrationPayload = MigrationPayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults MigrationPayload)
 
 newtype RemovedQueuePayload = RemovedQueuePayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults RemovedQueuePayload)
 
 type MigrationRegistry = '[Queue "migration_reconciliation_q" MigrationPayload]
 type ExpandedMigrationRegistry =
@@ -138,6 +144,7 @@ type DLQSuffixRegistry = '[Queue "events_dlq" MigrationPayload]
 newtype CronPayload = CronPayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults CronPayload)
 
 instance HasCron CronPayload where
   cronSchedules =
@@ -152,6 +159,7 @@ instance HasCron CronPayload where
 newtype ChangedCronPayload = ChangedCronPayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults ChangedCronPayload)
 
 instance HasCron ChangedCronPayload where
   cronSchedules = [schedule "nightly" "30 3 * * *" (\_ _ -> defaultJob (ChangedCronPayload 1))]
@@ -159,6 +167,7 @@ instance HasCron ChangedCronPayload where
 newtype DuplicateCronPayload = DuplicateCronPayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults DuplicateCronPayload)
 
 instance HasCron DuplicateCronPayload where
   cronSchedules =

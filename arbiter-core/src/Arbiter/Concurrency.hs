@@ -4,7 +4,8 @@
 --
 -- This is the user-facing concurrency module. The @Arbiter.Core.Concurrency.*@ modules are internal.
 --
--- Declare which policy (if any) caps each job with a 'HasConcurrency' instance.
+-- Declare which policy (if any) caps each job with a 'HasConcurrency' instance. Every
+-- registry payload has one. Derive an unbounded one through 'Arbiter.Core.Defaults.Defaults'.
 -- The migration seeds every policy a selector can reach. The policy holds the limit.
 module Arbiter.Concurrency
   ( -- * Declaring a payload's policy

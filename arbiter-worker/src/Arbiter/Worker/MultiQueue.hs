@@ -43,7 +43,7 @@ import Data.Proxy (Proxy (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import GHC.Generics (C, D, Generic (..), K1 (..), M1 (..), R, S, (:*:) (..))
+import GHC.Generics (C, D, Generic (..), Generically (..), K1 (..), M1 (..), R, S, (:*:) (..))
 import GHC.TypeLits (ErrorMessage (..), TypeError)
 import UnliftIO (MonadUnliftIO, finally)
 import UnliftIO.Async qualified as Async
@@ -81,7 +81,7 @@ type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), HasCron payl
 --   , images :: WorkerConfig App ImagePayload
 --   }
 --   deriving stock (Generic)
---   deriving anyclass (WorkerPools App)
+--   deriving (WorkerPools App) via (Generically Workers)
 --
 -- workers <- Workers \<$\> Worker.transactionalWorkerConfig 5 processEmail \<*\> Worker.manualWorkerConfig 2 processImage
 -- Worker.runWorkerPools workers
@@ -91,11 +91,6 @@ type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), HasCron payl
 -- another record. A second pool for a queue is a type error that names the queue.
 -- A run has one reaper for all its pools. Set it with 'withMaintenance'.
 class WorkerPools m pools | pools -> m where
-  -- | The pools' payload types, in pool order.
-  type PoolPayloads pools :: [Type]
-
-  type PoolPayloads pools = GPoolPayloads (Rep pools)
-
   -- | Change every pool's config, such as one setting for all of them.
   mapWorkerPools
     :: (forall payload. (PoolPayload m payload) => WorkerConfig m payload -> WorkerConfig m payload)
@@ -118,7 +113,7 @@ class WorkerPools m pools | pools -> m where
   adjustMaintenance _ = id
 
 -- | 'WorkerPools' over a record's generic representation.
-class GWorkerPools m rep where
+class GWorkerPools m rep | rep -> m where
   gMapWorkerPools
     :: (forall payload. (PoolPayload m payload) => WorkerConfig m payload -> WorkerConfig m payload)
     -> rep x
@@ -142,23 +137,38 @@ instance (WorkerPools m pools) => GWorkerPools m (M1 S meta (K1 R pools)) where
   gPoolList (M1 (K1 pools)) = poolList pools
 
 -- | The payload types of a record's fields, in field order.
+-- | The payload types of a pool value's type, in pool order.
+type family PoolPayloads (pools :: Type) :: [Type] where
+  PoolPayloads (WorkerConfig _m payload) = '[payload]
+  PoolPayloads (WithMaintenance _m pools) = PoolPayloads pools
+  PoolPayloads (a, b) = Append (PoolPayloads a) (PoolPayloads b)
+  PoolPayloads (a, b, c) = Append (PoolPayloads a) (PoolPayloads (b, c))
+  PoolPayloads (a, b, c, d) = Append (PoolPayloads a) (PoolPayloads (b, c, d))
+  PoolPayloads (a, b, c, d, e) = Append (PoolPayloads a) (PoolPayloads (b, c, d, e))
+  PoolPayloads (a, b, c, d, e, f) = Append (PoolPayloads a) (PoolPayloads (b, c, d, e, f))
+  PoolPayloads (a, b, c, d, e, f, g) = Append (PoolPayloads a) (PoolPayloads (b, c, d, e, f, g))
+  PoolPayloads (Generically pools) = GPoolPayloads (Rep pools)
+  PoolPayloads pools = GPoolPayloads (Rep pools)
+
 type family GPoolPayloads (rep :: Type -> Type) :: [Type] where
   GPoolPayloads (M1 _ _ fields) = GPoolPayloads fields
   GPoolPayloads (left :*: right) = Append (GPoolPayloads left) (GPoolPayloads right)
   GPoolPayloads (K1 _ pools) = PoolPayloads pools
 
+-- | A record of pools, for @DerivingVia@.
+instance (GWorkerPools m (Rep pools), Generic pools) => WorkerPools m (Generically pools) where
+  mapWorkerPools change (Generically pools) = Generically (to (gMapWorkerPools change (from pools)))
+  poolList (Generically pools) = gPoolList (from pools)
+
 instance (PoolPayload m payload) => WorkerPools m (WorkerConfig m payload) where
-  type PoolPayloads (WorkerConfig m payload) = '[payload]
   mapWorkerPools change = change
   poolList cfg = [NamedWorkerPool (Arb.queueTable @payload @m) cfg]
 
 instance (Distinct m (PoolPayloads (a, b)), WorkerPools m a, WorkerPools m b) => WorkerPools m (a, b) where
-  type PoolPayloads (a, b) = Append (PoolPayloads a) (PoolPayloads b)
   mapWorkerPools change (a, b) = (mapWorkerPools change a, mapWorkerPools change b)
   poolList (a, b) = poolList a <> poolList b
 
 instance (Distinct m (PoolPayloads (a, b, c)), WorkerPools m a, WorkerPools m b, WorkerPools m c) => WorkerPools m (a, b, c) where
-  type PoolPayloads (a, b, c) = Append (PoolPayloads a) (Append (PoolPayloads b) (PoolPayloads c))
   mapWorkerPools change (a, b, c) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c)
   poolList (a, b, c) = poolList a <> poolList b <> poolList c
 
@@ -166,9 +176,6 @@ instance
   (Distinct m (PoolPayloads (a, b, c, d)), WorkerPools m a, WorkerPools m b, WorkerPools m c, WorkerPools m d)
   => WorkerPools m (a, b, c, d)
   where
-  type
-    PoolPayloads (a, b, c, d) =
-      Append (PoolPayloads a) (Append (PoolPayloads b) (Append (PoolPayloads c) (PoolPayloads d)))
   mapWorkerPools change (a, b, c, d) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c, mapWorkerPools change d)
   poolList (a, b, c, d) = poolList a <> poolList b <> poolList c <> poolList d
 
@@ -182,9 +189,6 @@ instance
   )
   => WorkerPools m (a, b, c, d, e)
   where
-  type
-    PoolPayloads (a, b, c, d, e) =
-      Append (PoolPayloads a) (Append (PoolPayloads b) (Append (PoolPayloads c) (Append (PoolPayloads d) (PoolPayloads e))))
   mapWorkerPools change (a, b, c, d, e) =
     ( mapWorkerPools change a
     , mapWorkerPools change b
@@ -205,11 +209,6 @@ instance
   )
   => WorkerPools m (a, b, c, d, e, f)
   where
-  type
-    PoolPayloads (a, b, c, d, e, f) =
-      Append
-        (PoolPayloads a)
-        (Append (PoolPayloads b) (Append (PoolPayloads c) (Append (PoolPayloads d) (Append (PoolPayloads e) (PoolPayloads f)))))
   mapWorkerPools change (a, b, c, d, e, f) =
     ( mapWorkerPools change a
     , mapWorkerPools change b
@@ -232,14 +231,6 @@ instance
   )
   => WorkerPools m (a, b, c, d, e, f, g)
   where
-  type
-    PoolPayloads (a, b, c, d, e, f, g) =
-      Append
-        (PoolPayloads a)
-        ( Append
-            (PoolPayloads b)
-            (Append (PoolPayloads c) (Append (PoolPayloads d) (Append (PoolPayloads e) (Append (PoolPayloads f) (PoolPayloads g)))))
-        )
   mapWorkerPools change (a, b, c, d, e, f, g) =
     ( mapWorkerPools change a
     , mapWorkerPools change b
@@ -255,7 +246,6 @@ instance
 data WithMaintenance m pools = WithMaintenance (MaintenanceConfig m -> MaintenanceConfig m) pools
 
 instance (WorkerPools m pools) => WorkerPools m (WithMaintenance m pools) where
-  type PoolPayloads (WithMaintenance m pools) = PoolPayloads pools
   mapWorkerPools change (WithMaintenance adjust pools) = WithMaintenance adjust (mapWorkerPools change pools)
   poolList (WithMaintenance _ pools) = poolList pools
   adjustMaintenance (WithMaintenance adjust pools) = adjust . adjustMaintenance pools

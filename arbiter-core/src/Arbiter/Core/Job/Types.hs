@@ -6,6 +6,7 @@ module Arbiter.Core.Job.Types
   ( -- * Core job type
     Job
   , HasKind (..)
+  , Defaults (..)
   , constructorKind
   , constructorKinds
   , PayloadKeys (..)
@@ -136,6 +137,7 @@ import UnliftIO (MonadUnliftIO, withRunInIO)
 import Arbiter.Core.Backoff (RetryBackoff, defaultBackoff)
 import Arbiter.Core.Backoff qualified as Backoff
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey, HasConcurrency, RegistryConcurrencyPolicies)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Job.Dedup (DedupKey (..), dedupParts)
 import Arbiter.Core.Job.Kind (HasKind (..), constructorKind, constructorKinds)
 import Arbiter.Core.Job.Status (JobStatus (..), jobStatusFromText, jobStatusToText)

@@ -1,16 +1,21 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 
 -- | poolConfigForWorkers and runWorkerPoolsIn size the pool to the enabled workers.
 module Test.Arbiter.Simple.PoolSizing (spec) where
 
+import Arbiter.Core.Concurrency.Spec (HasConcurrency)
 import Arbiter.Core.Cron (HasCron (..), schedule)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Types (defaultJob)
 import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.PoolConfig (PoolConfig, defaultPoolConfig, poolSize)
 import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Arbiter.Test.Fixtures (WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil)
 import Arbiter.Test.Setup (cleanupOnce, setupOnce)
@@ -48,6 +53,7 @@ type SizingTestRegistry = '[Queue "arbiter_worker_sizing_test" WorkerTestPayload
 newtype SizingCronPayload = SizingCronPayload Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults SizingCronPayload)
 
 instance HasCron SizingCronPayload where
   cronSchedules = [schedule "sizing-nightly" "0 3 * * *" (\_kind _tick -> defaultJob (SizingCronPayload "nightly"))]

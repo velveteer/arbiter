@@ -1,15 +1,23 @@
 # Payload Kinds
 
+A kind labels each job, for admin UI filters and per-kind metrics. Every payload has a `HasKind` instance.
+
 ```haskell
--- Label each job with its constructor name, for admin UI filters and per-kind metrics
+import GHC.Generics (Generically (..))
+
+-- Label each job with its constructor name
 data EmailPayload
   = SendWelcome Text Text
   | SendReceipt Text Int
   deriving stock (Generic)
-
-instance Arb.HasKind EmailPayload
+  deriving (Arb.HasKind) via (Generically EmailPayload)
+  deriving (Arb.HasRateLimit, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults EmailPayload)
 -- kindOf (SendReceipt "alice@example.com" 7) == Just "SendReceipt"
 -- kindsFor @EmailPayload                     == ["SendWelcome", "SendReceipt"]
+
+-- Leave each job unlabelled
+data ImagePayload = ResizeImage Text Int Int
+  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults ImagePayload)
 ```
 
 ## Custom Labels
@@ -23,6 +31,7 @@ emailKindText :: EmailKind -> Text
 emailKindText = T.toLower . T.pack . show
 
 data Notification = Notification {notificationKind :: EmailKind, notificationTo :: Text}
+  deriving (Arb.HasRateLimit, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults Notification)
 
 instance Arb.HasKind Notification where
   kindOf = Just . emailKindText . notificationKind
@@ -36,6 +45,7 @@ instance Arb.HasKind Notification where
 
 ```haskell
 data Envelope = Envelope {envelopeTraceId :: Text, envelopePayload :: EmailPayload}
+  deriving (Arb.HasRateLimit, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults Envelope)
 
 instance Arb.HasKind Envelope where
   kindOf = Just . Arb.constructorKind . envelopePayload

@@ -64,7 +64,10 @@ run 8080 $
 -- Payloads and results need ToSchema
 data EmailPayload = SendWelcome Text Text | SendReceipt Text Int
   deriving stock (Generic)
-  deriving anyclass (ToJSON, FromJSON, ToSchema)
+  deriving (ToJSON, FromJSON) via (Generically EmailPayload)
+  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults EmailPayload)
+
+instance ToSchema EmailPayload
 ```
 
 ## Operate Jobs

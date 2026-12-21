@@ -4,7 +4,8 @@
 --
 -- This is the user-facing rate-limit module. The @Arbiter.Core.RateLimit.*@ modules are internal.
 --
--- Declare which policy (if any) limits each job with a 'HasRateLimit' instance.
+-- Declare which policy (if any) limits each job with a 'HasRateLimit' instance. Every
+-- registry payload has one. Derive an unlimited one through 'Arbiter.Core.Defaults.Defaults'.
 -- The migration seeds every policy a selector can reach.
 module Arbiter.RateLimit
   ( -- * Declaring a payload's policy

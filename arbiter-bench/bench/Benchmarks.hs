@@ -1,12 +1,16 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Main (main) where
 
 import Arbiter.Core.Concurrency.Spec (HasConcurrency (..), concurrencyBy, concurrencyPolicy)
+import Arbiter.Core.Cron (HasCron)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Exceptions (throwRetryable)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Types
   ( JobRead
   , JobWrite
@@ -28,7 +32,6 @@ import Arbiter.Simple (SimpleDb, SimpleEnv, createSimpleEnv, createSimpleEnvWith
 import Arbiter.Worker
   ( BatchCallbacks (..)
   , EncodeJobResult
-  , HasCron
   , WorkerConfig (..)
   , batchedWorkerConfig
   , silentLogConfig
@@ -127,19 +130,23 @@ data BenchPayload
     BenchFlaky Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults BenchPayload)
 
 -- | Gated payloads for the overhead benches. The huge limits keep the gates open.
 newtype BenchRl = BenchRl Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind) via (Defaults BenchRl)
 
 newtype BenchCc = BenchCc Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasCron, HasKind, HasRateLimit) via (Defaults BenchCc)
 
 newtype BenchBoth = BenchBoth Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasCron, HasKind) via (Defaults BenchBoth)
 
 -- | Gate-key cardinality knob. Sweep to vary the per-key sharing ratio.
 gateKeyCount :: Int

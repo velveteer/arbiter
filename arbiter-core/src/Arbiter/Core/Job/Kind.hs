@@ -1,5 +1,4 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE DefaultSignatures #-}
 {-# LANGUAGE UndecidableInstances #-}
 
 -- | A payload's variant label, stored on the job row for filtering and grouping.
@@ -13,23 +12,32 @@ module Arbiter.Core.Job.Kind
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
-import GHC.Generics (C1, D1, Generic (..), M1 (..), Meta (MetaCons), Rep, V1, (:+:) (..))
+import GHC.Generics (C1, D1, Generic (..), Generically (..), M1 (..), Meta (MetaCons), Rep, V1, (:+:) (..))
 import GHC.TypeLits (KnownSymbol, symbolVal)
 
--- | A payload's per-job variant label. With no instance, the job is unlabelled. An empty
--- instance on a @Generic@ payload labels it with the constructor name.
+import Arbiter.Core.Defaults (Defaults)
+
+-- | A payload's per-job variant label. Every registry payload needs an instance.
+-- Derive one through 'Generically' to label a job with its constructor name, or
+-- through 'Arbiter.Core.Defaults.Defaults' to leave it unlabelled:
+--
+-- @
+-- data EmailPayload = SendEmail Text | SendDigest
+--   deriving stock (Generic)
+--   deriving (HasKind) via (Generically EmailPayload)
+-- @
 class HasKind payload where
   -- | The label stored for a job.
   kindOf :: payload -> Maybe Text
-  default kindOf :: (GKind (Rep payload), Generic payload) => payload -> Maybe Text
-  kindOf = Just . constructorKind
 
   -- | Every label 'kindOf' can return. Empty when the set is not known.
   kindsFor :: [Text]
-  default kindsFor :: (GKind (Rep payload)) => [Text]
+
+instance (GKind (Rep payload), Generic payload) => HasKind (Generically payload) where
+  kindOf (Generically value) = Just (constructorKind value)
   kindsFor = constructorKinds @payload
 
-instance {-# OVERLAPPABLE #-} HasKind payload where
+instance HasKind (Defaults payload) where
   kindOf _ = Nothing
   kindsFor = []
 

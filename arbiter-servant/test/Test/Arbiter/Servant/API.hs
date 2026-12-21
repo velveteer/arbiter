@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE TypeFamilies #-}
@@ -8,15 +9,18 @@ module Test.Arbiter.Servant.API (spec) where
 
 import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, withJitter)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyPoliciesTable)
+import Arbiter.Core.Concurrency.Spec (HasConcurrency)
+import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.CronSchedule qualified as CS
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Exceptions (ParsingException (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive (ArchiveJob, archivePrimaryKey)
 import Arbiter.Core.Job.DLQ (DLQJob (..), dlqPrimaryKey)
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
-  , HasKind
   , JobRead
   , JobStatus (..)
   , Stored
@@ -45,6 +49,7 @@ import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (QueueSpec (QueueWithResult))
 import Arbiter.Core.Queues qualified as Q
+import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Arbiter.Core.Worker qualified as W
 import Arbiter.Simple (createSimpleEnvWithPool, runSimpleDb)
 import Arbiter.Test.RateLimit (RLPayload (..), RLReg, rateLimitTable, setupRateLimitPolicy)
@@ -76,7 +81,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Time (NominalDiffTime, addUTCTime, getCurrentTime)
 import Data.UUID.Types qualified as UUID
 import Database.PostgreSQL.Simple qualified as PG
-import GHC.Generics (Generic)
+import GHC.Generics (Generic, Generically (..))
 import Network.HTTP.Types (Status, status200, status204, status400, status404, status409)
 import Network.Wai (defaultRequest, pathInfo, requestMethod, responseToStream)
 import Network.Wai.Internal (ResponseReceived (..))
@@ -212,8 +217,8 @@ data ServantTestPayload
   | TestCalculation Int Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-
-instance HasKind ServantTestPayload
+  deriving (HasConcurrency, HasCron, HasRateLimit) via (Defaults ServantTestPayload)
+  deriving (HasKind) via (Generically ServantTestPayload)
 
 type ServantTestRegistry = '[QueueWithResult "arbiter_servant_test" ServantTestPayload [Text]]
 

@@ -9,8 +9,8 @@
 -- error responses. @RegistryToAPI@ expands to the server route tree and includes
 -- each queue by its registry name with its payload and result schemas.
 --
--- Each payload and result type requires a 'ToSchema' instance. For generic JSON, use
--- @deriving anyclass (ToSchema)@. This module defines a 'Data.Aeson.Value'
+-- Each payload and result type requires a 'ToSchema' instance. A 'GHC.Generics.Generic'
+-- type gets one from an empty @instance ToSchema Payload@. This module defines a 'Data.Aeson.Value'
 -- instance for free-form payloads.
 module Arbiter.Servant.OpenApi
   ( -- * The document

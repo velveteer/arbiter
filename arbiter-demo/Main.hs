@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedLists #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -39,7 +40,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (NominalDiffTime, addUTCTime, getCurrentTime)
-import GHC.Generics (Generic)
+import GHC.Generics (Generic, Generically (..))
 import Hasql.Connection qualified as Hasql
 import Network.Wai.Handler.Warp
   ( defaultSettings
@@ -71,22 +72,37 @@ import Text.Read (readMaybe)
 data DemoPayload
   = TestMessage Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (Arb.HasKind, FromJSON, ToJSON, ToSchema)
+  deriving (Conc.HasConcurrency, RL.HasRateLimit) via (Arb.Defaults DemoPayload)
+  deriving (FromJSON, ToJSON) via (Generically DemoPayload)
+  deriving (Arb.HasKind) via (Generically DemoPayload)
+
+instance ToSchema DemoPayload
 
 data EmailPayload
   = SendEmail Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (Arb.HasKind, FromJSON, ToJSON, ToSchema)
+  deriving (FromJSON, ToJSON) via (Generically EmailPayload)
+  deriving (Arb.HasKind) via (Generically EmailPayload)
+
+instance ToSchema EmailPayload
 
 data NotificationPayload
   = PushNotification Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (Arb.HasKind, FromJSON, ToJSON, ToSchema)
+  deriving (Conc.HasConcurrency) via (Arb.Defaults NotificationPayload)
+  deriving (FromJSON, ToJSON) via (Generically NotificationPayload)
+  deriving (Arb.HasKind) via (Generically NotificationPayload)
+
+instance ToSchema NotificationPayload
 
 -- | Cheap throwaway work the burst generator floods its queue with.
 newtype BulkPayload = BulkTask Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (Arb.HasKind, FromJSON, ToJSON, ToSchema)
+  deriving (Arb.HasCron, Conc.HasConcurrency, RL.HasRateLimit) via (Arb.Defaults BulkPayload)
+  deriving (FromJSON, ToJSON) via (Generically BulkPayload)
+  deriving (Arb.HasKind) via (Generically BulkPayload)
+
+instance ToSchema BulkPayload
 
 -- | Pipeline payload for the rollup demo.
 --
@@ -96,7 +112,11 @@ data PipelinePayload
   = ProcessChunk Text
   | AggregateResults Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (Arb.HasKind, FromJSON, ToJSON, ToSchema)
+  deriving (Arb.HasCron, Conc.HasConcurrency, RL.HasRateLimit) via (Arb.Defaults PipelinePayload)
+  deriving (FromJSON, ToJSON) via (Generically PipelinePayload)
+  deriving (Arb.HasKind) via (Generically PipelinePayload)
+
+instance ToSchema PipelinePayload
 
 -- | The demo's routes: the queue API, an OpenAPI description of it with a Swagger UI
 -- to read it in, and the dashboard. The dashboard is a catch-all and comes last.
@@ -288,7 +308,7 @@ data DemoWorkers = DemoWorkers
   , pipelinePool :: Worker.WorkerConfig DemoM PipelinePayload
   }
   deriving stock (Generic)
-  deriving anyclass (Worker.WorkerPools DemoM)
+  deriving (Worker.WorkerPools DemoM) via (Generically DemoWorkers)
 
 -- | Seconds in one minute.
 secondsPerMinute :: Int

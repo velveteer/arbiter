@@ -42,6 +42,10 @@ module Arbiter.Core
     -- * Exceptions
   , module Arbiter.Core.Exceptions
 
+    -- * Payload feature classes
+  , HasRateLimit (..)
+  , HasConcurrency (..)
+
     -- * Cron schedules
 
     -- | 'Arbiter.Core.Cron.TickKind' collides with 'Arbiter.Core.Worker.WorkerHealth'.
@@ -82,6 +86,7 @@ import Arbiter.Core.Backoff
   , linearBackoff
   , withJitter
   )
+import Arbiter.Core.Concurrency.Spec (HasConcurrency (..))
 import Arbiter.Core.Cron hiding (RegistryCron (..), TickKind (..))
 import Arbiter.Core.CronSchedule
   ( effectiveExpression
@@ -133,4 +138,5 @@ import Arbiter.Core.MonadArbiter hiding
   )
 import Arbiter.Core.PoolConfig
 import Arbiter.Core.QueueRegistry
+import Arbiter.Core.RateLimit.Spec (HasRateLimit (..))
 import Arbiter.Core.Worker (workerHealthFromText, workerHealthToText)

@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 
@@ -7,8 +8,12 @@
 -- 'Arbiter.Core.ResultOf' is @()@.
 module Test.Arbiter.Simple.PlainResult (spec) where
 
+import Arbiter.Core.Concurrency.Spec (HasConcurrency)
+import Arbiter.Core.Cron (HasCron)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive qualified as Archive
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Types
   ( JobRead
   , dayRetention
@@ -22,6 +27,7 @@ import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.QueueRegistry (Queue, QueueWithResult)
+import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Arbiter.Test.Poll (waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup (addQueueTable, cleanupData, setupOnce, withConn)
 import Arbiter.Worker (mergedChildResults)
@@ -53,10 +59,12 @@ import Arbiter.Simple (SimpleDb, createSimpleEnv, destroySimpleEnv, runSimpleDb)
 newtype NoResultPayload = NoResultTask Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults NoResultPayload)
 
 newtype PlainResultPayload = PlainResultTask Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults PlainResultPayload)
 
 type PlainRegistry =
   '[ Queue "plain_noresult" NoResultPayload

@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Backend-parameterized integration tests for per-job concurrency limits over the shared
@@ -26,8 +27,11 @@ import Arbiter.Core.Concurrency.Spec
   , registryConcurrencyPolicies
   )
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
+import Arbiter.Core.Cron (HasCron)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
@@ -48,6 +52,7 @@ import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Arbiter.Core.Selector (runSelector)
 import Arbiter.Core.Sql.Concurrency qualified as Tmpl
 import Control.Concurrent (threadDelay)
@@ -77,6 +82,7 @@ import Arbiter.Test.Setup (drainWith, execQuery, execStatement, seedConcurrencyP
 newtype CLPayload = CLPayload Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasCron, HasKind, HasRateLimit) via (Defaults CLPayload)
 
 -- | A finite tag per payload. "mx", "my", and "mz" select those policies. Text starting
 -- "global:" selects "gpolicy". Any other text selects "declpolicy", keyed by the payload text.
@@ -105,6 +111,7 @@ type CLReg = '[Queue "arbiter_concurrency_test" CLPayload]
 newtype CLPayload2 = CLPayload2 Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasCron, HasKind, HasRateLimit) via (Defaults CLPayload2)
 
 instance HasConcurrency CLPayload2 where
   concurrencyFor = concurrencyBy (concurrencyPolicy "declpolicy2" 5) (\(CLPayload2 text) -> text)

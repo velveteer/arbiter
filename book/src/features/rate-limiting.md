@@ -8,12 +8,17 @@ standard, bulk :: RateLimitPolicy
 standard = tokenBucket "standard" 100 1  -- 100/second, burst 100
 bulk     = tokenBucket "bulk" 1000 3600  -- 1000/hour, burst 1000
 
+data EmailPayload = EmailPayload {recipients :: [Text], bulkMail :: Bool}
+  deriving (Arb.HasKind, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults EmailPayload)
+
 instance HasRateLimit EmailPayload where
   rateLimitFor =
-    chooseWhen isBulk
+    chooseWhen bulkMail
       (limitBy bulk recipientDomain)
       (limitBy standard recipientDomain)
   rateLimitCost p = fromIntegral (length (recipients p))  -- default 1
+
+-- A payload with no limit derives HasRateLimit through Arb.Defaults
 
 -- Burst 50, then 10 per second
 api = RateLimitPolicy {policyPrefix = "api", policyMax = 50, policyRefill = 10, policyInterval = 1}
