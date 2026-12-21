@@ -2,22 +2,31 @@
 
 -- | Versioned, tracked migrations for job queue schemas, run once in order.
 -- History lives in a @schema_migrations@ table inside the target schema.
--- Each run also seeds the admission policies and reconciles the rate-limit durability
--- and optional triggers in 'MigrationConfig'.
+-- Each run also seeds the admission policies and cron schedules, and reconciles the
+-- rate-limit durability and optional triggers in 'MigrationConfig'.
 module Arbiter.Migrations
   ( -- * Configuration
-    MigrationConfig (..)
+    MigrationConfig
+      ( enableNotifications
+      , enableEventStreaming
+      , rateLimitDurability
+      , migrationLockTimeout
+      , ddlLockTimeout
+      , pruneCron
+      , retiredQueues
+      )
   , defaultMigrationConfig
 
     -- * Tracked migrations
+  , MigratableRegistry
   , runMigrationsForRegistry
   , runMigrationsForRegistryOrThrow
   , MigrationFailed (..)
   , runMigrationsTrackedForTables
   , jobQueueMigrationsForTable
   , schemaLevelMigrations
-  , AdmissionSeeds (..)
-  , noAdmissionSeeds
+  , RegistrySeeds (..)
+  , noRegistrySeeds
   , TableAdmission (..)
   , allTableAdmission
 
@@ -54,6 +63,7 @@ import Arbiter.Core.Concurrency.Schema
   , upsertConcurrencyPolicyRowSQL
   )
 import Arbiter.Core.Concurrency.Spec (ConcurrencyPolicy (..), registryConcurrencyPolicies, registryConcurrencyTables)
+import Arbiter.Core.Cron (CronDeclaration (..), RegistryCronSchedules (..))
 import Arbiter.Core.CronSchedule
   ( addLastManualRunColumnSQL
   , addQueueNameColumnSQL
@@ -61,6 +71,7 @@ import Arbiter.Core.CronSchedule
   , addTimezoneColumnSQL
   , createCronSchedulesTableSQL
   , cronSchedulesTable
+  , reconcileCronSchedulesSQL
   )
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (displayEx)
@@ -69,6 +80,7 @@ import Arbiter.Core.Job.Schema
   ( SchemaName
   , TableName
   , addArchiveForColumnSQL
+  , addBackoffColumnSQL
   , addCancelRequestedAtColumnSQL
   , addClaimSeqColumnSQL
   , addClaimedByColumnSQL
@@ -99,8 +111,8 @@ import Arbiter.Core.Job.Schema
   , eventStreamingAdoptedObjectComment
   , eventStreamingDLQTriggerName
   , eventStreamingFunctionName
-  , eventStreamingObjectComment
   , eventStreamingObjectCommentPrefix
+  , eventStreamingObjectVersion
   , eventStreamingTriggerName
   , jobQueueDLQTable
   , jobQueueTable
@@ -108,8 +120,8 @@ import Arbiter.Core.Job.Schema
   , migrateUngroupedReadySplitIndexesSQL
   , notifyAdoptedObjectComment
   , notifyFunctionName
-  , notifyObjectComment
   , notifyObjectCommentPrefix
+  , notifyObjectVersion
   , notifyTriggerName
   , pauseNotifyChannel
   , qualifiedName
@@ -160,6 +172,8 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable (find, traverse_)
 import Data.Int (Int32)
+import Data.List (sort)
+import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, listToMaybe)
 import Data.Proxy (Proxy (..))
@@ -208,6 +222,10 @@ data MigrationConfig = MigrationConfig
   -- before a timed-out one stay applied, and the next run resumes from it. 'Nothing'
   -- (default) runs every script in one transaction and leaves the session's
   -- @lock_timeout@ as it is.
+  , pruneCron :: Bool
+  -- ^ Delete the cron schedule rows that no payload's 'Arbiter.Core.Cron.HasCron'
+  -- instance declares, with their overrides and enabled state. Off, a removed
+  -- schedule keeps its row and no worker fires it. Default: 'False'.
   , retiredQueues :: [TableName]
   -- ^ Queues removed from the registry. Each run drops them as 'dropQueue' does. A
   -- queue the drop refuses stays until a later run. A name also in the registry
@@ -215,7 +233,8 @@ data MigrationConfig = MigrationConfig
   }
   deriving stock (Eq, Show)
 
--- | Notify triggers on, event streaming off, unlogged rate-limit buckets, no lock timeouts.
+-- | Notify triggers on, event streaming off, unlogged rate-limit buckets, no lock
+-- timeouts, no cron schedule removal.
 defaultMigrationConfig :: MigrationConfig
 defaultMigrationConfig =
   MigrationConfig
@@ -224,8 +243,13 @@ defaultMigrationConfig =
     , rateLimitDurability = Unlogged
     , migrationLockTimeout = Nothing
     , ddlLockTimeout = Nothing
+    , pruneCron = False
     , retiredQueues = []
     }
+
+-- | What a registry needs to migrate: its tables, admission policies and cron schedules.
+type MigratableRegistry registry =
+  (RegistryAdmissionPolicies registry, RegistryCronSchedules registry, RegistryTables registry)
 
 -- | Migrate every queue in a registry into one schema. The schema itself is created
 -- first, outside migration tracking. Names that fail 'validateRegistryNames' return
@@ -248,9 +272,7 @@ defaultMigrationConfig =
 -- @
 runMigrationsForRegistry
   :: forall registry
-   . ( RegistryAdmissionPolicies registry
-     , RegistryTables registry
-     )
+   . (MigratableRegistry registry)
   => Proxy registry
   -- ^ Proxy for the job payload registry
   -> ByteString
@@ -271,18 +293,17 @@ runMigrationsForRegistry proxy connStr schemaName config = do
       tables = [(table, admissionFor table) | table <- registryTableNames proxy]
       -- Policies come from each payload's 'rateLimitFor' and 'concurrencyFor' selectors.
       seeds =
-        AdmissionSeeds
+        RegistrySeeds
           { seedRateLimitPolicies = Set.toList (registryRateLimitPolicies @registry)
           , seedConcurrencyPolicies = Set.toList (registryConcurrencyPolicies @registry)
+          , seedCronSchedules = registryCronSchedules @registry
           }
   runMigrationsTrackedForTables connStr schemaName tables config seeds
 
 -- | 'runMigrationsForRegistry' that throws 'MigrationFailed' when a migration fails.
 runMigrationsForRegistryOrThrow
   :: forall registry
-   . ( RegistryAdmissionPolicies registry
-     , RegistryTables registry
-     )
+   . (MigratableRegistry registry)
   => Proxy registry
   -- ^ Proxy for the job payload registry
   -> ByteString
@@ -304,17 +325,21 @@ newtype MigrationFailed = MigrationFailed String
 instance Exception MigrationFailed where
   displayException (MigrationFailed err) = "Arbiter migration failed: " <> err
 
--- | Admission policy rows to seed after a successful migration.
-data AdmissionSeeds = AdmissionSeeds
+-- | Registry rows to seed after a successful migration.
+data RegistrySeeds = RegistrySeeds
   { seedRateLimitPolicies :: [RateLimitPolicy]
   -- ^ Rate-limit policies to upsert into the policies table.
   , seedConcurrencyPolicies :: [ConcurrencyPolicy]
   -- ^ Concurrency policies to upsert into the policies table.
+  , seedCronSchedules :: [(TableName, CronDeclaration)]
+  -- ^ Every cron schedule in the schema, with its queue. With
+  -- 'pruneCron' on, the reconcile deletes the rows of schedules not
+  -- in the list.
   }
 
--- | Seeds for a deployment with no admission policies.
-noAdmissionSeeds :: AdmissionSeeds
-noAdmissionSeeds = AdmissionSeeds {seedRateLimitPolicies = [], seedConcurrencyPolicies = []}
+-- | Seeds for a deployment with no admission policies and no cron schedules.
+noRegistrySeeds :: RegistrySeeds
+noRegistrySeeds = RegistrySeeds {seedRateLimitPolicies = [], seedConcurrencyPolicies = [], seedCronSchedules = []}
 
 -- | Which admission trigger kinds a table's payload declares. Trigger migrations are
 -- install-only. A kind removed from a payload keeps its triggers.
@@ -388,8 +413,8 @@ validateRegistryNames schemaName tables
     -- The first generated name more than one queue claims.
     sharedName = listToMaybe . conflictingPrefixes fst snd
 
--- | Migrate several tables in one schema. On success, seed the policies, then reconcile
--- durability and triggers on the same connection. The table list must be the schema's
+-- | Migrate several tables in one schema. On success, seed the policies and cron
+-- schedules, then reconcile durability and triggers on the same connection. The table list must be the schema's
 -- whole queue set. An omitted queue loses its notify and event-streaming objects.
 -- Names that fail 'validateRegistryNames' return 'MigrationError' before the
 -- connection opens.
@@ -402,17 +427,21 @@ runMigrationsTrackedForTables
   -- ^ Every queue table in the schema, with its admission trigger kinds
   -> MigrationConfig
   -- ^ Migration options
-  -> AdmissionSeeds
-  -- ^ Admission policy rows to seed
+  -> RegistrySeeds
+  -- ^ Policy and cron schedule rows to seed
   -> IO (MigrationResult String)
 runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
-  case validateRegistryNames schemaName tables >> traverse_ validateRetired (retiredQueues config) of
+  case validateRegistryNames schemaName tables >> traverse_ validateRetired (retiredQueues config) >> validateCron of
     Left err -> pure (MigrationError (T.unpack err))
     Right () -> bracket (connectPostgreSQL connStr) close $ \conn ->
       withMigrationLock conn schemaName (migrationLockTimeout config) $
         migrateSchema conn schemaName tableAdmissions config seeds
   where
     tables = map fst tableAdmissions
+    validateCron = case repeatedNames (map (declaredName . snd) (seedCronSchedules seeds)) of
+      [] -> Right ()
+      names -> Left ("Arbiter cron schedule names repeat: " <> T.intercalate ", " names)
+    repeatedNames = map NE.head . filter ((> 1) . length) . NE.group . sort
     validateRetired table
       | table `elem` tables = Left ("Arbiter queue is both registered and retired: " <> table)
       | otherwise = validateRegistryNames schemaName [table]
@@ -465,7 +494,7 @@ migrateSchema
   -> SchemaName
   -> [(TableName, TableAdmission)]
   -> MigrationConfig
-  -> AdmissionSeeds
+  -> RegistrySeeds
   -> IO (MigrationResult String)
 migrateSchema conn schemaName tableAdmissions config seeds = do
   withConnection conn LibPQ.disableNoticeReporting
@@ -498,6 +527,9 @@ migrateSchema conn schemaName tableAdmissions config seeds = do
       registerQueues conn schemaName (map fst tableAdmissions)
       reconcileRateLimitPolicies conn schemaName (seedRateLimitPolicies seeds)
       reconcileConcurrencyPolicies conn schemaName (seedConcurrencyPolicies seeds)
+      traverse_
+        (PG.withTransaction conn . executeSQL conn)
+        (reconcileCronSchedulesSQL schemaName (pruneCron config) (seedCronSchedules seeds))
       reconcileRateLimitDurability conn schemaName (rateLimitDurability config)
       reconcileOptionalTriggers conn schemaName (map fst tableAdmissions) config
       traverse_ (void . dropQueueOn conn schemaName RefuseInUse) (retiredQueues config)
@@ -841,7 +873,13 @@ reconcileNotify conn schemaName tables enabled
 reconcileEventStreaming :: PG.Connection -> SchemaName -> [TableName] -> Bool -> IO ()
 reconcileEventStreaming conn schemaName tables enabled
   | enabled = do
-      executeSQL conn (createEventStreamingFunctionSQL schemaName)
+      replaceUnlessNewer
+        conn
+        schemaName
+        eventStreamingFunctionName
+        eventStreamingObjectCommentPrefix
+        eventStreamingObjectVersion
+        (createEventStreamingFunctionSQL schemaName)
       dropEventTriggersExcept conn schemaName (eventTables tables)
       traverse_ (installEventStream conn schemaName) tables
   | otherwise = do
@@ -849,23 +887,51 @@ reconcileEventStreaming conn schemaName tables enabled
       dropEventFunctionIfUnused conn schemaName
 
 -- | Install one queue's notify function and trigger. Functions are replaced in place.
--- That takes no lock on the queue table. Triggers are rebuilt when their marker is off
--- the current version.
+-- That takes no lock on the queue table. Triggers are rebuilt when their marker is older
+-- than the current version.
 installNotify :: PG.Connection -> SchemaName -> TableName -> IO ()
 installNotify conn schemaName table = do
-  executeSQL conn (createNotifyFunctionSQL schemaName table)
-  current <- triggerIsCurrent conn schemaName table (notifyTriggerName table) notifyObjectComment
+  replaceUnlessNewer
+    conn
+    schemaName
+    (notifyFunctionName table)
+    notifyObjectCommentPrefix
+    notifyObjectVersion
+    (createNotifyFunctionSQL schemaName table)
+  current <-
+    triggerIsCurrent conn schemaName table (notifyTriggerName table) notifyObjectCommentPrefix notifyObjectVersion
   unless current $ executeSQL conn (createNotifyTriggerSQL schemaName table)
 
 -- | Install one queue's event-stream triggers on its main and DLQ tables when either
--- marker is off the current version.
+-- marker is older than the current version.
 installEventStream :: PG.Connection -> SchemaName -> TableName -> IO ()
 installEventStream conn schemaName table = do
-  mainCurrent <- triggerIsCurrent conn schemaName table (eventStreamingTriggerName table) eventStreamingObjectComment
-  dlqCurrent <-
-    triggerIsCurrent conn schemaName (table <> dlqSuffix) (eventStreamingDLQTriggerName table) eventStreamingObjectComment
+  mainCurrent <- isCurrent table (eventStreamingTriggerName table)
+  dlqCurrent <- isCurrent (table <> dlqSuffix) (eventStreamingDLQTriggerName table)
   unless (mainCurrent && dlqCurrent) $
     executeSQL conn (createEventStreamingTriggersSQL schemaName table)
+  where
+    isCurrent relation trigger =
+      triggerIsCurrent conn schemaName relation trigger eventStreamingObjectCommentPrefix eventStreamingObjectVersion
+
+-- | Run a function's @CREATE OR REPLACE@, unless the installed one carries a newer version marker.
+replaceUnlessNewer :: PG.Connection -> SchemaName -> Text -> Text -> Int -> Text -> IO ()
+replaceUnlessNewer conn schemaName function prefix version functionSQL = do
+  newer <-
+    exists
+      conn
+      ( "SELECT EXISTS (SELECT 1 "
+          <> functionJoins
+          <> "WHERE namespace.nspname = ? AND function.proname = ? AND function.pronargs = 0 AND "
+          <> markerVersion "obj_description(function.oid, 'pg_proc')"
+          <> " > ?)"
+      )
+      (schemaName, function, prefix, version)
+  unless newer $ executeSQL conn functionSQL
+
+-- | The version in an object's marker, 0 without one. Takes the marker prefix as a parameter.
+markerVersion :: Query -> Query
+markerVersion comment = "COALESCE(substring(" <> comment <> " FROM '^' || ? || 'v([0-9]+)$')::int, 0)"
 
 -- | Drop the shared event-stream function when arbiter marked it and no trigger uses it.
 dropEventFunctionIfUnused :: PG.Connection -> SchemaName -> IO ()
@@ -989,17 +1055,18 @@ commentFunctionSelect = "SELECT format('COMMENT ON FUNCTION %I.%I() IS %L;', nam
 exists :: (PG.ToRow params) => PG.Connection -> Query -> params -> IO Bool
 exists conn sql params = maybe False fromOnly . listToMaybe <$> query conn sql params
 
--- | Whether a trigger exists on a table and carries the given marker.
-triggerIsCurrent :: PG.Connection -> SchemaName -> TableName -> Text -> Text -> IO Bool
-triggerIsCurrent conn schemaName table trigger marker =
+-- | Whether a trigger exists on a table with a marker of at least the given version.
+triggerIsCurrent :: PG.Connection -> SchemaName -> TableName -> Text -> Text -> Int -> IO Bool
+triggerIsCurrent conn schemaName table trigger prefix version =
   exists
     conn
     ( "SELECT EXISTS (SELECT 1 "
         <> triggerJoins
-        <> "WHERE namespace.nspname = ? AND relation.relname = ? AND trigger.tgname = ? \
-           \AND obj_description(trigger.oid, 'pg_trigger') = ?)"
+        <> "WHERE namespace.nspname = ? AND relation.relname = ? AND trigger.tgname = ? AND "
+        <> markerVersion "obj_description(trigger.oid, 'pg_trigger')"
+        <> " >= ?)"
     )
-    (schemaName, table, trigger, marker)
+    (schemaName, table, trigger, prefix, version)
 
 -- | Drop the triggers whose marker starts with @marker@, outside the @keep@ tables.
 dropTriggersMarked :: PG.Connection -> SchemaName -> Text -> [TableName] -> IO ()
@@ -1105,6 +1172,7 @@ jobQueueMigrationsForTable schemaName tableName admission =
       , script "create-groups-trigger-functions-v14" createGroupsTriggerFunctionsSQL
       , script "create-groups-triggers" createGroupsTriggersSQL
       , script "add-kind-column" addKindColumnSQL
+      , script "add-backoff-column" addBackoffColumnSQL
       ]
     concurrencyTriggers
       | tableConcurrency admission =

@@ -13,23 +13,40 @@ module Arbiter.Core.Job.Kind
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
-import GHC.Generics (C1, D1, Generic (..), M1 (..), Meta (MetaCons), Rep, V1, (:+:) (..))
+import GHC.Generics (C1, D1, Generic (..), Generically (..), M1 (..), Meta (MetaCons), Rep, V1, (:+:) (..))
+import GHC.TypeError (ErrorMessage (..), Unsatisfiable, unsatisfiable)
 import GHC.TypeLits (KnownSymbol, symbolVal)
 
--- | A payload's per-job variant label. With no instance, the job is unlabelled. An empty
--- instance on a @Generic@ payload labels it with the constructor name.
+import Arbiter.Core.Defaults (Defaults)
+
+-- | A payload's per-job variant label. Every registry payload needs an instance.
+-- Derive one through 'Generically' to label a job with its constructor name, or
+-- through 'Arbiter.Core.Defaults.Defaults' to leave it unlabelled:
+--
+-- @
+-- data EmailPayload = SendEmail Text | SendDigest
+--   deriving stock (Generic)
+--   deriving (HasKind) via (Generically EmailPayload)
+-- @
 class HasKind payload where
   -- | The label stored for a job.
   kindOf :: payload -> Maybe Text
-  default kindOf :: (GKind (Rep payload), Generic payload) => payload -> Maybe Text
-  kindOf = Just . constructorKind
+  default kindOf :: (Unsatisfiable EmptyKindInstance) => payload -> Maybe Text
+  kindOf = unsatisfiable
 
   -- | Every label 'kindOf' can return. Empty when the set is not known.
   kindsFor :: [Text]
-  default kindsFor :: (GKind (Rep payload)) => [Text]
+  default kindsFor :: (Unsatisfiable EmptyKindInstance) => [Text]
+  kindsFor = unsatisfiable
+
+-- | The error for a 'HasKind' instance with no methods.
+type EmptyKindInstance = 'Text "Write kindOf and kindsFor, or derive HasKind through Generically or Defaults"
+
+instance (GKind (Rep payload), Generic payload) => HasKind (Generically payload) where
+  kindOf (Generically value) = Just (constructorKind value)
   kindsFor = constructorKinds @payload
 
-instance {-# OVERLAPPABLE #-} HasKind payload where
+instance HasKind (Defaults payload) where
   kindOf _ = Nothing
   kindsFor = []
 

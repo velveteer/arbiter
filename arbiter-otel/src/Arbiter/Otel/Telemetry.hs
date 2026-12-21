@@ -3,12 +3,12 @@
 -- | OpenTelemetry setup: traces, metrics and logs pushed over OTLP. The SDK resolves
 -- each signal's endpoint and exporter from the standard @OTEL_@ variables.
 module Arbiter.Otel.Telemetry
-  ( Telemetry (..)
+  ( Telemetry (meters, provider, telemetryLogDestination, gaugeRefresh, telemetrySummary)
   , withTelemetry
   , withTelemetryIf
   , withTelemetryFromEnv
   , withExternalTelemetry
-  , ExternalProviders (..)
+  , ExternalProviders (externalMeterProvider, externalLoggerProvider, externalGaugeRefresh)
   , defaultExternalProviders
   , telemetryLogConfig
   ) where

@@ -215,15 +215,26 @@ data JobsAPI payload result mode = JobsAPI
           :> ReqBody '[JSON] JobLease
           :> PostNoContent
   -- ^ @POST \/queues\/:queue\/jobs\/:id\/nack@
+  , failClaimedJob
+      :: mode
+        :- Summary "Fail a held job"
+          :> Description
+               "Records the error. The job retries after retryAfterSeconds, or after the backoff of the job when it is absent. A job with no attempts left goes to the DLQ. So does a job whose retryable is false. The response gives the outcome."
+          :> Throws 409 LeaseRefusal
+          :> Capture "id" Int64
+          :> "fail"
+          :> ReqBody '[JSON] FailRequest
+          :> Post '[JSON] FailResponse
+  -- ^ @POST \/queues\/:queue\/jobs\/:id\/fail@
   , extendClaimedJob
       :: mode
         :- Summary "Extend a held lease"
-          :> Description "Sets the lease to expire leaseSeconds from now."
+          :> Description "Sets the lease to expire leaseSeconds from now. The server limits the value and returns the one it used."
           :> Throws 409 LeaseRefusal
           :> Capture "id" Int64
           :> "extend"
           :> ReqBody '[JSON] ExtendRequest
-          :> PostNoContent
+          :> Post '[JSON] ExtendResponse
   -- ^ @POST \/queues\/:queue\/jobs\/:id\/extend@
   , promoteJob
       :: mode
@@ -347,7 +358,8 @@ data DLQAPI payload mode = DLQAPI
       :: mode
         :- Summary "Retry every matching dead-lettered job"
           :> Description
-               "Retries every job the filters match, oldest first, as batch-retry does. With no filters it retries the whole DLQ. The payload and error filters search the payload and the last error."
+               "Retries every job the filters match, oldest first, as batch-retry does. To retry the whole DLQ, send all=true and no filters. The payload and error filters search the payload and the last error."
+          :> Throws 400 "The request has no filter and no all=true, or it has both."
           :> "retry-matching"
           :> QueryParam "parent_id" Int64
           :> QueryParam "job_id" Int64
@@ -355,6 +367,7 @@ data DLQAPI payload mode = DLQAPI
           :> QueryParam "kind" Text
           :> QueryParam "payload" Text
           :> QueryParam "error" Text
+          :> QueryParam "all" Bool
           :> Post '[JSON] BatchRetryResponse
   -- ^ @POST \/queues\/:queue\/dlq\/retry-matching@
   }
@@ -382,11 +395,11 @@ data ArchiveAPI payload mode = ArchiveAPI
   , reEnqueueArchive
       :: mode
         :- Summary "Run an archived job again"
-          :> Description "Inserts a new job. The archive entry stays."
+          :> Description "Inserts a new job and returns it. The archive entry stays."
           :> Capture "id" Int64
           :> "reenqueue"
           :> ReqBody' '[Description PayloadEditNote] '[OptionalJSON] (Maybe (PayloadEdit payload))
-          :> PostNoContent
+          :> Post '[JSON] (JobResponse (JobRead payload))
   -- ^ @POST \/queues\/:queue\/archive\/:id\/reenqueue@
   , deleteArchive
       :: mode
@@ -450,7 +463,7 @@ data TableAPI payload result mode = TableAPI
       :: mode
         :- Summary "List payload kinds"
           :> "kinds"
-          :> Get '[JSON] [Text]
+          :> Get '[JSON] KindsResponse
   -- ^ @GET \/queues\/:queue\/kinds@
   , listGroups
       :: mode
@@ -465,9 +478,9 @@ data TableAPI payload result mode = TableAPI
   , getDetails
       :: mode
         :- Summary "Show a queue's pause state and DLQ retention"
-          :> Description "Null when the queue has no row. Migrations create one for each queue."
+          :> Throws 404 "The queue has no row. Migrations create one for each queue."
           :> "details"
-          :> Get '[JSON] (Maybe QueueRow)
+          :> Get '[JSON] QueueRow
   -- ^ @GET \/queues\/:queue\/details@
   , pauseQueue
       :: mode
@@ -486,8 +499,8 @@ data TableAPI payload result mode = TableAPI
       :: mode
         :- Summary "Set a queue's DLQ retention"
           :> Description
-               "The reaper deletes the queue's DLQ jobs that failed more than retentionSeconds ago. A null retentionSeconds keeps them. Every worker pool sharing the schema applies it."
-          :> Throws 400 "retentionSeconds is not positive."
+               "The reaper deletes the queue's DLQ jobs that failed more than dlqRetentionSeconds ago. A null dlqRetentionSeconds keeps them. Every worker pool sharing the schema applies it."
+          :> Throws 400 "dlqRetentionSeconds is absent or not positive."
           :> "dlq-retention"
           :> ReqBody '[JSON] DLQRetentionRequest
           :> PutNoContent

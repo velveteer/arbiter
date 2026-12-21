@@ -29,6 +29,7 @@ module Arbiter.Core.Job.Types.Internal
   , claimedBy
   , claimSeq
   , archiveFor
+  , backoff
   , payloadKeys
   ) where
 
@@ -44,6 +45,7 @@ import Data.Text (Text)
 import Data.Time (UTCTime)
 import Data.UUID.Types (UUID)
 
+import Arbiter.Core.Backoff (RetryBackoff)
 import Arbiter.Core.Job.Dedup (DedupKey)
 import Arbiter.Core.Job.TraceContext (TraceContext)
 
@@ -85,6 +87,7 @@ data JobRecord payload key q insertedAt adm = Job
   , claimedBy :: Maybe UUID
   , claimSeq :: Int64
   , archiveFor :: Maybe Int32
+  , backoff :: Maybe RetryBackoff
   , payloadKeys :: adm
   }
   deriving stock (Eq, Show)
@@ -173,6 +176,10 @@ claimSeq Job {claimSeq = value} = value
 -- | Completed-job archive retention in seconds.
 archiveFor :: Job payload key q insertedAt adm -> Maybe Int32
 archiveFor Job {archiveFor = value} = value
+
+-- | Retry backoff. 'Nothing' takes 'Arbiter.Core.Backoff.defaultBackoff'.
+backoff :: Job payload key q insertedAt adm -> Maybe RetryBackoff
+backoff Job {backoff = value} = value
 
 -- | The labels and keys stamped from the payload at enqueue.
 payloadKeys :: Job payload key q insertedAt adm -> adm

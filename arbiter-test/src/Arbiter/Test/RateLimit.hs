@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Backend-parameterized integration tests for per-job rate limiting. Each
@@ -11,8 +12,12 @@ module Arbiter.Test.RateLimit
   , rateLimitSpec
   ) where
 
+import Arbiter.Core.Concurrency.Spec (HasConcurrency)
+import Arbiter.Core.Cron (HasCron)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
@@ -85,6 +90,7 @@ data RLPayload = RLPayload
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind) via (Defaults RLPayload)
 
 -- | A one-queue registry over 'RLPayload'.
 type RLReg = '[Queue "arbiter_ratelimit_test" RLPayload]

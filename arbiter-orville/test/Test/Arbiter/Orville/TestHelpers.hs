@@ -12,7 +12,7 @@ module Test.Arbiter.Orville.TestHelpers
   ) where
 
 import Arbiter.Core.Listen (Listener)
-import Arbiter.Core.PoolConfig (PoolConfig (..))
+import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry)
 import Arbiter.LibPQ (newLibPQListener)
 import Arbiter.Test.Setup qualified as TestSetup
@@ -22,7 +22,7 @@ import Data.Text (Text)
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Raw.Connection (destroyIdleConnections)
 
-import Arbiter.Orville.OrvilleDb (OrvilleDb, OrvilleEnv (..), runOrvilleDb, toOrvilleConnectionOptions)
+import Arbiter.Orville.OrvilleDb (OrvilleDb, OrvilleEnv (..), runOrvilleDb, toOrvilleConnectionOptions, toOrvilleEnv)
 
 -- | The Orville backend environment for one test schema.
 data OrvilleTestEnv (registry :: JobPayloadRegistry) = OrvilleTestEnv
@@ -50,7 +50,7 @@ createOrvilleTestEnv connStr schemaName tableName maxConns = do
     O.createConnectionPool $
       toOrvilleConnectionOptions
         connStr
-        PoolConfig {poolSize = maxConns, poolIdleTimeout = poolIdleSeconds, poolStripes = Just 1}
+        defaultPoolConfig {poolSize = maxConns, poolIdleTimeout = poolIdleSeconds}
   let orvilleState = O.newOrvilleState O.defaultErrorDetailLevel orvillePool
   listen <- newLibPQListener connStr
 
@@ -89,7 +89,7 @@ runOrvilleTest env = flip runReaderT (testOrvilleState env) . runOrvilleDb (arbi
 
 -- | A handler written in 'TestOrville' against the given schema, run in its base monad
 orvilleTestHandler :: Text -> (job -> TestOrville registry result) -> job -> ReaderT O.OrvilleState IO result
-orvilleTestHandler schemaName handler = runOrvilleDb OrvilleEnv {schema = schemaName, listener = Nothing} . handler
+orvilleTestHandler schemaName handler = runOrvilleDb (toOrvilleEnv schemaName) . handler
 
 arbiterEnv :: OrvilleTestEnv registry -> OrvilleEnv registry
-arbiterEnv env = OrvilleEnv {schema = testSchema env, listener = testListen env}
+arbiterEnv env = (toOrvilleEnv (testSchema env)) {listener = testListen env}

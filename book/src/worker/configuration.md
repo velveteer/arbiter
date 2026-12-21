@@ -27,7 +27,7 @@ data Workers = Workers
   , images :: Worker.WorkerConfig App ImagePayload
   }
   deriving stock (Generic)
-  deriving anyclass (Worker.WorkerPools App)
+  deriving (Worker.WorkerPools App) via (Generically Workers)
 
 workers <-
   Workers

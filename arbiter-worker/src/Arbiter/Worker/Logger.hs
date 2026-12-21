@@ -5,7 +5,13 @@
 -- 'Arbiter.Core.Job.Types.ObservabilityHooks'.
 module Arbiter.Worker.Logger
   ( -- * Log configuration
-    LogConfig (..)
+    LogConfig
+      ( minLogLevel
+      , logDestination
+      , additionalContext
+      , identityContext
+      , failureRepeatInterval
+      )
   , LogDestination (..)
   , defaultLogConfig
   , silentLogConfig

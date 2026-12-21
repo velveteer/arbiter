@@ -1,14 +1,21 @@
+{-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 
 -- | poolConfigForWorkers and runWorkerPoolsIn size the pool to the enabled workers.
 module Test.Arbiter.Simple.PoolSizing (spec) where
 
+import Arbiter.Core.Concurrency.Spec (HasConcurrency)
+import Arbiter.Core.Cron (HasCron (..), schedule)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Types (defaultJob)
 import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.PoolConfig (PoolConfig, defaultPoolConfig, poolSize)
 import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Arbiter.Test.Fixtures (WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil)
 import Arbiter.Test.Setup (cleanupOnce, setupOnce)
@@ -16,16 +23,15 @@ import Arbiter.Worker
   ( poolConfigForWorkers
   , runWorkerPoolsIn
   )
-import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config
   ( WorkerConfig (..)
   , batchedWorkerConfig
   , transactionalWorkerConfig
   , validateWorkerConfig
   )
-import Arbiter.Worker.Cron (OverlapPolicy (SkipOverlap), cronJob)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
+import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
 import Data.Either (isLeft)
 import Data.Foldable (for_)
@@ -33,6 +39,7 @@ import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Generics (Generic)
 import Test.Hspec (Spec, beforeAll, describe, it, shouldBe, shouldSatisfy)
 import UnliftIO.Async (withAsync)
 
@@ -42,6 +49,16 @@ import Arbiter.Simple
   )
 
 type SizingTestRegistry = '[Queue "arbiter_worker_sizing_test" WorkerTestPayload]
+
+newtype SizingCronPayload = SizingCronPayload Text
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults SizingCronPayload)
+
+instance HasCron SizingCronPayload where
+  cronSchedules = [schedule "sizing-nightly" "0 3 * * *" (\_kind _tick -> defaultJob (SizingCronPayload "nightly"))]
+
+type SizingCronRegistry = '[Queue "arbiter_worker_sizing_test" SizingCronPayload]
 
 testSchema :: Text
 testSchema = "arbiter_worker_sizing_test"
@@ -91,22 +108,19 @@ spec connStr = do
       config <- transactionalWorkerConfig 1 handler :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
       validateWorkerConfig config {jobHeartbeatInterval = visibilityTimeout config} `shouldSatisfy` isLeft
 
-    it "rejects a retired cron schedule still in cronJobs" $ do
+    it "adds a connection for a pool with cron schedules" $ do
       let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
           handler _conn _job = pure ()
-      Right nightly <- pure (cronJob "nightly" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (SimpleTask "nightly")))
-      config <- transactionalWorkerConfig 1 handler :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
-      validateWorkerConfig config {cronJobs = [nightly], retiredCronJobs = ["nightly"]} `shouldSatisfy` isLeft
-
-    it "adds a connection for a pool with cron jobs" $ do
-      let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
-          handler _conn _job = pure ()
-      Right nightly <- pure (cronJob "nightly" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (SimpleTask "nightly")))
-      config <-
+          cronHandler :: JobHandler (SimpleDb SizingCronRegistry IO) SizingCronPayload ()
+          cronHandler _conn _job = pure ()
+      plainConfig <-
         transactionalWorkerConfig sizedWorkers handler
           :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
-      plain <- poolConfigForWorkers config
-      withCron <- poolConfigForWorkers config {cronJobs = [nightly]}
+      cronConfig <-
+        transactionalWorkerConfig sizedWorkers cronHandler
+          :: IO (WorkerConfig (SimpleDb SizingCronRegistry IO) SizingCronPayload)
+      plain <- poolConfigForWorkers plainConfig
+      withCron <- poolConfigForWorkers cronConfig
       poolSize withCron `shouldBe` poolSize plain + 1
 
   beforeAll (setupOnce connStr testSchema testSchema True) $
@@ -118,7 +132,7 @@ spec connStr = do
             handler _conn _job = liftIO $ bumpRef ref
         config <- transactionalWorkerConfig sizedWorkers handler
         sizedRef <- newIORef (Nothing :: Maybe PoolConfig)
-        let pools = config {pollInterval = 0.2, jitter = NoJitter}
+        let pools = config {pollInterval = 0.2}
             sizedWorkerRun =
               runWorkerPoolsIn
                 ( \poolCfg body -> do

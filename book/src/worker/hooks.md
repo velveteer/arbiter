@@ -1,14 +1,16 @@
 # Observability Hooks
 
 ```haskell
+{-# LANGUAGE OverloadedRecordDot #-}
+
 -- Job duration, DLQ alerts and running time
 myHooks = Arb.defaultObservabilityHooks
-  { Arb.onJobSuccess = \job startTime endTime ->
-      liftIO $ recordHistogram "jobs.duration" (diffUTCTime endTime startTime)
-  , Arb.onJobFailedAndMovedToDLQ = \job err ->
-      liftIO $ sendAlert (Arb.primaryKey job) err
-  , Arb.onJobHeartbeat = \job now startTime ->
-      liftIO $ recordGauge "jobs.running_duration" (realToFrac $ diffUTCTime now startTime)
+  { Arb.onJobSuccess = \_job event ->
+      liftIO $ recordHistogram "jobs.duration" (diffUTCTime event.finishedAt event.startedAt)
+  , Arb.onJobFailedAndMovedToDLQ = \job event ->
+      liftIO $ sendAlert (Arb.primaryKey job) event.errorMessage
+  , Arb.onJobHeartbeat = \_job event ->
+      liftIO $ recordGauge "jobs.running_duration" (realToFrac $ diffUTCTime event.extendedAt event.startedAt)
   }
 
 config <- Worker.transactionalWorkerConfig 5 handler
@@ -21,6 +23,7 @@ let instrumented = Worker.withHooks (myHooks <>) config
 let instrumented = config {Worker.observabilityHooks = Arb.hoistObservabilityHooks lift appHooks}
 ```
 
+- Each hook takes the job and its own event record.
 - A throwing hook is logged and ignored.
 - A nack, an unsettled job and a job still running at shutdown fire no outcome hook.
 

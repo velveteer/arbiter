@@ -23,6 +23,7 @@ module Arbiter.Core.Job.Schema
   , addClaimedByColumnSQL
   , addCancelRequestedAtColumnSQL
   , addArchiveForColumnSQL
+  , addBackoffColumnSQL
   , setMaxAttemptsDefaultSQL
 
     -- * Index creation SQL
@@ -66,9 +67,11 @@ module Arbiter.Core.Job.Schema
   , legacyEventStreamingTriggers
   , notifyObjectComment
   , notifyObjectCommentPrefix
+  , notifyObjectVersion
   , notifyAdoptedObjectComment
   , eventStreamingObjectComment
   , eventStreamingObjectCommentPrefix
+  , eventStreamingObjectVersion
   , eventStreamingAdoptedObjectComment
 
     -- * Table name helpers
@@ -97,6 +100,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import NeatInterpolation (text)
 
+import Arbiter.Core.Enum (showText)
 import Arbiter.Core.SqlLiterals
   ( addColumnSQL
   , defaultMaxAttemptsSQL
@@ -199,10 +203,17 @@ legacyEventStreamingTriggers =
   ]
 
 -- | Ownership marker stamped on every notify function and trigger arbiter installs.
--- Sweeps match 'notifyObjectCommentPrefix'. A trigger is current when its comment
--- equals this exact value. Bump the version whenever 'createNotifyTriggerSQL' changes.
+-- Sweeps match 'notifyObjectCommentPrefix'.
 notifyObjectComment :: Text
-notifyObjectComment = notifyObjectCommentPrefix <> "v1"
+notifyObjectComment = versionedComment notifyObjectCommentPrefix notifyObjectVersion
+
+-- | Bump the version whenever 'createNotifyFunctionSQL' or 'createNotifyTriggerSQL' changes.
+notifyObjectVersion :: Int
+notifyObjectVersion = 1
+
+-- | A marker prefix with the version the reconcile compares.
+versionedComment :: Text -> Int -> Text
+versionedComment prefix version = prefix <> "v" <> showText version
 
 -- | The marker prefix identifying a notify object as arbiter's, across versions.
 notifyObjectCommentPrefix :: Text
@@ -214,9 +225,14 @@ notifyAdoptedObjectComment :: Text
 notifyAdoptedObjectComment = notifyObjectCommentPrefix <> "adopted"
 
 -- | Ownership marker stamped on every event-streaming function and trigger arbiter
--- installs. Bump the version whenever 'createEventStreamingTriggersSQL' changes.
+-- installs.
 eventStreamingObjectComment :: Text
-eventStreamingObjectComment = eventStreamingObjectCommentPrefix <> "v1"
+eventStreamingObjectComment = versionedComment eventStreamingObjectCommentPrefix eventStreamingObjectVersion
+
+-- | Bump the version whenever 'createEventStreamingFunctionSQL' or
+-- 'createEventStreamingTriggersSQL' changes.
+eventStreamingObjectVersion :: Int
+eventStreamingObjectVersion = 2
 
 -- | The marker prefix identifying an event-streaming object as arbiter's, across versions.
 eventStreamingObjectCommentPrefix :: Text
@@ -315,6 +331,11 @@ addClaimSeqColumnSQL schemaName tableName =
 addKindColumnSQL :: SchemaName -> TableName -> Text
 addKindColumnSQL schemaName tableName =
   addJobColumnsSQL schemaName tableName ["kind TEXT"]
+
+-- | Add the retry backoff to a queue's three job tables.
+addBackoffColumnSQL :: SchemaName -> TableName -> Text
+addBackoffColumnSQL schemaName tableName =
+  addJobColumnsSQL schemaName tableName ["backoff JSONB"]
 
 -- | Idempotent migration adding the @claimed_by@ column to a queue's job and DLQ tables.
 addClaimedByColumnSQL :: SchemaName -> TableName -> Text
@@ -670,7 +691,7 @@ createEventStreamingFunctionSQL schemaName =
         , "  PERFORM pg_notify(" <> textLiteral (eventStreamingChannel schemaName) <> ","
         , "    json_build_object("
         , "      'event', event_type,"
-        , "      'table', queue_name,"
+        , "      'queueName', queue_name,"
         , "      'jobId', job_id,"
         , "      'dlq', is_dlq"
         , "    )::text);"

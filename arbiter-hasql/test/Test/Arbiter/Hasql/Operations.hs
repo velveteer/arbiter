@@ -8,7 +8,7 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
 import Arbiter.Core.MonadArbiter (executeQuery, runHandlerWithConnection, withDbTransaction)
 import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
-import Arbiter.Core.QueueRegistry (QueueSpec (..))
+import Arbiter.Core.QueueRegistry (QueueWithResult)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Test.Fixtures (TestPayload (..))

@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE DefaultSignatures #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
 -- | Internal to the arbiter packages. Not covered by the PVP.
@@ -34,6 +35,7 @@ import Data.Aeson (FromJSON (..), ToJSON (..))
 import Data.Int (Int32)
 import Data.Set (Set)
 import Data.Text (Text)
+import GHC.TypeError (ErrorMessage (..), Unsatisfiable, unsatisfiable)
 
 import Arbiter.Core.Admission
   ( AdmissionPolicy (..)
@@ -47,6 +49,7 @@ import Arbiter.Core.Admission
   , selectBy
   , selectNone
   )
+import Arbiter.Core.Defaults (Defaults)
 import Arbiter.Core.Selector (Selector, chooseWhen, collectPolicies, selectByCase)
 
 -- | A resolved concurrency key with a policy prefix and per-key suffix. The
@@ -120,14 +123,17 @@ concurrencyByCase
   :: (Bounded k, Enum k, Eq k) => (payload -> k) -> (k -> ConcurrencyFor payload) -> ConcurrencyFor payload
 concurrencyByCase = selectByCase
 
--- | A payload's per-job policy selection. Defaults to unbounded. Only capped
--- payloads need an instance.
+-- | A payload's per-job policy selection. Every registry payload needs an instance.
+-- Derive an unbounded one through 'Arbiter.Core.Defaults.Defaults'.
 class HasConcurrency payload where
   -- | The selector deciding which policy (if any) caps a given job.
   concurrencyFor :: ConcurrencyFor payload
-  concurrencyFor = noConcurrency
+  default concurrencyFor
+    :: (Unsatisfiable ('Text "Write concurrencyFor or derive HasConcurrency through Defaults")) => ConcurrencyFor payload
+  concurrencyFor = unsatisfiable
 
-instance {-# OVERLAPPABLE #-} HasConcurrency payload
+instance HasConcurrency (Defaults payload) where
+  concurrencyFor = noConcurrency
 
 instance (HasConcurrency payload) => CollectFor payload ConcurrencyPolicy where
   collectFor = collectPolicies (concurrencyFor @payload)

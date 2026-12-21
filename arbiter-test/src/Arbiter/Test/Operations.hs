@@ -8,6 +8,7 @@ module Arbiter.Test.Operations
   ( operationsSpec
   ) where
 
+import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, exponentialBackoff, linearBackoff, withJitter)
 import Arbiter.Core.Codec (Col (..), col, jobRowCodec, pval)
 import Arbiter.Core.Exceptions (JobGoneException (..), ParsingException (..))
 import Arbiter.Core.HighLevel (SetVisibilityResult (..))
@@ -1639,13 +1640,13 @@ operationsSpec mkMessage mkResult runM = do
       Just inserted <- runM env (HL.insertJob (defaultJob (mkMessage "window2-backoff")))
       [held] <- claimJobsAs env 1 UUID.nil
       runM env (HL.updateJobForRetry 3600 "boom" held) `shouldReturn` 1
-      backoff <- getJob env (primaryKey inserted)
+      parked <- getJob env (primaryKey inserted)
 
       runM env (HL.setVisibilityTimeoutBatch 120 [held])
         >>= (`shouldBe` [VisibilityUnchanged (primaryKey inserted)])
 
       beaten <- getJob env (primaryKey inserted)
-      (notVisibleUntil <$> beaten) `shouldBe` (notVisibleUntil <$> backoff)
+      (notVisibleUntil <$> beaten) `shouldBe` (notVisibleUntil <$> parked)
 
     it "reports a flagged job and a vanished one in the same tick" $ \env -> do
       -- Window 4.
@@ -3242,6 +3243,42 @@ operationsSpec mkMessage mkResult runM = do
       stats <- runM env (HL.getQueueStats @payload)
       HL.readyJobs stats `shouldBe` 1
       HL.exhaustedJobs stats `shouldBe` 0
+
+    it "a job keeps its backoff through the DLQ and back" $ \env -> do
+      let custom = withJitter NoJitter (linearBackoff 30 600)
+          write = setBackoff (Just custom) (defaultJob (mkMessage "BackoffDLQ"))
+      inserted <- runM env (HL.insertJobsBatch [write])
+      map backoff inserted `shouldBe` [Just custom]
+      claimed <- claimJobs env 1
+      map backoff claimed `shouldBe` [Just custom]
+      void $ runM env (HL.moveToDLQ "Failed" (head claimed))
+      dlqJobs <- dlqAll env
+      map (backoff . DLQ.jobSnapshot) dlqJobs `shouldBe` [Just custom]
+      Just retried <- runM env (HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
+      backoff retried `shouldBe` Just custom
+
+    it "a job keeps its backoff through the archive and back" $ \env -> do
+      let custom = exponentialBackoff 30 3 120
+          write = setBackoff (Just custom) (setArchiveFor (Just dayRetention) (defaultJob (mkMessage "BackoffArchive")))
+      Just inserted <- runM env (HL.insertJob write)
+      claimed <- claimJobs env 1
+      void $ runM env (HL.ackJob (head claimed))
+      Just archived <- runM env (HL.getArchiveJobById @payload (primaryKey inserted))
+      backoff (Archive.jobSnapshot archived) `shouldBe` Just custom
+      Just again <- runM env (HL.reEnqueueFromArchive @payload (archivePrimaryKey archived))
+      backoff again `shouldBe` Just custom
+
+    it "claims a job whose stored backoff is unknown or absent" $ \env -> do
+      let stored value = runM env $ do
+            inserted <- HL.insertJobsBatch [setBackoff (Just (constantBackoff 60)) (defaultJob (mkMessage "BackoffStored"))]
+            schemaName <- getSchema
+            let tbl = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
+            for_ inserted $ \job ->
+              void $ execStatement ("UPDATE " <> tbl <> " SET backoff = " <> value <> " WHERE id = ?") [pval CInt8 (primaryKey job)]
+      stored "'{\"strategy\": \"later\"}'"
+      stored "NULL"
+      claimed <- claimJobs env 2
+      map backoff claimed `shouldBe` [Nothing, Nothing]
 
     it "reEnqueueFromArchive stamps a stored zero attempt limit with one" $ \env -> do
       Just inserted <-

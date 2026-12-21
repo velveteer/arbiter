@@ -16,6 +16,7 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.MonadArbiter (ResultOf)
 import Arbiter.Worker.Config (WorkerConfig (..), transactionalWorkerConfig)
+import Arbiter.Worker.Cron (HasCron)
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Monad (void, when)
@@ -45,6 +46,7 @@ alwaysFailing = 999
 reclaimSpec
   :: forall payload m env
    . ( Eq payload
+     , HasCron payload
      , QueueOperation m payload
      , ResultOf m payload ~ ()
      )
@@ -61,8 +63,8 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
 
         let hooks =
               defaultObservabilityHooks
-                { onJobSuccess = \_ _ _ -> liftIO $ bumpRef successCalls
-                , onJobFailure = \_ _ _ _ -> liftIO $ bumpRef failureCalls
+                { onJobSuccess = \_ _ -> liftIO $ bumpRef successCalls
+                , onJobFailure = \_ _ -> liftIO $ bumpRef failureCalls
                 , onJobUnavailable = \_ _ -> liftIO $ bumpRef unavailableCalls
                 }
 
@@ -103,8 +105,8 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
 
         let hooks =
               defaultObservabilityHooks
-                { onJobSuccess = \_ _ _ -> liftIO $ bumpRef successCalls
-                , onJobFailure = \_ _ _ _ -> liftIO $ bumpRef failureCalls
+                { onJobSuccess = \_ _ -> liftIO $ bumpRef successCalls
+                , onJobFailure = \_ _ -> liftIO $ bumpRef failureCalls
                 }
 
         void
@@ -174,8 +176,8 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
 
         let hooks =
               defaultObservabilityHooks
-                { onJobSuccess = \_ _ _ -> liftIO $ bumpRef processedCount
-                , onJobFailure = \_ _ _ _ -> liftIO $ bumpRef processedCount
+                { onJobSuccess = \_ _ -> liftIO $ bumpRef processedCount
+                , onJobFailure = \_ _ -> liftIO $ bumpRef processedCount
                 }
 
         runM env $

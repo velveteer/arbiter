@@ -432,7 +432,7 @@
                         "type": "string"
                     },
                     "defaultOverlap": {
-                        "type": "string"
+                        "$ref": "#/components/schemas/OverlapPolicy"
                     },
                     "defaultTimezone": {
                         "nullable": true,
@@ -491,8 +491,18 @@
                         "type": "string"
                     },
                     "overrideOverlap": {
-                        "nullable": true,
-                        "type": "string"
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/OverlapPolicy"
+                            },
+                            {
+                                "enum": [
+                                    null
+                                ],
+                                "nullable": true,
+                                "type": "object"
+                            }
+                        ]
                     },
                     "overrideTimezone": {
                         "nullable": true,
@@ -541,8 +551,18 @@
                         "type": "string"
                     },
                     "overrideOverlap": {
-                        "nullable": true,
-                        "type": "string"
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/OverlapPolicy"
+                            },
+                            {
+                                "enum": [
+                                    null
+                                ],
+                                "nullable": true,
+                                "type": "object"
+                            }
+                        ]
                     },
                     "overrideTimezone": {
                         "nullable": true,
@@ -651,12 +671,15 @@
             },
             "DLQRetentionRequest": {
                 "properties": {
-                    "retentionSeconds": {
+                    "dlqRetentionSeconds": {
                         "format": "double",
                         "nullable": true,
                         "type": "number"
                     }
                 },
+                "required": [
+                    "dlqRetentionSeconds"
+                ],
                 "type": "object"
             },
             "DedupKey": {
@@ -699,6 +722,72 @@
                     "claimSeq",
                     "claimedBy",
                     "leaseSeconds"
+                ],
+                "type": "object"
+            },
+            "ExtendResponse": {
+                "properties": {
+                    "leaseSeconds": {
+                        "description": "Clamped to 1 to 3600.",
+                        "format": "double",
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "leaseSeconds"
+                ],
+                "type": "object"
+            },
+            "FailRequest": {
+                "properties": {
+                    "claimSeq": {
+                        "format": "int64",
+                        "maximum": 9223372036854775807,
+                        "minimum": -9223372036854775808,
+                        "type": "integer"
+                    },
+                    "claimedBy": {
+                        "$ref": "#/components/schemas/UUID"
+                    },
+                    "error": {
+                        "type": "string"
+                    },
+                    "retryAfterSeconds": {
+                        "description": "Clamped to 0 to 31536000.",
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "retryable": {
+                        "type": "boolean"
+                    }
+                },
+                "required": [
+                    "claimSeq",
+                    "claimedBy",
+                    "error"
+                ],
+                "type": "object"
+            },
+            "FailResponse": {
+                "properties": {
+                    "outcome": {
+                        "enum": [
+                            "retry",
+                            "dlq"
+                        ],
+                        "type": "string"
+                    },
+                    "retryAfterSeconds": {
+                        "format": "int64",
+                        "maximum": 9223372036854775807,
+                        "minimum": -9223372036854775808,
+                        "nullable": true,
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "outcome"
                 ],
                 "type": "object"
             },
@@ -933,6 +1022,20 @@
                         "minimum": -2147483648,
                         "type": "integer"
                     },
+                    "backoff": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/RetryBackoff"
+                            },
+                            {
+                                "enum": [
+                                    null
+                                ],
+                                "nullable": true,
+                                "type": "object"
+                            }
+                        ]
+                    },
                     "claimSeq": {
                         "format": "int64",
                         "maximum": 9223372036854775807,
@@ -1138,6 +1241,7 @@
                     "claimedBy",
                     "claimSeq",
                     "archiveFor",
+                    "backoff",
                     "kind",
                     "rateLimit",
                     "concurrency",
@@ -1154,6 +1258,20 @@
                         "minimum": -2147483648,
                         "nullable": true,
                         "type": "integer"
+                    },
+                    "backoff": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/RetryBackoff"
+                            },
+                            {
+                                "enum": [
+                                    null
+                                ],
+                                "nullable": true,
+                                "type": "object"
+                            }
+                        ]
                     },
                     "dedupKey": {
                         "anyOf": [
@@ -1223,6 +1341,20 @@
                         "maximum": 2147483647,
                         "minimum": -2147483648,
                         "type": "integer"
+                    },
+                    "backoff": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/RetryBackoff"
+                            },
+                            {
+                                "enum": [
+                                    null
+                                ],
+                                "nullable": true,
+                                "type": "object"
+                            }
+                        ]
                     },
                     "claimSeq": {
                         "format": "int64",
@@ -1426,6 +1558,7 @@
                     "claimedBy",
                     "claimSeq",
                     "archiveFor",
+                    "backoff",
                     "kind",
                     "rateLimit",
                     "concurrency",
@@ -1495,6 +1628,20 @@
                 ],
                 "type": "object"
             },
+            "KindsResponse": {
+                "properties": {
+                    "kinds": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "kinds"
+                ],
+                "type": "object"
+            },
             "LivenessResponse": {
                 "properties": {
                     "alive": {
@@ -1529,6 +1676,13 @@
                     "failed"
                 ],
                 "type": "object"
+            },
+            "OverlapPolicy": {
+                "enum": [
+                    "skip",
+                    "allow"
+                ],
+                "type": "string"
             },
             "PayloadEdit_AnyJson": {
                 "properties": {
@@ -1659,8 +1813,8 @@
                     "createdAt": {
                         "$ref": "#/components/schemas/UTCTime"
                     },
-                    "dlqRetention": {
-                        "multipleOf": 1.0e-12,
+                    "dlqRetentionSeconds": {
+                        "format": "double",
                         "nullable": true,
                         "type": "number"
                     },
@@ -1705,8 +1859,11 @@
                 "required": [
                     "queueName",
                     "paused",
+                    "pausedAt",
+                    "metadata",
                     "createdAt",
-                    "updatedAt"
+                    "updatedAt",
+                    "dlqRetentionSeconds"
                 ],
                 "type": "object"
             },
@@ -2032,6 +2189,56 @@
                 },
                 "required": [
                     "runAt"
+                ],
+                "type": "object"
+            },
+            "RetryBackoff": {
+                "description": "Times are in seconds. exponential needs initial, base and cap, linear needs increment and cap, constant needs delay. The default jitter is equal.",
+                "properties": {
+                    "base": {
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "cap": {
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "delay": {
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "increment": {
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "initial": {
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    },
+                    "jitter": {
+                        "enum": [
+                            "none",
+                            "full",
+                            "equal"
+                        ],
+                        "type": "string"
+                    },
+                    "strategy": {
+                        "enum": [
+                            "exponential",
+                            "linear",
+                            "constant"
+                        ],
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "strategy"
                 ],
                 "type": "object"
             },
@@ -2469,7 +2676,7 @@
                                         "message": {
                                             "type": "string"
                                         },
-                                        "table": {
+                                        "queueName": {
                                             "description": "The queue name.",
                                             "type": "string"
                                         }
@@ -2791,7 +2998,7 @@
         },
         "/api/queues/queue/archive/{id}/reenqueue": {
             "post": {
-                "description": "Inserts a new job. The archive entry stays.",
+                "description": "Inserts a new job and returns it. The archive entry stays.",
                 "operationId": "queuePostArchiveByIdReenqueue",
                 "parameters": [
                     {
@@ -2817,7 +3024,14 @@
                     "description": "Optional. A payload replaces the stored payload, and the kind, rate-limit and concurrency columns come from it again. An empty body keeps the stored payload."
                 },
                 "responses": {
-                    "204": {
+                    "200": {
+                        "content": {
+                            "application/json;charset=utf-8": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/JobResponse_AnyJson"
+                                }
+                            }
+                        },
                         "description": ""
                     },
                     "400": {
@@ -2869,7 +3083,6 @@
         },
         "/api/queues/queue/details": {
             "get": {
-                "description": "Null when the queue has no row. Migrations create one for each queue.",
                 "operationId": "queueGetDetails",
                 "responses": {
                     "200": {
@@ -2881,6 +3094,9 @@
                             }
                         },
                         "description": ""
+                    },
+                    "404": {
+                        "description": "The queue has no row. Migrations create one for each queue."
                     }
                 },
                 "summary": "Show a queue's pause state and DLQ retention",
@@ -3023,7 +3239,7 @@
         },
         "/api/queues/queue/dlq-retention": {
             "put": {
-                "description": "The reaper deletes the queue's DLQ jobs that failed more than retentionSeconds ago. A null retentionSeconds keeps them. Every worker pool sharing the schema applies it.",
+                "description": "The reaper deletes the queue's DLQ jobs that failed more than dlqRetentionSeconds ago. A null dlqRetentionSeconds keeps them. Every worker pool sharing the schema applies it.",
                 "operationId": "queuePutDlqRetention",
                 "requestBody": {
                     "content": {
@@ -3039,7 +3255,7 @@
                         "description": ""
                     },
                     "400": {
-                        "description": "retentionSeconds is not positive. Invalid `body`."
+                        "description": "dlqRetentionSeconds is absent or not positive. Invalid `body`."
                     }
                 },
                 "summary": "Set a queue's DLQ retention",
@@ -3118,7 +3334,7 @@
         },
         "/api/queues/queue/dlq/retry-matching": {
             "post": {
-                "description": "Retries every job the filters match, oldest first, as batch-retry does. With no filters it retries the whole DLQ. The payload and error filters search the payload and the last error.",
+                "description": "Retries every job the filters match, oldest first, as batch-retry does. To retry the whole DLQ, send all=true and no filters. The payload and error filters search the payload and the last error.",
                 "operationId": "queuePostDlqRetryMatching",
                 "parameters": [
                     {
@@ -3174,6 +3390,14 @@
                         "schema": {
                             "type": "string"
                         }
+                    },
+                    {
+                        "in": "query",
+                        "name": "all",
+                        "required": false,
+                        "schema": {
+                            "type": "boolean"
+                        }
                     }
                 ],
                 "responses": {
@@ -3188,7 +3412,7 @@
                         "description": ""
                     },
                     "400": {
-                        "description": "Invalid `error` or `payload` or `kind` or `group_key` or `job_id` or `parent_id`"
+                        "description": "The request has no filter and no all=true, or it has both. Invalid `all` or `error` or `payload` or `kind` or `group_key` or `job_id` or `parent_id`."
                     }
                 },
                 "summary": "Retry every matching dead-lettered job",
@@ -3689,7 +3913,7 @@
         },
         "/api/queues/queue/jobs/{id}/extend": {
             "post": {
-                "description": "Sets the lease to expire leaseSeconds from now.",
+                "description": "Sets the lease to expire leaseSeconds from now. The server limits the value and returns the one it used.",
                 "operationId": "queuePostJobsByIdExtend",
                 "parameters": [
                     {
@@ -3714,7 +3938,14 @@
                     }
                 },
                 "responses": {
-                    "204": {
+                    "200": {
+                        "content": {
+                            "application/json;charset=utf-8": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/ExtendResponse"
+                                }
+                            }
+                        },
                         "description": ""
                     },
                     "400": {
@@ -3728,6 +3959,59 @@
                     }
                 },
                 "summary": "Extend a held lease",
+                "tags": [
+                    "queue"
+                ]
+            }
+        },
+        "/api/queues/queue/jobs/{id}/fail": {
+            "post": {
+                "description": "Records the error. The job retries after retryAfterSeconds, or after the backoff of the job when it is absent. A job with no attempts left goes to the DLQ. So does a job whose retryable is false. The response gives the outcome.",
+                "operationId": "queuePostJobsByIdFail",
+                "parameters": [
+                    {
+                        "in": "path",
+                        "name": "id",
+                        "required": true,
+                        "schema": {
+                            "format": "int64",
+                            "maximum": 9223372036854775807,
+                            "minimum": -9223372036854775808,
+                            "type": "integer"
+                        }
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json;charset=utf-8": {
+                            "schema": {
+                                "$ref": "#/components/schemas/FailRequest"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "content": {
+                            "application/json;charset=utf-8": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/FailResponse"
+                                }
+                            }
+                        },
+                        "description": ""
+                    },
+                    "400": {
+                        "description": "Invalid `body`"
+                    },
+                    "404": {
+                        "description": "`id` not found"
+                    },
+                    "409": {
+                        "description": "This lease does not hold the job, a registered worker holds it, the job is suspended, or the job was force-cancelled."
+                    }
+                },
+                "summary": "Fail a held job",
                 "tags": [
                     "queue"
                 ]
@@ -4059,10 +4343,7 @@
                         "content": {
                             "application/json;charset=utf-8": {
                                 "schema": {
-                                    "items": {
-                                        "type": "string"
-                                    },
-                                    "type": "array"
+                                    "$ref": "#/components/schemas/KindsResponse"
                                 }
                             }
                         },

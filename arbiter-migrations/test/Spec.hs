@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Golden tests guarding migration checksums against in-place edits.
@@ -11,10 +12,23 @@
 -- @cabal test arbiter-migrations-tests --test-options=--accept@.
 module Main (main) where
 
+import Arbiter.Core.Concurrency.Spec (HasConcurrency)
+import Arbiter.Core.Cron
+  ( HasCron (..)
+  , OverlapPolicy (..)
+  , schedule
+  , setBackfill
+  , setOverlap
+  , setTimezone
+  , startDisabled
+  )
+import Arbiter.Core.Defaults (Defaults (..))
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (eventStreamingChannel)
+import Arbiter.Core.Job.Types (defaultJob)
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTableName)
-import Arbiter.Core.RateLimit.Spec (Durability (Durable), RateLimitPolicy (..))
+import Arbiter.Core.RateLimit.Spec (Durability (Durable), HasRateLimit, RateLimitPolicy (..))
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Control.Concurrent.Async (replicateConcurrently)
 import Control.Exception (SomeException, bracket, bracket_, try)
@@ -25,6 +39,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (traverse_)
+import Data.Function ((&))
 import Data.Int (Int64)
 import Data.List (isInfixOf)
 import Data.Maybe (listToMaybe)
@@ -32,6 +47,7 @@ import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
+import Data.Time.Zones.All (TZLabel (..))
 import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.Migration (MigrationCommand (..))
 import Database.PostgreSQL.Simple.Notification (Notification (..), getNotification)
@@ -54,7 +70,7 @@ import Arbiter.Migrations
   , dropQueue
   , forceDropQueue
   , jobQueueMigrationsForTable
-  , noAdmissionSeeds
+  , noRegistrySeeds
   , orphanedQueues
   , runMigrationsForRegistry
   , runMigrationsForRegistryOrThrow
@@ -113,10 +129,12 @@ registryNameTests =
 newtype MigrationPayload = MigrationPayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults MigrationPayload)
 
 newtype RemovedQueuePayload = RemovedQueuePayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults RemovedQueuePayload)
 
 type MigrationRegistry = '[Queue "migration_reconciliation_q" MigrationPayload]
 type ExpandedMigrationRegistry =
@@ -124,6 +142,43 @@ type ExpandedMigrationRegistry =
    , Queue "removed_reconciliation_q" RemovedQueuePayload
    ]
 type DLQSuffixRegistry = '[Queue "events_dlq" MigrationPayload]
+newtype CronPayload = CronPayload Int
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults CronPayload)
+
+instance HasCron CronPayload where
+  cronSchedules =
+    [ schedule "nightly" "0 3 * * *" (\_ _ -> defaultJob (CronPayload 1))
+        & setTimezone America__Chicago
+        & setBackfill 600
+    , schedule "paused" "0 4 * * *" (\_ _ -> defaultJob (CronPayload 2))
+        & setOverlap AllowOverlap
+        & startDisabled
+    ]
+
+newtype ChangedCronPayload = ChangedCronPayload Int
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults ChangedCronPayload)
+
+instance HasCron ChangedCronPayload where
+  cronSchedules = [schedule "nightly" "30 3 * * *" (\_ _ -> defaultJob (ChangedCronPayload 1))]
+
+newtype DuplicateCronPayload = DuplicateCronPayload Int
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults DuplicateCronPayload)
+
+instance HasCron DuplicateCronPayload where
+  cronSchedules =
+    [ schedule "nightly" "0 3 * * *" (\_ _ -> defaultJob (DuplicateCronPayload 1))
+    , schedule "nightly" "0 4 * * *" (\_ _ -> defaultJob (DuplicateCronPayload 2))
+    ]
+
+type CronMigrationRegistry = '[Queue "migration_reconciliation_q" CronPayload]
+type ChangedCronMigrationRegistry = '[Queue "migration_reconciliation_q" ChangedCronPayload]
+type DuplicateCronMigrationRegistry = '[Queue "migration_reconciliation_q" DuplicateCronPayload]
 
 reconciliationSchema :: Text
 reconciliationSchema = "arbiter_migration_reconciliation_test"
@@ -309,6 +364,79 @@ migrationReconciliationTests connStr =
           eventFunctionIsCurrent conn >>= (@?= False)
           migrate triggerOn
           eventFunctionIsCurrent conn >>= (@?= True)
+    , testCase "keeps newer notify and event functions" $
+        withFreshSchema connStr reconciliationSchema $ \conn -> do
+          migrate triggerOn
+          _ <-
+            PG.execute_
+              conn
+              "CREATE OR REPLACE FUNCTION arbiter_migration_reconciliation_test.notify_job_event() \
+              \RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql; \
+              \COMMENT ON FUNCTION arbiter_migration_reconciliation_test.notify_job_event() IS 'arbiter:event-stream:v999'; \
+              \CREATE OR REPLACE FUNCTION arbiter_migration_reconciliation_test.notify_migration_reconciliation_q_created() \
+              \RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql; \
+              \COMMENT ON FUNCTION arbiter_migration_reconciliation_test.notify_migration_reconciliation_q_created() \
+              \IS 'arbiter:notify:v999'"
+          migrate triggerOn
+          eventFunctionIsCurrent conn >>= (@?= False)
+          notificationObjectsAreCurrent conn >>= (@?= False)
+    , testCase "keeps a newer event trigger" $
+        withFreshSchema connStr reconciliationSchema $ \conn -> do
+          migrate triggerOn
+          _ <-
+            PG.execute_
+              conn
+              "DROP TRIGGER notify_job_event_migration_reconciliation_q \
+              \ON arbiter_migration_reconciliation_test.migration_reconciliation_q; \
+              \CREATE TRIGGER notify_job_event_migration_reconciliation_q \
+              \AFTER INSERT ON arbiter_migration_reconciliation_test.migration_reconciliation_q \
+              \FOR EACH ROW EXECUTE FUNCTION arbiter_migration_reconciliation_test.notify_job_event('newer', 'false'); \
+              \COMMENT ON TRIGGER notify_job_event_migration_reconciliation_q \
+              \ON arbiter_migration_reconciliation_test.migration_reconciliation_q IS 'arbiter:event-stream:v999'"
+          migrate triggerOn
+          definitions <- eventTriggerDefinitionsFor conn "notify_job_event_migration_reconciliation_q"
+          length (filter (T.isInfixOf "('newer', 'false')") definitions) @?= 1
+    , testCase "seeds the registry's cron schedules and deletes the rows of others only on request" $
+        withFreshSchema connStr reconciliationSchema $ \conn -> do
+          let queue = "migration_reconciliation_q"
+              cronRows :: IO [(Text, Text, Text, Text, Maybe Text, Maybe Text, Bool)]
+              cronRows =
+                PG.query_
+                  conn
+                  "SELECT name, queue_name, default_expression, default_overlap, default_timezone, \
+                  \override_expression, enabled FROM arbiter_migration_reconciliation_test.cron_schedules ORDER BY name"
+          runMigrationsForRegistry (Proxy @CronMigrationRegistry) connStr reconciliationSchema triggerOn >>= shouldMigrate
+          cronRows
+            >>= ( @?=
+                    [ ("nightly", queue, "0 3 * * *", "SkipOverlap", Just "America/Chicago", Nothing, True)
+                    , ("paused", queue, "0 4 * * *", "AllowOverlap", Nothing, Nothing, False)
+                    ]
+                )
+          _ <-
+            PG.execute_
+              conn
+              "UPDATE arbiter_migration_reconciliation_test.cron_schedules \
+              \SET override_expression = '0 5 * * *', enabled = false WHERE name = 'nightly'; \
+              \INSERT INTO arbiter_migration_reconciliation_test.cron_schedules \
+              \(name, queue_name, default_expression, default_overlap) \
+              \VALUES ('stale', 'pre-migration', '* * * * *', 'AllowOverlap')"
+          runMigrationsForRegistry (Proxy @ChangedCronMigrationRegistry) connStr reconciliationSchema triggerOn
+            >>= shouldMigrate
+          cronRows
+            >>= ( @?=
+                    [ ("nightly", queue, "30 3 * * *", "SkipOverlap", Nothing, Just "0 5 * * *", False)
+                    , ("paused", queue, "0 4 * * *", "AllowOverlap", Nothing, Nothing, False)
+                    , ("stale", "pre-migration", "* * * * *", "AllowOverlap", Nothing, Nothing, True)
+                    ]
+                )
+          runMigrationsForRegistry (Proxy @ChangedCronMigrationRegistry) connStr reconciliationSchema removeOn
+            >>= shouldMigrate
+          cronRows >>= (@?= [("nightly", queue, "30 3 * * *", "SkipOverlap", Nothing, Just "0 5 * * *", False)])
+          migrate removeOn
+          cronRows >>= (@?= [])
+    , testCase "rejects repeated cron schedule names" $ do
+        result <- runMigrationsForRegistry (Proxy @DuplicateCronMigrationRegistry) connStr reconciliationSchema triggerOn
+        result @?= MigrationError "Arbiter cron schedule names repeat: nightly"
     , testCase "repairs an event trigger with stale arguments" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOn
@@ -381,6 +509,7 @@ migrationReconciliationTests connStr =
     durableConfig = defaultMigrationConfig {rateLimitDurability = Durable}
     triggerOff = defaultMigrationConfig {enableNotifications = False, enableEventStreaming = False}
     triggerOn = defaultMigrationConfig {enableNotifications = True, enableEventStreaming = True}
+    removeOn = triggerOn {pruneCron = True}
     migrate config = runMigrationsForRegistry (Proxy @MigrationRegistry) connStr reconciliationSchema config >>= shouldMigrate
 
 lockSchema :: Text
@@ -450,7 +579,7 @@ migrationLockTests connStr =
   where
     migrate = migrateIn lockSchema
     migrateIn schema config =
-      runMigrationsTrackedForTables connStr schema [("lock_probe_jobs", allTableAdmission)] config noAdmissionSeeds
+      runMigrationsTrackedForTables connStr schema [("lock_probe_jobs", allTableAdmission)] config noRegistrySeeds
     mixedCaseSchema = "Arbiter_MixedCase_Test"
     ddlBounded = defaultMigrationConfig {ddlLockTimeout = Just 0.25}
     groupsInsertFunction = "maintain_lock_probe_jobs_groups_insert" :: Text
@@ -517,7 +646,7 @@ dropQueueTests connStr =
             dropSchema
             [(droppedQueue, allTableAdmission), (hyphenated, allTableAdmission)]
             defaultMigrationConfig
-            noAdmissionSeeds
+            noRegistrySeeds
             >>= shouldMigrate
           exec
             conn
@@ -645,7 +774,7 @@ dropQueueTests connStr =
         dropSchema
         [(droppedQueue, allTableAdmission), (extendingQueue, allTableAdmission)]
         defaultMigrationConfig
-        noAdmissionSeeds
+        noRegistrySeeds
         >>= shouldMigrate
     dropQ = dropQueue connStr dropSchema defaultMigrationConfig
     forceDropQ = forceDropQueue connStr dropSchema
@@ -757,7 +886,7 @@ nextEvent lconn = timeout eventTimeoutMicros own
   where
     own = do
       payload <- notificationData <$> getNotification lconn
-      if BS.isInfixOf "\"table\" : \"migration_reconciliation_q\"" payload then pure payload else own
+      if BS.isInfixOf "\"queueName\" : \"migration_reconciliation_q\"" payload then pure payload else own
 
 assertEvent :: ByteString -> Maybe ByteString -> IO ()
 assertEvent event = assertBool ("expected a " <> BS8.unpack event <> " event") . maybe False (BS.isInfixOf event)

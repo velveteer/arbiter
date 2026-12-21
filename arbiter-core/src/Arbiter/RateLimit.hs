@@ -4,7 +4,8 @@
 --
 -- This is the user-facing rate-limit module. The @Arbiter.Core.RateLimit.*@ modules are internal.
 --
--- Declare which policy (if any) limits each job with a 'HasRateLimit' instance.
+-- Declare which policy (if any) limits each job with a 'HasRateLimit' instance. Every
+-- registry payload has one. Derive an unlimited one through 'Arbiter.Core.Defaults.Defaults'.
 -- The migration seeds every policy a selector can reach.
 module Arbiter.RateLimit
   ( -- * Declaring a payload's policy
@@ -32,7 +33,8 @@ module Arbiter.RateLimit
     -- * Management and observability views
   , RateLimitPolicyView (..)
   , RateLimitBucketView (..)
-  , RateLimitPolicyUpdate (..)
+  , RateLimitPolicyUpdate (overrideMaxTokens, overrideRefillAmount, overrideInterval)
+  , unchangedRateLimitPolicy
 
     -- * Operations
   , addRateLimitTokens
@@ -78,5 +80,6 @@ import Arbiter.Core.RateLimit.Stats
   ( RateLimitBucketView (..)
   , RateLimitPolicyUpdate (..)
   , RateLimitPolicyView (..)
+  , unchangedRateLimitPolicy
   )
 import Arbiter.Core.Selector (Selector)

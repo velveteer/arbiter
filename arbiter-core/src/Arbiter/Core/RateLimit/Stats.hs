@@ -10,6 +10,7 @@ module Arbiter.Core.RateLimit.Stats
   ( RateLimitPolicyView (..)
   , RateLimitBucketView (..)
   , RateLimitPolicyUpdate (..)
+  , unchangedRateLimitPolicy
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.:), (.:!), (.:?), (.=))
@@ -94,7 +95,7 @@ instance FromJSON RateLimitBucketView where
 
 -- | A patch over a policy's override params. Per field: 'Nothing' leaves it
 -- unchanged, @Just Nothing@ clears the override (reverts to the default), and
--- @Just (Just v)@ sets it.
+-- @Just (Just v)@ sets it. Build one by record update of 'unchangedRateLimitPolicy'.
 data RateLimitPolicyUpdate = RateLimitPolicyUpdate
   { overrideMaxTokens :: Maybe (Maybe Double)
   -- ^ The bucket capacity override, in tokens.
@@ -104,6 +105,11 @@ data RateLimitPolicyUpdate = RateLimitPolicyUpdate
   -- ^ The refill interval override, in seconds.
   }
   deriving stock (Eq, Generic, Show)
+
+-- | The patch that changes nothing.
+unchangedRateLimitPolicy :: RateLimitPolicyUpdate
+unchangedRateLimitPolicy =
+  RateLimitPolicyUpdate {overrideMaxTokens = Nothing, overrideRefillAmount = Nothing, overrideInterval = Nothing}
 
 instance ToJSON RateLimitPolicyUpdate where
   toJSON = Aeson.genericToJSON patchOptions

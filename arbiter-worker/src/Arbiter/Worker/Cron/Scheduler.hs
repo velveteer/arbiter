@@ -27,7 +27,7 @@ import Control.Monad (unless, void, when)
 import Control.Monad.IO.Class (MonadIO)
 import Data.Either (fromRight)
 import Data.Foldable (for_, traverse_)
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -53,7 +53,8 @@ import Arbiter.Worker.WorkerState (WorkerState (..), isShuttingDown)
 
 -- | Upsert the default expression, overlap, timezone and initial enabled flag of
 -- each 'CronJob' into the @cron_schedules@ table. Preserves user overrides. An
--- existing row keeps its enabled state.
+-- existing row keeps its enabled state. Migrations write each payload's 'Arbiter.Core.Cron.HasCron' schedules.
+-- This writes rows for schedules outside a migration, such as in tests.
 initCronSchedules
   :: (MonadArbiter m)
   => LogConfig
@@ -69,7 +70,7 @@ initCronSchedules logCfg queueName jobs = do
       (name cron)
       queueName
       (cronExpression cron)
-      (overlapPolicyToText (overlap cron))
+      (overlap cron)
       (timezone cron)
       (initiallyEnabled cron)
   tryLog logCfg Info $
@@ -88,7 +89,6 @@ runCronScheduler
   -> [CronJob payload]
   -> m ()
 runCronScheduler logCfg stateVar runNowVar schemaName queueName jobs = do
-  initCronSchedules logCfg queueName jobs
   cronLog <- newCronLog logCfg
   startupNow <- liftIO getCurrentTime
   shuttingDown <- atomically (isShuttingDown stateVar)
@@ -206,9 +206,9 @@ advancesWatermark _ _ = False
 data TickOutcome = TickHandled Bool | TickNoLeader | TickFailed
   deriving stock (Eq)
 
--- | 'Live' for @currentTick@ and 'Replay' for any other tick.
+-- | 'OnSchedule' for @currentTick@ and 'Replayed' for any other tick.
 tickKindFor :: UTCTime -> UTCTime -> TickKind
-tickKindFor currentTick tick = if tick == currentTick then Live else Replay
+tickKindFor currentTick tick = if tick == currentTick then OnSchedule else Replayed
 
 -- | Minutes to evaluate for a 'processCronCatchUp' call. Returns @[]@ when
 -- the watermark is at or past @currentTick@.
@@ -232,10 +232,6 @@ data Resolved
   | InvalidTimezone Text
   | Effective OverlapPolicy CronSchedule (Maybe Text)
 
--- | The row's overlap override, falling back to the schedule's code default.
-effectiveOverlapFor :: CronJob payload -> CS.CronScheduleRow -> OverlapPolicy
-effectiveOverlapFor cron row = fromMaybe (overlap cron) (overlapPolicyFromText (CS.effectiveOverlap row))
-
 resolveAndParse :: CronJob payload -> Maybe CS.CronScheduleRow -> Resolved
 resolveAndParse cron mRow
   | not isEnabled = Disabled
@@ -245,7 +241,7 @@ resolveAndParse cron mRow
       Nothing -> (cronExpression cron, overlap cron, timezone cron, initiallyEnabled cron)
       Just row@CS.CronScheduleRow {CS.enabled = rowEnabled} ->
         ( CS.effectiveExpression row
-        , effectiveOverlapFor cron row
+        , CS.effectiveOverlap row
         , CS.effectiveTimezone row
         , rowEnabled
         )
@@ -300,10 +296,10 @@ processRunRequests cronLog schemaName jobs now = do
         Right Skipped ->
           logCron cronLog Warning $ cronLabel cron <> " run-now skipped, a job is already active"
     fireClaimed cron row = do
-      let key = case effectiveOverlapFor cron row of
+      let key = case CS.effectiveOverlap row of
             SkipOverlap -> Just (IgnoreDuplicate (skipOverlapKey (name cron)))
             AllowOverlap -> Nothing
-          jobWrite = setDedupKey key $ builder cron Live tick
+          jobWrite = setDedupKey key $ builder cron OnSchedule tick
       inserted <- HL.insertJob jobWrite
       case inserted of
         Just _ -> do

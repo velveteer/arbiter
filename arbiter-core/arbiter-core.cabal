@@ -48,11 +48,15 @@ library
     Arbiter.Concurrency
     Arbiter.Core
     Arbiter.Core.Admission
+    Arbiter.Core.Backoff
     Arbiter.Core.Backend
     Arbiter.Core.Codec
     Arbiter.Core.Concurrency.Schema
     Arbiter.Core.Concurrency.Spec
     Arbiter.Core.Concurrency.Stats
+    Arbiter.Core.Cron
+    Arbiter.Core.Cron.Spec
+    Arbiter.Core.Defaults
     Arbiter.Core.CronSchedule
     Arbiter.Core.Enum
     Arbiter.Core.Exceptions
@@ -118,18 +122,21 @@ library
     , base                             >=4.20 && <5
     , bytestring                       >=0.10.12 && <0.13
     , containers                       >=0.6  && <0.9
+    , cronic                           >=0.1  && <0.2
     , exceptions                       >=0.10 && <0.11
     , free                             >=5.1  && <5.3
     , hs-opentelemetry-api             >=1.0  && <1.1
     , hs-opentelemetry-propagator-w3c  >=1.0  && <1.1
     , mtl                              >=2.2  && <2.4
     , neat-interpolation               >=0.5  && <0.6
+    , random                           >=1.2  && <1.4
     , resource-pool                    >=0.4  && <0.6
     , selective                        >=0.5  && <0.8
     , stm                              >=2.5  && <2.6
     , template-haskell                 >=2.22 && <2.25
     , text                             >=1.2  && <2.2
     , time                             >=1.12 && <1.17
+    , tz                               >=0.1  && <0.2
     , unliftio                         >=0.2  && <0.3
     , unordered-containers             >=0.2  && <0.3
     , uuid-types                       >=1.0  && <1.1
@@ -139,6 +146,7 @@ test-suite arbiter-core-tests
   type:           exitcode-stdio-1.0
   hs-source-dirs: test
   main-is:        Spec.hs
+  other-modules:  Test.Arbiter.Core.Backoff
   build-depends:
     , aeson         >=2.2  && <2.4
     , arbiter-core

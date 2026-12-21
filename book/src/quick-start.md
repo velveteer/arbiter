@@ -2,18 +2,25 @@
 
 ## Payload and Result Types
 
+Each payload has an instance of `HasKind`, `HasRateLimit`, `HasConcurrency` and `HasCron`. Derive the ones it does not use through `Defaults`. This needs `DerivingVia`. The feature pages show each class: [kinds](features/kinds.md), [rate limits](features/rate-limiting.md), [concurrency](features/concurrency-limiting.md) and [cron](features/cron.md).
+
 ```haskell
+import Arbiter.Core (Defaults (..), HasConcurrency, HasCron, HasKind, HasRateLimit)
+import GHC.Generics (Generic, Generically (..))
+
 data EmailPayload
   = SendWelcome Text Text
   | SendReceipt Text Int
   deriving stock (Eq, Show, Generic)
-  deriving anyclass (ToJSON, FromJSON)
+  deriving (ToJSON, FromJSON) via (Generically EmailPayload)
+  deriving (HasKind, HasRateLimit, HasConcurrency, HasCron) via (Defaults EmailPayload)
 
 data ImagePayload
   = ResizeImage Text Int Int
   | GenerateThumbnail Text
   deriving stock (Eq, Show, Generic)
-  deriving anyclass (ToJSON, FromJSON)
+  deriving (ToJSON, FromJSON) via (Generically ImagePayload)
+  deriving (HasKind, HasRateLimit, HasConcurrency, HasCron) via (Defaults ImagePayload)
 
 -- A handler result, stored for a parent rollup or the archive
 data Score = Score
@@ -21,7 +28,7 @@ data Score = Score
   , sizeBytes :: Int
   }
   deriving stock (Eq, Show, Generic)
-  deriving anyclass (ToJSON, FromJSON)
+  deriving (ToJSON, FromJSON) via (Generically Score)
 ```
 
 See [Job Results](features/results.md).

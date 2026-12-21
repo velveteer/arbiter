@@ -12,14 +12,10 @@ module Arbiter.Worker.Config
       , jobHeartbeatInterval
       , maxJobDuration
       , workerHeartbeatInterval
-      , backoffStrategy
-      , jitter
       , observabilityHooks
       , livenessFile
       , gracefulShutdownTimeout
       , logConfig
-      , cronJobs
-      , retiredCronJobs
       , workerHost
       , workerMetadata
       , workerStaleThreshold
@@ -39,7 +35,13 @@ module Arbiter.Worker.Config
   , validateWorkerConfig
 
     -- * Maintenance configuration
-  , MaintenanceConfig (..)
+  , MaintenanceConfig
+    ( maintenanceInterval
+    , maintenanceSparseInterval
+    , maintenanceBucketIdle
+    , maintenanceTimeout
+    , onMaintenance
+    )
   , defaultMaintenanceConfig
   , withMaintenanceReport
   , validateMaintenanceConfig
@@ -94,9 +96,6 @@ import UnliftIO (MonadUnliftIO)
 import UnliftIO.STM (TMVar, TVar, newEmptyTMVarIO, newTVarIO)
 import UnliftIO.STM qualified as STM
 
-import Arbiter.Worker.BackoffStrategy (BackoffStrategy, Jitter (..), exponentialBackoff)
-import Arbiter.Worker.Cron.Types (CronJob)
-import Arbiter.Worker.Cron.Types qualified as Cron
 import Arbiter.Worker.Logger (LogConfig, defaultLogConfig)
 import Arbiter.Worker.WorkerState (WorkerState (..))
 
@@ -184,10 +183,6 @@ data WorkerConfig m payload = WorkerConfig
   -- touches the optional liveness file, and reconciles pause state from the DB.
   -- Unless the pool is paused, a beat also waits for a dispatcher claim attempt or a
   -- lease extend. Keep it well below 'workerStaleThreshold'. Default: @10@.
-  , backoffStrategy :: BackoffStrategy
-  -- ^ Retry backoff strategy. Default: @exponentialBackoff 2 1048576@.
-  , jitter :: Jitter
-  -- ^ Jitter strategy for retry delays. Default: 'EqualJitter'.
   , observabilityHooks :: ObservabilityHooks m payload
   -- ^ Callbacks for metrics or tracing.
   -- Default: 'Arbiter.Core.Job.Types.defaultObservabilityHooks'.
@@ -203,13 +198,6 @@ data WorkerConfig m payload = WorkerConfig
   , logConfig :: LogConfig
   -- ^ Structured JSON log destination, level, and additional context.
   -- Default: @Info@ to stdout. A run adds a @worker_id@ context pair.
-  , cronJobs :: [CronJob payload]
-  -- ^ Cron schedules. A non-empty list gives the pool a scheduler thread, which reads
-  -- the @cron_schedules@ table each tick for runtime overrides. Default: @[]@.
-  , retiredCronJobs :: [Text]
-  -- ^ Names of cron schedules removed from 'cronJobs'. Each pool start deletes their
-  -- rows that belong to this pool's queue. A name also in 'cronJobs' fails validation.
-  -- Default: @[]@.
   , configWorkerId :: UUID
   , workerHost :: Maybe Text
   -- ^ Hostname recorded in the worker registry. Default: this machine's hostname.
@@ -345,15 +333,11 @@ fieldInvariants config =
     <*> positive "jobHeartbeatInterval" (jobHeartbeatInterval config)
     <*> traverse (positive "maxJobDuration") (maxJobDuration config)
     <*> positive "workerHeartbeatInterval" (workerHeartbeatInterval config)
-    <*> waived (backoffStrategy config)
-    <*> waived (jitter config)
     <*> waived (observabilityHooks config)
     <*> waived (workerRuntime config)
     <*> waived (livenessFile config)
     <*> traverse (nonNegative "gracefulShutdownTimeout") (gracefulShutdownTimeout config)
     <*> waived (logConfig config)
-    <*> waived (cronJobs config)
-    <*> waived (retiredCronJobs config)
     <*> waived (configWorkerId config)
     <*> waived (workerHost config)
     <*> waived (workerMetadata config)
@@ -368,11 +352,6 @@ crossFieldInvariants config =
     *> require
       (workerHeartbeatInterval config < workerStaleThreshold config)
       "workerHeartbeatInterval must be less than workerStaleThreshold"
-    *> require
-      (null stillDeclared)
-      ("retiredCronJobs names a schedule in cronJobs: " <> T.intercalate ", " stillDeclared)
-  where
-    stillDeclared = filter (`elem` map Cron.name (cronJobs config)) (retiredCronJobs config)
 
 newtype Validation a = Validation (Either (NonEmpty Text) a)
   deriving newtype (Functor)
@@ -514,14 +493,6 @@ defaultJobHeartbeatInterval = 30
 defaultWorkerHeartbeatInterval :: NominalDiffTime
 defaultWorkerHeartbeatInterval = 10
 
--- | Base of the default exponential backoff.
-defaultBackoffBase :: Double
-defaultBackoffBase = 2.0
-
--- | Cap of the default exponential backoff.
-defaultBackoffCap :: NominalDiffTime
-defaultBackoffCap = 1_048_576
-
 -- | Time in-flight jobs get to finish at shutdown.
 defaultGracefulShutdownTimeout :: NominalDiffTime
 defaultGracefulShutdownTimeout = 30
@@ -571,8 +542,6 @@ mkDefaultConfig workerCnt mode = do
       , jobHeartbeatInterval = defaultJobHeartbeatInterval
       , maxJobDuration = Nothing
       , workerHeartbeatInterval = defaultWorkerHeartbeatInterval
-      , backoffStrategy = exponentialBackoff defaultBackoffBase defaultBackoffCap
-      , jitter = EqualJitter
       , observabilityHooks = defaultObservabilityHooks
       , workerRuntime =
           WorkerRuntime
@@ -585,8 +554,6 @@ mkDefaultConfig workerCnt mode = do
       , livenessFile = Just livenessPath
       , gracefulShutdownTimeout = Just defaultGracefulShutdownTimeout
       , logConfig = defaultLogConfig
-      , cronJobs = []
-      , retiredCronJobs = []
       , configWorkerId = uuid
       , workerHost = Just (T.pack host)
       , workerMetadata = Nothing

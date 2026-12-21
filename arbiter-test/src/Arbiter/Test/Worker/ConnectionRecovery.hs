@@ -14,8 +14,8 @@ import Arbiter.Core.Job.Types
   , setMaxAttempts
   )
 import Arbiter.Core.MonadArbiter (ResultOf, withDbTransaction)
-import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config (WorkerConfig (..), transactionalWorkerConfig)
+import Arbiter.Worker.Cron (HasCron)
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Monad (void, when)
@@ -40,6 +40,7 @@ reconnectMicros = 7_000_000
 connectionRecoverySpec
   :: forall payload m env
    . ( Eq payload
+     , HasCron payload
      , QueueOperation m payload
      , ResultOf m payload ~ ()
      )
@@ -68,7 +69,6 @@ connectionRecoverySpec TestBackend {schema, connStr, mkSimple, mkFreshEnv, destr
               config
                 { workerCount = 1
                 , pollInterval = 0.2
-                , jitter = NoJitter
                 }
 
         withAsync (runM env $ runWorkerPool workerConfig) $ \_ -> do
@@ -117,7 +117,6 @@ connectionRecoverySpec TestBackend {schema, connStr, mkSimple, mkFreshEnv, destr
               config
                 { workerCount = 1
                 , pollInterval = 0.2
-                , jitter = NoJitter
                 }
 
         withAsync (runM env $ runWorkerPool workerConfig) $ \_ -> do

@@ -1,16 +1,26 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The three signals against a real Postgres (ARBITER_TEST_CONN_STRING).
 module Main (main) where
 
-import Arbiter.Concurrency (HasConcurrency)
+import Arbiter.Core.Concurrency.Spec (HasConcurrency)
+import Arbiter.Core.Cron (HasCron)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Job.Archive (ArchiveJob (..))
 import Arbiter.Core.Job.DLQ (DLQJob (dlqPrimaryKey))
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Types
-  ( HasKind (..)
+  ( CancelEvent (..)
+  , ClaimEvent (..)
+  , DeadLetterEvent (..)
+  , HasKind (..)
   , ObservabilityHooks (..)
+  , SuccessEvent (..)
   , TraceContext (..)
+  , UnavailableEvent (..)
   , defaultJob
   , defaultObservabilityHooks
   , payload
@@ -23,6 +33,7 @@ import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Arbiter.Core.Trace
   ( ConsumeShape (..)
@@ -68,7 +79,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Data.Time (getCurrentTime)
-import GHC.Generics (Generic)
+import GHC.Generics (Generic, Generically (..))
 import OpenTelemetry.Attributes (Attributes, lookupAttributeByKey)
 import OpenTelemetry.Attributes.Key (AttributeKey)
 import OpenTelemetry.Context (empty, insertSpan)
@@ -119,12 +130,16 @@ import Arbiter.Otel.MetricNames qualified as Names
 
 newtype Greeting = Greeting Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (FromJSON, HasConcurrency, HasKind, HasRateLimit, ToJSON)
+  deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasRateLimit) via (Defaults Greeting)
+  deriving (HasKind) via (Generically Greeting)
 
 -- | A rate-limited payload. Its policy has no buckets until a claim seeds one.
 newtype Metered = Metered Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (FromJSON, HasConcurrency, HasKind, ToJSON)
+  deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron) via (Defaults Metered)
+  deriving (HasKind) via (Generically Metered)
 
 instance HasRateLimit Metered where
   rateLimitFor = limitBy meteredPolicy (\(Metered tenant) -> tenant)
@@ -310,11 +325,11 @@ spec = do
         instrumented <- Otel.instrumentConfig tel <$> transactionalWorkerConfig 1 noopHandler
         let hooks = observabilityHooks instrumented
         runSimpleDb plainEnv $ do
-          onJobClaimed hooks job now
-          onJobSuccess hooks job now now
-          onJobFailedAndMovedToDLQ hooks job "boom"
-          onJobCancelled hooks job "cancelled"
-          onJobUnavailable hooks job "no longer available"
+          onJobClaimed hooks job ClaimEvent {startedAt = now}
+          onJobSuccess hooks job SuccessEvent {startedAt = now, finishedAt = now}
+          onJobFailedAndMovedToDLQ hooks job DeadLetterEvent {errorMessage = "boom"}
+          onJobCancelled hooks job CancelEvent {errorMessage = "cancelled"}
+          onJobUnavailable hooks job UnavailableEvent {errorMessage = "no longer available"}
         runSimpleDb plainEnv $
           onMaintenance (workerPoolsMaintenance (Otel.instrumentPools tel instrumented)) SweepExhaustedJobs 3
 

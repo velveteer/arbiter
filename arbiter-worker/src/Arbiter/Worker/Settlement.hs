@@ -1,3 +1,4 @@
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The pool's side of a batch's lifecycle: the statements and hooks
@@ -34,7 +35,6 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (Value)
 import Data.Bifunctor (second)
 import Data.Foldable (traverse_)
-import Data.Int (Int32)
 import Data.List (partition)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (fromMaybe)
@@ -43,7 +43,6 @@ import Data.Text (Text)
 import Data.Time (UTCTime)
 import UnliftIO (MonadUnliftIO, UnliftIO (..), askUnliftIO)
 
-import Arbiter.Worker.BackoffStrategy
 import Arbiter.Worker.Batch
 import Arbiter.Worker.Config
 import Arbiter.Worker.Heartbeat.Guard (reclaimedReason)
@@ -91,9 +90,9 @@ poolEffects config statements consumeSpan = do
                 storeEncodedResults (filter (ackedJob . fst) pairs)
                 pure (partition ackedJob jobsToAck)
           , effectFail = \(UnliftIO runIn) failure job ->
-              runIn $ withDbTransaction $ handleJobFailure config Ops.TakeLocks failure job
+              runIn $ withDbTransaction $ handleJobFailure Ops.TakeLocks failure job
           , effectFailAll = \(UnliftIO runIn) failure unhandled unowned ->
-              runIn $ withDbTransaction $ failAllLocked config schemaName queue failure unhandled unowned
+              runIn $ withDbTransaction $ failAllLocked schemaName queue failure unhandled unowned
           , effectDeleteCancelled = \(UnliftIO runIn) gone ->
               runIn . fmap Set.fromList
                 $ Ops.deleteCancelledJobs schemaName queue
@@ -111,15 +110,19 @@ poolEffects config statements consumeSpan = do
     hooks = observabilityHooks config
     hook = jobHook (logConfig config)
     report shape = \case
-      Claimed job startTime -> hook job "onJobClaimed" $ Job.onJobClaimed hooks job startTime
-      Succeeded job startTime endTime -> hook job "onJobSuccess" $ Job.onJobSuccess hooks job startTime endTime
+      Claimed job startTime -> hook job "onJobClaimed" $ Job.onJobClaimed hooks job Job.ClaimEvent {Job.startedAt = startTime}
+      Succeeded job startTime endTime ->
+        hook job "onJobSuccess" $
+          Job.onJobSuccess hooks job Job.SuccessEvent {Job.startedAt = startTime, Job.finishedAt = endTime}
       Failed job errorMsg startTime endTime outcome -> do
         fireFailure config shape job errorMsg startTime endTime
         case outcome of
-          Retrying delay -> hook job "onJobRetry" $ Job.onJobRetry hooks job delay
-          _ -> hook job "onJobFailedAndMovedToDLQ" $ Job.onJobFailedAndMovedToDLQ hooks job errorMsg
+          Retrying delay -> hook job "onJobRetry" $ Job.onJobRetry hooks job Job.RetryEvent {Job.retryDelay = delay}
+          _ ->
+            hook job "onJobFailedAndMovedToDLQ" $
+              Job.onJobFailedAndMovedToDLQ hooks job Job.DeadLetterEvent {Job.errorMessage = errorMsg}
       Cancelled job reason -> fireCancelled config job reason
-      Unavailable job reason -> hook job "onJobUnavailable" $ Job.onJobUnavailable hooks job reason
+      Unavailable job reason -> hook job "onJobUnavailable" $ Job.onJobUnavailable hooks job Job.UnavailableEvent {Job.errorMessage = reason}
 
 -- | How a pool runs a batch.
 type PoolMode m payload = Mode IO (UnliftIO m) (Job.JobRead payload) (NonEmpty (Job.JobWrite payload)) Value
@@ -181,10 +184,6 @@ ackOrGone statements job = do
   when (rowsAffected == 0) $
     throwJobGoneIds reclaimedReason [Job.primaryKey job]
 
--- | The job's own attempt budget, or the default.
-jobMaxAttempts :: Job.JobRead payload -> Int32
-jobMaxAttempts job = fromMaybe Job.defaultMaxAttempts (Job.maxAttempts job)
-
 -- | What the consumer span over this batch covers. A batch of one narrows it to
 -- that job.
 batchSpanShape :: NonEmpty (Job.JobRead payload) -> ConsumeShape
@@ -206,7 +205,10 @@ fireFailure config shape job errorMsg startTime endTime = do
   recordJobFailure job errorMsg
   when (shape == PerJob) (markSpanError errorMsg)
   jobHook (logConfig config) job "onJobFailure" $
-    Job.onJobFailure (observabilityHooks config) job errorMsg startTime endTime
+    Job.onJobFailure
+      (observabilityHooks config)
+      job
+      Job.FailureEvent {Job.errorMessage = errorMsg, Job.startedAt = startTime, Job.finishedAt = endTime}
 
 -- | Report a cancelled job.
 fireCancelled
@@ -218,27 +220,26 @@ fireCancelled
 fireCancelled config job errorMsg = do
   recordJobCancelled job errorMsg
   jobHook (logConfig config) job "onJobCancelled" $
-    Job.onJobCancelled (observabilityHooks config) job errorMsg
+    Job.onJobCancelled (observabilityHooks config) job Job.CancelEvent {Job.errorMessage = errorMsg}
 
 -- | Fail @unhandled@ and cancel @unowned@ after one pass locks every row they touch.
 -- A cancel's pass covers the whole tree.
 failAllLocked
   :: (MonadArbiter m)
-  => WorkerConfig m payload
-  -> SchemaName
+  => SchemaName
   -> TableName
   -> Failure
   -> [Job.JobRead payload]
   -> [Job.JobRead payload]
   -> m [(Job.JobRead payload, Either Text Outcome)]
-failAllLocked config schemaName queue failure@(_, kind) unhandled unowned = do
+failAllLocked schemaName queue failure@(_, kind) unhandled unowned = do
   held <-
     if cancelsTree kind
       then lockCancelTargets schemaName queue (map (cancelTarget kind) (unhandled <> unowned))
       else do
         Ops.lockJobsAndParents schemaName queue [(Job.primaryKey job, Job.parentId job) | job <- unhandled]
         Ops.lockJobTrees schemaName queue (map Job.primaryKey unhandled)
-  outcomes <- traverse (\job -> (job,) <$> handleJobFailure config (Ops.LocksHeld held) failure job) unhandled
+  outcomes <- traverse (\job -> (job,) <$> handleJobFailure (Ops.LocksHeld held) failure job) unhandled
   traverse_ (void . cancelJobFor kind) (filter (Ops.treeLocked held . cancelTarget kind) unowned)
   pure outcomes
 
@@ -277,14 +278,13 @@ cancelJobFor kind job = do
 handleJobFailure
   :: forall payload m
    . (MonadArbiter m)
-  => WorkerConfig m payload
-  -> Ops.TreeLocks
+  => Ops.TreeLocks
   -- ^ Whether the caller already holds the parent and tree locks.
   -> Failure
   -- ^ The handler exception, classified once for the whole batch.
   -> Job.JobRead payload
   -> m (Either Text Outcome)
-handleJobFailure config locks (errorMsg, failureKind) job
+handleJobFailure locks (errorMsg, failureKind) job
   -- A batch sibling's cancel takes out the whole tree. Zero rows still means gone.
   | cancelsTree failureKind = do
       schemaName <- getSchema
@@ -293,16 +293,16 @@ handleJobFailure config locks (errorMsg, failureKind) job
         Ops.TakeLocks -> lockCancelTargets schemaName (Job.queueName job) [target]
       Right . TreeCancelled
         <$> if Ops.treeLocked held target then cancelJobFor failureKind job else pure []
-  | failureKind == PermanentFailure || Job.attempts job >= jobMaxAttempts job = do
+  | failureKind == PermanentFailure || Job.attempts job >= Job.jobMaxAttempts job = do
       schemaName <- getSchema
       wrote "no longer available for the dead-letter queue" DeadLettered
         <$> Ops.moveToDLQ locks schemaName (Job.queueName job) errorMsg job
   | otherwise = do
-      backoffSecs <- case failureKind of
-        RetryAfterFailure delay -> pure delay
-        _ -> liftIO $ applyJitter (jitter config) (calculateBackoff (backoffStrategy config) (Job.attempts job))
-      wrote "no longer available for retry" (Retrying backoffSecs)
-        <$> whenHeld 0 (Arb.updateJobForRetry backoffSecs errorMsg job)
+      delay <- case failureKind of
+        RetryAfterFailure after -> pure after
+        _ -> liftIO (Job.jobRetryDelay job)
+      wrote "no longer available for retry" (Retrying delay)
+        <$> whenHeld 0 (Arb.updateJobForRetry delay errorMsg job)
   where
     target = cancelTarget failureKind job
     whenHeld :: forall a. a -> m a -> m a

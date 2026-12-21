@@ -1,3 +1,4 @@
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
@@ -14,7 +15,14 @@ module Arbiter.Worker.Heartbeat
 
 import Arbiter.Core.HighLevel (JobOperation)
 import Arbiter.Core.HighLevel qualified as Arb
-import Arbiter.Core.Job.Types (JobId, JobRead, ObservabilityHooks (..), notVisibleUntil, primaryKey)
+import Arbiter.Core.Job.Types
+  ( HeartbeatEvent (..)
+  , JobId
+  , JobRead
+  , ObservabilityHooks (..)
+  , notVisibleUntil
+  , primaryKey
+  )
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Void (Void)
 import UnliftIO (UnliftIO (..), askUnliftIO)
@@ -43,7 +51,13 @@ newHeartbeatGuard config = do
       , configExtended = atomically (pulseHeartbeat config)
       , configLog = poolLog (logConfig config)
       , configHeartbeat = \job now start ->
-          run (jobHook (logConfig config) job "onJobHeartbeat" (onJobHeartbeat (observabilityHooks config) job now start))
+          run
+            ( jobHook
+                (logConfig config)
+                job
+                "onJobHeartbeat"
+                (onJobHeartbeat (observabilityHooks config) job HeartbeatEvent {startedAt = start, extendedAt = now})
+            )
       }
 
 -- | Run the guard loop. IO wrapper over 'Arbiter.Worker.Heartbeat.Guard.runHeartbeatGuard'.

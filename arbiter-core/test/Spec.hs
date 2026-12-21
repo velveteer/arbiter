@@ -1,3 +1,4 @@
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
 
@@ -12,7 +13,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (NominalDiffTime, UTCTime (..), fromGregorian)
 import Data.UUID.Types qualified as UUID
-import GHC.Generics (Generic)
+import GHC.Generics (Generic, Generically (..))
 import Test.Hspec
 
 import Arbiter.Core.Codec
@@ -27,6 +28,7 @@ import Arbiter.Core.Codec
   , workerRowWithHealthCodec
   , writeColumnNames
   )
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Exceptions (displayEx, throwInternal, throwNack)
 import Arbiter.Core.Job.Kind (HasKind (..), constructorKind, constructorKinds)
 import Arbiter.Core.Job.Status (JobStatus (Ready), jobStatusFromText)
@@ -40,6 +42,7 @@ import Arbiter.Core.Sql.Stats (allQueueStatsSQL, getQueueStatsSQL)
 import Arbiter.Core.Sql.Tree (lockJobTreesFromRootSQL)
 import Arbiter.Core.Sql.Workers (workerColumnList)
 import Arbiter.Core.Worker (WorkerHealth (Live), workerHealthFromText)
+import Test.Arbiter.Core.Backoff qualified as Backoff
 
 -- | A short tag per parameter. Tests assert the encoders and their order.
 paramTags :: [SomeParam] -> [Text]
@@ -107,19 +110,19 @@ allFilters =
   where
     epoch = UTCTime (fromGregorian 2026 8 30) 0
 
--- | A tagged sum taking the generic default.
+-- | A tagged sum labelled through 'Generically'.
 data KindPayload
   = SendWelcome Text
   | SendReceipt Int32
   deriving stock (Eq, Generic, Show)
+  deriving (HasKind) via (Generically KindPayload)
 
 instance ToJSON KindPayload
 
-instance HasKind KindPayload
-
--- | A payload with no instance, taking the empty default.
+-- | A payload labelled through 'Defaults', which leaves it unlabelled.
 newtype PlainPayload = PlainPayload Text
   deriving stock (Eq, Show)
+  deriving (HasKind) via (Defaults PlainPayload)
 
 instance ToJSON PlainPayload where
   toJSON (PlainPayload text) = toJSON text
@@ -183,6 +186,8 @@ noGates = ClaimAdmission {admitRateLimited = False, admitConcurrent = False}
 
 main :: IO ()
 main = hspec $ do
+  Backoff.spec
+
   describe "job status decoding" $ do
     it "accepts a known status" $
       jobStatusFromText "ready" `shouldBe` Right Ready
@@ -215,7 +220,7 @@ main = hspec $ do
     it "collects every constructor, in declaration order" $
       kindsFor @KindPayload `shouldBe` ["SendWelcome", "SendReceipt"]
 
-    it "leaves a payload with no instance unlabelled" $ do
+    it "leaves a payload derived through Defaults unlabelled" $ do
       kindOf (PlainPayload "x") `shouldBe` Nothing
       kindsFor @PlainPayload `shouldBe` []
 

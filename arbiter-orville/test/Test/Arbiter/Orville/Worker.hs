@@ -11,7 +11,7 @@ module Test.Arbiter.Orville.Worker
   , lifecycleSpec
   ) where
 
-import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
+import Arbiter.Core.QueueRegistry (Queue, QueueWithResult)
 import Arbiter.Test.Fixtures (WorkerTestPayload (..))
 import Arbiter.Test.Setup qualified as TestSetup
 import Arbiter.Test.Worker qualified as TestKit

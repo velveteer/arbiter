@@ -728,6 +728,7 @@ export const JobsTab = {
           </kv>
           <kv l="Claim seq">{{ d.cur.claimSeq ?? EMPTY }}</kv>
           <kv l="Archive for">{{ d.cur.archiveFor ? formatDuration(d.cur.archiveFor) : EMPTY }}</kv>
+          <kv l="Backoff">{{ backoffLabel(d.cur.backoff) }}</kv>
           <kv l="Trace">
             <copy-block v-if="d.cur.traceparent" class="font-monospace small" :text="d.cur.traceparent + (d.cur.tracestate ? '\\n' + d.cur.tracestate : '')"/>
             <template v-else>{{ EMPTY }}</template>

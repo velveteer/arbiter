@@ -15,12 +15,11 @@ module Test.Arbiter.Simple.Worker
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (defaultJob, setGroupKey)
 import Arbiter.Core.MonadArbiter (JobHandler)
-import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
+import Arbiter.Core.QueueRegistry (Queue, QueueWithResult)
 import Arbiter.Test.Fixtures (QueueAPayload (..), QueueBPayload (..), WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup (addQueueTable, cleanupData, cleanupOnce, createPoolOf, createSharedPool, setupOnce)
 import Arbiter.Test.Worker qualified as TestKit
-import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config (WorkerConfig (..), transactionalWorkerConfig)
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
@@ -117,7 +116,7 @@ dedicatedListenerSpec connStr =
       let handler :: JobHandler (SimpleDb ListenTestRegistry IO) WorkerTestPayload ()
           handler _conn _job = liftIO $ bumpRef ref
       config <- transactionalWorkerConfig 1 handler
-      let workerConfig = config {workerCount = 1, pollInterval = 300, jitter = NoJitter}
+      let workerConfig = config {workerCount = 1, pollInterval = 300}
       withLinkedAsync (runSimpleDb env $ runWorkerPool workerConfig) $ \_ -> do
         threadDelay listenerStartMicros
         runSimpleDb env

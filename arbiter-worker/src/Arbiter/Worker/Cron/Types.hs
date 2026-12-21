@@ -1,15 +1,15 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Cron declarations, validation, and timezone calculations.
+-- | The schedules a worker runs, validation, and timezone calculations.
 module Arbiter.Worker.Cron.Types
-  ( CronJob (..)
+  ( queueCronJobs
+  , CronJob (name, cronExpression, overlap, backfill, timezone, initiallyEnabled, builder)
   , OverlapPolicy (..)
   , BackfillPolicy (..)
   , TickKind (..)
   , cronJob
   , cronJobInTimezone
-  , overlapPolicyToText
-  , overlapPolicyFromText
   , validateCronScheduleUpdate
   , updateCronScheduleChecked
   , resolveTZ
@@ -22,6 +22,15 @@ module Arbiter.Worker.Cron.Types
   , oneMinute
   ) where
 
+import Arbiter.Core.Cron
+  ( Cron
+  , CronDeclaration (..)
+  , HasCron (..)
+  , TickKind (..)
+  , cronBuilder
+  , cronDeclaration
+  )
+import Arbiter.Core.CronSchedule (OverlapPolicy (..))
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (JobWrite)
@@ -53,14 +62,6 @@ import GHC.Generics (Generic)
 import System.Cron (CronSchedule, nextMatch, parseCronSchedule, scheduleMatches)
 import System.Cron.Types qualified as Cron
 
--- | Cron tick overlap policy.
-data OverlapPolicy
-  = -- | At most one pending or running job per schedule.
-    SkipOverlap
-  | -- | One job per tick. Concurrent execution of prior ticks is allowed.
-    AllowOverlap
-  deriving stock (Eq, Generic, Show)
-
 -- | Bound on replay of missed ticks. Applies at startup and mid-flight.
 data BackfillPolicy
   = -- | Drop missed minutes silently. Default.
@@ -70,32 +71,11 @@ data BackfillPolicy
     Backfill NominalDiffTime
   deriving stock (Eq, Generic, Show)
 
--- | Whether a tick is for the current minute or a replay of a past minute.
-data TickKind
-  = -- | The current scheduler minute.
-    Live
-  | -- | A past minute, replayed at startup or in mid-flight catch-up.
-    Replay
-  deriving stock (Eq, Generic, Show)
-
--- | Convert an 'OverlapPolicy' to its text representation.
-overlapPolicyToText :: OverlapPolicy -> Text
-overlapPolicyToText SkipOverlap = "SkipOverlap"
-overlapPolicyToText AllowOverlap = "AllowOverlap"
-
--- | Parse an 'OverlapPolicy' from text.
-overlapPolicyFromText :: Text -> Maybe OverlapPolicy
-overlapPolicyFromText "SkipOverlap" = Just SkipOverlap
-overlapPolicyFromText "AllowOverlap" = Just AllowOverlap
-overlapPolicyFromText _ = Nothing
-
--- | Check a cron patch before it is written. At tick time a bad override stops
--- firing or falls back to the default.
+-- | Check a cron patch before it is written. At tick time a bad override stops firing.
 validateCronScheduleUpdate :: CS.CronScheduleUpdate -> Either Text ()
 validateCronScheduleUpdate
-  CS.CronScheduleUpdate {CS.overrideExpression = mExpr, CS.overrideOverlap = mOverlap, CS.overrideTimezone = mTz} = do
+  CS.CronScheduleUpdate {CS.overrideExpression = mExpr, CS.overrideTimezone = mTz} = do
     check mExpr (isRight . parseCronSchedule) "Invalid cron expression"
-    check mOverlap (isJust . overlapPolicyFromText) "Invalid overlap policy: must be SkipOverlap or AllowOverlap"
     check mTz (isJust . resolveTZ) "Invalid timezone: must be an IANA tz name (e.g. America/New_York)"
     where
       check field ok message = unless (all ok (join field)) (Left message)
@@ -106,15 +86,36 @@ validateCronScheduleUpdate
 updateCronScheduleChecked
   :: (MonadArbiter m)
   => Text
+  -- ^ Schedule name
   -> CS.CronScheduleUpdate
   -> m (Either Text Int64)
 updateCronScheduleChecked scheduleName upd =
   traverse (const (HL.updateCronScheduleUnchecked scheduleName upd)) (validateCronScheduleUpdate upd)
 
--- | A cron schedule. Built with 'cronJob', or 'cronJobInTimezone' for a non-UTC one.
+-- | The schedules a worker for the payload's queue runs, from its 'HasCron' instance.
+queueCronJobs :: forall payload. (HasCron payload) => [CronJob payload]
+queueCronJobs = map declaredCronJob (cronSchedules @payload)
+
+-- | A declared schedule with its builder.
+declaredCronJob :: Cron payload -> CronJob payload
+declaredCronJob cron =
+  CronJob
+    { name = declaredName decl
+    , cronExpression = declaredExpression decl
+    , overlap = declaredOverlap decl
+    , backfill = maybe NoBackfill (Backfill . fromIntegral) (declaredBackfillSeconds decl)
+    , timezone = declaredTimezone decl
+    , initiallyEnabled = declaredEnabled decl
+    , builder = cronBuilder cron
+    }
+  where
+    decl = cronDeclaration cron
+
+-- | A cron schedule at runtime, read from a 'HasCron' instance. 'cronJob' and
+-- 'cronJobInTimezone' build one directly for tests.
 data CronJob payload = CronJob
   { name :: Text
-  -- ^ Name for logs and dedup keys.
+  -- ^ Name for logs and dedup keys, unique in the schema.
   , cronExpression :: Text
   -- ^ The cron expression the schedule row stores.
   , overlap :: OverlapPolicy

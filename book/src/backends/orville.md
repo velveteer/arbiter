@@ -4,7 +4,7 @@
 -- Enqueue in the same Orville transaction as your own writes
 O.withTransaction $ do
   O.insertEntity ordersTable order
-  ArbO.runOrvilleDb @AppRegistry (ArbO.OrvilleEnv {ArbO.schema = "arbiter", ArbO.listener = Nothing}) $
+  ArbO.runOrvilleDb @AppRegistry (ArbO.toOrvilleEnv "arbiter") $
     Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 ```
 
@@ -21,7 +21,7 @@ Worker.runWorkerPoolsIn (withOrvilleDb connStr runAppM) workers
 
 -- AppM is not: the workers run in OrvilleDb over AppM
 listen <- newLibPQListener connStr -- or listener = Nothing to poll
-let arbiterEnv = ArbO.OrvilleEnv {ArbO.schema = "arbiter", ArbO.listener = Just listen}
+let arbiterEnv = (ArbO.toOrvilleEnv "arbiter") {ArbO.listener = Just listen}
 Worker.runWorkerPoolsIn (withOrvilleDb connStr (\st -> runAppM st . ArbO.runOrvilleDb arbiterEnv)) workers
 ```
 

@@ -1,34 +1,63 @@
 # Cron Jobs
 
+A payload type declares its queue's schedules with a `HasCron` instance. Each schedule has a name, an expression and the job it inserts on each tick.
+
 ```haskell
-import Arbiter.Worker.Cron qualified as Cron
+import Data.Time.Zones.All (TZLabel (..))  -- from the tz package
 
--- health check every 5 minutes (UTC). Skip a tick while the last one is pending or running.
-let Right healthCheck = Cron.cronJob "health-check" "*/5 * * * *" Cron.SkipOverlap
-      (\_kind tick -> Arb.defaultJob (RunHealthCheck tick))
+data ReportPayload
+  = RunHealthCheck UTCTime
+  | GenerateReport UTCTime
+  | OpeningBell UTCTime
+  | Audit UTCTime
+  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasConcurrency) via (Arb.Defaults ReportPayload)
 
-    -- nightly report that catches up on the last day of missed ticks after downtime
-    Right nightly = Cron.cronJob "nightly-report" "0 3 * * *" Cron.AllowOverlap $ \kind tick ->
-      Arb.defaultJob (GenerateReport tick)
-        & Arb.setPriority (if kind == Cron.Replay then 10 else 0)
-    nightlyWithBackfill = nightly {Cron.backfill = Cron.Backfill 86400}
-
-    -- market open at 09:30 New York time, Mon-Fri
-    Right marketOpen = Cron.cronJobInTimezone "market-open" "America/New_York" "30 9 * * 1-5"
-      Cron.SkipOverlap (\_kind tick -> Arb.defaultJob (OpeningBell tick))
-
-config <- Worker.manualWorkerConfig 4 processScheduled
-let configWithCron = config {Worker.cronJobs = [healthCheck, nightlyWithBackfill, marketOpen]}
+instance Arb.HasCron ReportPayload where
+  cronSchedules =
+    [ Arb.schedule "health-check" "*/5 * * * *" (\_kind tick -> Arb.defaultJob (RunHealthCheck tick))
+    , Arb.schedule "nightly-report" "0 3 * * *" nightlyReport
+        & Arb.setOverlap Arb.AllowOverlap
+        -- catch up on the last day of missed ticks after downtime
+        & Arb.setBackfill Time.nominalDay
+      -- 09:30 New York time, Mon-Fri
+    , Arb.schedule "market-open" "30 9 * * 1-5" (\_kind tick -> Arb.defaultJob (OpeningBell tick))
+        & Arb.setTimezone America__New_York
+    , Arb.schedule "weekly-audit" "0 6 * * 1" (\_kind tick -> Arb.defaultJob (Audit tick))
+        & Arb.startDisabled
+    ]
+    where
+      nightlyReport kind tick =
+        Arb.defaultJob (GenerateReport tick)
+          & Arb.setPriority (if kind == Arb.Replayed then 10 else 0)
 ```
 
+A schedule starts in UTC, skips a tick while the last job is pending or running, and replays no missed tick.
+
+Migrations write a row for each schedule. A worker for the queue runs the schedules. It needs no cron configuration. A schedule fires once a migration has written its row, so run migrations before deploying a new one.
+
+- An invalid expression or time zone is a type error.
+- A schedule name is unique in the schema. A repeated name fails the migration.
 - DST: a skipped local time does not run. A repeated one runs once, or twice with `*` in the minute or hour.
 - The [REST API and admin UI](../rest-api.md) override a schedule at run time.
 
-## Removing a Schedule
+A payload with no schedules derives `HasCron` through `Defaults`.
+
+## A Schedule from an Env Var
+
+Declare a default, then override it at startup, after migrations. A bad expression returns `Left`.
 
 ```haskell
--- Dropping a schedule from cronJobs stops it but keeps its row. Retire it to delete the row.
-config {Worker.cronJobs = [healthCheck], Worker.retiredCronJobs = ["nightly-report"]}
+-- expression :: Text, read from the env var
+Worker.updateCronScheduleChecked "nightly-report"
+  Arb.unchangedCronSchedule {Arb.overrideExpression = Just (Just expression)}
 ```
 
-Schedule type: [`Arbiter.Worker.Cron` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Cron.html).
+## Removing a Schedule
+
+Delete it from the instance. Its row stays, with its overrides, and no worker fires it. To delete the rows of removed schedules, set `pruneCron` in the migration config:
+
+```haskell
+Mig.runMigrationsForRegistry (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig {Mig.pruneCron = True}
+```
+
+Schedule functions: [`Arbiter.Core.Cron` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-Cron.html).

@@ -26,7 +26,6 @@ module Arbiter.Worker
   , WorkerConfigException (..)
   , WorkerPoolCrashed (..)
   , validateWorkerConfig
-  , module Arbiter.Worker.BackoffStrategy
 
     -- * Batch callbacks
   , BatchCallbacks (..)
@@ -58,21 +57,16 @@ module Arbiter.Worker
   , maintenanceOpName
 
     -- * Cron
-  , CronJob (..)
+  , HasCron (..)
   , OverlapPolicy (..)
-  , BackfillPolicy (..)
   , TickKind (..)
-  , cronJob
-  , cronJobInTimezone
-  , overlapPolicyToText
-  , overlapPolicyFromText
   , validateCronScheduleUpdate
   , updateCronScheduleChecked
   ) where
 
+import Arbiter.Core.Cron (HasCron (..))
 import Arbiter.Core.JobResult
 
-import Arbiter.Worker.BackoffStrategy
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
   , HandlerMode (..)
@@ -100,14 +94,8 @@ import Arbiter.Worker.Config
   , workerId
   )
 import Arbiter.Worker.Cron.Types
-  ( BackfillPolicy (..)
-  , CronJob (..)
-  , OverlapPolicy (..)
+  ( OverlapPolicy (..)
   , TickKind (..)
-  , cronJob
-  , cronJobInTimezone
-  , overlapPolicyFromText
-  , overlapPolicyToText
   , updateCronScheduleChecked
   , validateCronScheduleUpdate
   )

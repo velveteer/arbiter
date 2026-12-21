@@ -206,7 +206,6 @@ module Arbiter.Core.Operations
   , listCronSchedules
   , getCronScheduleByName
   , updateCronSchedule
-  , retireCronSchedules
   , touchCronChecked
   , tryFireCronGate
   , tryAcquireCronLeader
@@ -298,7 +297,7 @@ import Arbiter.Core.Concurrency.Spec
   , concurrencyKeyText
   )
 import Arbiter.Core.Concurrency.Stats (ConcurrencyKeyView, ConcurrencyPolicyUpdate (..), ConcurrencyPolicyView)
-import Arbiter.Core.CronSchedule (CronScheduleRow, CronScheduleUpdate (..))
+import Arbiter.Core.CronSchedule (CronScheduleRow, CronScheduleUpdate (..), OverlapPolicy)
 import Arbiter.Core.Enum (enumFromText, showText)
 import Arbiter.Core.Exceptions
   ( JobException (..)
@@ -2895,7 +2894,7 @@ upsertCronDefault
   -- ^ Queue name
   -> Text
   -- ^ Default cron expression
-  -> Text
+  -> OverlapPolicy
   -- ^ Default overlap policy
   -> Maybe Text
   -- ^ Default IANA tz name (@Nothing@ = UTC).
@@ -2914,7 +2913,7 @@ listCronSchedules
   -- ^ Queue filter. 'Nothing' returns schedules for all queues.
   -> m [CronScheduleRow]
 listCronSchedules schemaName mQueue =
-  MA.executeQuery (Tmpl.listCronSchedulesSQL schemaName mQueue)
+  MA.executeQuery (Tmpl.listCronSchedulesSQL schemaName mQueue) >>= traverse orThrowParsing
 
 -- | Get a single cron schedule by name.
 getCronScheduleByName
@@ -2924,7 +2923,7 @@ getCronScheduleByName
   -- ^ Schedule name
   -> m (Maybe CronScheduleRow)
 getCronScheduleByName schemaName scheduleName =
-  MA.queryMaybe (Tmpl.getCronScheduleByNameSQL schemaName scheduleName)
+  MA.queryMaybe (Tmpl.getCronScheduleByNameSQL schemaName scheduleName) >>= traverse orThrowParsing
 
 -- | Patch a cron schedule. Returns rows affected, 0 for a name that is not there or an
 -- empty patch.
@@ -2937,20 +2936,6 @@ updateCronSchedule
   -> m Int64
 updateCronSchedule schemaName scheduleName upd =
   maybe (pure 0) MA.executeStatement (Tmpl.updateCronScheduleSQL schemaName scheduleName upd)
-
--- | Delete the named cron schedules that belong to a queue. A schedule of that name
--- on another queue stays. Returns rows affected.
-retireCronSchedules
-  :: (MonadArbiter m)
-  => SchemaName
-  -> Text
-  -- ^ Queue name
-  -> [Text]
-  -- ^ Schedule names
-  -> m Int64
-retireCronSchedules _ _ [] = pure 0
-retireCronSchedules schemaName queueName names =
-  MA.executeStatement (Tmpl.retireCronSchedulesSQL schemaName queueName names)
 
 -- | Advance @last_checked_at@ to the supplied watermark for the given cron
 -- schedule names. The watermark is the minute boundary the scheduler finished
@@ -3035,7 +3020,7 @@ claimCronRun
   -- ^ Schedule name
   -> m (Maybe CronScheduleRow)
 claimCronRun schemaName scheduleName =
-  MA.queryMaybe (Tmpl.claimCronRunSQL schemaName scheduleName)
+  MA.queryMaybe (Tmpl.claimCronRunSQL schemaName scheduleName) >>= traverse orThrowParsing
 
 -- | Record when a manual run last fired a job for a cron schedule.
 touchCronManualRun

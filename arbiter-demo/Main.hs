@@ -1,4 +1,4 @@
-{-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedLists #-}
 {-# LANGUAGE OverloadedStrings #-}
 
@@ -26,6 +26,7 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString.Char8 qualified as BS
 import Data.Foldable (traverse_)
+import Data.Function ((&))
 import Data.HashMap.Strict qualified as HM
 import Data.Int (Int32)
 import Data.List (unfoldr)
@@ -37,8 +38,8 @@ import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
-import GHC.Generics (Generic)
+import Data.Time (NominalDiffTime, addUTCTime, getCurrentTime)
+import GHC.Generics (Generic, Generically (..))
 import Hasql.Connection qualified as Hasql
 import Network.Wai.Handler.Warp
   ( defaultSettings
@@ -70,22 +71,37 @@ import Text.Read (readMaybe)
 data DemoPayload
   = TestMessage Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (Arb.HasKind, FromJSON, ToJSON, ToSchema)
+  deriving (Conc.HasConcurrency, RL.HasRateLimit) via (Arb.Defaults DemoPayload)
+  deriving (FromJSON, ToJSON) via (Generically DemoPayload)
+  deriving (Arb.HasKind) via (Generically DemoPayload)
+
+instance ToSchema DemoPayload
 
 data EmailPayload
   = SendEmail Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (Arb.HasKind, FromJSON, ToJSON, ToSchema)
+  deriving (FromJSON, ToJSON) via (Generically EmailPayload)
+  deriving (Arb.HasKind) via (Generically EmailPayload)
+
+instance ToSchema EmailPayload
 
 data NotificationPayload
   = PushNotification Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (Arb.HasKind, FromJSON, ToJSON, ToSchema)
+  deriving (Conc.HasConcurrency) via (Arb.Defaults NotificationPayload)
+  deriving (FromJSON, ToJSON) via (Generically NotificationPayload)
+  deriving (Arb.HasKind) via (Generically NotificationPayload)
+
+instance ToSchema NotificationPayload
 
 -- | Cheap throwaway work the burst generator floods its queue with.
 newtype BulkPayload = BulkTask Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (Arb.HasKind, FromJSON, ToJSON, ToSchema)
+  deriving (Arb.HasCron, Conc.HasConcurrency, RL.HasRateLimit) via (Arb.Defaults BulkPayload)
+  deriving (FromJSON, ToJSON) via (Generically BulkPayload)
+  deriving (Arb.HasKind) via (Generically BulkPayload)
+
+instance ToSchema BulkPayload
 
 -- | Pipeline payload for the rollup demo.
 --
@@ -95,7 +111,11 @@ data PipelinePayload
   = ProcessChunk Text
   | AggregateResults Text
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (Arb.HasKind, FromJSON, ToJSON, ToSchema)
+  deriving (Arb.HasCron, Conc.HasConcurrency, RL.HasRateLimit) via (Arb.Defaults PipelinePayload)
+  deriving (FromJSON, ToJSON) via (Generically PipelinePayload)
+  deriving (Arb.HasKind) via (Generically PipelinePayload)
+
+instance ToSchema PipelinePayload
 
 -- | The demo's routes: the queue API, an OpenAPI description of it with a Swagger UI
 -- to read it in, and the dashboard. The dashboard is a catch-all and comes last.
@@ -205,9 +225,9 @@ runDemo tel = do
   putStrLn "Creating worker configs..."
   workers <-
     DemoWorkers
-      <$> simpleWorker demoTuning [demoTicker]
-      <*> simpleWorker emailTuning [emailDigest]
-      <*> simpleWorker notifyTuning [notifBroadcast]
+      <$> simpleWorker demoTuning
+      <*> simpleWorker emailTuning
+      <*> simpleWorker notifyTuning
       <*> mkBulkWorker
       <*> mkPipelineWorker
   putStrLn "Workers configured"
@@ -287,7 +307,7 @@ data DemoWorkers = DemoWorkers
   , pipelinePool :: Worker.WorkerConfig DemoM PipelinePayload
   }
   deriving stock (Generic)
-  deriving anyclass (Worker.WorkerPools DemoM)
+  deriving (Worker.WorkerPools DemoM) via (Generically DemoWorkers)
 
 -- | Seconds in one minute.
 secondsPerMinute :: Int
@@ -310,45 +330,33 @@ data WorkerTuning = WorkerTuning
 simpleWorker
   :: (Arb.ResultOf DemoM payload ~ ())
   => WorkerTuning
-  -> [Worker.CronJob payload]
   -> IO (Worker.WorkerConfig DemoM payload)
-simpleWorker tuning crons = do
+simpleWorker tuning = do
   cfg <-
     Worker.transactionalWorkerConfig (tuneWorkers tuning) (\_conn _job -> liftIO $ simulateWork (tuneMeanWork tuning))
-  pure (polling (tunePoll tuning) cfg) {Worker.cronJobs = crons}
+  pure (polling (tunePoll tuning) cfg)
 
 -- | Poll at @interval@ seconds with no liveness file.
 polling :: NominalDiffTime -> Worker.WorkerConfig m payload -> Worker.WorkerConfig m payload
 polling interval cfg = cfg {Worker.pollInterval = interval, Worker.livenessFile = Nothing}
 
--- | 'cronJob' for a literal expression. A bad expression is a crash.
-mustCron
-  :: Text -> Text -> Worker.OverlapPolicy -> (Worker.TickKind -> UTCTime -> Arb.JobWrite payload) -> Worker.CronJob payload
-mustCron name expr policy = either error id . Worker.cronJob name expr policy
+instance Arb.HasCron DemoPayload where
+  cronSchedules =
+    [ Arb.schedule "demo-ticker" "* * * * *" (\_ tickTime -> Arb.defaultJob (TestMessage $ "tick:" <> Enum.showText tickTime))
+        & Arb.setOverlap Arb.AllowOverlap
+    ]
 
-demoTicker :: Worker.CronJob DemoPayload
-demoTicker =
-  mustCron
-    "demo-ticker"
-    "* * * * *" -- every minute
-    Worker.AllowOverlap
-    (\_ tickTime -> Arb.defaultJob (TestMessage $ "tick:" <> Enum.showText tickTime))
+instance Arb.HasCron EmailPayload where
+  cronSchedules = [Arb.schedule "email-digest" "*/2 * * * *" (\_ _ -> Arb.defaultJob (SendEmail "scheduled-digest"))]
 
-emailDigest :: Worker.CronJob EmailPayload
-emailDigest =
-  mustCron
-    "email-digest"
-    "*/2 * * * *" -- every 2 minutes
-    Worker.SkipOverlap
-    (\_ _ -> Arb.defaultJob (SendEmail "scheduled-digest"))
-
-notifBroadcast :: Worker.CronJob NotificationPayload
-notifBroadcast =
-  mustCron
-    "notif-broadcast"
-    "*/3 * * * *" -- every 3 minutes
-    Worker.AllowOverlap
-    (\_ tickTime -> Arb.defaultJob (PushNotification $ "broadcast:" <> Enum.showText tickTime))
+instance Arb.HasCron NotificationPayload where
+  cronSchedules =
+    [ Arb.schedule
+        "notif-broadcast"
+        "*/3 * * * *"
+        (\_ tickTime -> Arb.defaultJob (PushNotification $ "broadcast:" <> Enum.showText tickTime))
+        & Arb.setOverlap Arb.AllowOverlap
+    ]
 
 -- | Drains the burst queue. Many workers claim large batches with a near-zero
 -- handler. Sized by BURST_WORKERS and BURST_BATCH.

@@ -12,6 +12,7 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (DedupKey (IgnoreDuplicate), JobRead, dedupKey, defaultJob, payload)
 import Arbiter.Core.MonadArbiter (withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Worker (WorkerState (ShuttingDown))
 import Arbiter.Worker.Cron
   ( BackfillPolicy (..)
   , CronJob (..)
@@ -23,6 +24,7 @@ import Arbiter.Worker.Cron
   , newCronLog
   , processCronCatchUp
   , processRunRequests
+  , runCronScheduler
   )
 import Arbiter.Worker.Logger (silentLogConfig)
 import Control.Monad (void)
@@ -35,7 +37,7 @@ import Data.Time (UTCTime, getCurrentTime)
 import Database.PostgreSQL.Simple (Only (..))
 import Database.PostgreSQL.Simple qualified as PG
 import Test.Hspec (Spec, before, describe, expectationFailure, it, shouldBe, shouldNotBe, shouldSatisfy)
-import UnliftIO (newEmptyMVar, putMVar, takeMVar)
+import UnliftIO (newEmptyMVar, newTVarIO, putMVar, takeMVar)
 import UnliftIO.Async (wait, withAsync)
 
 import Arbiter.Test.Setup (mkTime, toQuery, withConn)
@@ -458,7 +460,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
         length jobs `shouldBe` 0
 
-      it "passes the builder a minute-truncated Live tick" $ \env -> do
+      it "passes the builder a minute-truncated OnSchedule tick" $ \env -> do
         let Right cron =
               cronJob
                 "run-tick"
@@ -536,6 +538,15 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         Just row <- runM env $ Ops.getCronScheduleByName schema "run-off"
         CS.runRequestedAt row `shouldBe` Nothing
 
+    describe "runCronScheduler" $
+      it "writes no schedule row" $ \env -> do
+        let Right cron = cronJob "scheduler-no-row" "0 3 1 1 *" AllowOverlap (\_ _ -> defaultJob (mkSimple "x"))
+        stateVar <- newTVarIO ShuttingDown
+        runNowVar <- newTVarIO False
+        runM env $ runCronScheduler silentLogConfig stateVar runNowVar schema table [cron]
+        rows <- runM env $ Ops.listCronSchedules schema Nothing
+        map CS.name rows `shouldBe` []
+
     describe "initCronSchedules" $ do
       it "upserts rows" $ \env -> do
         let Right cj1 = cronJob "test-a" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (mkSimple "a"))
@@ -553,22 +564,6 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         rows2 <- runM env $ Ops.listCronSchedules schema Nothing
         length rows2 `shouldBe` 2
         map CS.defaultExpression rows2 `shouldBe` ["*/10 * * * *", "*/5 * * * *"]
-
-      it "retires a schedule, which stops firing until init recreates it" $ \env -> do
-        let Right cron = cronJob "retire-test" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "retired"))
-        runM env $ initCronSchedules silentLogConfig table [cron]
-        elsewhere <- runM env $ Ops.retireCronSchedules schema "other_queue" ["retire-test"]
-        retired <- runM env $ Ops.retireCronSchedules schema table ["retire-test"]
-        again <- runM env $ Ops.retireCronSchedules schema table ["retire-test"]
-        (elsewhere, retired, again) `shouldBe` (0, 1, 0)
-
-        runM env $ catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
-        length jobs `shouldBe` 0
-
-        runM env $ initCronSchedules silentLogConfig table [cron]
-        rows <- runM env $ Ops.listCronSchedules schema Nothing
-        map CS.name rows `shouldBe` ["retire-test"]
 
       it "skips disabled schedules" $ \env -> do
         let Right cron = cronJob "disabled-test" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "should-skip"))

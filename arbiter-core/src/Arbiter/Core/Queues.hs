@@ -1,4 +1,3 @@
-{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
@@ -17,7 +16,7 @@ module Arbiter.Core.Queues
   , registerQueuesSQL
   ) where
 
-import Data.Aeson (FromJSON, ToJSON, Value)
+import Data.Aeson (FromJSON (..), ToJSON (..), Value, object, withObject, (.:), (.:?), (.=))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (NominalDiffTime, UTCTime)
@@ -44,7 +43,29 @@ data QueueRow = QueueRow
   -- ^ Age in seconds at which the reaper purges the queue's DLQ jobs. 'Nothing' keeps them.
   }
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (FromJSON, ToJSON)
+
+instance ToJSON QueueRow where
+  toJSON row =
+    object
+      [ "queueName" .= queueName row
+      , "paused" .= paused row
+      , "pausedAt" .= pausedAt row
+      , "metadata" .= metadata row
+      , "createdAt" .= createdAt row
+      , "updatedAt" .= updatedAt row
+      , "dlqRetentionSeconds" .= dlqRetention row
+      ]
+
+instance FromJSON QueueRow where
+  parseJSON = withObject "QueueRow" $ \obj ->
+    QueueRow
+      <$> obj .: "queueName"
+      <*> obj .: "paused"
+      <*> obj .:? "pausedAt"
+      <*> obj .:? "metadata"
+      <*> obj .: "createdAt"
+      <*> obj .: "updatedAt"
+      <*> obj .:? "dlqRetentionSeconds"
 
 -- | Qualified table name for the @arbiter_queues@ table.
 arbiterQueuesTable :: SchemaName -> Text

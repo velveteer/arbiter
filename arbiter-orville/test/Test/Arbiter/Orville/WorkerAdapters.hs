@@ -34,7 +34,7 @@ import Orville.PostgreSQL qualified as O
 import Test.Hspec (Spec, afterAll, beforeAll, it, shouldBe, shouldMatchList)
 import UnliftIO.Exception (Exception, throwIO, try)
 
-import Arbiter.Orville.OrvilleDb (OrvilleEnv (..), runOrvilleDb)
+import Arbiter.Orville.OrvilleDb (OrvilleEnv, runOrvilleDb, toOrvilleEnv)
 import Arbiter.Orville.Worker (orvilleBatchedHandler, orvilleHooks, withOrvilleDb)
 import Test.Arbiter.Orville.TestHelpers
   ( OrvilleTestEnv
@@ -76,7 +76,7 @@ spec connStr =
           hooks :: ObservabilityHooks Base WorkerTestPayload
           hooks =
             defaultObservabilityHooks
-              { onJobSuccess = \job _ _ -> liftIO $ atomicModifyIORef' successRef $ \seen -> (payload job : seen, ())
+              { onJobSuccess = \job _ -> liftIO $ atomicModifyIORef' successRef $ \seen -> (payload job : seen, ())
               }
 
         void . run env $ HL.insertJobsBatch [defaultJob (SimpleTask "a"), defaultJob (SimpleTask "b")]
@@ -117,7 +117,7 @@ spec connStr =
           handler jobs callbacks = do
             liftIO $ atomicModifyIORef' doneRef $ \seen -> (map payload (toList jobs) <> seen, ())
             ackAll callbacks (toList jobs)
-          arbiterEnv = OrvilleEnv {schema = adapterSchema, listener = Nothing} :: OrvilleEnv AdapterRegistry
+          arbiterEnv = toOrvilleEnv adapterSchema :: OrvilleEnv AdapterRegistry
 
         void . run env $ HL.insertJob (defaultJob (SimpleTask "bracketed"))
         config <- batchedWorkerConfig 1 10 (orvilleBatchedHandler handler)

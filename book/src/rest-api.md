@@ -30,7 +30,8 @@ curl -X POST http://localhost:8080/arbiter/api/queues/email_queue/jobs \
        "notVisibleUntil": "2027-01-15T09:00:00Z",
        "dedupKey": {"key": "welcome-alice", "strategy": "ignore"},
        "maxAttempts": 10,
-       "archiveFor": 86400}'
+       "archiveFor": 86400,
+       "backoff": {"strategy": "exponential", "initial": 30, "base": 2, "cap": 3600}}'
 
 # Many at once
 curl -X POST http://localhost:8080/arbiter/api/queues/email_queue/jobs/batch \
@@ -38,6 +39,15 @@ curl -X POST http://localhost:8080/arbiter/api/queues/email_queue/jobs/batch \
 ```
 
 Only `payload` is required.
+
+`backoff` is one of these, with times in seconds and an optional `jitter` of `equal`
+(default), `full` or `none`:
+
+```json
+{"strategy": "exponential", "initial": 30, "base": 2, "cap": 3600}
+{"strategy": "linear", "increment": 30, "cap": 600}
+{"strategy": "constant", "delay": 60}
+```
 
 ## OpenAPI
 
@@ -54,7 +64,10 @@ run 8080 $
 -- Payloads and results need ToSchema
 data EmailPayload = SendWelcome Text Text | SendReceipt Text Int
   deriving stock (Generic)
-  deriving anyclass (ToJSON, FromJSON, ToSchema)
+  deriving (ToJSON, FromJSON) via (Generically EmailPayload)
+  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults EmailPayload)
+
+instance ToSchema EmailPayload
 ```
 
 ## Operate Jobs
@@ -87,6 +100,19 @@ POST /arbiter/api/queues/image_queue/jobs/41/ack
 # Need more time
 POST /arbiter/api/queues/image_queue/jobs/41/extend
 {"claimSeq": 7, "claimedBy": "0f5e...c31", "leaseSeconds": 120}
+# The lease it set, 3600 seconds at most: {"leaseSeconds": 120}
+
+# Report a failure. The job retries with its own backoff, or goes to the DLQ
+# when no attempts are left
+POST /arbiter/api/queues/image_queue/jobs/41/fail
+{"claimSeq": 7, "claimedBy": "0f5e...c31", "error": "upstream timeout"}
+# {"outcome": "retry", "retryAfterSeconds": 4} or {"outcome": "dlq"}
+
+# Retry after a set delay
+{"claimSeq": 7, "claimedBy": "0f5e...c31", "error": "rate limited", "retryAfterSeconds": 30}
+
+# Go straight to the DLQ
+{"claimSeq": 7, "claimedBy": "0f5e...c31", "error": "corrupt image", "retryable": false}
 
 # Give it back without spending the attempt
 POST /arbiter/api/queues/image_queue/jobs/41/nack
@@ -125,6 +151,7 @@ Per queue, under `/arbiter/api/queues/:queue/`:
 | `POST` | `claim` | Lease visible jobs |
 | `POST` | `jobs/:id/ack` | Complete a leased job |
 | `POST` | `jobs/:id/nack` | Give a leased job back |
+| `POST` | `jobs/:id/fail` | Record a failure and retry, or dead-letter |
 | `POST` | `jobs/:id/extend` | Extend a lease |
 | `POST` | `jobs/:id/suspend` | Suspend |
 | `POST` | `jobs/:id/resume` | Resume |
@@ -135,7 +162,7 @@ Per queue, under `/arbiter/api/queues/:queue/`:
 | `DELETE` | `dlq/:id` | Delete an entry |
 | `POST` | `dlq/batch-delete` | Delete many |
 | `POST` | `dlq/batch-retry` | Retry many |
-| `POST` | `dlq/retry-matching` | Retry what the `dlq` filters match |
+| `POST` | `dlq/retry-matching` | Retry what the `dlq` filters match, or every job with `all=true` |
 | `GET` | `archive` | List archived jobs |
 | `POST` | `archive/:id/reenqueue` | Enqueue again, optionally with a new payload |
 | `DELETE` | `archive/:id` | Delete an entry |
@@ -146,7 +173,7 @@ Per queue, under `/arbiter/api/queues/:queue/`:
 | `GET` | `details` | Pause state and DLQ retention |
 | `POST` | `pause` | Pause the queue |
 | `POST` | `resume` | Resume the queue |
-| `PUT` | `dlq-retention` | Set DLQ retention. `{"retentionSeconds": null}` keeps entries |
+| `PUT` | `dlq-retention` | Set DLQ retention. `{"dlqRetentionSeconds": null}` keeps entries |
 
 Global, under `/arbiter/api/`:
 

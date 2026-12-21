@@ -47,6 +47,7 @@ library
     Arbiter.Servant.API
     Arbiter.Servant.Server
     Arbiter.Servant.Types
+    Arbiter.Servant.Types.Internal
 
   build-depends:
     , aeson                >=2.2     && <2.4

@@ -1,6 +1,6 @@
 -- | Connection pool configuration.
 module Arbiter.Core.PoolConfig
-  ( PoolConfig (..)
+  ( PoolConfig (poolSize, poolIdleTimeout, poolStripes)
   , defaultPoolConfig
   ) where
 

@@ -1,12 +1,16 @@
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Main (main) where
 
 import Arbiter.Core.Concurrency.Spec (HasConcurrency (..), concurrencyBy, concurrencyPolicy)
+import Arbiter.Core.Cron (HasCron)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Exceptions (throwRetryable)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Types
   ( JobRead
   , JobWrite
@@ -17,12 +21,12 @@ import Arbiter.Core.Job.Types
   , setNotVisibleUntil
   )
 import Arbiter.Core.MonadArbiter (HasRegistry, ResultOf)
-import Arbiter.Core.PoolConfig (PoolConfig (..))
+import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.RateLimit.Spec (HasRateLimit (..), limitBy, tokenBucket)
 import Arbiter.Hasql (HasqlDb, createHasqlEnvWithConfig, runHasqlDb)
 import Arbiter.Migrations (MigrationResult (..), defaultMigrationConfig, runMigrationsForRegistry)
-import Arbiter.Orville (OrvilleDb, OrvilleEnv (..), runOrvilleDb, toOrvilleConnectionOptions)
+import Arbiter.Orville (OrvilleDb, runOrvilleDb, toOrvilleConnectionOptions, toOrvilleEnv)
 import Arbiter.Otel qualified as Otel
 import Arbiter.Simple (SimpleDb, SimpleEnv, createSimpleEnv, createSimpleEnvWithConfig, runSimpleDb)
 import Arbiter.Worker
@@ -126,19 +130,23 @@ data BenchPayload
     BenchFlaky Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults BenchPayload)
 
 -- | Gated payloads for the overhead benches. The huge limits keep the gates open.
 newtype BenchRl = BenchRl Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasConcurrency, HasCron, HasKind) via (Defaults BenchRl)
 
 newtype BenchCc = BenchCc Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasCron, HasKind, HasRateLimit) via (Defaults BenchCc)
 
 newtype BenchBoth = BenchBoth Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasCron, HasKind) via (Defaults BenchBoth)
 
 -- | Gate-key cardinality knob. Sweep to vary the per-key sharing ratio.
 gateKeyCount :: Int
@@ -882,6 +890,7 @@ formatGated results =
 -- | One steady-state window over a gated queue: 10 producers insert, each 10-worker pool acks.
 runGatedSteadyTrial
   :: ( EncodeJobResult (ResultOf m payload)
+     , HasCron payload
      , QueueOperation SimpleM payload
      , QueueOperation m payload
      )
@@ -913,7 +922,8 @@ runGatedSteadyTrial runM producerRunM statsConn cfgs processedCounter table mkJo
 
 -- | What a payload must satisfy to drive the gated benches.
 type GatedPayload payload =
-  ( QueueOperation HasqlM payload
+  ( HasCron payload
+  , QueueOperation HasqlM payload
   , QueueOperation SimpleM payload
   , ResultOf HasqlM payload ~ ()
   )
@@ -1037,7 +1047,7 @@ main = do
   putStrLn "Schema ready. Creating environments..."
   benchConnStr <- getBenchConnStr
 
-  let benchPoolConfig = PoolConfig {poolSize = 25, poolIdleTimeout = 60, poolStripes = Just 4}
+  let benchPoolConfig = defaultPoolConfig {poolSize = 25, poolIdleTimeout = 60, poolStripes = Just 4}
   simpleEnv <- createSimpleEnvWithConfig (Proxy @BenchRegistry) benchConnStr benchSchema benchPoolConfig
 
   hasqlEnvs <-
@@ -1096,7 +1106,7 @@ main = do
             ]
 
       orvilleRun :: RunM OrvilleM
-      orvilleRun action = runReaderT (runOrvilleDb OrvilleEnv {schema = benchSchema, listener = Nothing} action) orvilleState
+      orvilleRun action = runReaderT (runOrvilleDb (toOrvilleEnv benchSchema) action) orvilleState
 
   defaultMain
     $ map

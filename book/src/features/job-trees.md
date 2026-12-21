@@ -9,7 +9,8 @@ data MigrationJob
   = MigrateChunk [Int64]
   | MigrationComplete
   deriving stock (Generic)
-  deriving anyclass (ToJSON, FromJSON)
+  deriving (ToJSON, FromJSON) via (Generically MigrationJob)
+  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults MigrationJob)
 
 -- One entry for the whole tree: children and parents share the queue.
 type MigrationRegistry = '[ QueueWithResult "migration_queue" MigrationJob (Sum Int) ]

@@ -3,7 +3,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
-import Arbiter.Core.CronSchedule (CronScheduleUpdate (..))
+import Arbiter.Core.CronSchedule (CronScheduleUpdate (..), OverlapPolicy (SkipOverlap))
 import Arbiter.Core.Job.Archive (ArchiveJob (..))
 import Arbiter.Core.Job.DLQ (DLQJob (..))
 import Arbiter.Core.Job.Status (JobStatus (InFlight))
@@ -11,14 +11,21 @@ import Arbiter.Core.Job.Types (JobRead, PayloadKeys (..), defaultJob)
 import Arbiter.Core.Job.Types.Internal (JobRecord (..))
 import Arbiter.Core.Operations (QueueStats (..))
 import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.Queues (QueueRow (..))
 import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (..))
 import Arbiter.Servant.Types
   ( ApiJobWithStatus (..)
   , ArchiveResponse
   , DLQResponse
+  , DLQRetentionRequest (..)
+  , ExtendResponse (..)
+  , FailRequest (..)
+  , FailResponse (..)
   , GroupsResponse
+  , JobLease (..)
   , JobsResponse (..)
   , Page (..)
+  , toFailRequest
   )
 import Data.Aeson (Object, ToJSON, Value (Array, Object, String), toJSON)
 import Data.Aeson.Key (fromText, toText)
@@ -34,6 +41,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime (..), fromGregorian)
+import Data.UUID.Types qualified as UUID
 import Test.Tasty (defaultMain, testGroup)
 import Test.Tasty.HUnit (testCase, (@?=))
 
@@ -106,6 +114,12 @@ main =
                   , dlqChildCounts = mempty
                   }
                 @?= ([], [])
+          , testCase "FailRequest" $
+              keyDrift
+                (toFailRequest JobLease {jlClaimSeq = 1, jlClaimedBy = UUID.nil} "x") {frRetryAfter = Just 1}
+                @?= ([], [])
+          , testCase "FailResponse" $ keyDrift (JobRetried 1) @?= ([], [])
+          , testCase "ExtendResponse" $ keyDrift ExtendResponse {leaseSeconds = 1} @?= ([], [])
           , testCase "RateLimitPolicyUpdate" $
               keyDrift
                 RateLimitPolicyUpdate
@@ -115,6 +129,19 @@ main =
                   }
                 @?= ([], [])
           , testCase "ConcurrencyPolicyUpdate" $ keyDrift ConcurrencyPolicyUpdate {overrideLimit = Just (Just 1)} @?= ([], [])
+          , testCase "DLQRetentionRequest" $ keyDrift DLQRetentionRequest {dlqRetentionSeconds = Nothing} @?= ([], [])
+          , testCase "QueueRow" $
+              keyDrift
+                QueueRow
+                  { queueName = "q"
+                  , paused = False
+                  , pausedAt = Nothing
+                  , metadata = Nothing
+                  , createdAt = epoch
+                  , updatedAt = epoch
+                  , dlqRetention = Nothing
+                  }
+                @?= ([], [])
           , testCase "QueueStats" $
               keyDrift
                 QueueStats
@@ -139,7 +166,7 @@ main =
               keyDrift
                 CronScheduleUpdate
                   { overrideExpression = Just (Just "x")
-                  , overrideOverlap = Just (Just "x")
+                  , overrideOverlap = Just (Just SkipOverlap)
                   , overrideTimezone = Just (Just "x")
                   , enabled = Just True
                   }

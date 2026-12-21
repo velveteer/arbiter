@@ -65,7 +65,9 @@ module Arbiter.Core.Codec
   ) where
 
 import Control.Applicative.Free.Final (Ap, liftAp, runAp, runAp_)
-import Data.Aeson (Value)
+import Data.Aeson (Value, parseJSON, toJSON)
+import Data.Aeson.Types (parseMaybe)
+import Data.Functor.Compose (Compose (..))
 import Data.Int (Int32, Int64)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -74,9 +76,10 @@ import Data.Time (UTCTime)
 import Data.UUID.Types (UUID)
 
 import Arbiter.Core.Admission (splitPrefixedSuffix)
+import Arbiter.Core.Backoff (RetryBackoff)
 import Arbiter.Core.Concurrency.Spec (toConcurrencyKey)
 import Arbiter.Core.Concurrency.Stats (ConcurrencyKeyView (..), ConcurrencyPolicyView (..))
-import Arbiter.Core.CronSchedule (CronScheduleRow (..))
+import Arbiter.Core.CronSchedule (CronScheduleRow (..), overlapPolicyFromText)
 import Arbiter.Core.Job.Dedup (dedupFromParts)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
@@ -310,6 +313,7 @@ jobCodecWith idColumn queueName =
     <*> ro (ncol "claimed_by" CUuid)
     <*> ro (col "claim_seq" CInt8)
     <*> lmap (JT.archiveFor . sourceJob) (rwN "archive_for" CInt4)
+    <*> backoffCodec
     <*> lmap (\source -> (sourceEncoded source, sourceColumns source)) payloadWriteCodec
 
 -- | Decoder for a main-table job row.
@@ -321,6 +325,10 @@ traceCodec =
   toTraceContext
     <$> lmap (fmap JT.traceparent . JT.traceContext . sourceJob) (rwN "traceparent" CText)
     <*> lmap ((JT.tracestate =<<) . JT.traceContext . sourceJob) (rwN "tracestate" CText)
+
+-- | A stored backoff that does not decode reads as none.
+backoffCodec :: Codec (JobWriteSource payload) (Maybe RetryBackoff)
+backoffCodec = (parseMaybe parseJSON =<<) <$> lmap (fmap toJSON . JT.backoff . sourceJob) (rwN "backoff" CJsonb)
 
 dedupCodec :: Codec (JobWriteSource payload) (Maybe DedupKey)
 dedupCodec =
@@ -428,25 +436,28 @@ concurrencyKeyViewCodec =
 -- Cron codecs
 -- ---------------------------------------------------------------------------
 
--- | A @cron_schedules@ row.
-cronScheduleRowCodec :: RowCodec CronScheduleRow
+-- | A @cron_schedules@ row. 'Left' names an unknown overlap policy.
+cronScheduleRowCodec :: RowCodec (Either Text CronScheduleRow)
 cronScheduleRowCodec =
-  CronScheduleRow
-    <$> col "name" CText
-    <*> col "queue_name" CText
-    <*> col "default_expression" CText
-    <*> col "default_overlap" CText
-    <*> ncol "default_timezone" CText
-    <*> ncol "override_expression" CText
-    <*> ncol "override_overlap" CText
-    <*> ncol "override_timezone" CText
-    <*> col "enabled" CBool
-    <*> ncol "last_fired_at" CTimestamptz
-    <*> ncol "last_checked_at" CTimestamptz
-    <*> ncol "run_requested_at" CTimestamptz
-    <*> ncol "last_manual_run_at" CTimestamptz
-    <*> col "created_at" CTimestamptz
-    <*> col "updated_at" CTimestamptz
+  getCompose $
+    CronScheduleRow
+      <$> plain (col "name" CText)
+      <*> plain (col "queue_name" CText)
+      <*> plain (col "default_expression" CText)
+      <*> Compose (overlapPolicyFromText <$> col "default_overlap" CText)
+      <*> plain (ncol "default_timezone" CText)
+      <*> plain (ncol "override_expression" CText)
+      <*> Compose (traverse overlapPolicyFromText <$> ncol "override_overlap" CText)
+      <*> plain (ncol "override_timezone" CText)
+      <*> plain (col "enabled" CBool)
+      <*> plain (ncol "last_fired_at" CTimestamptz)
+      <*> plain (ncol "last_checked_at" CTimestamptz)
+      <*> plain (ncol "run_requested_at" CTimestamptz)
+      <*> plain (ncol "last_manual_run_at" CTimestamptz)
+      <*> plain (col "created_at" CTimestamptz)
+      <*> plain (col "updated_at" CTimestamptz)
+  where
+    plain = Compose . fmap Right
 
 -- ---------------------------------------------------------------------------
 -- Worker codecs

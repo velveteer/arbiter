@@ -1,5 +1,6 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The job engine operations the state-machine suites generate, their
@@ -56,7 +57,10 @@ import Arbiter.Core.Concurrency.Spec
   , concurrencyPolicy
   , noConcurrency
   )
+import Arbiter.Core.Cron (HasCron)
+import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueDLQTable, jobQueueTable)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
@@ -488,6 +492,7 @@ data SMPayload = SMPayload
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
+  deriving (HasCron, HasKind) via (Defaults SMPayload)
 
 smPayload :: Text -> SMPayload
 smPayload text = SMPayload text Nothing Nothing

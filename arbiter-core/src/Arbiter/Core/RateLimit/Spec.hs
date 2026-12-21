@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE DefaultSignatures #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
 -- | Internal to the arbiter packages. Not covered by the PVP.
@@ -35,6 +36,7 @@ import Data.Aeson (FromJSON (..), ToJSON (..))
 import Data.Set (Set)
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
+import GHC.TypeError (ErrorMessage (..), Unsatisfiable, unsatisfiable)
 
 import Arbiter.Core.Admission
   ( AdmissionPolicy (..)
@@ -48,6 +50,7 @@ import Arbiter.Core.Admission
   , selectBy
   , selectNone
   )
+import Arbiter.Core.Defaults (Defaults)
 import Arbiter.Core.Selector (Selector, chooseWhen, collectPolicies, selectByCase)
 
 -- | Whether the rate-limit bucket table is WAL-logged. Set by the migration config.
@@ -138,18 +141,21 @@ globalLimit pol suffix = limitBy pol (const suffix)
 limitByCase :: (Bounded k, Enum k, Eq k) => (payload -> k) -> (k -> RateLimitFor payload) -> RateLimitFor payload
 limitByCase = selectByCase
 
--- | A payload's per-job policy selection. Defaults to unlimited. Only limited
--- payloads need an instance.
+-- | A payload's per-job policy selection. Every registry payload needs an instance.
+-- Derive an unlimited one through 'Arbiter.Core.Defaults.Defaults'.
 class HasRateLimit payload where
   -- | The selector deciding which policy (if any) limits a given job.
   rateLimitFor :: RateLimitFor payload
-  rateLimitFor = noLimit
+  default rateLimitFor
+    :: (Unsatisfiable ('Text "Write rateLimitFor or derive HasRateLimit through Defaults")) => RateLimitFor payload
+  rateLimitFor = unsatisfiable
 
   -- | How many tokens this job spends, clamped to the bucket's range. Defaults to 1.
   rateLimitCost :: payload -> Double
   rateLimitCost _ = defaultRateLimitCost
 
-instance {-# OVERLAPPABLE #-} HasRateLimit payload
+instance HasRateLimit (Defaults payload) where
+  rateLimitFor = noLimit
 
 -- | The tokens a job spends when its payload sets no cost.
 defaultRateLimitCost :: Double

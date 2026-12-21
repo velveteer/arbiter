@@ -1,14 +1,9 @@
--- | Cron schedule declarations and worker integration.
+-- | The worker side of cron. A payload's 'HasCron' instance declares its queue's schedules.
 module Arbiter.Worker.Cron
-  ( -- * Schedules
-    CronJob (..)
+  ( -- * Builders
+    HasCron (..)
   , OverlapPolicy (..)
-  , BackfillPolicy (..)
   , TickKind (..)
-  , cronJob
-  , cronJobInTimezone
-  , overlapPolicyToText
-  , overlapPolicyFromText
 
     -- * Schedule updates
   , validateCronScheduleUpdate
@@ -21,6 +16,11 @@ module Arbiter.Worker.Cron
     -- * Testing internals
 
     -- | Exposed for the arbiter test suites. Not covered by the PVP.
+  , CronJob (..)
+  , queueCronJobs
+  , BackfillPolicy (..)
+  , cronJob
+  , cronJobInTimezone
   , formatMinute
   , resolveTZ
   , matchesInTimezone
@@ -36,6 +36,8 @@ module Arbiter.Worker.Cron
   , processRunRequests
   , initCronSchedules
   ) where
+
+import Arbiter.Core.Cron (HasCron (..))
 
 import Arbiter.Worker.Cron.Scheduler
   ( CronLog
@@ -60,8 +62,7 @@ import Arbiter.Worker.Cron.Types
   , matchesInTimezone
   , nextRunFromExpression
   , nextRunInTimezone
-  , overlapPolicyFromText
-  , overlapPolicyToText
+  , queueCronJobs
   , resolveTZ
   , truncateToMinute
   , updateCronScheduleChecked

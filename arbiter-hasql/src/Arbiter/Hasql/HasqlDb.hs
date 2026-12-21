@@ -203,7 +203,7 @@ createHasqlEnv proxy connect schemaName = createHasqlEnvWithConfig proxy connect
 -- one pool slot.
 --
 -- @
--- let config = PoolConfig
+-- let config = defaultPoolConfig
 --       { poolSize = 50
 --       , poolIdleTimeout = 120
 --       , poolStripes = Just 4

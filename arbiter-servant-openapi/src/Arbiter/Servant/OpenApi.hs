@@ -9,8 +9,8 @@
 -- error responses. @RegistryToAPI@ expands to the server route tree and includes
 -- each queue by its registry name with its payload and result schemas.
 --
--- Each payload and result type requires a 'ToSchema' instance. For generic JSON, use
--- @deriving anyclass (ToSchema)@. This module defines a 'Data.Aeson.Value'
+-- Each payload and result type requires a 'ToSchema' instance. A 'GHC.Generics.Generic'
+-- type gets one from an empty @instance ToSchema Payload@. This module defines a 'Data.Aeson.Value'
 -- instance for free-form payloads.
 module Arbiter.Servant.OpenApi
   ( -- * The document
@@ -21,7 +21,10 @@ module Arbiter.Servant.OpenApi
   , openApiServer
   ) where
 
+import Arbiter.Core.Backoff (Jitter, RetryBackoff (..), defaultBackoff, jitterToText, strategyNames)
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (ConcurrencyKey))
+import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
+import Arbiter.Core.CronSchedule (overlapPolicyName)
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Dedup (DedupKey (IgnoreDuplicate))
@@ -35,6 +38,7 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.Job.Types.Internal (JobRecord (Job))
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (RateLimitKey))
+import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (..))
 import Arbiter.Core.Sql.Jobs
   ( ArchiveSortColumn
   , DLQSortColumn
@@ -48,6 +52,7 @@ import Arbiter.Core.Sql.Jobs
 import Arbiter.Core.Worker (WorkerHealth, workerHealthToText)
 import Arbiter.Servant.API (ArbiterAPI, Throws')
 import Arbiter.Servant.Types
+import Arbiter.Servant.Types.Internal (AckRequest (..), ClaimRequest (..), ExtendRequest (..), FailRequest (..))
 import Control.Applicative ((<|>))
 import Data.Aeson (ToJSON (..), Value (Null))
 import Data.Char (isAsciiLower, isDigit, ord, toUpper)
@@ -288,7 +293,7 @@ jobEventSchema =
   where
     props =
       [ ("event", Inline (stringEnum ["job_inserted", "job_updated", "job_deleted", "job_dlq", "connected", "disabled"]))
-      , ("table", Inline mempty {_schemaType = Just OpenApiString, _schemaDescription = Just "The queue name."})
+      , ("queueName", Inline mempty {_schemaType = Just OpenApiString, _schemaDescription = Just "The queue name."})
       ,
         ( "jobId"
         , Inline
@@ -510,6 +515,9 @@ instance ToSchema JobStatus where
 instance ToSchema WorkerHealth where
   declareNamedSchema = pure . NamedSchema (Just "WorkerHealth") . enumSchema workerHealthToText
 
+instance ToSchema OverlapPolicy where
+  declareNamedSchema = pure . NamedSchema (Just "OverlapPolicy") . enumSchema overlapPolicyName
+
 instance ToSchema HealthStatus where
   declareNamedSchema = pure . NamedSchema (Just "HealthStatus") . enumSchema healthStatusToText
 
@@ -520,6 +528,25 @@ instance ToSchema DedupKey where
       (\key _strategy -> IgnoreDuplicate key)
         <$> prop @Text "key"
         <*> inlineProp @Text "strategy" (stringEnum ["ignore", "replace"])
+
+instance ToSchema RetryBackoff where
+  declareNamedSchema _ = do
+    NamedSchema name schema <-
+      objectSchema "RetryBackoff" ["strategy"] $
+        (\_strategy _initial _base _cap _increment _delay jitter -> defaultBackoff {backoffJitter = jitter})
+          <$> inlineProp @Text "strategy" (stringEnum strategyNames)
+          <*> opt @Double "initial"
+          <*> opt @Double "base"
+          <*> opt @Double "cap"
+          <*> opt @Double "increment"
+          <*> opt @Double "delay"
+          <*> inlineProp @Jitter "jitter" (enumSchema jitterToText (Proxy @Jitter))
+    pure . NamedSchema name $
+      schema
+        { _schemaDescription =
+            Just
+              "Times are in seconds. exponential needs initial, base and cap, linear needs increment and cap, constant needs delay. The default jitter is equal."
+        }
 
 instance ToSchema RateLimitKey where
   declareNamedSchema _ = admissionKeySchema RateLimitKey "RateLimitKey"
@@ -559,6 +586,7 @@ jobFields =
     <*> opt @UUID "claimedBy"
     <*> prop @Int64 "claimSeq"
     <*> opt @Int32 "archiveFor"
+    <*> opt @RetryBackoff "backoff"
     <*> ( PayloadKeys
             <$> opt @Text "kind"
             <*> opt @RateLimitKey "rateLimit"
@@ -592,6 +620,7 @@ instance (ToSchema payload) => ToSchema (ApiJobWrite payload) where
         <*> opt @DedupKey "dedupKey"
         <*> opt @Int32 "maxAttempts"
         <*> opt @Int32 "archiveFor"
+        <*> opt @RetryBackoff "backoff"
 
 instance (ToSchema payload) => ToSchema (DLQ.DLQJob payload) where
   declareNamedSchema _ =
@@ -630,6 +659,26 @@ instance ToSchema ExtendRequest where
       "ExtendRequest"
       (ExtendRequest <$> leaseFields <*> within leaseSecondsRange Nothing (prop @Double "leaseSeconds"))
 
+instance ToSchema FailRequest where
+  declareNamedSchema _ =
+    objectSchema "FailRequest" (leaseRequired <> ["error"]) $
+      FailRequest
+        <$> leaseFields
+        <*> prop @Text "error"
+        <*> optWithin retryAfterSecondsRange Nothing (opt @Double "retryAfterSeconds")
+        <*> prop @Bool "retryable"
+
+instance ToSchema ExtendResponse where
+  declareNamedSchema _ =
+    closedSchema "ExtendResponse" (ExtendResponse <$> within leaseSecondsRange Nothing (prop @Double "leaseSeconds"))
+
+instance ToSchema FailResponse where
+  declareNamedSchema _ =
+    objectSchema "FailResponse" ["outcome"] $
+      (\_outcome -> maybe JobDeadLettered JobRetried)
+        <$> inlineProp @Text "outcome" (stringEnum ["retry", "dlq"])
+        <*> opt @Int64 "retryAfterSeconds"
+
 -- | Lease fields at the top level of the request body.
 leaseFields :: Fields JobLease
 leaseFields = JobLease <$> prop @Int64 "claimSeq" <*> prop @UUID "claimedBy"
@@ -647,6 +696,22 @@ instance ToSchema ClaimRequest where
       ClaimRequest
         <$> optWithin claimJobsRange (Just defaultClaimJobs) (opt @Int "maxJobs")
         <*> optWithin leaseSecondsRange (Just defaultLeaseSeconds) (opt @Double "leaseSeconds")
+
+instance ToSchema DLQRetentionRequest where
+  declareNamedSchema _ =
+    closedSchema "DLQRetentionRequest" (DLQRetentionRequest <$> opt @Double "dlqRetentionSeconds")
+
+instance ToSchema QueueRow where
+  declareNamedSchema _ =
+    closedSchema "QueueRow" $
+      QueueRow
+        <$> prop @Text "queueName"
+        <*> prop @Bool "paused"
+        <*> opt @UTCTime "pausedAt"
+        <*> opt @Value "metadata"
+        <*> prop @UTCTime "createdAt"
+        <*> prop @UTCTime "updatedAt"
+        <*> (fmap realToFrac <$> opt @Double "dlqRetentionSeconds")
 
 instance ToSchema AddTokensRequest where
   declareNamedSchema _ = closedSchema "AddTokensRequest" (AddTokensRequest <$> prop @Double "tokens")
@@ -777,7 +842,6 @@ generic proxy = orNull <$> genericDeclareNamedSchema defaultSchemaOptions proxy
       | field `elem` _schemaRequired schema = ref
       | otherwise = nullable ref
 
-instance ToSchema QueueRow where declareNamedSchema = generic
 instance ToSchema WorkerRow where declareNamedSchema = generic
 instance ToSchema CronScheduleRow where declareNamedSchema = generic
 instance ToSchema CronScheduleUpdate where declareNamedSchema = generic
@@ -792,6 +856,7 @@ instance ToSchema BatchRetryResponse where declareNamedSchema = generic
 instance ToSchema StatsResponse where declareNamedSchema = generic
 instance ToSchema AllStatsResponse where declareNamedSchema = generic
 instance ToSchema QueuesResponse where declareNamedSchema = generic
+instance ToSchema KindsResponse where declareNamedSchema = generic
 instance ToSchema CronSchedulesResponse where declareNamedSchema = generic
 instance ToSchema WorkersResponse where declareNamedSchema = generic
 instance ToSchema RateLimitPoliciesResponse where declareNamedSchema = generic
@@ -803,7 +868,6 @@ instance ToSchema ConcurrencyReconcileResponse where declareNamedSchema = generi
 instance ToSchema HealthResponse where declareNamedSchema = generic
 instance ToSchema LivenessResponse where declareNamedSchema = generic
 instance ToSchema RescheduleRequest where declareNamedSchema = generic
-instance ToSchema DLQRetentionRequest where declareNamedSchema = generic
 instance ToSchema AddTokensResponse where declareNamedSchema = generic
 instance ToSchema PruneResponse where declareNamedSchema = generic
 

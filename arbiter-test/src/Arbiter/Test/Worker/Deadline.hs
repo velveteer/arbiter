@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 
@@ -12,6 +13,7 @@ import Arbiter.Core.Job.Types
   ( JobRead
   , JobWrite
   , ObservabilityHooks (..)
+  , UnavailableEvent (..)
   , defaultJob
   , defaultObservabilityHooks
   , lastError
@@ -23,7 +25,6 @@ import Arbiter.Core.Job.Types
 import Arbiter.Core.MonadArbiter (JobHandler, ResultOf)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Trace (capturingContextIO)
-import Arbiter.Worker.BackoffStrategy (Jitter (NoJitter))
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
   , WorkerConfig (..)
@@ -32,6 +33,7 @@ import Arbiter.Worker.Config
   , transactionalWorkerConfig
   , workerId
   )
+import Arbiter.Worker.Cron (HasCron)
 import Arbiter.Worker.Heartbeat (PoolGuard, newHeartbeatGuard)
 import Arbiter.Worker.Heartbeat.Guard (Batch (..), guardBatch, leaseExpiredReason, reclaimedReason, runHeartbeatGuard)
 import Arbiter.Worker.Logger (LogConfig (..), LogDestination (..), defaultLogConfig, silentLogConfig)
@@ -141,6 +143,7 @@ withJobsHeartbeat guard startTime jobs pending action = do
 deadlineSpec
   :: forall payload m env
    . ( Eq payload
+     , HasCron payload
      , QueueOperation m payload
      , ResultOf m payload ~ ()
      )
@@ -203,10 +206,10 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
             hooks :: ObservabilityHooks m payload
             hooks =
               defaultObservabilityHooks
-                { onJobHeartbeat = \job _ _ ->
+                { onJobHeartbeat = \job _ ->
                     liftIO (stamp beatsRef job)
-                , onJobUnavailable = \job reason ->
-                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> ((primaryKey job, reason) : seen, ()))
+                , onJobUnavailable = \job event ->
+                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> ((primaryKey job, event.errorMessage) : seen, ()))
                 }
         stolenId <- insertedId env
         keptId <- insertedId env
@@ -215,7 +218,6 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let workerConfig =
               config
                 { pollInterval = 0.2
-                , jitter = NoJitter
                 , visibilityTimeout = 20
                 , jobHeartbeatInterval = 1
                 , observabilityHooks = hooks
@@ -271,14 +273,13 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
               atomicModifyIORef' startedRef (\started -> (primaryKey job : started, ()))
               threadDelay handlerSleepMicros
             hooks :: ObservabilityHooks m payload
-            hooks = defaultObservabilityHooks {onJobHeartbeat = \job _ _ -> liftIO (stamp beatsRef job)}
+            hooks = defaultObservabilityHooks {onJobHeartbeat = \job _ -> liftIO (stamp beatsRef job)}
         lockedId <- insertedId env
         freeId <- insertedId env
         config <- transactionalWorkerConfig 2 handler
         let workerConfig =
               config
                 { pollInterval = 0.2
-                , jitter = NoJitter
                 , visibilityTimeout = 20
                 , jobHeartbeatInterval = 1
                 , observabilityHooks = hooks
@@ -307,7 +308,6 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let workerConfig =
               config
                 { pollInterval = 0.2
-                , jitter = NoJitter
                 , visibilityTimeout = 20
                 , jobHeartbeatInterval = 1
                 , logConfig = defaultLogConfig {logDestination = LogCallback capture}
@@ -336,7 +336,6 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let workerConfig =
               config
                 { pollInterval = 0.2
-                , jitter = NoJitter
                 , maxJobDuration = Just 1
                 , logConfig = silentLogConfig
                 }
@@ -361,7 +360,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let hooks :: ObservabilityHooks m payload
             hooks =
               defaultObservabilityHooks
-                { onJobHeartbeat = \job _ _ ->
+                { onJobHeartbeat = \job _ ->
                     when (primaryKey job == slowId) (liftIO (threadDelay slowHookMicros))
                 }
 
@@ -369,7 +368,6 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let workerConfig =
               config
                 { pollInterval = 0.2
-                , jitter = NoJitter
                 , visibilityTimeout = 20
                 , jobHeartbeatInterval = 1
                 , maxJobDuration = Just 2
@@ -408,7 +406,6 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let workerConfig =
               config
                 { pollInterval = 0.2
-                , jitter = NoJitter
                 , maxJobDuration = Just 1
                 , logConfig = defaultLogConfig {logDestination = LogCallback capture}
                 }
@@ -431,7 +428,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
               threadDelay handlerSleepMicros
               bumpRef finishedRef
             hooks :: ObservabilityHooks m payload
-            hooks = defaultObservabilityHooks {onJobHeartbeat = \_ _ _ -> recordBeat beatsRef}
+            hooks = defaultObservabilityHooks {onJobHeartbeat = \_ _ -> recordBeat beatsRef}
 
         void (insertedId env)
 
@@ -439,7 +436,6 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let workerConfig =
               config
                 { pollInterval = 0.2
-                , jitter = NoJitter
                 , maxJobDuration = Just 1
                 , visibilityTimeout = 6
                 , jobHeartbeatInterval = 1
@@ -471,7 +467,6 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let workerConfig =
               config
                 { pollInterval = 0.2
-                , jitter = NoJitter
                 , maxJobDuration = Just 1
                 , logConfig = silentLogConfig
                 }
@@ -499,9 +494,9 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
             hooks :: ObservabilityHooks m payload
             hooks =
               defaultObservabilityHooks
-                { onJobHeartbeat = \_ _ _ -> recordBeat beatsRef
-                , onJobUnavailable = \_ reason ->
-                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> (reason : seen, ()))
+                { onJobHeartbeat = \_ _ -> recordBeat beatsRef
+                , onJobUnavailable = \_ event ->
+                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> (event.errorMessage : seen, ()))
                 }
 
         void (insertedId env)
@@ -510,7 +505,6 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let workerConfig =
               config
                 { pollInterval = 0.2
-                , jitter = NoJitter
                 , maxJobDuration = Just 1
                 , visibilityTimeout = 3
                 , jobHeartbeatInterval = 1
@@ -545,8 +539,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
             hooks :: ObservabilityHooks m payload
             hooks =
               defaultObservabilityHooks
-                { onJobUnavailable = \_ reason ->
-                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> (reason : seen, ()))
+                { onJobUnavailable = \_ event ->
+                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> (event.errorMessage : seen, ()))
                 }
 
         void (insertedPlainId env)
@@ -555,7 +549,6 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let workerConfig =
               config
                 { pollInterval = 0.2
-                , jitter = NoJitter
                 , visibilityTimeout = 5
                 , jobHeartbeatInterval = 2
                 , observabilityHooks = hooks

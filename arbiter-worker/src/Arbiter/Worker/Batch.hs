@@ -486,7 +486,7 @@ failJobsTogether run startTime failure@(msg, _) fresh = do
   endTime <- getCurrentTime
   void $
     settle run (finalized fresh) (effect effectFailAll run failure fresh []) $ \at outcomes -> do
-      traverse_ (\(job, outcome) -> reportFailed at msg startTime endTime job outcome) outcomes
+      traverse_ (uncurry (reportFailed at msg startTime endTime)) outcomes
       settleUnwritten at outcomes
 
 -- | Write one job's failure and report it with the batch siblings a tree cancel deleted.

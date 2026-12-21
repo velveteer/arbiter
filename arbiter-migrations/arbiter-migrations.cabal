@@ -79,3 +79,4 @@ test-suite arbiter-migrations-tests
     , tasty-golden          >=2.3  && <2.4
     , tasty-hunit           >=0.10 && <0.11
     , text                  >=1.2  && <2.2
+    , tz                    >=0.1  && <0.2
