@@ -206,9 +206,9 @@ advancesWatermark _ _ = False
 data TickOutcome = TickHandled Bool | TickNoLeader | TickFailed
   deriving stock (Eq)
 
--- | 'Live' for @currentTick@ and 'Replay' for any other tick.
+-- | 'OnSchedule' for @currentTick@ and 'Replayed' for any other tick.
 tickKindFor :: UTCTime -> UTCTime -> TickKind
-tickKindFor currentTick tick = if tick == currentTick then Live else Replay
+tickKindFor currentTick tick = if tick == currentTick then OnSchedule else Replayed
 
 -- | Minutes to evaluate for a 'processCronCatchUp' call. Returns @[]@ when
 -- the watermark is at or past @currentTick@.
@@ -299,7 +299,7 @@ processRunRequests cronLog schemaName jobs now = do
       let key = case CS.effectiveOverlap row of
             SkipOverlap -> Just (IgnoreDuplicate (skipOverlapKey (name cron)))
             AllowOverlap -> Nothing
-          jobWrite = setDedupKey key $ builder cron Live tick
+          jobWrite = setDedupKey key $ builder cron OnSchedule tick
       inserted <- HL.insertJob jobWrite
       case inserted of
         Just _ -> do

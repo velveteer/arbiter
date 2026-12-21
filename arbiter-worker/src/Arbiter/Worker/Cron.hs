@@ -2,7 +2,6 @@
 module Arbiter.Worker.Cron
   ( -- * Builders
     HasCron (..)
-  , queueCronJobs
   , OverlapPolicy (..)
   , TickKind (..)
 
@@ -18,6 +17,7 @@ module Arbiter.Worker.Cron
 
     -- | Exposed for the arbiter test suites. Not covered by the PVP.
   , CronJob (..)
+  , queueCronJobs
   , BackfillPolicy (..)
   , cronJob
   , cronJobInTimezone

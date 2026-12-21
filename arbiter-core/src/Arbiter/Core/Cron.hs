@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE DefaultSignatures #-}
 {-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE UndecidableInstances #-}
@@ -32,7 +33,7 @@ module Arbiter.Core.Cron
   , OverlapPolicy (..)
 
     -- * Registry
-  , RegistryCron (..)
+  , RegistryCronSchedules (..)
   , CronDeclaration (..)
   ) where
 
@@ -44,6 +45,7 @@ import Data.Text qualified as T
 import Data.Time (NominalDiffTime, UTCTime)
 import Data.Type.Bool (If)
 import GHC.Generics (Generic)
+import GHC.TypeError (ErrorMessage (..), Unsatisfiable, unsatisfiable)
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 
 import Arbiter.Core.Cron.Spec (CronDeclaration (..), OverlapPolicy (..))
@@ -54,9 +56,9 @@ import Arbiter.Core.QueueRegistry (JobPayloadRegistry, SpecName, SpecPayload)
 -- | Whether a tick is for the current minute or a replay of a past minute.
 data TickKind
   = -- | The current scheduler minute.
-    Live
+    OnSchedule
   | -- | A past minute, replayed at startup or in mid-flight catch-up.
-    Replay
+    Replayed
   deriving stock (Eq, Generic, Show)
 
 -- | A schedule and the job it inserts on each tick. Build one with 'schedule'.
@@ -130,21 +132,24 @@ declare change cron = cron {cronDeclaration = change (cronDeclaration cron)}
 class HasCron payload where
   -- | The schedules a worker for the payload's queue runs.
   cronSchedules :: [Cron payload]
+  default cronSchedules
+    :: (Unsatisfiable ('Text "Write cronSchedules or derive HasCron through Defaults")) => [Cron payload]
+  cronSchedules = unsatisfiable
 
 instance HasCron (Defaults payload) where
   cronSchedules = []
 
 -- | Every cron schedule a registry's payloads declare, with its queue.
-class RegistryCron (registry :: JobPayloadRegistry) where
+class RegistryCronSchedules (registry :: JobPayloadRegistry) where
   -- | Each schedule's queue and declaration, in registry order.
   registryCronSchedules :: [(Text, CronDeclaration)]
 
-instance RegistryCron '[] where
+instance RegistryCronSchedules '[] where
   registryCronSchedules = []
 
 instance
-  (HasCron (SpecPayload spec), KnownSymbol (SpecName spec), RegistryCron rest)
-  => RegistryCron (spec ': rest)
+  (HasCron (SpecPayload spec), KnownSymbol (SpecName spec), RegistryCronSchedules rest)
+  => RegistryCronSchedules (spec ': rest)
   where
   registryCronSchedules =
     [(T.pack (symbolVal (Proxy @(SpecName spec))), cronDeclaration cron) | cron <- cronSchedules @(SpecPayload spec)]

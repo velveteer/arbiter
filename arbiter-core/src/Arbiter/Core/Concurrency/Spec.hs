@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE DefaultSignatures #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
 -- | Internal to the arbiter packages. Not covered by the PVP.
@@ -34,6 +35,7 @@ import Data.Aeson (FromJSON (..), ToJSON (..))
 import Data.Int (Int32)
 import Data.Set (Set)
 import Data.Text (Text)
+import GHC.TypeError (ErrorMessage (..), Unsatisfiable, unsatisfiable)
 
 import Arbiter.Core.Admission
   ( AdmissionPolicy (..)
@@ -126,6 +128,9 @@ concurrencyByCase = selectByCase
 class HasConcurrency payload where
   -- | The selector deciding which policy (if any) caps a given job.
   concurrencyFor :: ConcurrencyFor payload
+  default concurrencyFor
+    :: (Unsatisfiable ('Text "Write concurrencyFor or derive HasConcurrency through Defaults")) => ConcurrencyFor payload
+  concurrencyFor = unsatisfiable
 
 instance HasConcurrency (Defaults payload) where
   concurrencyFor = noConcurrency

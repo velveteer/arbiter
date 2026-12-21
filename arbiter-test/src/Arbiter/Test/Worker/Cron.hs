@@ -460,7 +460,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
         length jobs `shouldBe` 0
 
-      it "passes the builder a minute-truncated Live tick" $ \env -> do
+      it "passes the builder a minute-truncated OnSchedule tick" $ \env -> do
         let Right cron =
               cronJob
                 "run-tick"

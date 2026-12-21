@@ -387,8 +387,9 @@ mapPayload
   -> Job payload' key q insertedAt adm
 mapPayload transform job = job {payload = transform (payload job)}
 
--- | The full payload contract. JSON round-trip for JSONB storage plus the kind,
--- rate-limit and concurrency declarations. All three default to none.
+-- | The payload contract for job reads and writes. JSON round-trip for JSONB storage plus
+-- the kind, rate-limit and concurrency declarations. Worker pools and migrations also
+-- need 'Arbiter.Core.Cron.HasCron'. Derive any of the four through 'Defaults' to declare none.
 type JobPayload payload =
   (FromJSON payload, ToJSON payload, HasKind payload, HasRateLimit payload, HasConcurrency payload)
 

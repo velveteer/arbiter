@@ -26,7 +26,7 @@ instance Arb.HasCron ReportPayload where
     where
       nightlyReport kind tick =
         Arb.defaultJob (GenerateReport tick)
-          & Arb.setPriority (if kind == Worker.Replay then 10 else 0)
+          & Arb.setPriority (if kind == Arb.Replayed then 10 else 0)
 ```
 
 A schedule starts in UTC, skips a tick while the last job is pending or running, and replays no missed tick.

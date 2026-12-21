@@ -18,6 +18,7 @@ module Arbiter.Migrations
   , defaultMigrationConfig
 
     -- * Tracked migrations
+  , MigratableRegistry
   , runMigrationsForRegistry
   , runMigrationsForRegistryOrThrow
   , MigrationFailed (..)
@@ -62,7 +63,7 @@ import Arbiter.Core.Concurrency.Schema
   , upsertConcurrencyPolicyRowSQL
   )
 import Arbiter.Core.Concurrency.Spec (ConcurrencyPolicy (..), registryConcurrencyPolicies, registryConcurrencyTables)
-import Arbiter.Core.Cron (CronDeclaration (..), RegistryCron (..))
+import Arbiter.Core.Cron (CronDeclaration (..), RegistryCronSchedules (..))
 import Arbiter.Core.CronSchedule
   ( addLastManualRunColumnSQL
   , addQueueNameColumnSQL
@@ -246,6 +247,10 @@ defaultMigrationConfig =
     , retiredQueues = []
     }
 
+-- | What a registry needs to migrate: its tables, admission policies and cron schedules.
+type MigratableRegistry registry =
+  (RegistryAdmissionPolicies registry, RegistryCronSchedules registry, RegistryTables registry)
+
 -- | Migrate every queue in a registry into one schema. The schema itself is created
 -- first, outside migration tracking. Names that fail 'validateRegistryNames' return
 -- 'MigrationError' before the connection opens.
@@ -267,10 +272,7 @@ defaultMigrationConfig =
 -- @
 runMigrationsForRegistry
   :: forall registry
-   . ( RegistryAdmissionPolicies registry
-     , RegistryCron registry
-     , RegistryTables registry
-     )
+   . (MigratableRegistry registry)
   => Proxy registry
   -- ^ Proxy for the job payload registry
   -> ByteString
@@ -301,10 +303,7 @@ runMigrationsForRegistry proxy connStr schemaName config = do
 -- | 'runMigrationsForRegistry' that throws 'MigrationFailed' when a migration fails.
 runMigrationsForRegistryOrThrow
   :: forall registry
-   . ( RegistryAdmissionPolicies registry
-     , RegistryCron registry
-     , RegistryTables registry
-     )
+   . (MigratableRegistry registry)
   => Proxy registry
   -- ^ Proxy for the job payload registry
   -> ByteString
