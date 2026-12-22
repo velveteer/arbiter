@@ -139,14 +139,15 @@ updateCronScheduleSQL
 
 -- | Set @last_checked_at@ to the caller-supplied watermark for the given
 -- schedule names. The watermark is the minute boundary the scheduler finished
--- evaluating. @GREATEST@ keeps it from moving backward.
+-- evaluating. A row already at or past it is not written.
 touchCronCheckedSQL :: SchemaName -> [Text] -> UTCTime -> Query ()
 touchCronCheckedSQL schemaName names watermark =
   let tbl = cronSchedulesTable schemaName
    in [sql|
         UPDATE ${tbl}
-        SET last_checked_at = GREATEST(last_checked_at, #{watermark :: CTimestamptz})
+        SET last_checked_at = #{watermark :: CTimestamptz}
         WHERE name = ANY(#{names :: [CText]})
+          AND (last_checked_at IS NULL OR last_checked_at < #{watermark :: CTimestamptz})
       |]
 
 -- | Fire-once-per-minute gate. Advances @last_fired_at@ to the minute floor

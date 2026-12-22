@@ -86,7 +86,7 @@ updateCronSchedule schemaName scheduleName upd =
 
 -- | Advance @last_checked_at@ to the supplied watermark for the given cron
 -- schedule names. The watermark is the minute boundary the scheduler finished
--- evaluating. The column never moves back.
+-- evaluating. The column never moves back. Returns the number of schedules it advanced.
 touchCronChecked
   :: (MonadArbiter m)
   => SchemaName

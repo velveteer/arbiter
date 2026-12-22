@@ -749,7 +749,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           Nothing -> expectationFailure "watermark schedule missing"
 
       it "does not advance last_checked_at backwards" $ \env -> do
-        -- GREATEST guard for concurrent pools with skewed clocks.
+        -- Concurrent pools can have skewed clocks.
         let Right cron =
               cronJob "monotonic" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "x"))
             later = mkTime 2025 6 15 12 5 0
@@ -853,9 +853,9 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         Just rowLate <- runM env $ Ops.getCronScheduleByName schema "touch-test"
         CS.lastCheckedAt rowLate `shouldBe` Just tLate
 
-        -- An earlier watermark matches the row and leaves it in place.
+        -- An earlier watermark does not write the row.
         nEarly <- runM env $ Ops.touchCronChecked schema ["touch-test"] tEarly
-        nEarly `shouldBe` 1
+        nEarly `shouldBe` 0
         Just rowEarly <- runM env $ Ops.getCronScheduleByName schema "touch-test"
         CS.lastCheckedAt rowEarly `shouldBe` Just tLate
 
