@@ -629,6 +629,14 @@ dropQueueTests connStr =
                 <> "')"
             )
           exec conn (workerRow droppedQueue "NOW() - interval '1 hour'")
+          exec
+            conn
+            ( "INSERT INTO "
+                <> inSchema "arbiter_dedup_windows"
+                <> " (queue_name, dedup_key, expires_at) VALUES ('"
+                <> droppedQueue
+                <> "', 'k', NOW() + interval '1 hour')"
+            )
           dropQ droppedQueue >>= shouldMigrate
           queueFootprint conn droppedQueue >>= (@?= (0, 0, 0, 0))
           queueFootprint conn extendingQueue >>= (@?= migratedFootprint extendingQueue)
@@ -823,7 +831,7 @@ queueFootprint conn table = do
     sum
       <$> traverse
         (\relation -> countWhere (inSchema relation) "queue_name = ?" (PG.Only table))
-        ["arbiter_queues", "cron_schedules", "arbiter_workers"]
+        ["arbiter_queues", "cron_schedules", "arbiter_workers", "arbiter_dedup_windows"]
   history <- countWhere (inSchema "schema_migrations") "starts_with(filename, ?)" (PG.Only (table <> "-"))
   pure (tables, functions, bookkeeping, history)
   where

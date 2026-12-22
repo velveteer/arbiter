@@ -6,7 +6,8 @@ module Main (main) where
 
 import Control.Exception (SomeException, someExceptionContext, try)
 import Control.Exception.Context (displayExceptionContext)
-import Data.Aeson (ToJSON (..), Value (String))
+import Data.Aeson (ToJSON (..), Value (String), decode, encode)
+import Data.Foldable (for_)
 import Data.Int (Int32, Int64)
 import Data.List (isInfixOf)
 import Data.Text (Text)
@@ -30,6 +31,7 @@ import Arbiter.Core.Codec
   )
 import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Exceptions (displayEx, throwInternal, throwNack)
+import Arbiter.Core.Job.Dedup (DedupKey (..), dedupFromParts, dedupParts)
 import Arbiter.Core.Job.Kind (HasKind (..), constructorKind, constructorKinds)
 import Arbiter.Core.Job.Status (JobStatus (Ready), jobStatusFromText)
 import Arbiter.Core.Job.Types (PayloadColumns (..), defaultJob)
@@ -187,6 +189,26 @@ noGates = ClaimAdmission {admitRateLimited = False, admitConcurrent = False}
 main :: IO ()
 main = hspec $ do
   Backoff.spec
+
+  describe "DedupKey windows" $ do
+    let stored = uncurry dedupFromParts . dedupParts . Just
+        cases =
+          [ ("rounds up to whole seconds", 0.5, 1)
+          , ("keeps whole seconds", 86400, 86400)
+          , ("raises zero to one second", 0, 1)
+          , ("raises a negative window to one second", -5, 1)
+          , ("lowers a very long window to 100 years", 1e20, 3_153_600_000)
+          ]
+    for_ cases $ \(name, given, kept) ->
+      it name $ do
+        stored (IgnoreWithin given "k") `shouldBe` Just (IgnoreWithin kept "k")
+        decode (encode (IgnoreWithin given "k")) `shouldBe` Just (IgnoreWithin kept "k")
+
+    it "refuses a window out of range in JSON" $ do
+      let parsed secs = decode ("{\"key\":\"k\",\"strategy\":\"within\",\"windowSeconds\":" <> secs <> "}") :: Maybe DedupKey
+      parsed "0" `shouldBe` Nothing
+      parsed "3153600001" `shouldBe` Nothing
+      parsed "9223372036854775807" `shouldBe` Nothing
 
   describe "job status decoding" $ do
     it "accepts a known status" $

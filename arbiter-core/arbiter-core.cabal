@@ -61,6 +61,7 @@ library
     Arbiter.Core.Enum
     Arbiter.Core.Exceptions
     Arbiter.Core.FailureGate
+    Arbiter.Core.DedupWindows
     Arbiter.Core.Gates
     Arbiter.Core.Health
     Arbiter.Core.HighLevel
@@ -94,6 +95,7 @@ library
     Arbiter.Core.Sql.Concurrency
     Arbiter.Core.Sql.Cron
     Arbiter.Core.Sql.DLQ
+    Arbiter.Core.Sql.DedupWindows
     Arbiter.Core.Sql.Gates
     Arbiter.Core.Sql.Groups
     Arbiter.Core.Sql.Health
@@ -120,6 +122,7 @@ library
     Arbiter.Core.Operations.Concurrency
     Arbiter.Core.Operations.Cron
     Arbiter.Core.Operations.DLQ
+    Arbiter.Core.Operations.DedupWindows
     Arbiter.Core.Operations.Gates
     Arbiter.Core.Operations.Groups
     Arbiter.Core.Operations.Insert

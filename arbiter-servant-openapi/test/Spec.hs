@@ -7,7 +7,7 @@ import Arbiter.Core.CronSchedule (CronScheduleUpdate (..), OverlapPolicy (SkipOv
 import Arbiter.Core.Job.Archive (ArchiveJob (..))
 import Arbiter.Core.Job.DLQ (DLQJob (..))
 import Arbiter.Core.Job.Status (JobStatus (InFlight))
-import Arbiter.Core.Job.Types (JobRead, PayloadKeys (..), defaultJob)
+import Arbiter.Core.Job.Types (DedupKey (..), JobRead, PayloadKeys (..), defaultJob)
 import Arbiter.Core.Job.Types.Internal (JobRecord (..))
 import Arbiter.Core.Operations (QueueStats (..))
 import Arbiter.Core.QueueRegistry (Queue)
@@ -162,6 +162,9 @@ main =
                   , dlqKindCounts = mempty
                   }
                 @?= ([], [])
+          , testCase "DedupKey" $ keyDrift (IgnoreWithin 60 "k") @?= ([], [])
+          , testCase "DedupKey requires only the key and strategy" $
+              _schemaRequired (toSchema (Proxy @DedupKey)) @?= ["key", "strategy"]
           , testCase "CronScheduleUpdate" $
               keyDrift
                 CronScheduleUpdate

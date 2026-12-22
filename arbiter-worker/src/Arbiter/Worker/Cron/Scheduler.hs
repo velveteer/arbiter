@@ -294,7 +294,7 @@ processRunRequests cronLog schemaName jobs now = do
         Right Fired ->
           logCron cronLog Info $ cronLabel cron <> " run-now fired at " <> formatMinute tick
         Right Skipped ->
-          logCron cronLog Warning $ cronLabel cron <> " run-now skipped, a job is already active"
+          logCron cronLog Warning $ cronLabel cron <> " run-now skipped, a job or an open dedup window holds its key"
     fireClaimed cron row = do
       inserted <- HL.insertJob . withScheduleKey cron (CS.effectiveOverlap row) Nothing $ builder cron OnSchedule tick
       case inserted of

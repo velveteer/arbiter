@@ -73,6 +73,7 @@ import Arbiter.Core.CronSchedule
   , cronSchedulesTable
   , reconcileCronSchedulesSQL
   )
+import Arbiter.Core.DedupWindows (arbiterDedupWindowsTable, createDedupWindowsTableSQL)
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.Gates (addGateMetadataColumnSQL, createGatesTableSQL)
@@ -596,8 +597,8 @@ registerQueues conn schemaName tables =
   void (PG.execute conn (Query (encodeUtf8 (registerQueuesSQL schemaName))) (Only (PGArray tables)))
 
 -- | Drop one queue: its tables, its trigger functions, its @arbiter_queues@,
--- @cron_schedules@ and @arbiter_workers@ rows, and its migration history. Its archive
--- goes with it. A later migrate that names the queue creates it fresh. Policy rows are
+-- @cron_schedules@, @arbiter_workers@ and @arbiter_dedup_windows@ rows, and its migration
+-- history. Its archive goes with it. A later migrate that names the queue creates it fresh. Policy rows are
 -- keyed by prefix and stay. Runs in one transaction under the schema's migration lock.
 -- Returns 'MigrationError' for a name without an @arbiter_queues@ row, while a live
 -- worker serves the queue, while the queue or its DLQ holds jobs, or while another
@@ -723,7 +724,11 @@ dropQueueOn conn schemaName mode table = guarded `catch` lockRefusal
         (schemaName, PGArray functions)
       traverse_
         (\tbl -> PG.execute conn (textQuery ("DELETE FROM " <> tbl <> " WHERE queue_name = ?")) (Only table))
-        [arbiterQueuesTable schemaName, cronSchedulesTable schemaName, arbiterWorkersTable schemaName]
+        [ arbiterQueuesTable schemaName
+        , cronSchedulesTable schemaName
+        , arbiterWorkersTable schemaName
+        , arbiterDedupWindowsTable schemaName
+        ]
       history <- map fromOnly <$> query_ conn (textQuery ("SELECT filename FROM " <> migrationTable schemaName))
       let extending = [queue | filename <- history, Just queue <- [T.stripSuffix "-create-table" filename], owns table queue]
           ownHistory filename = owns table filename && not (any (`owns` filename) extending)
@@ -1107,6 +1112,7 @@ schemaLevelMigrations schemaName =
   , script "create-arbiter-workers" createWorkersTableSQL
   , script "create-arbiter-queues" createQueuesTableSQL
   , script "arbiter-queues-add-dlq-retention" addDLQRetentionColumnSQL
+  , script "create-arbiter-dedup-windows" createDedupWindowsTableSQL
   , script "create-arbiter-gates" createGatesTableSQL
   , script "arbiter-gates-add-metadata" addGateMetadataColumnSQL
   , script "create-arbiter-rate-limit-policies" createRateLimitPoliciesTableSQL

@@ -532,7 +532,7 @@ export interface paths {
         put?: never;
         /**
          * Enqueue a job
-         * @description A duplicate of an ignore dedup key returns the job that exists. A duplicate of a replace dedup key replaces the job in the queue.
+         * @description A duplicate of an ignore or within dedup key returns the job that exists. A duplicate of a replace dedup key replaces the job in the queue.
          */
         post: operations["queuePostJobs"];
         delete?: never;
@@ -552,7 +552,7 @@ export interface paths {
         put?: never;
         /**
          * Enqueue many jobs
-         * @description Returns the jobs inserted or replaced. The response omits a job that an ignore dedup key skips, and a job that a replace dedup key cannot replace.
+         * @description Returns the jobs inserted or replaced. The response omits a job that an ignore or within dedup key skips, and a job that a replace dedup key cannot replace.
          */
         post: operations["queuePostJobsBatch"];
         delete?: never;
@@ -1232,7 +1232,12 @@ export interface components {
         DedupKey: {
             key: string;
             /** @enum {string} */
-            strategy: "ignore" | "replace";
+            strategy: "ignore" | "replace" | "within";
+            /**
+             * Format: int64
+             * @description Required when the strategy is within.
+             */
+            windowSeconds?: number | null;
         };
         ExtendRequest: {
             /** Format: int64 */
@@ -2494,7 +2499,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description A replace dedup key matched a job that is in flight, flagged for cancel, under another parent, or has children. An ignore dedup key matched a job that was deleted before the server could read it. */
+            /** @description A replace dedup key matched a job that is in flight, flagged for cancel, under another parent, or has children. An ignore dedup key matched a job that was deleted before the server could read it. The window of a within dedup key is open, and its job is no longer in the queue. */
             409: {
                 headers: {
                     [name: string]: unknown;

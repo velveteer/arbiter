@@ -114,6 +114,7 @@ module Arbiter.Core.Operations
   , listArchiveJobsByGroup
   , countArchiveFiltered
   , purgeArchives
+  , purgeDedupWindows
   , deleteArchiveJob
   , deleteArchiveJobsBatch
   , reEnqueueFromArchive
@@ -248,6 +249,7 @@ import Arbiter.Core.Operations.Claim
 import Arbiter.Core.Operations.Concurrency
 import Arbiter.Core.Operations.Cron
 import Arbiter.Core.Operations.DLQ
+import Arbiter.Core.Operations.DedupWindows (purgeDedupWindows)
 import Arbiter.Core.Operations.Gates
 import Arbiter.Core.Operations.Groups
 import Arbiter.Core.Operations.Insert

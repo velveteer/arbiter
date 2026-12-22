@@ -280,11 +280,8 @@ publishSpan
   -> m a
 publishSpan = withPublishSpan (queueTable @payload @m)
 
--- | Insert a job. Returns the job inserted or replaced. 'Nothing' when an
--- 'Arbiter.Core.Job.Dedup.IgnoreDuplicate' key already exists, or a
--- 'Arbiter.Core.Job.Dedup.ReplaceDuplicate' key names a job that is in flight (claimed
--- under a live lease), force-cancel-flagged, has a different parent, has children (DLQ
--- children count), or is a suspended finalizer.
+-- | Insert a job. Returns the job inserted or replaced. 'Nothing' when its dedup key
+-- refuses it. Each constructor of 'Arbiter.Core.Job.Dedup.DedupKey' says when that is.
 insertJob
   :: forall payload m
    . (QueueOperation m payload)
@@ -1410,7 +1407,8 @@ insertJobTree tree = onQueue @payload $ \schemaName tableName -> JT.insertJobTre
 -- acks it through its callbacks, and any other caller acks it with 'ackJob'. Throws
 -- 'Arbiter.Core.Exceptions.JobGoneException' when the claim is gone, and
 -- 'Arbiter.Core.Exceptions.JobScopedFailure' with 'Arbiter.Core.Exceptions.Retryable'
--- on a dedup conflict or a second spawn in the same round.
+-- on a dedup conflict or a second spawn in the same round. A retry cannot pass an open
+-- 'Arbiter.Core.Job.Dedup.IgnoreWithin' window, so do not spawn a child again inside one.
 spawnChildren
   :: forall payload m
    . (JobOperation m payload)

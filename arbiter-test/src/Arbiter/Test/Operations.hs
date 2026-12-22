@@ -10,6 +10,7 @@ module Arbiter.Test.Operations
 
 import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, exponentialBackoff, linearBackoff, withJitter)
 import Arbiter.Core.Codec (Col (..), col, jobRowCodec, pval)
+import Arbiter.Core.DedupWindows (arbiterDedupWindowsTable)
 import Arbiter.Core.Exceptions (JobGoneException (..), ParsingException (..))
 import Arbiter.Core.HighLevel (SetVisibilityResult (..))
 import Arbiter.Core.HighLevel qualified as HL
@@ -51,6 +52,7 @@ import GHC.TypeLits (KnownSymbol)
 import System.Timeout (timeout)
 import Test.Hspec
 import UnliftIO.Async (concurrently, wait, withAsync)
+import UnliftIO.Exception (throwIO)
 
 import Arbiter.Test.Concurrency (findDuplicates)
 import Arbiter.Test.Poll (waitUntil)
@@ -143,7 +145,10 @@ operationsSpec mkMessage mkResult runM = do
       backendPid = execQuery "SELECT pg_backend_pid() AS pid" [] (col "pid" CInt4)
       -- Run the first action in a transaction that commits once the second waits on it.
       commitOnceWaitedOn :: env -> m a -> m b -> IO (a, b)
-      commitOnceWaitedOn env first second = do
+      commitOnceWaitedOn env first = actOnceWaitedOn env first (pure ())
+      -- The same, with one more action in the first transaction before it commits.
+      actOnceWaitedOn :: env -> m a -> m () -> m b -> IO (a, b)
+      actOnceWaitedOn env first next second = do
         held <- newEmptyMVar
         started <- newEmptyMVar
         release <- newEmptyMVar
@@ -151,7 +156,7 @@ operationsSpec mkMessage mkResult runM = do
               result <- first
               backendPid >>= liftIO . putMVar held
               liftIO (takeMVar release)
-              pure result
+              result <$ next
             waiter = runM env . withDbTransaction $ do
               backendPid >>= liftIO . putMVar started
               second
@@ -1311,6 +1316,169 @@ operationsSpec mkMessage mkResult runM = do
           , Ops.moveClaimSeq = claimSeq job + 1
           , Ops.moveParentId = Nothing
           }
+
+  describe "IgnoreWithin" $ do
+    let within name = setDedupKey (Just (IgnoreWithin 3600 "within-key")) (defaultJob (mkMessage name))
+        plain name = setDedupKey (Just (IgnoreDuplicate "within-key")) (defaultJob (mkMessage name))
+        insertOne = fmap length . HL.insertJob . within
+        insertBatch name = length <$> HL.insertJobsBatch [within name]
+        insertBatch_ name = fromIntegral <$> HL.insertJobsBatch_ [within name]
+        completeAll env = claimJobs env 10 >>= traverse_ (runM env . HL.ackJob)
+        endWindows env = runM env $ do
+          schemaName <- getSchema
+          void $
+            execStatement ("UPDATE " <> arbiterDedupWindowsTable schemaName <> " SET expires_at = NOW() - interval '1 second'") []
+        inserts =
+          [("insertJob", insertOne), ("insertJobsBatch", insertBatch), ("insertJobsBatch_", insertBatch_)]
+            :: [(String, Text -> m Int)]
+
+    for_ inserts $ \(name, insert) -> do
+      it (name <> " skips a key inside its window after the job completes") $ \env -> do
+        runM env (insert "first") `shouldReturn` 1
+        runM env (insert "queued") `shouldReturn` 0
+        completeAll env
+        runM env (insert "completed") `shouldReturn` 0
+        endWindows env
+        runM env (insert "after") `shouldReturn` 1
+
+      it (name <> " skips a key a concurrent transaction commits") $ \env ->
+        commitOnceWaitedOn env (insert "first") (insert "second") `shouldReturn` (1, 0)
+
+      it (name <> " inserts once a window ends, for one of two concurrent callers") $ \env -> do
+        runM env (insert "first") `shouldReturn` 1
+        completeAll env
+        endWindows env
+        commitOnceWaitedOn env (insert "second") (insert "third") `shouldReturn` (1, 0)
+
+    it "two batches with the same keys in opposite order do not deadlock" $ \env ->
+      for_ [1 .. 5 :: Int] $ \attempt -> do
+        let keyed n =
+              setDedupKey (Just (IgnoreWithin 3600 (T.pack (show attempt <> "-" <> show n)))) $
+                defaultJob (mkMessage (T.pack (show n)))
+            insertAll ns = length <$> runM env (HL.insertJobsBatch (map keyed ns))
+        (up, down) <- concurrently (insertAll [1 .. 2000 :: Int]) (insertAll [2000, 1999 .. 1])
+        up + down `shouldBe` 2000
+
+    it "keeps the window of a job that moved to the DLQ" $ \env -> do
+      runM env (insertOne "first") `shouldReturn` 1
+      [held] <- claimJobs env 1
+      void $ runM env (HL.moveToDLQ "boom" held)
+      runM env (insertOne "second") `shouldReturn` 0
+
+    it "a rolled back insert leaves its key free" $ \env -> do
+      runM env (withDbTransaction (insertOne "first" >> liftIO (throwIO (userError "abort")))) `shouldThrow` anyIOException
+      runM env (insertOne "second") `shouldReturn` 1
+
+    it "does not start a window while a job without one has the key" $ \env -> do
+      Just _ <- runM env (HL.insertJob (plain "plain"))
+      runM env (insertOne "windowed") `shouldReturn` 0
+      completeAll env
+      runM env (insertOne "windowed") `shouldReturn` 1
+
+    it "skips a queued job whose window has ended" $ \env -> do
+      runM env (insertOne "first") `shouldReturn` 1
+      endWindows env
+      runM env (insertOne "second") `shouldReturn` 0
+
+    it "a batch keeps the first of a repeated key and the jobs without one" $ \env -> do
+      let batch = [within "first", within "second", defaultJob (mkMessage "unkeyed")]
+      jobs <- runM env (HL.insertJobsBatch batch)
+      map payload jobs `shouldMatchList` [mkMessage "first", mkMessage "unkeyed"]
+      completeAll env
+      map payload <$> runM env (HL.insertJobsBatch batch) `shouldReturn` [mkMessage "unkeyed"]
+
+    it "a refused tree starts no window" $ \env -> do
+      let other = setDedupKey (Just (IgnoreWithin 3600 "within-other")) (defaultJob (mkMessage "other"))
+      runM env (insertOne "first") `shouldReturn` 1
+      completeAll env
+      refused <- runM env (HL.insertJobTree (JT.rollup other (JT.leaf (within "leaf") :| [])))
+      void refused `shouldSatisfy` either (const True) (const False)
+      length <$> runM env (HL.insertJob other) `shouldReturn` 1
+
+    it "reads its window back" $ \env -> do
+      Just inserted <- runM env (HL.insertJob (within "first"))
+      dedupKey inserted `shouldBe` Just (IgnoreWithin 3600 "within-key")
+
+    for_ inserts $ \(name, insert) ->
+      it (name <> " starts no window when a concurrent job without one takes the key") $ \env -> do
+        commitOnceWaitedOn env (length <$> HL.insertJob (plain "plain")) (insert "windowed") `shouldReturn` (1, 0)
+        completeAll env
+        runM env (insert "after") `shouldReturn` 1
+
+    it "a batch inserts a job without a window behind one its window refuses" $ \env -> do
+      runM env (insertOne "first") `shouldReturn` 1
+      completeAll env
+      map payload <$> runM env (HL.insertJobsBatch [within "refused", plain "plain"]) `shouldReturn` [mkMessage "plain"]
+
+    it "a batch starts the window of a job that a later one replaces" $ \env -> do
+      let replacing = setDedupKey (Just (ReplaceDuplicate "within-key")) (defaultJob (mkMessage "replacing"))
+      map payload <$> runM env (HL.insertJobsBatch [within "replaced", replacing]) `shouldReturn` [mkMessage "replacing"]
+      completeAll env
+      runM env (insertOne "second") `shouldReturn` 0
+
+    it "a batch starts no window when its later job replaces a concurrent one" $ \env -> do
+      let replacing = setDedupKey (Just (ReplaceDuplicate "within-key")) (defaultJob (mkMessage "replacing"))
+      commitOnceWaitedOn
+        env
+        (length <$> HL.insertJob (plain "plain"))
+        (length <$> HL.insertJobsBatch [within "refused", replacing])
+        `shouldReturn` (1, 1)
+      completeAll env
+      runM env (insertOne "after") `shouldReturn` 1
+
+    for_ inserts $ \(name, insert) ->
+      it (name <> " leaves no job when a window opens while it waits") $ \env -> do
+        let finish = HL.listJobs @payload 10 0 >>= traverse_ (HL.cancelJob @payload . primaryKey)
+        actOnceWaitedOn env (insertOne "first") finish (insert "second") `shouldReturn` (1, 0)
+        length <$> claimJobs env 10 `shouldReturn` 0
+
+    it "a window lasts its full length after the insert waits" $ \env -> do
+      let short = setDedupKey (Just (IgnoreWithin 2 "within-key")) . defaultJob . mkMessage
+          finish = do
+            liftIO (threadDelay 2_200_000)
+            HL.listJobs @payload 10 0 >>= traverse_ (HL.cancelJob @payload . primaryKey)
+      void $ actOnceWaitedOn env (HL.insertJob (plain "plain")) finish (HL.insertJob (short "waited"))
+      completeAll env
+      length <$> runM env (HL.insertJob (short "inside")) `shouldReturn` 0
+
+    it "a window lasts its full length after the insert waits for a purge" $ \env -> do
+      let short = setDedupKey (Just (IgnoreWithin 2 "within-key")) . defaultJob . mkMessage
+          purge = getSchema >>= Ops.purgeDedupWindows
+      void $ runM env (HL.insertJob (short "first"))
+      completeAll env
+      endWindows env
+      (purged, inserted) <- actOnceWaitedOn env purge (liftIO (threadDelay 2_200_000)) (HL.insertJob (short "waited"))
+      (purged, isJust inserted) `shouldBe` (1, True)
+      completeAll env
+      length <$> runM env (HL.insertJob (short "inside")) `shouldReturn` 0
+
+    it "a batch returns and claims its jobs in input order" $ \env -> do
+      let keyed key = setDedupKey (Just (IgnoreWithin 3600 key)) (defaultJob (mkMessage key))
+          names = ["c", "a", "none", "b"]
+          jobs = [if name == "none" then defaultJob (mkMessage name) else keyed name | name <- names]
+      map payload <$> runM env (HL.insertJobsBatch jobs) `shouldReturn` map mkMessage names
+      map payload <$> claimJobs env 10 `shouldReturn` map mkMessage names
+
+    it "a refused insert does not hold the key" $ \env -> do
+      runM env (insertOne "first") `shouldReturn` 1
+      completeAll env
+      runM env (withDbTransaction (insertOne "refused" >> liftIO (timeout 2_000_000 (runM env (insertOne "second")))))
+        `shouldReturn` Just 0
+
+    it "purgeDedupWindows does not wait for an insert that renews a window" $ \env -> do
+      runM env (insertOne "first") `shouldReturn` 1
+      completeAll env
+      endWindows env
+      let purge = getSchema >>= Ops.purgeDedupWindows
+      runM env (withDbTransaction (insertOne "renewed" >> liftIO (timeout 2_000_000 (runM env purge)))) `shouldReturn` Just 0
+      runM env (insertOne "second") `shouldReturn` 0
+
+    it "purgeDedupWindows deletes only ended windows" $ \env -> do
+      let purge = runM env (getSchema >>= Ops.purgeDedupWindows)
+      runM env (insertOne "first") `shouldReturn` 1
+      purge `shouldReturn` 0
+      endWindows env
+      purge `shouldReturn` 1
 
   describe "a replace-dedup that waits on a finalizer gaining children" $ do
     let keyed name = setDedupKey (Just (ReplaceDuplicate "replace-race")) (defaultJob (mkMessage name))

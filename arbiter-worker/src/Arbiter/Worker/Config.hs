@@ -120,6 +120,8 @@ data MaintenanceOp
     PurgeArchives
   | -- | Delete DLQ jobs older than their queue's DLQ retention.
     PurgeDLQ
+  | -- | Delete the dedup windows that have ended.
+    PurgeDedupWindows
   deriving stock (Bounded, Enum, Eq, Ord, Show)
 
 -- | The op's stable name, used to coordinate replicas and to label its metrics.
@@ -134,6 +136,7 @@ maintenanceOpName operation = case operation of
   ReconcilePruneConcurrency -> "reconcile-prune-concurrency"
   PurgeArchives -> "purge-archives"
   PurgeDLQ -> "purge-dlq"
+  PurgeDedupWindows -> "purge-dedup-windows"
 
 -- | Invalid worker configuration detected before a pool starts.
 newtype WorkerConfigException = WorkerConfigException Text

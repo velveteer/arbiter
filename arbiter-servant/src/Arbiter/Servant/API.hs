@@ -155,11 +155,12 @@ data JobsAPI payload result mode = JobsAPI
       :: mode
         :- Summary "Enqueue a job"
           :> Description
-               "A duplicate of an ignore dedup key returns the job that exists. A duplicate of a replace dedup key replaces the job in the queue."
+               "A duplicate of an ignore or within dedup key returns the job that exists. A duplicate of a replace dedup key replaces the job in the queue."
           :> Throws
                409
                "A replace dedup key matched a job that is in flight, flagged for cancel, under another parent, or has children."
           :> Throws 409 "An ignore dedup key matched a job that was deleted before the server could read it."
+          :> Throws 409 "The window of a within dedup key is open, and its job is no longer in the queue."
           :> ReqBody '[JSON] (ApiJobWrite payload)
           :> Post '[JSON] (JobResponse (JobRead payload))
   -- ^ @POST \/queues\/:queue\/jobs@
@@ -167,7 +168,7 @@ data JobsAPI payload result mode = JobsAPI
       :: mode
         :- Summary "Enqueue many jobs"
           :> Description
-               "Returns the jobs inserted or replaced. The response omits a job that an ignore dedup key skips, and a job that a replace dedup key cannot replace."
+               "Returns the jobs inserted or replaced. The response omits a job that an ignore or within dedup key skips, and a job that a replace dedup key cannot replace."
           :> "batch"
           :> ReqBody '[JSON] (BatchInsertRequest payload)
           :> Post '[JSON] (BatchInsertResponse payload)

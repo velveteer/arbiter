@@ -399,9 +399,13 @@ insertJobHandler tableName config (ApiJobWrite jobWrite) = do
       (Nothing, Just (IgnoreDuplicate duplicateKey)) ->
         maybe (Left vanished) Right
           <$> (Ops.getJobByDedupKey schemaName tableName duplicateKey >>= traverse Ops.typedRow)
+      (Nothing, Just (IgnoreWithin _ duplicateKey)) ->
+        maybe (Left windowOpen) Right
+          <$> (Ops.getJobByDedupKey schemaName tableName duplicateKey >>= traverse Ops.typedRow)
       _ -> pure (Left blocked)
   either throwError (\fresh -> pure JobResponse {job = fresh}) found
   where
+    windowOpen = conflict "The dedup key is refused, by an open window or by a job that has since left the queue"
     vanished = conflict "Duplicate job was deleted before it could be read"
     blocked =
       conflict

@@ -710,7 +710,7 @@ export const JobsTab = {
           <kv l="Priority">{{ d.cur.priority }}</kv>
           <kv l="Attempts">{{ d.cur.attempts }}</kv>
           <kv l="Max attempts">{{ d.cur.maxAttempts ?? EMPTY }}</kv>
-          <kv l="Dedup key">{{ d.cur.dedupKey ? d.cur.dedupKey.key + ' (' + d.cur.dedupKey.strategy + ')' : EMPTY }}</kv>
+          <kv l="Dedup key">{{ d.cur.dedupKey ? d.cur.dedupKey.key + ' (' + d.cur.dedupKey.strategy + (d.cur.dedupKey.windowSeconds ? ' ' + formatDuration(d.cur.dedupKey.windowSeconds) : '') + ')' : EMPTY }}</kv>
           <kv v-for="[g, label, v] in [[d.cur.rateLimit, 'Rate limit', 'ratelimits'], [d.cur.concurrency, 'Concurrency', 'concurrency']]" :key="v" :l="label">
             <a v-if="g" v-bind="policyLink(v, g.prefix)" class="font-monospace small" title="Open policy">{{ gateLabel(g) }}</a>
             <template v-else>{{ EMPTY }}</template>

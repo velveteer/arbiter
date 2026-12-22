@@ -374,6 +374,29 @@ spec connStr = do
         payload returnedJob `shouldBe` TestMessage "delayed"
         notVisibleUntil returnedJob `shouldBe` Just futureTime
 
+    it "POST /api/queues/arbiter_servant_test/jobs refuses a key inside its window with 409" $ do
+      let insertNamed (name :: Text) =
+            request
+              "POST"
+              "/api/queues/arbiter_servant_test/jobs"
+              [("Content-Type", "application/json")]
+              ( encode $
+                  object
+                    [ "payload" .= TestMessage name
+                    , "dedupKey" .= IgnoreWithin 3600 "window-key"
+                    ]
+              )
+          insertedId name = do
+            resp <- insertNamed name
+            body :: JobResponse (JobRead ServantTestPayload) <- liftIO (decodeBody resp)
+            liftIO $ dedupKey (job body) `shouldBe` Just (IgnoreWithin 3600 "window-key")
+            pure (primaryKey (job body))
+      firstId <- insertedId "first"
+      queuedId <- insertedId "second"
+      liftIO $ queuedId `shouldBe` firstId
+      liftIO . void $ runSimpleDb mkEnv (HL.cancelJob @ServantTestPayload firstId)
+      insertNamed "third" `shouldRespondWith` 409
+
     it "POST /api/queues/arbiter_servant_test/jobs returns existing job on IgnoreDuplicate hit" $ do
       firstResp <-
         request

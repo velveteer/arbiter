@@ -27,7 +27,7 @@ import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
 import Arbiter.Core.CronSchedule (cronScheduleUpdateOptions, overlapPolicyName)
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
-import Arbiter.Core.Job.Dedup (DedupKey (IgnoreDuplicate))
+import Arbiter.Core.Job.Dedup (DedupKey (IgnoreDuplicate), maxWindowSeconds)
 import Arbiter.Core.Job.TraceContext (toTraceContext)
 import Arbiter.Core.Job.Types
   ( JobRead
@@ -523,13 +523,26 @@ instance ToSchema OverlapPolicy where
 instance ToSchema HealthStatus where
   declareNamedSchema = pure . NamedSchema (Just "HealthStatus") . enumSchema healthStatusToText
 
+-- | The window of a within key, which the server refuses outside its range.
+windowSeconds :: Fields (Maybe Int64)
+windowSeconds = Fields (map (fmap (fmap bounded)) <$> declared)
+  where
+    Fields declared = opt @Int64 "windowSeconds"
+    bounded schema =
+      schema
+        { _schemaDescription = Just "Required when the strategy is within."
+        , _schemaMinimum = Just 1
+        , _schemaMaximum = Just (fromIntegral maxWindowSeconds)
+        }
+
 instance ToSchema DedupKey where
   declareNamedSchema _ =
-    closedSchema "DedupKey" $
+    objectSchema "DedupKey" ["key", "strategy"] $
       -- Use the strategy field to select the constructor for this tagged pair.
-      (\key _strategy -> IgnoreDuplicate key)
+      (\key _strategy _window -> IgnoreDuplicate key)
         <$> prop @Text "key"
-        <*> inlineProp @Text "strategy" (stringEnum ["ignore", "replace"])
+        <*> inlineProp @Text "strategy" (stringEnum ["ignore", "replace", "within"])
+        <*> windowSeconds
 
 instance ToSchema RetryBackoff where
   declareNamedSchema _ = do

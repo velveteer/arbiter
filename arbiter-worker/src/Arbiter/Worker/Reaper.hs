@@ -130,6 +130,7 @@ maintainQueues logCfg config schema queues = do
         window
         (logSwept Info "purged" "DLQ job(s)")
         $ Ops.purgeDLQ schema queues
+    , gatedCount PurgeDedupWindows window (Ops.purgeDedupWindows schema)
     ]
 
 -- | Name a failed operation. Report a completed one through @emit@.

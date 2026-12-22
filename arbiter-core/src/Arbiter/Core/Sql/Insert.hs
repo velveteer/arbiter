@@ -9,6 +9,8 @@
 module Arbiter.Core.Sql.Insert
   ( insertFrag
   , batchFrag
+  , keyOrderedBatchFrag
+  , BatchSource (..)
   , RowEdit (..)
   , rowEdit
   , editJoin
@@ -19,6 +21,7 @@ import Data.Text (Text)
 import Arbiter.Core.Codec (Codec, cArray, cColumns, cScalar, joinColumns)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, param, sepBy)
+import Arbiter.Core.SqlLiterals (textLiteral)
 
 -- | A single row: @(c1, c2, ...) VALUES (?, ?, ...)@ with one scalar parameter
 -- per column, from 'cScalar'.
@@ -28,17 +31,50 @@ insertFrag codec value =
       values = sepBy ", " (map param (cScalar codec value))
    in [sql|(${columns}) VALUES (${values})|]
 
+-- | The rows of a batch insert, and the @ORDER BY@ that goes after the caller's @WHERE@.
+data BatchSource = BatchSource
+  { batchRows :: Query ()
+  , batchOrder :: Text
+  }
+
 -- | A batch source: @(c1, ...) SELECT c1, ... FROM (SELECT unnest(?::t1[]) AS c1,
 -- ...) src@ with one array parameter per column, from 'cArray'.
-batchFrag :: Codec s a -> [s] -> Query ()
+batchFrag :: Codec s a -> [s] -> BatchSource
 batchFrag codec rows =
   let columns = columnList codec
-      unnested = sepBy ", " (zipWith unnestCol (cColumns codec) (cArray codec rows))
-   in [sql|(${columns}) SELECT ${columns} FROM (SELECT ${unnested}) src|]
+      unnested = unnestedColumns codec rows
+   in BatchSource
+        { batchRows = [sql|(${columns}) SELECT ${columns} FROM (SELECT ${unnested}) src|]
+        , batchOrder = ""
+        }
+
+-- | One @unnest@ed array parameter per column.
+unnestedColumns :: Codec s a -> [s] -> Query ()
+unnestedColumns codec rows = sepBy ", " (zipWith unnestCol (cColumns codec) (cArray codec rows))
   where
     unnestCol (name, sqlType) value =
       let arrayParam = param value
        in [sql|unnest(${arrayParam}::${sqlType}[]) AS ${name}|]
+
+-- | 'batchFrag' that inserts in dedup key order, so two batches cannot deadlock on their
+-- keys. The ids still follow the input order. Takes the queue table.
+keyOrderedBatchFrag :: Text -> Codec s a -> [s] -> BatchSource
+keyOrderedBatchFrag tbl codec rows =
+  let columns = columnList codec
+      unnested = unnestedColumns codec rows
+      idSequence = "pg_get_serial_sequence(" <> textLiteral tbl <> ", 'id')::regclass"
+   in BatchSource
+        { batchRows =
+            [sql|
+              (id, ${columns})
+              SELECT id, ${columns}
+              FROM (
+                SELECT nextval(${idSequence}) AS id, input.*
+                FROM (SELECT ${unnested}) input
+              ) src
+            |]
+        , batchOrder = "ORDER BY src.dedup_key, src.id"
+        }
 
 columnList :: Codec s a -> Text
 columnList = joinColumns . map fst . cColumns

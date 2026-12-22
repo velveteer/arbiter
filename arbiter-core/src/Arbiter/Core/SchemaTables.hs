@@ -10,6 +10,7 @@ module Arbiter.Core.SchemaTables
 
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyPoliciesTableName, arbiterConcurrencyTableName)
 import Arbiter.Core.CronSchedule (cronSchedulesTableName)
+import Arbiter.Core.DedupWindows (arbiterDedupWindowsTableName)
 import Arbiter.Core.Gates (arbiterGatesTableName)
 import Arbiter.Core.Job.Schema (TableName, queueTableNames)
 import Arbiter.Core.Queues (arbiterQueuesTableName)
@@ -22,6 +23,7 @@ sharedArbiterTables =
   [ arbiterGatesTableName
   , arbiterWorkersTableName
   , arbiterQueuesTableName
+  , arbiterDedupWindowsTableName
   , arbiterConcurrencyTableName
   , arbiterConcurrencyPoliciesTableName
   , arbiterRateLimitsTableName

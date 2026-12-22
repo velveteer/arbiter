@@ -38,6 +38,7 @@ module Arbiter.Core.Sql.Jobs
   , insertJobSQL
   , insertJobReplaceSQL
   , insertJobsBatchSQL
+  , insertJobsBatchKeysSQL
   , insertJobsBatchSQL_
   , getJobByIdSQL
   , groupJobIdsSQL
@@ -55,7 +56,7 @@ import Data.UUID.Types (UUID)
 import NeatInterpolation (text)
 
 import Arbiter.Core.Admission (excludedAssignment)
-import Arbiter.Core.Codec (codecColumns, jobRowCodec, joinColumns, writeColumnNames)
+import Arbiter.Core.Codec (Col (..), codecColumns, col, jobRowCodec, joinColumns, ncol, writeColumnNames)
 import Arbiter.Core.Job.Schema
   ( SchemaName
   , TableName
@@ -64,6 +65,7 @@ import Arbiter.Core.Job.Schema
   )
 import Arbiter.Core.Job.Types (JobRead, JobStatus, Stored, jobStatusToText)
 import Arbiter.Core.Sql.Groups (settleGroupLocksCte)
+import Arbiter.Core.Sql.Insert (BatchSource (..))
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, mwhen, raw, rows, sepBy)
 import Arbiter.Core.Sql.Tree (wakeParentCte)
@@ -577,26 +579,36 @@ insertJobReplaceSQL schemaName tableName valuesFrag =
 -- | Batch insert over @unnest@ed parallel arrays. An ignore-dedup job is skipped on
 -- conflict. A replace-dedup job updates an idle existing row. A row whose parent
 -- is absent is skipped.
-insertJobsBatchSQL :: SchemaName -> TableName -> Query () -> Query (JobRead (Stored payload))
+insertJobsBatchSQL :: SchemaName -> TableName -> BatchSource -> Query (JobRead (Stored payload))
 insertJobsBatchSQL schemaName tableName batchSrc =
   rows (jobRowCodec tableName) (insertJobsBatchBase schemaName tableName batchSrc [text|RETURNING ${jobReadColumns}|])
 
+-- | 'insertJobsBatchSQL' returning only each row's id, dedup key and claim sequence.
+insertJobsBatchKeysSQL :: SchemaName -> TableName -> BatchSource -> Query (Int64, Maybe Text, Int64)
+insertJobsBatchKeysSQL schemaName tableName batchSrc =
+  rows
+    ((,,) <$> col "id" CInt8 <*> ncol "dedup_key" CText <*> col "claim_seq" CInt8)
+    (insertJobsBatchBase schemaName tableName batchSrc "RETURNING id, dedup_key, claim_seq")
+
 -- | 'insertJobsBatchSQL' with no @RETURNING@.
-insertJobsBatchSQL_ :: SchemaName -> TableName -> Query () -> Query ()
+insertJobsBatchSQL_ :: SchemaName -> TableName -> BatchSource -> Query ()
 insertJobsBatchSQL_ schemaName tableName batchSrc =
   insertJobsBatchBase schemaName tableName batchSrc ""
 
 -- | Batch insert with dedup and replaceable-job handling, plus a caller's @RETURNING@.
-insertJobsBatchBase :: SchemaName -> TableName -> Query () -> Text -> Query ()
+insertJobsBatchBase :: SchemaName -> TableName -> BatchSource -> Text -> Query ()
 insertJobsBatchBase schemaName tableName batchSrc returning =
   let tbl = jobQueueTable schemaName tableName
       dlqTbl = jobQueueDLQTable schemaName tableName
       guard = replaceableGuard tbl dlqTbl
       dedupSet = dedupUpdateSet tbl
+      sourceRows = batchRows batchSrc
+      order = batchOrder batchSrc
    in [sql|
-        INSERT INTO ${tbl} ${batchSrc}
+        INSERT INTO ${tbl} ${sourceRows}
         WHERE (src.parent_id IS NULL
             OR EXISTS (SELECT 1 FROM ${tbl} parent WHERE parent.id = src.parent_id))
+        ${order}
         ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO UPDATE SET
           ${dedupSet}
         WHERE EXCLUDED.dedup_strategy = 'replace'
