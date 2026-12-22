@@ -1,0 +1,378 @@
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE QuasiQuotes #-}
+
+-- | The admission stages of the claim. They judge the rows in @locked@ against the
+-- rendered gates and emit @admitted@, and under rate limiting @decision@.
+module Arbiter.Core.Sql.Claim.Admission
+  ( gateCtes
+  , admittedCtes
+  , rateSpendCtes
+  , clampedCost
+  ) where
+
+import Data.Text (Text)
+import Data.Text qualified as T
+import NeatInterpolation (text)
+
+import Arbiter.Core.Admission (effectivePolicyCol)
+import Arbiter.Core.RateLimit.Schema (bucketSeedInsert)
+import Arbiter.Core.Sql.Claim.Shape (ClaimAdmission (..), ClaimShape (..), isGated)
+import Arbiter.Core.Sql.Cte (Cte, cte, materialized)
+import Arbiter.Core.Sql.Query (mwhen)
+import Arbiter.Core.Sql.RateLimit (defaultThrottleWaitSeconds, refilledExpr)
+import Arbiter.Core.SqlLiterals (doubleLiteral)
+
+-- * Gates
+
+-- | What the judging walk needs from one gate. The expressions read these rows:
+--
+-- * @step_row@: the row under judgment, from @judged_input@.
+-- * @walk@: the totals after the rows judged before it.
+-- * @seen@: the totals of the row's own keys, @conc_before@ and @rl_before@.
+data Gate = Gate
+  { gateSetup :: [Cte]
+  -- ^ The CTEs that run before the walk.
+  , gateColumns :: Text
+  -- ^ Columns added to @judged_input@, each after a comma.
+  , gateJoin :: Text
+  -- ^ The join that supplies those columns.
+  , gateKey :: Text
+  -- ^ The key whose total the row counts against.
+  , gateBefore :: Text
+  -- ^ The key's total before this row.
+  , gateRoom :: Text
+  -- ^ Whether the row fits on top of that total.
+  , gateCounts :: Text
+  -- ^ Whether the row adds to the total when admitted.
+  , gateAfter :: Text
+  -- ^ The key's total after this row, as JSON.
+  }
+
+-- | A gate that this claim does not render. It admits every row and counts none. Its totals
+-- keep the types that the walk's columns have.
+openGate :: Text -> Text -> Gate
+openGate before after =
+  Gate
+    { gateSetup = []
+    , gateColumns = ""
+    , gateJoin = ""
+    , gateKey = "NULL::text"
+    , gateBefore = before
+    , gateRoom = "TRUE"
+    , gateCounts = "FALSE"
+    , gateAfter = after
+    }
+
+-- | Admits a row while its key's in-flight count is under the limit. A row that is
+-- already claimed holds its place in the count, so it always fits.
+--
+-- Whoever holds the count row gates that key this cycle. @eff_limit@ is the override, else
+-- the default. An undeclared prefix leaves it NULL and runs uncapped.
+concurrencyGate :: ClaimShape -> Gate
+concurrencyGate ClaimShape {admission, keyCounts, concPolicies}
+  | not (admitConcurrent admission) = openGate "0::bigint" countAfter
+  | otherwise =
+      Gate
+        { gateSetup =
+            [ cte
+                "conc_locked"
+                [text|
+                  SELECT counts.concurrency_key, counts.in_flight,
+                         ${effLimit} AS eff_limit
+                  FROM ${keyCounts} counts
+                  LEFT JOIN ${concPolicies} policy ON policy.prefix_id = counts.concurrency_prefix
+                  WHERE counts.concurrency_key IN (
+                    SELECT concurrency_key FROM locked WHERE concurrency_key IS NOT NULL
+                  )
+                  FOR UPDATE OF counts SKIP LOCKED
+                |]
+            ]
+        , gateColumns =
+            [text|,
+              (pool.concurrency_key IS NOT NULL) AS pool_held,
+              pool.in_flight AS pool_in_flight,
+              pool.eff_limit AS pool_limit
+            |]
+        , gateJoin = "LEFT JOIN conc_locked pool ON pool.concurrency_key = candidate.concurrency_key"
+        , gateKey = "step_row.concurrency_key"
+        , gateBefore = "COALESCE((walk.conc_used ->> step_row.concurrency_key)::bigint, 0)"
+        , gateRoom =
+            [text|
+              step_row.concurrency_key IS NULL
+              OR (step_row.pool_held
+                  AND (step_row.claimed_by IS NOT NULL OR step_row.pool_limit IS NULL
+                       OR step_row.pool_in_flight + seen.conc_before + 1 <= step_row.pool_limit))
+            |]
+        , gateCounts = "step_row.concurrency_key IS NOT NULL AND step_row.claimed_by IS NULL"
+        , gateAfter = countAfter
+        }
+  where
+    effLimit = effectivePolicyCol "policy" "limit"
+    countAfter = "to_jsonb(seen.conc_before + 1)"
+
+-- | Admits a row while its bucket holds enough tokens for its cost. A row with no key, or
+-- with a key under no policy, needs no tokens.
+rateLimitGate :: ClaimShape -> Gate
+rateLimitGate shape@ClaimShape {admission, buckets, ratePolicies}
+  | not (admitRateLimited admission) = openGate "0::float8" "'0'::jsonb"
+  | otherwise =
+      Gate
+        { -- Seed a bucket for each candidate key without one. This claim does not see it.
+          gateSetup =
+            [cte "rl_seed" (bucketSeedInsert buckets ratePolicies "locked n" "n.rate_limit_key IS NOT NULL")]
+        , gateColumns =
+            [text|,
+              (bucket.rate_limit_key IS NOT NULL) AS bucket_held,
+              bucket.max_tokens, bucket.refill_amount, bucket.refill_interval, bucket.available,
+              ${cost} AS clamped_cost,
+              (candidate.rate_limit_key IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM ${ratePolicies} policy WHERE policy.prefix_id = candidate.rate_limit_prefix
+                )) AS rl_unpoliced
+            |]
+        , gateJoin = bucketJoin shape
+        , gateKey = "step_row.rate_limit_key"
+        , gateBefore = "COALESCE((walk.rl_used ->> step_row.rate_limit_key)::float8, 0)"
+        , gateRoom =
+            [text|
+              CASE WHEN step_row.bucket_held
+                   THEN step_row.max_tokens > 0 AND seen.rl_before + step_row.clamped_cost <= step_row.available
+                   ELSE step_row.rl_unpoliced
+              END
+            |]
+        , gateCounts = "step_row.rate_limit_key IS NOT NULL AND step_row.bucket_held"
+        , gateAfter = "to_jsonb(seen.rl_before + step_row.clamped_cost)"
+        }
+  where
+    cost = clampedCost "candidate" "bucket.max_tokens"
+
+-- | The candidate's bucket, locked and refilled under its policy. Absent when another
+-- claimer holds it.
+bucketJoin :: ClaimShape -> Text
+bucketJoin ClaimShape {buckets, ratePolicies} =
+  let maxCol = effectivePolicyCol "policy" "max_tokens"
+      refillCol = effectivePolicyCol "policy" "refill_amount"
+      intervalCol = effectivePolicyCol "policy" "interval"
+      availCol = refilledExpr maxCol "stored_bucket.tokens" "stored_bucket.last_refill" refillCol intervalCol
+   in [text|
+        LEFT JOIN LATERAL (
+          SELECT stored_bucket.rate_limit_key,
+                 ${maxCol} AS max_tokens, ${refillCol} AS refill_amount, ${intervalCol} AS refill_interval,
+                 ${availCol} AS available
+          FROM ${buckets} stored_bucket
+          JOIN ${ratePolicies} policy ON policy.prefix_id = stored_bucket.policy_prefix
+          WHERE stored_bucket.rate_limit_key = candidate.rate_limit_key
+          FOR UPDATE OF stored_bucket SKIP LOCKED
+        ) bucket ON TRUE
+      |]
+
+-- | The cost of the job row @alias@, floored at 0 and capped at @maxExpr@.
+clampedCost :: Text -> Text -> Text
+clampedCost alias maxExpr = "LEAST(GREATEST(" <> alias <> ".rate_limit_cost, 0), " <> maxExpr <> ")"
+
+-- * Judgment
+
+-- | Lock what the rendered gates need, then judge every row in @locked@. Emits @judged@,
+-- the locked rows with each gate's verdict in @conc_admit@ and @rl_admit@. Empty when no
+-- gate is rendered.
+gateCtes :: ClaimShape -> [Cte]
+gateCtes shape@ClaimShape {admission} =
+  gateSetup conc <> gateSetup rate <> mwhen (isGated admission) (judgeCtes admission conc rate)
+  where
+    conc = concurrencyGate shape
+    rate = rateLimitGate shape
+
+-- | Judge the locked rows one at a time, in slot order and then in claim order.
+--
+-- A row is admitted when each gate has room for it after the rows admitted before it and no
+-- earlier row of its group was refused. A group's first refused row cuts the rest of the
+-- group, by the gates that refused it.
+judgeCtes :: ClaimAdmission -> Gate -> Gate -> [Cte]
+judgeCtes admission conc rate =
+  [ -- The locked rows, numbered in judging order, with what each gate knows of them.
+    materialized
+      "judged_input"
+      [text|
+        SELECT candidate.id, candidate.priority, candidate.group_key, candidate.claimed_by,
+               candidate.concurrency_key, candidate.rate_limit_key, candidate.rate_limit_prefix,
+               candidate.rate_limit_cost, candidate.grp_rank,
+               ROW_NUMBER() OVER (ORDER BY ${judgingOrder}, candidate.id ASC) AS ord${concColumns}${rateColumns}
+        FROM ${rankedCandidates}
+        ${concJoin}
+        ${rateJoin}
+      |]
+  , -- The walk, one row per step. @conc_used@ and @rl_used@ hold the total that the admitted
+    -- rows took from each key. @cuts@ holds the gates that cut each group.
+    cte
+      "judged_walk"
+      [text|
+        SELECT 0::bigint AS ord, '{}'::jsonb AS conc_used, '{}'::jsonb AS rl_used, '{}'::jsonb AS cuts,
+               NULL::boolean AS conc_admit, NULL::boolean AS rl_admit
+        UNION ALL
+        SELECT step_row.ord,
+               CASE WHEN verdict.conc_admit AND verdict.rl_admit AND ${concCounts}
+                    THEN jsonb_set(walk.conc_used, ARRAY[${concKey}], ${concAfter})
+                    ELSE walk.conc_used
+               END,
+               CASE WHEN verdict.conc_admit AND verdict.rl_admit AND ${rateCounts}
+                    THEN jsonb_set(walk.rl_used, ARRAY[${rateKey}], ${rateAfter})
+                    ELSE walk.rl_used
+               END,
+               CASE WHEN NOT (verdict.conc_admit AND verdict.rl_admit)
+                         AND step_row.group_key IS NOT NULL AND seen.cut IS NULL
+                    THEN walk.cuts || jsonb_build_object(
+                           step_row.group_key,
+                           jsonb_build_object('conc', NOT room.conc_room, 'rl', NOT room.rl_room)
+                         )
+                    ELSE walk.cuts
+               END,
+               verdict.conc_admit, verdict.rl_admit
+        FROM judged_walk walk
+        INNER JOIN judged_input step_row ON step_row.ord = walk.ord + 1
+        CROSS JOIN LATERAL (
+          SELECT ${concBefore} AS conc_before,
+                 ${rateBefore} AS rl_before,
+                 walk.cuts -> step_row.group_key AS cut
+        ) seen
+        CROSS JOIN LATERAL (
+          SELECT (${concRoom}) AS conc_room, (${rateRoom}) AS rl_room
+        ) room
+        CROSS JOIN LATERAL (
+          SELECT room.conc_room AND NOT COALESCE((seen.cut ->> 'conc')::boolean, FALSE) AS conc_admit,
+                 room.rl_room AND NOT COALESCE((seen.cut ->> 'rl')::boolean, FALSE) AS rl_admit
+        ) verdict
+      |]
+  , materialized
+      "judged"
+      [text|
+        SELECT judged_input.*, walk.conc_admit, walk.rl_admit${keyCost}
+        FROM judged_input
+        INNER JOIN judged_walk walk ON walk.ord = judged_input.ord
+      |]
+  ]
+  where
+    Gate {gateColumns = concColumns, gateJoin = concJoin, gateKey = concKey, gateBefore = concBefore} = conc
+    Gate {gateRoom = concRoom, gateCounts = concCounts, gateAfter = concAfter} = conc
+    Gate {gateColumns = rateColumns, gateJoin = rateJoin, gateKey = rateKey, gateBefore = rateBefore} = rate
+    Gate {gateRoom = rateRoom, gateCounts = rateCounts, gateAfter = rateAfter} = rate
+    admit = admitExpr admission
+    -- The cost each key admits, which the defer time of its denied rows starts from.
+    keyCost =
+      mwhen
+        (admitRateLimited admission)
+        [text|,
+          SUM(CASE WHEN ${admit} THEN judged_input.clamped_cost ELSE 0 END)
+            OVER (PARTITION BY judged_input.rate_limit_key) AS key_admitted_cost
+        |]
+
+-- | The locked rows (alias @candidate@) with the keys that 'judgingOrder' sorts by.
+-- @slot_priority@ and @slot_id@ put a group at its head's place. @grp_rank@ is a grouped
+-- row's rank in its group, in claim order.
+rankedCandidates :: Text
+rankedCandidates =
+  [text|
+    (
+      SELECT candidate.*,
+             CASE WHEN candidate.group_key IS NOT NULL
+                  THEN ROW_NUMBER() OVER (
+                         PARTITION BY candidate.group_key
+                         ORDER BY candidate.attempts DESC, candidate.priority ASC, candidate.id ASC
+                       )
+                  END AS grp_rank,
+             COALESCE(slot.head_priority, candidate.priority) AS slot_priority,
+             COALESCE(slot.head_id, candidate.id) AS slot_id
+      FROM locked candidate
+      LEFT JOIN eligible_heads slot ON slot.group_key = candidate.group_key
+    ) candidate
+  |]
+
+judgingOrder :: Text
+judgingOrder = "candidate.slot_priority ASC, candidate.slot_id ASC, candidate.grp_rank ASC"
+
+-- | The conjunction of every rendered gate's verdict on a row of @judged@.
+admitExpr :: ClaimAdmission -> Text
+admitExpr admission =
+  T.intercalate " AND " $
+    ["conc_admit" | admitConcurrent admission] <> ["rl_admit" | admitRateLimited admission]
+
+-- | The rows to claim: those that every rendered gate admits, or every locked row when no
+-- gate is rendered. Emits @admitted@.
+admittedCtes :: ClaimShape -> [Cte]
+admittedCtes ClaimShape {admission}
+  | isGated admission = [cte "admitted" ("SELECT id FROM judged WHERE " <> admitExpr admission)]
+  | otherwise = [cte "admitted" ("SELECT id FROM locked" :: Text)]
+
+-- * Rate-limit spend
+
+-- | The share of a denied job's wait that its defer adds at most as jitter.
+deferJitterShare :: Double
+deferJitterShare = 0.5
+
+-- | The most jitter a denied job's defer adds, in seconds.
+maxDeferJitterSeconds :: Double
+maxDeferJitterSeconds = 2.0
+
+-- | Under the rate-limit gate, debit the buckets and give each denied row a time to try
+-- again. Emits @decision@, the admitted rows and the deferred rows together.
+rateSpendCtes :: ClaimShape -> [Cte]
+rateSpendCtes ClaimShape {admission, buckets} =
+  mwhen
+    (admitRateLimited admission)
+    [ cte
+        "rl_spend_agg"
+        [text|
+          SELECT rate_limit_key, MAX(available) AS available, SUM(clamped_cost) AS admitted_cost
+          FROM judged
+          WHERE ${admit} AND rate_limit_key IS NOT NULL AND bucket_held
+          GROUP BY rate_limit_key
+        |]
+    , -- The debit banks the accrued refill. A bucket with no cost to pay is not written.
+      cte
+        "rl_spent"
+        [text|
+          UPDATE ${buckets} stored_bucket
+          SET tokens = spend.available - spend.admitted_cost, last_refill = NOW()
+          FROM rl_spend_agg spend
+          WHERE stored_bucket.rate_limit_key = spend.rate_limit_key AND spend.admitted_cost > 0
+          RETURNING stored_bucket.rate_limit_key
+        |]
+    , -- Only a denied row whose bucket this claim holds gets a defer time.
+      cte
+        "rl_deferred"
+        [text|
+          SELECT id,
+            NOW() + ((wait + random() * LEAST(wait * ${jitterShare}, ${maxJitter}))
+                     * interval '1 second') AS defer_until
+          FROM (
+            SELECT judged.id, GREATEST(${tokenWait}, 0) AS wait
+            FROM judged
+            WHERE NOT rl_admit AND bucket_held${countRowHeld}
+          ) denied
+        |]
+    , cte
+        "decision"
+        [text|
+          SELECT id, TRUE AS _admit, NULL::timestamptz AS _defer FROM admitted
+          UNION ALL
+          SELECT id, FALSE, defer_until FROM rl_deferred
+        |]
+    ]
+  where
+    admit = admitExpr admission
+    jitterShare = doubleLiteral deferJitterShare
+    maxJitter = doubleLiteral maxDeferJitterSeconds
+    fallback = doubleLiteral defaultThrottleWaitSeconds
+    -- A stale-leased job on a count row this claim does not hold stays visible for a
+    -- later cycle.
+    countRowHeld =
+      mwhen (admitConcurrent admission) " AND (claimed_by IS NULL OR concurrency_key IS NULL OR pool_held)"
+    -- Time to accrue the token deficit when the policy refills, else one
+    -- interval, else the fallback.
+    tokenWait =
+      [text|
+        CASE WHEN judged.refill_amount > 0 AND judged.refill_interval > 0 AND judged.max_tokens > 0
+             THEN (judged.refill_interval / judged.refill_amount)
+                  * GREATEST(1.0, judged.clamped_cost - (judged.available - judged.key_admitted_cost))
+             ELSE COALESCE(NULLIF(judged.refill_interval, 0), ${fallback})
+        END
+      |]

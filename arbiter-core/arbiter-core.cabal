@@ -135,6 +135,10 @@ library
     Arbiter.Core.Operations.Tree
     Arbiter.Core.Operations.Visibility
     Arbiter.Core.Operations.Workers
+    Arbiter.Core.Sql.Claim.Admission
+    Arbiter.Core.Sql.Claim.Candidates
+    Arbiter.Core.Sql.Claim.Shape
+    Arbiter.Core.Sql.Cte
 
   build-depends:
     , aeson                            >=2.2  && <2.4
