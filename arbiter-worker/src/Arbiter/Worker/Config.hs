@@ -251,6 +251,7 @@ data BatchCallbacks m payload result = BatchCallbacks
   -- holds is reported and skipped. The handler continues.
   , ackAllWith :: [(JobRead payload, result)] -> m ()
   -- ^ 'ackAll' storing each job's result for its parent rollup or archive entry.
+  -- If a result throws, no job in the call is acked.
   , failRetry :: JobRead payload -> Text -> m ()
   -- ^ Retry with backoff, then DLQ at the job's @maxAttempts@. Fires
   -- 'Arbiter.Core.Job.Types.onJobFailure', then 'Arbiter.Core.Job.Types.onJobRetry' or

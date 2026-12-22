@@ -37,5 +37,8 @@ Worker.spawn cbs job children                    -- see Job Trees
 > A job the handler returns without settling is redelivered after its lease
 > expires, with the attempt spent.
 
+> [!NOTE]
+> If a result passed to `ackAllWith` throws, no job in the call is acked.
+
 Orville handlers: `orvilleBatchedHandler` in [arbiter-orville](../backends/orville.md).
 Every callback: [`BatchCallbacks` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html#t:BatchCallbacks).
