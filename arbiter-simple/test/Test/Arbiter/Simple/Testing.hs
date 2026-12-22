@@ -35,25 +35,34 @@ import Arbiter.Core.QueueRegistry (QueueWithResult)
 import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Arbiter.Core.Sql.Query (raw)
 import Arbiter.Test.Setup (cleanupData, setupOnce, withConn)
-import Arbiter.Worker.Config (Outcome (..), OutcomeHandler, WorkerConfig (..), workerConfig)
+import Arbiter.Worker.Config
+  ( BatchCallbacks (..)
+  , Outcome (..)
+  , OutcomeHandler
+  , WorkerConfig (..)
+  , batchedWorkerConfig
+  , transactionalWorkerConfig
+  , workerConfig
+  )
 import Arbiter.Worker.Logger (silentLogConfig)
 import Arbiter.Worker.Testing (Settled (..), drainQueue, enqueuedJobs)
-import Control.Monad (void)
+import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON, ToJSON, toJSON)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, toList, traverse_)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (isJust)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Time (UTCTime (..), addUTCTime, fromGregorian, getCurrentTime, nominalDay)
+import Data.Time (UTCTime (..), addUTCTime, diffUTCTime, fromGregorian, getCurrentTime, nominalDay)
 import Database.PostgreSQL.Simple qualified as PG
 import GHC.Generics (Generic)
+import System.IO.Unsafe (unsafePerformIO)
 import Test.Hspec (Spec, beforeAll, it, shouldBe, shouldMatchList, shouldSatisfy)
-import UnliftIO (bracket, newIORef, readIORef, writeIORef)
+import UnliftIO (IORef, bracket, newIORef, readIORef, writeIORef)
 import UnliftIO.Concurrent (threadDelay)
 
 import Arbiter.Simple (SimpleDb, createSimpleEnv, destroySimpleEnv, runSimpleDb)
@@ -138,6 +147,17 @@ logged expected = do
 leaves :: [Task] -> TaskDb ()
 leaves expected = enqueuedJobs >>= liftIO . (`shouldBe` expected) . map payload
 
+-- | A result that keeps the CPU busy for two seconds, then sets the flag. A blocking
+-- wait would be interruptible under a mask.
+slowResult :: IORef Bool -> JobRead Task -> Text
+slowResult finished job = unsafePerformIO $ do
+  start <- getCurrentTime
+  let spin = do
+        now <- getCurrentTime
+        when (diffUTCTime now start < 2) spin
+  spin
+  T.pack (show (primaryKey job)) <$ writeIORef finished True
+
 -- | Move a job's claim token, as another worker's claim does.
 moveClaim :: JobRead Task -> TaskDb ()
 moveClaim job =
@@ -169,6 +189,22 @@ spec connStr =
       void drain
       archived <- Admin.listArchiveJobs @Task 10 0
       liftIO $ map Archive.archivedResult archived `shouldBe` [Just (toJSON ("kept" :: Text))]
+
+    for_ settlingModes $ \(mode, configFor) ->
+      it ("retries a job whose unstored result throws, through " <> mode) $ withTasks $ do
+        void $ HL.insertJob (defaultJob (Finish "bad"))
+        config <- configFor (\job -> error ("bad result for " <> show (payload job)))
+        drained <- drainQueue config {logConfig = silentLogConfig}
+        liftIO $ [payload job | (job, Retrying _) <- drained] `shouldBe` [Finish "bad"]
+        leaves [Finish "bad"]
+
+    it "interrupts a slow Done result at maxJobDuration" $ withTasks $ do
+      void $ HL.insertJob (setArchiveFor (Just dayRetention) (defaultJob (Finish "slow")))
+      finished <- newIORef False
+      config <- workerConfig 1 (pure . Done . slowResult finished)
+      drained <- drainQueue config {logConfig = silentLogConfig, maxJobDuration = Just 0.5}
+      liftIO $ [payload job | (job, Retrying _) <- drained] `shouldBe` [Finish "slow"]
+      readIORef finished >>= liftIO . (`shouldBe` False)
 
     it "commits a Commit's writes with the ack" $ withTasks $ do
       void $ HL.insertJob (setArchiveFor (Just dayRetention) (defaultJob CommitWrite))
@@ -291,6 +327,21 @@ spec connStr =
       liftIO $ drained `shouldBe` [(Finish "later", Completed)]
       leaves []
   where
+    settlingModes :: [(String, (JobRead Task -> Text) -> TaskDb (WorkerConfig TaskDb Task))]
+    settlingModes =
+      [ ("Done", \result -> workerConfig 1 (pure . Done . result))
+      , ("Commit", \result -> workerConfig 1 (pure . Commit . pure . result))
+      , ("a transactional handler", \result -> transactionalWorkerConfig 1 (\_conn -> pure . result))
+      ,
+        ( "ackWith"
+        , \result -> batchedWorkerConfig 1 1 (\jobs callbacks -> for_ jobs (\job -> ackWith callbacks job (result job)))
+        )
+      ,
+        ( "ackAllWith"
+        , \result -> batchedWorkerConfig 1 1 (\jobs callbacks -> ackAllWith callbacks [(job, result job) | job <- toList jobs])
+        )
+      ]
+
     withTasks :: TaskDb a -> IO a
     withTasks body = do
       withConn connStr (cleanupData testSchema taskTable)

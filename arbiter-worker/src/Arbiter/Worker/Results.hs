@@ -3,6 +3,7 @@ module Arbiter.Worker.Results
   ( childResults
   , mergedChildResults
   , mergeChildResults
+  , evaluateJobResult
   , storeJobResult
   , storeEncodedResult
   , storeEncodedResults
@@ -12,7 +13,10 @@ import Arbiter.Core.Job.Types (JobRead, parentId, primaryKey, queueName)
 import Arbiter.Core.JobResult (EncodeJobResult, decodeJobResult, encodeJobResult)
 import Arbiter.Core.MonadArbiter (MonadArbiter, ResultOf, getSchema)
 import Arbiter.Core.Operations qualified as Ops
+import Control.DeepSeq (force)
+import Control.Exception (evaluate)
 import Control.Monad (void)
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (FromJSON, Value)
 import Data.Either (partitionEithers)
 import Data.Foldable (fold, foldMap', for_)
@@ -50,6 +54,11 @@ mergedChildResults job = do
 mergeChildResults :: (Monoid a) => Map Int64 (Either Text a) -> a
 mergeChildResults = foldMap' fold
 
+-- | Encode a result and evaluate it fully. An error inside it throws here, even when
+-- the result is stored nowhere.
+evaluateJobResult :: (EncodeJobResult result, MonadIO m) => result -> m (Maybe Value)
+evaluateJobResult = liftIO . evaluate . force . encodeJobResult
+
 -- | Store a job's result for its parent rollup. A root job's result goes on its
 -- archive entry only when its 'Arbiter.Core.Job.Types.archiveFor' is positive.
 -- The archive entry exists only after the job's ack.
@@ -58,7 +67,7 @@ storeJobResult
   => JobRead payload
   -> result
   -> m ()
-storeJobResult job = storeEncodedResult job . encodeJobResult
+storeJobResult job result = evaluateJobResult result >>= storeEncodedResult job
 
 -- | 'storeJobResult' on an already-encoded result. 'Nothing' stores nothing.
 storeEncodedResult

@@ -33,7 +33,6 @@ import Arbiter.Core.Trace
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (Value)
-import Data.Bifunctor (second)
 import Data.Foldable (traverse_)
 import Data.List (partition)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -48,7 +47,7 @@ import Arbiter.Worker.Config
 import Arbiter.Worker.Heartbeat.Guard (reclaimedReason)
 import Arbiter.Worker.Logger
 import Arbiter.Worker.Logger.Internal (jobHook, poolLog, withJobContext)
-import Arbiter.Worker.Results (storeEncodedResult, storeEncodedResults, storeJobResult)
+import Arbiter.Worker.Results (evaluateJobResult, storeEncodedResult, storeEncodedResults, storeJobResult)
 
 -- | Add a claimed batch to the pool log context.
 batchLog :: WorkerConfig m payload -> NonEmpty (Job.JobRead payload) -> LogConfig
@@ -178,7 +177,8 @@ settleOutcome statements callbacks job = \case
     settling = batchCallbacks callbacks
 
 -- | The handler's callbacks over the batch's settle operations. Each captures the
--- handler's context at the call.
+-- handler's context at the call. A result is evaluated before its settle starts, where
+-- it can fail the job and be interrupted.
 batchCallbacks
   :: (EncodeJobResult result, MonadUnliftIO m)
   => Callbacks IO (UnliftIO m) (Job.JobRead payload) (NonEmpty (Job.JobWrite payload)) Value
@@ -186,9 +186,11 @@ batchCallbacks
 batchCallbacks callbacks =
   BatchCallbacks
     { ack = ackAs Nothing
-    , ackWith = \job result -> ackAs (encodeJobResult result) job
+    , ackWith = \job result -> evaluateJobResult result >>= (`ackAs` job)
     , ackAll = \jobs -> here (\ctx -> callbackAckAll callbacks ctx (map (,Nothing) jobs))
-    , ackAllWith = \pairs -> here (\ctx -> callbackAckAll callbacks ctx (map (second encodeJobResult) pairs))
+    , ackAllWith = \pairs -> do
+        evaluated <- traverse (traverse evaluateJobResult) pairs
+        here (\ctx -> callbackAckAll callbacks ctx evaluated)
     , failRetry = failAs RetryFailure
     , failRetryAfter = \job delay -> failAs (RetryAfterFailure delay) job
     , failPermanent = failAs PermanentFailure
