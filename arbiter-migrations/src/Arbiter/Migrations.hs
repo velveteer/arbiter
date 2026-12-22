@@ -171,7 +171,7 @@ import Control.Exception (Exception (..), bracket, bracket_, catch, throwIO, try
 import Control.Monad (filterM, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Foldable (find, traverse_)
+import Data.Foldable (find, for_, traverse_)
 import Data.Int (Int32)
 import Data.List (sort)
 import Data.List.NonEmpty qualified as NE
@@ -722,13 +722,17 @@ dropQueueOn conn schemaName mode table = guarded `catch` lockRefusal
             <> "WHERE namespace.nspname = ? AND function.proname = ANY(?::text[]) AND function.pronargs = 0"
         )
         (schemaName, PGArray functions)
-      traverse_
-        (\tbl -> PG.execute conn (textQuery ("DELETE FROM " <> tbl <> " WHERE queue_name = ?")) (Only table))
-        [ arbiterQueuesTable schemaName
-        , cronSchedulesTable schemaName
-        , arbiterWorkersTable schemaName
-        , arbiterDedupWindowsTable schemaName
-        ]
+      -- A schema from an earlier version can lack one of these tables until it is migrated.
+      shared <-
+        filterM
+          relationExists
+          [ arbiterQueuesTable schemaName
+          , cronSchedulesTable schemaName
+          , arbiterWorkersTable schemaName
+          , arbiterDedupWindowsTable schemaName
+          ]
+      for_ shared $ \tbl ->
+        PG.execute conn (textQuery ("DELETE FROM " <> tbl <> " WHERE queue_name = ?")) (Only table)
       history <- map fromOnly <$> query_ conn (textQuery ("SELECT filename FROM " <> migrationTable schemaName))
       let extending = [queue | filename <- history, Just queue <- [T.stripSuffix "-create-table" filename], owns table queue]
           ownHistory filename = owns table filename && not (any (`owns` filename) extending)

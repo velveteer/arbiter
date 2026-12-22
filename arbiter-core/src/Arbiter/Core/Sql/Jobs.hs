@@ -595,24 +595,38 @@ insertJobsBatchSQL_ :: SchemaName -> TableName -> BatchSource -> Query ()
 insertJobsBatchSQL_ schemaName tableName batchSrc =
   insertJobsBatchBase schemaName tableName batchSrc ""
 
+-- | Skip a job whose key is held. Takes no lock on the job that holds it.
+skipHeldKeys :: Text
+skipHeldKeys = "DO NOTHING"
+
+-- | Update the job that holds a replace key, when it can be replaced.
+replaceHeldKeys :: SchemaName -> TableName -> Text
+replaceHeldKeys schemaName tableName =
+  let tbl = jobQueueTable schemaName tableName
+      guard = replaceableGuard tbl (jobQueueDLQTable schemaName tableName)
+      dedupSet = dedupUpdateSet tbl
+   in [text|
+        DO UPDATE SET
+          ${dedupSet}
+        WHERE EXCLUDED.dedup_strategy = 'replace'
+          AND ${guard}
+      |]
+
 -- | Batch insert with dedup and replaceable-job handling, plus a caller's @RETURNING@.
 insertJobsBatchBase :: SchemaName -> TableName -> BatchSource -> Text -> Query ()
 insertJobsBatchBase schemaName tableName batchSrc returning =
   let tbl = jobQueueTable schemaName tableName
-      dlqTbl = jobQueueDLQTable schemaName tableName
-      guard = replaceableGuard tbl dlqTbl
-      dedupSet = dedupUpdateSet tbl
       sourceRows = batchRows batchSrc
       order = batchOrder batchSrc
+      onHeldKey
+        | batchReplaces batchSrc = replaceHeldKeys schemaName tableName
+        | otherwise = skipHeldKeys
    in [sql|
         INSERT INTO ${tbl} ${sourceRows}
         WHERE (src.parent_id IS NULL
             OR EXISTS (SELECT 1 FROM ${tbl} parent WHERE parent.id = src.parent_id))
         ${order}
-        ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO UPDATE SET
-          ${dedupSet}
-        WHERE EXCLUDED.dedup_strategy = 'replace'
-          AND ${guard}
+        ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL ${onHeldKey}
         ${returning}
       |]
 

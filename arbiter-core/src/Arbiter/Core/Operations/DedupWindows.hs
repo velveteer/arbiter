@@ -34,6 +34,10 @@ data InsertedRow = InsertedRow
 -- then makes one insert of a key wait for another, and a window always has a job that
 -- started it. A window counts for the first job of its key, as it would for sequential
 -- inserts. The insert gets the jobs whose windows are not open and returns the rows.
+--
+-- When a window opens while the insert waits, the new job is deleted and its key goes
+-- again. A job with another strategy on that key can then go in, with an id after the rest
+-- of the batch.
 withDedupWindows
   :: (MonadArbiter m)
   => SchemaName
@@ -73,13 +77,21 @@ windowOf :: Job payload key queue insertedAt admission -> Maybe (Text, Int64)
 windowOf job = dedupKey job >>= dedupWindow
 
 -- | Delete the windows that have ended, returning the number deleted. Each statement
--- deletes a bounded batch, so a large backlog stays inside a statement timeout.
-purgeDedupWindows :: (MonadArbiter m) => SchemaName -> m Int64
-purgeDedupWindows schemaName = go 0
+-- deletes a bounded batch, so it stays inside a statement timeout. An insert that starts a
+-- window again waits for the whole pass, so a pass has a bounded number of statements. A
+-- larger backlog is left for the next pass.
+purgeDedupWindows :: forall m. (MonadArbiter m) => SchemaName -> m Int64
+purgeDedupWindows schemaName = go windowPurgeStatements 0
   where
-    go !total = do
+    go :: Int -> Int64 -> m Int64
+    go 0 total = pure total
+    go left !total = do
       deleted <- MA.executeStatement (Tmpl.purgeDedupWindowsSQL schemaName windowPurgeBatch)
-      if deleted < fromIntegral windowPurgeBatch then pure (total + deleted) else go (total + deleted)
+      if deleted < fromIntegral windowPurgeBatch then pure (total + deleted) else go (left - 1) (total + deleted)
+
+-- | Cap on statements in one pass.
+windowPurgeStatements :: Int
+windowPurgeStatements = 10
 
 -- | Cap on windows deleted by one statement.
 windowPurgeBatch :: Int

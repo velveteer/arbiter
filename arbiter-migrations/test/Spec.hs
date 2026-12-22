@@ -640,6 +640,11 @@ dropQueueTests connStr =
           dropQ droppedQueue >>= shouldMigrate
           queueFootprint conn droppedQueue >>= (@?= (0, 0, 0, 0))
           queueFootprint conn extendingQueue >>= (@?= migratedFootprint extendingQueue)
+    , testCase "drops a queue of a schema that has no dedup window table yet" $
+        withFreshSchema connStr dropSchema $ \conn -> do
+          migrate
+          exec conn ("DROP TABLE " <> inSchema "arbiter_dedup_windows")
+          dropQ droppedQueue >>= shouldMigrate
     , testCase "removes history from earlier versions, and none of a queue extending the name with a hyphen" $
         withFreshSchema connStr dropSchema $ \conn -> do
           let hyphenated = droppedQueue <> "-x"

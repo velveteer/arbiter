@@ -31,10 +31,13 @@ insertFrag codec value =
       values = sepBy ", " (map param (cScalar codec value))
    in [sql|(${columns}) VALUES (${values})|]
 
--- | The rows of a batch insert, and the @ORDER BY@ that goes after the caller's @WHERE@.
+-- | The rows of a batch insert.
 data BatchSource = BatchSource
   { batchRows :: Query ()
   , batchOrder :: Text
+  -- ^ The @ORDER BY@ that goes after the caller's @WHERE@
+  , batchReplaces :: Bool
+  -- ^ Whether a row can replace a queued job
   }
 
 -- | A batch source: @(c1, ...) SELECT c1, ... FROM (SELECT unnest(?::t1[]) AS c1,
@@ -46,6 +49,7 @@ batchFrag codec rows =
    in BatchSource
         { batchRows = [sql|(${columns}) SELECT ${columns} FROM (SELECT ${unnested}) src|]
         , batchOrder = ""
+        , batchReplaces = True
         }
 
 -- | One @unnest@ed array parameter per column.
@@ -74,6 +78,7 @@ keyOrderedBatchFrag tbl codec rows =
               ) src
             |]
         , batchOrder = "ORDER BY src.dedup_key, src.id"
+        , batchReplaces = True
         }
 
 columnList :: Codec s a -> Text

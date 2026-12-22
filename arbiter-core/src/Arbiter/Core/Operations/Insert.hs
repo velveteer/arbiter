@@ -21,7 +21,7 @@ import Data.List (mapAccumL)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isJust, isNothing)
+import Data.Maybe (catMaybes, isJust, isNothing, mapMaybe)
 import Data.Sequence ((|>))
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
@@ -57,7 +57,7 @@ import Arbiter.Core.Operations.DedupWindows (InsertedRow (..), windowOf, withDed
 import Arbiter.Core.Operations.Rows (payloadWrite, typedRow)
 import Arbiter.Core.Operations.Tree (lockGrowthAncestors)
 import Arbiter.Core.Sql.Groups qualified as Tmpl
-import Arbiter.Core.Sql.Insert (BatchSource, batchFrag, insertFrag, keyOrderedBatchFrag)
+import Arbiter.Core.Sql.Insert (BatchSource (..), batchFrag, insertFrag, keyOrderedBatchFrag)
 import Arbiter.Core.Sql.Jobs qualified as Tmpl
 import Arbiter.Core.Sql.Tree qualified as Tmpl
 import Arbiter.Core.Trace (currentTraceContext, stampTraceContext)
@@ -142,22 +142,22 @@ insertJobTreeLeavesStamped schemaName tableName stamp parent jobs =
 -- | The source of a batch, dedup-collapsed and stamped, under one parent.
 batchSource
   :: (JobPayload payload)
-  => InsertOrder
-  -> SchemaName
+  => SchemaName
   -> TableName
   -> TraceStamp payload
   -> Maybe Int64
   -> [JobWrite payload]
   -> BatchSource
-batchSource order schemaName tableName stamp parent jobs = case order of
-  InputOrder -> batchFrag codec sources
-  KeyOrder -> keyOrderedBatchFrag (jobQueueTable schemaName tableName) codec sources
+batchSource schemaName tableName stamp parent jobs
+  | severalKeys = (keyOrderedBatchFrag (jobQueueTable schemaName tableName) codec sources) {batchReplaces = replaces}
+  | otherwise = (batchFrag codec sources) {batchReplaces = replaces}
   where
+    replaces = any (isReplaceDuplicate . JT.dedupKey) collapsed
+    -- Two batches that insert the same keys in different orders would deadlock.
+    severalKeys = not (null (drop 1 (mapMaybe JT.dedupKey collapsed)))
+    collapsed = dedupBatch jobs
     codec = jobCodec tableName
-    sources = [internalStampedRow stamp parent Nothing False job | job <- dedupBatch jobs]
-
--- | The order a batch inserts its rows in. Ids follow the input order in both.
-data InsertOrder = InputOrder | KeyOrder
+    sources = [internalStampedRow stamp parent Nothing False job | job <- collapsed]
 
 -- | Insert a batch under one parent, returning the rows in input order.
 insertBatch
@@ -172,13 +172,11 @@ insertBatch
 insertBatch schemaName tableName stamp parent jobs =
   withDbTransaction $ inserted >>= traverse typedRow
   where
-    insertAs order =
-      MA.executeQuery . Tmpl.insertJobsBatchSQL schemaName tableName . batchSource order schemaName tableName stamp parent
+    insertSource =
+      MA.executeQuery . Tmpl.insertJobsBatchSQL schemaName tableName . batchSource schemaName tableName stamp parent
     inserted
-      | hasWindow jobs =
-          inputOrder jobs
-            <$> withDedupWindows schemaName tableName insertedRow jobs (insertAs KeyOrder)
-      | otherwise = insertAs InputOrder jobs
+      | hasWindow jobs = inputOrder jobs <$> withDedupWindows schemaName tableName insertedRow jobs insertSource
+      | otherwise = inputOrder jobs <$> insertSource jobs
 
 -- | Whether a batch has a job with a dedup window.
 hasWindow :: [JobWrite payload] -> Bool
@@ -304,10 +302,10 @@ insertJobsBatch_ schemaName tableName jobs =
       if hasWindow jobs
         then
           fmap (fromIntegral . length) . withDedupWindows schemaName tableName keysRow jobs $
-            MA.executeQuery . Tmpl.insertJobsBatchKeysSQL schemaName tableName . source KeyOrder stamp
-        else MA.executeStatement (Tmpl.insertJobsBatchSQL_ schemaName tableName (source InputOrder stamp jobs))
+            MA.executeQuery . Tmpl.insertJobsBatchKeysSQL schemaName tableName . source stamp
+        else MA.executeStatement (Tmpl.insertJobsBatchSQL_ schemaName tableName (source stamp jobs))
   where
-    source order stamp = batchSource order schemaName tableName stamp Nothing
+    source stamp = batchSource schemaName tableName stamp Nothing
     keysRow (jobId, key, sequenceNo) = InsertedRow {rowId = jobId, rowKey = key, rowIsNew = sequenceNo == 0}
 
 -- | Collapse a batch's own dedup keys in input order, matching sequential 'insertJob'

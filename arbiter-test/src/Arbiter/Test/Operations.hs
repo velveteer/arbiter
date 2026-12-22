@@ -2351,6 +2351,35 @@ operationsSpec mkMessage mkResult runM = do
       inserted <- runM env (HL.insertJobsBatch jobs)
       length inserted `shouldBe` 5
 
+    let keyed strategy key = setDedupKey (Just (strategy key)) (defaultJob (mkMessage key))
+    for_ [("IgnoreDuplicate", IgnoreDuplicate), ("ReplaceDuplicate", ReplaceDuplicate)] $ \(strategyName, strategy) -> do
+      for_
+        [("insertJobsBatch", fmap length . HL.insertJobsBatch), ("insertJobsBatch_", fmap fromIntegral . HL.insertJobsBatch_)]
+        $ \(name, insert) ->
+          it (name <> " does not deadlock on the same " <> strategyName <> " keys in opposite order") $ \env ->
+            for_ [1 .. 5 :: Int] $ \attempt -> do
+              let keys = [T.pack (show attempt <> "-" <> show n) | n <- [1 .. 2000 :: Int]]
+                  insertAll order = runM env (insert (map (keyed strategy) order)) :: IO Int
+              void $ concurrently (insertAll keys) (insertAll (reverse keys))
+              runM env (HL.countJobs @payload) `shouldReturn` fromIntegral (attempt * length keys)
+
+      it ("insertJobsBatch returns and claims " <> strategyName <> " jobs in input order") $ \env -> do
+        let names = ["c", "a", "none", "b"]
+            jobs = [if name == "none" then defaultJob (mkMessage name) else keyed strategy name | name <- names]
+        map payload <$> runM env (HL.insertJobsBatch jobs) `shouldReturn` map mkMessage names
+        map payload <$> claimJobs env 10 `shouldReturn` map mkMessage names
+
+    for_
+      [("insertJobsBatch", fmap length . HL.insertJobsBatch), ("insertJobsBatch_", fmap fromIntegral . HL.insertJobsBatch_)]
+      $ \(name, insert) -> do
+        it (name <> " does not lock the queued job of a key it skips") $ \env -> do
+          void $ runM env (HL.insertJob (keyed IgnoreDuplicate "held"))
+          [held] <- claimJobs env 1
+          let skipThenAck = do
+                void (insert [keyed IgnoreDuplicate "held", keyed IgnoreDuplicate "other"])
+                liftIO (timeout 2_000_000 (runM env (void (HL.ackJob held))))
+          runM env (withDbTransaction skipThenAck) `shouldReturn` Just ()
+
     it "batch insert with IgnoreDuplicate skips conflicts" $ \env -> do
       -- Pre-insert a job with a dedup key
       let existingJob =
