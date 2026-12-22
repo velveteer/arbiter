@@ -65,7 +65,7 @@ import Arbiter.Core.Job.Schema
   )
 import Arbiter.Core.Job.Types (JobRead, JobStatus, Stored, jobStatusToText)
 import Arbiter.Core.Sql.Groups (settleGroupLocksCte)
-import Arbiter.Core.Sql.Insert (BatchSource (..))
+import Arbiter.Core.Sql.Insert (BatchSource (..), OnHeldKey (..))
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, mwhen, raw, rows, sepBy)
 import Arbiter.Core.Sql.Tree (wakeParentCte)
@@ -595,13 +595,10 @@ insertJobsBatchSQL_ :: SchemaName -> TableName -> BatchSource -> Query ()
 insertJobsBatchSQL_ schemaName tableName batchSrc =
   insertJobsBatchBase schemaName tableName batchSrc ""
 
--- | Skip a job whose key is held. Takes no lock on the job that holds it.
-skipHeldKeys :: Text
-skipHeldKeys = "DO NOTHING"
-
--- | Update the job that holds a replace key, when it can be replaced.
-replaceHeldKeys :: SchemaName -> TableName -> Text
-replaceHeldKeys schemaName tableName =
+-- | The conflict action for a held dedup key.
+heldKeyAction :: SchemaName -> TableName -> OnHeldKey -> Text
+heldKeyAction _ _ SkipRow = "DO NOTHING"
+heldKeyAction schemaName tableName ReplaceJob =
   let tbl = jobQueueTable schemaName tableName
       guard = replaceableGuard tbl (jobQueueDLQTable schemaName tableName)
       dedupSet = dedupUpdateSet tbl
@@ -618,9 +615,7 @@ insertJobsBatchBase schemaName tableName batchSrc returning =
   let tbl = jobQueueTable schemaName tableName
       sourceRows = batchRows batchSrc
       order = batchOrder batchSrc
-      onHeldKey
-        | batchReplaces batchSrc = replaceHeldKeys schemaName tableName
-        | otherwise = skipHeldKeys
+      onHeldKey = heldKeyAction schemaName tableName (batchOnHeldKey batchSrc)
    in [sql|
         INSERT INTO ${tbl} ${sourceRows}
         WHERE (src.parent_id IS NULL

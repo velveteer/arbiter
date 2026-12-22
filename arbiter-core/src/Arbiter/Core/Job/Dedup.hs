@@ -35,9 +35,10 @@ data DedupKey
     -- parent, has children, or is a suspended finalizer. Children in the DLQ count.
     ReplaceDuplicate Text
   | -- | Skip if the main queue table holds a job with this key, or if a job with this key
-    -- was inserted with a window that is still open. The window is rounded up to whole
-    -- seconds and limited to between 1 second and 100 years. It starts at the insert and stays open when the job completes,
-    -- fails or is cancelled. The other strategies do not read it.
+    -- was inserted with a window that is still open. The window starts at the insert and
+    -- stays open when the job completes, fails or is cancelled. It is rounded up to whole
+    -- seconds, from 1 second to 100 years. The other strategies do not read it, so use one
+    -- strategy for a key.
     IgnoreWithin NominalDiffTime Text
   deriving stock (Eq, Generic, Show)
 

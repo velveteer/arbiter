@@ -11,6 +11,7 @@ module Arbiter.Core.Sql.Insert
   , batchFrag
   , keyOrderedBatchFrag
   , BatchSource (..)
+  , OnHeldKey (..)
   , RowEdit (..)
   , rowEdit
   , editJoin
@@ -36,20 +37,26 @@ data BatchSource = BatchSource
   { batchRows :: Query ()
   , batchOrder :: Text
   -- ^ The @ORDER BY@ that goes after the caller's @WHERE@
-  , batchReplaces :: Bool
-  -- ^ Whether a row can replace a queued job
+  , batchOnHeldKey :: OnHeldKey
   }
+
+-- | What a batch insert does with a row whose dedup key a queued job holds.
+data OnHeldKey
+  = -- | Skip every such row. Takes no lock on the queued job.
+    SkipRow
+  | -- | Update the queued job when the row's strategy is replace. Skip any other row.
+    ReplaceJob
 
 -- | A batch source: @(c1, ...) SELECT c1, ... FROM (SELECT unnest(?::t1[]) AS c1,
 -- ...) src@ with one array parameter per column, from 'cArray'.
-batchFrag :: Codec s a -> [s] -> BatchSource
-batchFrag codec rows =
+batchFrag :: OnHeldKey -> Codec s a -> [s] -> BatchSource
+batchFrag onHeldKey codec rows =
   let columns = columnList codec
       unnested = unnestedColumns codec rows
    in BatchSource
         { batchRows = [sql|(${columns}) SELECT ${columns} FROM (SELECT ${unnested}) src|]
         , batchOrder = ""
-        , batchReplaces = True
+        , batchOnHeldKey = onHeldKey
         }
 
 -- | One @unnest@ed array parameter per column.
@@ -62,8 +69,8 @@ unnestedColumns codec rows = sepBy ", " (zipWith unnestCol (cColumns codec) (cAr
 
 -- | 'batchFrag' that inserts in dedup key order, so two batches cannot deadlock on their
 -- keys. The ids still follow the input order. Takes the queue table.
-keyOrderedBatchFrag :: Text -> Codec s a -> [s] -> BatchSource
-keyOrderedBatchFrag tbl codec rows =
+keyOrderedBatchFrag :: Text -> OnHeldKey -> Codec s a -> [s] -> BatchSource
+keyOrderedBatchFrag tbl onHeldKey codec rows =
   let columns = columnList codec
       unnested = unnestedColumns codec rows
       idSequence = "pg_get_serial_sequence(" <> textLiteral tbl <> ", 'id')::regclass"
@@ -78,7 +85,7 @@ keyOrderedBatchFrag tbl codec rows =
               ) src
             |]
         , batchOrder = "ORDER BY src.dedup_key, src.id"
-        , batchReplaces = True
+        , batchOnHeldKey = onHeldKey
         }
 
 columnList :: Codec s a -> Text

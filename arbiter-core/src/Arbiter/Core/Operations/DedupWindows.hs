@@ -9,7 +9,6 @@ module Arbiter.Core.Operations.DedupWindows
 import Control.Monad (void)
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 
@@ -28,15 +27,17 @@ data InsertedRow = InsertedRow
   -- ^ Not a job that a replace key updated in place
   }
 
--- | Insert jobs under their dedup windows. Run it in a transaction.
+-- | Insert jobs under their dedup windows, returning the rows that @insert@ returns. Run it
+-- in a transaction.
 --
--- A job goes in first, and its window starts after. The unique index on the dedup key
--- then makes one insert of a key wait for another, and a window always has a job that
--- started it. A window counts for the first job of its key, as it would for sequential
--- inserts. The insert gets the jobs whose windows are not open and returns the rows.
+-- 1. Read the open windows, and leave out the jobs that they refuse.
+-- 2. Insert the other jobs. The unique index on the dedup key makes one insert of a key
+--    wait for another.
+-- 3. Start a window for each new job that sets one.
+-- 4. A window that opened while the insert waited cannot start again. Delete the job and
+--    repeat for the jobs with its key. Step 1 then sees the window.
 --
--- When a window opens while the insert waits, the new job is deleted and its key goes
--- again. A job with another strategy on that key can then go in, with an id after the rest
+-- A job with another strategy on that key can go in at step 4, with an id after the rest
 -- of the batch.
 withDedupWindows
   :: (MonadArbiter m)
@@ -47,30 +48,52 @@ withDedupWindows
   -> ([JobWrite payload] -> m [row])
   -> m [row]
 withDedupWindows schemaName tableName describe jobs insert
-  | Map.null wanted = insert jobs
+  | Map.null windows = insert jobs
   | otherwise = do
-      open <- Set.fromList . map fst <$> MA.executeQuery (Tmpl.openDedupWindowsSQL schemaName tableName (Map.keys wanted))
-      let admitted = filter (maybe True ((`Set.notMember` open) . fst) . windowOf) jobs
-      inserted <- if null admitted then pure [] else insert admitted
-      let new = Map.fromList [(key, rowId row) | row <- map describe inserted, rowIsNew row, Just key <- [rowKey row]]
-          starting = (wanted `Map.withoutKeys` open) `Map.restrictKeys` Map.keysSet new
-      started <-
-        if Map.null starting
-          then pure Set.empty
-          else Set.fromList <$> MA.executeQuery (Tmpl.startDedupWindowsSQL schemaName tableName (Map.toAscList starting))
-      -- A window opened while the insert waited. Its key goes again, and now sees it.
-      let late = (new `Map.restrictKeys` Map.keysSet starting) `Map.withoutKeys` started
-          isLate = maybe False (`Map.member` late)
-      if Map.null late
-        then pure inserted
+      open <- readOpen
+      rows <- insertAny (filter (not . refusedBy open) jobs)
+      let newJobs = newJobIds (map describe rows)
+          -- A key with an open window can have a new job of another strategy.
+          starting = (windows `Map.withoutKeys` open) `Map.restrictKeys` Map.keysSet newJobs
+      started <- startWindows starting
+      let lost = Map.keysSet starting `Set.difference` started
+          isLost = maybe False (`Set.member` lost)
+      if Set.null lost
+        then pure rows
         else do
-          void $ MA.executeStatement (Tmpl.deleteInsertedJobsSQL schemaName tableName (Map.elems late))
-          again <- withDedupWindows schemaName tableName describe (filter (isLate . keyOf) jobs) insert
-          pure (filter (not . isLate . rowKey . describe) inserted <> again)
+          deleteJobs (Map.elems (newJobs `Map.restrictKeys` lost))
+          again <- withDedupWindows schemaName tableName describe (filter (isLost . keyOf) jobs) insert
+          pure (filter (not . isLost . rowKey . describe) rows <> again)
   where
-    keyOf = fmap dedupKeyText . dedupKey
-    wanted = Map.mapMaybe id (Map.fromListWith (\_ earliest -> earliest) (mapMaybe keyed jobs))
-    keyed job = (\dedup -> (dedupKeyText dedup, snd <$> dedupWindow dedup)) <$> dedupKey job
+    windows = firstWindows jobs
+    refusedBy open = maybe False ((`Set.member` open) . fst) . windowOf
+
+    readOpen =
+      Set.fromList . map fst <$> MA.executeQuery (Tmpl.openDedupWindowsSQL schemaName tableName (Map.keys windows))
+
+    insertAny [] = pure []
+    insertAny admitted = insert admitted
+
+    startWindows starting
+      | Map.null starting = pure Set.empty
+      | otherwise =
+          Set.fromList <$> MA.executeQuery (Tmpl.startDedupWindowsSQL schemaName tableName (Map.toAscList starting))
+
+    deleteJobs = void . MA.executeStatement . Tmpl.deleteInsertedJobsSQL schemaName tableName
+
+-- | The window length of each key, in seconds. The first job of a key decides, as it would
+-- for sequential inserts. A key whose first job sets no window is absent.
+firstWindows :: [JobWrite payload] -> Map.Map Text Int64
+firstWindows jobs = Map.mapMaybe id (Map.fromListWith (\_ earliest -> earliest) lengths)
+  where
+    lengths = [(key, snd <$> windowOf job) | job <- jobs, Just key <- [keyOf job]]
+
+-- | The id of each new row, by dedup key.
+newJobIds :: [InsertedRow] -> Map.Map Text Int64
+newJobIds rows = Map.fromList [(key, rowId row) | row <- rows, rowIsNew row, Just key <- [rowKey row]]
+
+keyOf :: Job payload key queue insertedAt admission -> Maybe Text
+keyOf = fmap dedupKeyText . dedupKey
 
 -- | The dedup key and window length of a job that sets one.
 windowOf :: Job payload key queue insertedAt admission -> Maybe (Text, Int64)

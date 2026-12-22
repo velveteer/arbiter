@@ -59,7 +59,7 @@ import Arbiter.Core.Operations.Rows (payloadWrite, typedRow)
 import Arbiter.Core.Operations.Tree (lockGrowthAncestors)
 import Arbiter.Core.Sql.DedupWindows qualified as Tmpl
 import Arbiter.Core.Sql.Groups qualified as Tmpl
-import Arbiter.Core.Sql.Insert (BatchSource (..), batchFrag, insertFrag, keyOrderedBatchFrag)
+import Arbiter.Core.Sql.Insert (BatchSource, OnHeldKey (..), batchFrag, insertFrag, keyOrderedBatchFrag)
 import Arbiter.Core.Sql.Jobs qualified as Tmpl
 import Arbiter.Core.Sql.Tree qualified as Tmpl
 import Arbiter.Core.Trace (currentTraceContext, stampTraceContext)
@@ -151,10 +151,10 @@ batchSource
   -> [JobWrite payload]
   -> BatchSource
 batchSource schemaName tableName stamp parent jobs
-  | severalKeys = (keyOrderedBatchFrag (jobQueueTable schemaName tableName) codec sources) {batchReplaces = replaces}
-  | otherwise = (batchFrag codec sources) {batchReplaces = replaces}
+  | severalKeys = keyOrderedBatchFrag (jobQueueTable schemaName tableName) onHeldKey codec sources
+  | otherwise = batchFrag onHeldKey codec sources
   where
-    replaces = any (isReplaceDuplicate . JT.dedupKey) collapsed
+    onHeldKey = if any (isReplaceDuplicate . JT.dedupKey) collapsed then ReplaceJob else SkipRow
     -- Two batches that insert the same keys in different orders would deadlock.
     severalKeys = not (null (drop 1 (mapMaybe JT.dedupKey collapsed)))
     collapsed = dedupBatch jobs
