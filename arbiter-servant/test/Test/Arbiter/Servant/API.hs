@@ -976,7 +976,7 @@ spec connStr = do
               "/api/queues/arbiter_servant_test/dlq-retention"
               [("Content-Type", "application/json")]
               (encode (body :: Value))
-          storedRetention = liftIO (fmap Q.dlqRetention <$> runSimpleDb mkEnv (HL.getQueue "arbiter_servant_test"))
+          storedRetention = liftIO (fmap Q.dlqRetention <$> runSimpleDb mkEnv (HL.getQueue @ServantTestPayload))
       retention [aesonQQ|{ "dlqRetentionSeconds": 3600 }|] `shouldRespondWith` 204
       storedRetention >>= liftIO . (`shouldBe` Just (Just 3600))
       retention [aesonQQ|{ "dlqRetentionSeconds": null }|] `shouldRespondWith` 204

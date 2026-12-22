@@ -1,7 +1,7 @@
 # Deduplication
 
 ```haskell
--- a webhook delivered twice charges once
+-- a webhook delivered again while the charge is queued or running adds no second job
 charge = Arb.defaultJob (ChargeOrder orderId)
   & Arb.setDedupKey (Just $ Arb.IgnoreDuplicate ("charge-" <> orderIdText))
 
@@ -14,4 +14,5 @@ mJob <- Arb.insertJob sync
 ```
 
 - Keys are scoped to one queue.
-- A job in the DLQ or the archive releases its key.
+- A job releases its key when it completes or moves to the DLQ. A later insert
+  with the same key runs again, so make a handler that must run once idempotent.

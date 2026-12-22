@@ -163,7 +163,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
       it "purges DLQ jobs past the queue's retention" $ \env -> do
         deadLetterAged env "dlq-aged"
-        runM env (HL.setQueueDLQRetention table (Just 3600))
+        runM env (HL.setQueueDLQRetention @payload (Just 3600))
         purgedRef <- newIORef (0 :: Int64)
         let report operation count = when (operation == PurgeDLQ) (liftIO (writeIORef purgedRef count))
 
@@ -187,7 +187,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         runM env $ do
           runCommand ("INSERT INTO " <> otherDLQ <> " SELECT * FROM " <> ownDLQ)
           runCommand ("DELETE FROM " <> ownDLQ)
-          HL.setQueueDLQRetention other (Just 3600)
+          Ops.setQueueDLQRetention schema other (Just 3600)
 
         failed <- runM env (runMaintenancePass silentLogConfig everyPass)
         failed `shouldBe` []

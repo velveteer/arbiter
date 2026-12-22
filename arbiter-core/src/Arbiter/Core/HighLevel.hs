@@ -1328,23 +1328,24 @@ listWorkers queue liveSecs = onSchema $ \schemaName -> Ops.listWorkers schemaNam
 sweepStaleWorkers :: (MonadArbiter m) => m Int64
 sweepStaleWorkers = onSchema Ops.sweepStaleWorkers
 
--- | Ensure a queue's row exists.
-ensureQueue :: (MonadArbiter m) => Text -> m Int64
-ensureQueue queue = onSchema $ \schemaName -> Ops.ensureQueue schemaName queue
+-- | Ensure the queue's row exists.
+ensureQueue :: forall payload m. (QueueOperation m payload) => m Int64
+ensureQueue = onQueue @payload Ops.ensureQueue
 
--- | Set a queue's pause flag and notify its workers.
-setQueuePaused :: (MonadArbiter m) => Text -> Bool -> m Int64
-setQueuePaused queue paused = onSchema $ \schemaName -> Ops.setQueuePaused schemaName queue paused
+-- | Set the queue's pause flag and notify its workers.
+setQueuePaused :: forall payload m. (QueueOperation m payload) => Bool -> m Int64
+setQueuePaused paused = onQueue @payload $ \schemaName tableName -> Ops.setQueuePaused schemaName tableName paused
 
 -- | Set the age in seconds at which the reaper purges the queue's DLQ jobs, creating
 -- the queue's row if missing. 'Nothing' keeps them. The retention must be positive.
 -- Every pool and server sharing the schema applies it.
-setQueueDLQRetention :: (MonadArbiter m) => Text -> Maybe NominalDiffTime -> m ()
-setQueueDLQRetention queue retention = onSchema $ \schemaName -> Ops.setQueueDLQRetention schemaName queue retention
+setQueueDLQRetention :: forall payload m. (QueueOperation m payload) => Maybe NominalDiffTime -> m ()
+setQueueDLQRetention retention =
+  onQueue @payload $ \schemaName tableName -> Ops.setQueueDLQRetention schemaName tableName retention
 
--- | Get one queue's row.
-getQueue :: (MonadArbiter m) => Text -> m (Maybe QueueRow)
-getQueue queue = onSchema $ \schemaName -> Ops.getQueue schemaName queue
+-- | Get the queue's row. 'Nothing' when no setting has created one.
+getQueue :: forall payload m. (QueueOperation m payload) => m (Maybe QueueRow)
+getQueue = onQueue @payload Ops.getQueue
 
 -- | List the queue rows, ordered by queue name.
 listQueues :: (MonadArbiter m) => m [QueueRow]

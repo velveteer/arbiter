@@ -32,8 +32,8 @@ _ <- Arb.deleteDLQJobsBatch @OrderPayload dlqIds
 
 ```haskell
 -- Entries stay until retried or deleted. Purge them after 30 days.
-Arb.setQueueDLQRetention "order_queue" (Just (30 * 86400))
-Arb.setQueueDLQRetention "order_queue" Nothing  -- keep entries forever
+Arb.setQueueDLQRetention @OrderPayload (Just (30 * 86400))
+Arb.setQueueDLQRetention @OrderPayload Nothing  -- keep entries forever
 ```
 
 ## Retrying With a New Payload

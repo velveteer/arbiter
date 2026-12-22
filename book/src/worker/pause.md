@@ -2,8 +2,8 @@
 
 ```haskell
 -- Hold the email queue during a vendor outage
-_ <- Arb.setQueuePaused "email_queue" True
-_ <- Arb.setQueuePaused "email_queue" False
+_ <- Arb.setQueuePaused @EmailPayload True
+_ <- Arb.setQueuePaused @EmailPayload False
 
 -- Pause one pool
 _ <- Arb.setWorkerPaused (Worker.workerId emailConfig) True

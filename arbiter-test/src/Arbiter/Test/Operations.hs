@@ -5595,7 +5595,7 @@ operationsSpec mkMessage mkResult runM = do
                 [pval CInt8 jobId]
         purge env retention =
           runM env $ do
-            traverse_ (HL.setQueueDLQRetention (HL.queueTable @payload @m) . Just) retention
+            traverse_ (HL.setQueueDLQRetention @payload . Just) retention
             schemaName <- getSchema
             Ops.purgeDLQ schemaName [HL.queueTable @payload @m]
 
@@ -5634,19 +5634,19 @@ operationsSpec mkMessage mkResult runM = do
       length <$> dlqAll env `shouldReturn` 1
 
     it "stores the retention on the queue's row" $ \env -> do
-      runM env (HL.setQueueDLQRetention (HL.queueTable @payload @m) (Just 86400))
-      (>>= HL.dlqRetention) <$> runM env (HL.getQueue (HL.queueTable @payload @m)) `shouldReturn` Just 86400
-      runM env (HL.setQueueDLQRetention (HL.queueTable @payload @m) Nothing)
-      (>>= HL.dlqRetention) <$> runM env (HL.getQueue (HL.queueTable @payload @m)) `shouldReturn` Nothing
+      runM env (HL.setQueueDLQRetention @payload (Just 86400))
+      (>>= HL.dlqRetention) <$> runM env (HL.getQueue @payload) `shouldReturn` Just 86400
+      runM env (HL.setQueueDLQRetention @payload Nothing)
+      (>>= HL.dlqRetention) <$> runM env (HL.getQueue @payload) `shouldReturn` Nothing
 
     it "rejects a retention that is not positive" $ \env ->
-      runM env (HL.setQueueDLQRetention (HL.queueTable @payload @m) (Just 0)) `shouldThrow` anyException
+      runM env (HL.setQueueDLQRetention @payload (Just 0)) `shouldThrow` anyException
 
   describe "schemaQueues" $ do
     it "keeps the given and registered queues whose tables exist" $ \env -> do
       let table = HL.queueTable @payload @m
-      void $ runM env (HL.ensureQueue table)
-      void $ runM env (HL.ensureQueue "no_such_queue")
+      void $ runM env (HL.ensureQueue @payload)
+      void $ runM env (getSchema >>= \schemaName -> Ops.ensureQueue schemaName "no_such_queue")
       runM env (getSchema >>= \schemaName -> Ops.schemaQueues schemaName []) `shouldReturn` [table]
       runM env (getSchema >>= \schemaName -> Ops.schemaQueues schemaName ["registry_only"])
         `shouldReturn` [table]
