@@ -114,7 +114,26 @@ library
     Arbiter.RateLimit
 
   other-modules:
+    Arbiter.Core.Operations.Ack
+    Arbiter.Core.Operations.Archive
+    Arbiter.Core.Operations.Claim
+    Arbiter.Core.Operations.Concurrency
+    Arbiter.Core.Operations.Cron
+    Arbiter.Core.Operations.DLQ
     Arbiter.Core.Operations.Gates
+    Arbiter.Core.Operations.Groups
+    Arbiter.Core.Operations.Insert
+    Arbiter.Core.Operations.Jobs
+    Arbiter.Core.Operations.Lifecycle
+    Arbiter.Core.Operations.Queues
+    Arbiter.Core.Operations.RateLimit
+    Arbiter.Core.Operations.Reaper
+    Arbiter.Core.Operations.Results
+    Arbiter.Core.Operations.Rows
+    Arbiter.Core.Operations.Stats
+    Arbiter.Core.Operations.Sweep
+    Arbiter.Core.Operations.Tree
+    Arbiter.Core.Operations.Visibility
     Arbiter.Core.Operations.Workers
 
   build-depends:

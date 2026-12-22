@@ -1,0 +1,282 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | Job insertion, single, batched and as tree nodes.
+module Arbiter.Core.Operations.Insert
+  ( TraceStamp
+  , traceStamp
+  , insertJobTreeNodeStamped
+  , insertJobTreeLeavesStamped
+  , spawnChildren
+  , insertJob
+  , insertJobsBatch
+  , insertJobsBatch_
+  ) where
+
+import Control.Monad (void, when)
+import Control.Monad.IO.Class (MonadIO, liftIO)
+import Data.Aeson (Value)
+import Data.Foldable (toList)
+import Data.Int (Int64)
+import Data.List.NonEmpty (NonEmpty (..))
+import Data.List.NonEmpty qualified as NE
+import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes, isJust)
+import Data.Sequence ((|>))
+import Data.Sequence qualified as Seq
+import Data.Set qualified as Set
+import Data.Text (Text)
+
+import Arbiter.Core.Codec (JobWriteSource (..), jobCodec)
+import Arbiter.Core.Enum (showText)
+import Arbiter.Core.Exceptions
+  ( JobException (..)
+  , JobRetryableException (..)
+  , throwInternal
+  , throwJobGoneIds
+  , throwScopedFailure
+  )
+import Arbiter.Core.Job.Dedup (isReplaceDuplicate)
+import Arbiter.Core.Job.Schema (SchemaName, TableName)
+import Arbiter.Core.Job.Types
+  ( JobPayload
+  , JobRead
+  , JobWrite
+  , claimSeq
+  , claimedBy
+  , dedupParts
+  , groupKey
+  , isRollup
+  , primaryKey
+  )
+import Arbiter.Core.Job.Types qualified as JT
+import Arbiter.Core.Job.Types.Internal (JobRecord (..))
+import Arbiter.Core.MonadArbiter (MonadArbiter, withDbTransaction)
+import Arbiter.Core.MonadArbiter qualified as MA
+import Arbiter.Core.Operations.Rows (payloadWrite, typedRow)
+import Arbiter.Core.Operations.Tree (lockGrowthAncestors)
+import Arbiter.Core.Sql.Groups qualified as Tmpl
+import Arbiter.Core.Sql.Insert (batchFrag, insertFrag)
+import Arbiter.Core.Sql.Jobs qualified as Tmpl
+import Arbiter.Core.Sql.Query qualified as Q
+import Arbiter.Core.Sql.Tree qualified as Tmpl
+import Arbiter.Core.Trace (currentTraceContext, stampTraceContext)
+
+-- | What an insert path puts on its jobs, carrying the ambient trace context.
+type TraceStamp payload = JobWrite payload -> JobWrite payload
+
+-- | The stamp for the context in scope. One read covers every job inserted under it.
+traceStamp :: (MonadIO m) => m (TraceStamp payload)
+traceStamp = stampTraceContext <$> liftIO currentTraceContext
+
+internalStampedRow
+  :: (JobPayload payload)
+  => TraceStamp payload
+  -> Maybe Int64
+  -> Maybe Value
+  -> Bool
+  -> JobWrite payload
+  -> JobWriteSource payload
+internalStampedRow stamp parent state suspended job =
+  let stamped = stamp job
+      (encoded, derived) = payloadWrite (JT.payload stamped)
+   in JobWriteSource
+        { sourceJob = stamped
+        , sourceEncoded = encoded
+        , sourceColumns = derived
+        , sourceParentId = parent
+        , sourceParentState = state
+        , sourceSuspended = suspended
+        }
+
+-- | Internal tree insertion path for engine-owned parent and suspension state.
+insertJobTreeNodeStamped
+  :: forall m payload
+   . (JobPayload payload, MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> TraceStamp payload
+  -> Maybe Int64
+  -> Maybe Value
+  -> Bool
+  -> JobWrite payload
+  -> m (Maybe (JobRead payload))
+insertJobTreeNodeStamped schemaName tableName stamp parent state suspended job =
+  insertJobSource schemaName tableName (internalStampedRow stamp parent state suspended job)
+
+insertJobSource
+  :: forall m payload
+   . (MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> JobWriteSource payload
+  -> m (Maybe (JobRead payload))
+insertJobSource schemaName tableName source = do
+  let job = sourceJob source
+      valuesFrag = insertFrag (jobCodec tableName) source
+      query
+        | isReplaceDuplicate (JT.dedupKey job) = Tmpl.insertJobReplaceSQL schemaName tableName valuesFrag
+        | otherwise = Tmpl.insertJobSQL schemaName tableName valuesFrag
+
+  withDbTransaction $
+    MA.executeQuery query >>= \case
+      raw : _ -> pure (Just raw {payload = JT.payload job})
+      []
+        | isJust (JT.dedupKey job) -> pure Nothing
+        | otherwise -> throwInternal "insertJob: No rows returned from INSERT"
+
+-- | Batch-insert direct tree leaves under one parent.
+insertJobTreeLeavesStamped
+  :: forall m payload
+   . (JobPayload payload, MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> TraceStamp payload
+  -> Int64
+  -> [JobWrite payload]
+  -> m [JobRead payload]
+insertJobTreeLeavesStamped _ _ _ _ [] = pure []
+insertJobTreeLeavesStamped schemaName tableName stamp parent jobs =
+  insertBatchSource schemaName tableName (batchSource tableName stamp (Just parent) jobs)
+
+-- | The @VALUES@ source of a batch, dedup-collapsed and stamped, under one parent.
+batchSource
+  :: (JobPayload payload)
+  => TableName
+  -> TraceStamp payload
+  -> Maybe Int64
+  -> [JobWrite payload]
+  -> Q.Query ()
+batchSource tableName stamp parent = stampedRowsSource tableName stamp parent . dedupBatch
+
+-- | The @VALUES@ source of rows the caller has already deduped, stamped, under one parent.
+stampedRowsSource
+  :: (JobPayload payload)
+  => TableName
+  -> TraceStamp payload
+  -> Maybe Int64
+  -> [JobWrite payload]
+  -> Q.Query ()
+stampedRowsSource tableName stamp parent jobs =
+  batchFrag (jobCodec tableName) [internalStampedRow stamp parent Nothing False job | job <- jobs]
+
+insertBatchSource
+  :: forall m payload
+   . (JobPayload payload, MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> Q.Query ()
+  -> m [JobRead payload]
+insertBatchSource schemaName tableName batchSrc =
+  withDbTransaction $
+    MA.executeQuery (Tmpl.insertJobsBatchSQL schemaName tableName batchSrc) >>= traverse typedRow
+
+-- | Insert children under a job this worker holds, making it a rollup finalizer.
+-- Settle it in the same transaction: the worker acks it after a transactional handler, a
+-- batched handler acks it through its callbacks, and any other caller acks it with 'ackJob'.
+spawnChildren
+  :: forall m payload
+   . (JobPayload payload, MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> JobRead payload
+  -> NonEmpty (JobWrite payload)
+  -> m (NonEmpty (JobRead payload))
+spawnChildren schemaName tableName job children = withDbTransaction $ do
+  lockGrowthAncestors schemaName tableName [jobId]
+  marked <- MA.executeStatement (Tmpl.beginSpawnSQL schemaName tableName jobId (claimSeq job))
+  when (marked == 0) refuseSpawn
+  when (Set.size groups > 1)
+    $ void
+    $ MA.executeStatement (Tmpl.lockGroupKeysSQL schemaName tableName (Set.toAscList groups))
+  -- A job with no previous round has no children, so neither statement can match.
+  when (isRollup job) $ do
+    void $ MA.executeStatement (Tmpl.deleteResultsByParentSQL schemaName tableName jobId)
+    void $ MA.executeStatement (Tmpl.detachDLQChildrenSQL schemaName tableName jobId)
+  stamp <- traceStamp
+  let writes = dedupBatch (toList children)
+  inserted <- insertBatchSource schemaName tableName (stampedRowsSource tableName stamp (Just jobId) writes)
+  let missing = length writes - length inserted
+  case NE.nonEmpty inserted of
+    Just spawned | missing == 0 -> pure spawned
+    _ ->
+      scopedRetry $
+        "spawnChildren: "
+          <> showText missing
+          <> " of "
+          <> showText (length writes)
+          <> " children of job "
+          <> showText jobId
+          <> " hit a dedup conflict"
+  where
+    jobId = primaryKey job
+    groups = Set.fromList (catMaybes (groupKey job : map JT.groupKey (toList children)))
+
+    scopedRetry :: forall a. Text -> m a
+    scopedRetry msg = throwScopedFailure (Retryable (JobRetryableException msg Nothing)) [jobId]
+
+    refuseSpawn :: m ()
+    refuseSpawn = do
+      alreadySpawned <- MA.queryAny (Tmpl.spawnedAlreadySQL schemaName tableName jobId (claimSeq job))
+      if alreadySpawned && isJust (claimedBy job)
+        then
+          scopedRetry $
+            "spawnChildren: job " <> showText jobId <> " already spawned children in this round"
+        else throwJobGoneIds "no longer claimed by this worker" [jobId]
+
+-- | Insert a job, returning it with its database-generated fields. 'Nothing' when an
+-- @IgnoreDuplicate@ key already exists, or a @ReplaceDuplicate@ one names a job that is
+-- in flight (claimed under a live lease), force-cancel-flagged, has a different parent,
+-- has children (DLQ children count), or is a suspended finalizer. Parent and rollup state
+-- come from 'Arbiter.Core.JobTree.insertJobTree'.
+insertJob
+  :: forall m payload
+   . (JobPayload payload, MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> JobWrite payload
+  -> m (Maybe (JobRead payload))
+insertJob schemaName tableName job =
+  traceStamp >>= \stamp -> insertJobSource schemaName tableName (internalStampedRow stamp Nothing Nothing False job)
+
+-- | 'insertJob' over a batch in one round trip, returning the jobs inserted or
+-- replaced. Jobs sharing a dedup key within the batch collapse the way
+-- sequential 'insertJob' calls would.
+insertJobsBatch
+  :: forall m payload
+   . (JobPayload payload, MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> [JobWrite payload]
+  -- ^ Jobs to insert
+  -> m [JobRead payload]
+insertJobsBatch _ _ [] = pure []
+insertJobsBatch schemaName tableName jobs =
+  traceStamp >>= \stamp -> insertBatchSource schemaName tableName (batchSource tableName stamp Nothing jobs)
+
+-- | 'insertJobsBatch' discarding the rows, returning the rows affected, dedup replacements included.
+insertJobsBatch_
+  :: forall m payload
+   . (JobPayload payload, MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> [JobWrite payload]
+  -> m Int64
+insertJobsBatch_ _ _ [] = pure 0
+insertJobsBatch_ schemaName tableName jobs =
+  traceStamp >>= \stamp ->
+    withDbTransaction $
+      MA.executeStatement (Tmpl.insertJobsBatchSQL_ schemaName tableName (batchSource tableName stamp Nothing jobs))
+
+-- | Collapse a batch's own dedup keys in input order, matching sequential 'insertJob'
+-- calls. An ignore key keeps its first job, a replace key its last, and a replace
+-- anywhere in a key's run wins over the ignores.
+dedupBatch :: [JobWrite payload] -> [JobWrite payload]
+dedupBatch = toList . snd . foldl' step (Map.empty, Seq.empty)
+  where
+    step (!seen, !rows) job = case fst (dedupParts (JT.dedupKey job)) of
+      Nothing -> (seen, rows |> job)
+      Just key -> case Map.lookup key seen of
+        Nothing -> (Map.insert key (Seq.length rows) seen, rows |> job)
+        Just idx
+          | isReplaceDuplicate (JT.dedupKey job) -> (seen, Seq.update idx job rows)
+          | otherwise -> (seen, rows)
