@@ -48,9 +48,11 @@ A payload with no schedules derives `HasCron` through `Defaults`.
 Declare a default, then override it at startup, after migrations. A bad expression returns `Left`.
 
 ```haskell
+import Arbiter.Core.Admin qualified as Admin
+
 -- expression :: Text, read from the env var
 Worker.updateCronScheduleChecked "nightly-report"
-  Arb.unchangedCronSchedule {Arb.patchExpression = Just (Just expression)}
+  Admin.unchangedCronSchedule {Admin.patchExpression = Just (Just expression)}
 ```
 
 ## Removing a Schedule

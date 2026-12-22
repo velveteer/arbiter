@@ -1,24 +1,25 @@
 # Dead-Letter Queue
 
 ```haskell
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Job.DLQ qualified as DLQ
 
 -- A job lands here after its last attempt or a throwPermanent. Log what failed.
-entries <- Arb.listDLQJobs @OrderPayload 50 0  -- limit, offset
+entries <- Admin.listDLQJobs @OrderPayload 50 0  -- limit, offset
 for_ entries $ \e -> do
   let job = DLQ.jobSnapshot e
   -- Payloads come back as stored. Left when one no longer decodes.
   logFailure (DLQ.dlqPrimaryKey e) (Arb.decodeStored (Arb.payload job)) (Arb.lastError job)
 
 -- Retry one entry once the bug is fixed
-requeued <- Arb.retryFromDLQ @OrderPayload dlqId  -- dlqId is DLQ.dlqPrimaryKey, not the job id
+requeued <- Admin.retryFromDLQ @OrderPayload dlqId  -- dlqId is DLQ.dlqPrimaryKey, not the job id
 
 -- After an outage, retry what it killed
-count <- Arb.retryDLQFiltered @OrderPayload [Arb.FilterErrorText "connection refused"]
+count <- Admin.retryDLQFiltered @OrderPayload [Admin.FilterErrorText "connection refused"]
 
 -- Delete entries for good
-_ <- Arb.deleteDLQJob @OrderPayload dlqId
-_ <- Arb.deleteDLQJobsBatch @OrderPayload dlqIds
+_ <- Admin.deleteDLQJob @OrderPayload dlqId
+_ <- Admin.deleteDLQJobsBatch @OrderPayload dlqIds
 ```
 
 - A retry restores the whole tree that holds the entry, with attempts and error cleared. An entry whose parent has left the main queue is not restored.
@@ -32,15 +33,15 @@ _ <- Arb.deleteDLQJobsBatch @OrderPayload dlqIds
 
 ```haskell
 -- Entries stay until retried or deleted. Purge them after 30 days.
-Arb.setQueueDLQRetention @OrderPayload (Just (30 * 86400))
-Arb.setQueueDLQRetention @OrderPayload Nothing  -- keep entries forever
+Admin.setQueueDLQRetention @OrderPayload (Just (30 * 86400))
+Admin.setQueueDLQRetention @OrderPayload Nothing  -- keep entries forever
 ```
 
 ## Retrying With a New Payload
 
 ```haskell
 -- Fix the payload that killed the job, then retry the entry with it
-requeued <- Arb.retryFromDLQWithPayload dlqId (ProcessOrder correctedOrderId)
+requeued <- Admin.retryFromDLQWithPayload dlqId (ProcessOrder correctedOrderId)
 ```
 
 The [REST API and admin UI](../rest-api.md) list, retry, bulk retry and delete

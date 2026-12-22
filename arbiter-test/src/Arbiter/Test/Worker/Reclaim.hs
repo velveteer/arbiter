@@ -4,8 +4,10 @@
 -- | Reclaimed-job, stolen-job, and handler-exception tests, instantiated for each backend.
 module Arbiter.Test.Worker.Reclaim (reclaimSpec) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Insert (InsertResult (..))
 import Arbiter.Core.Job.Types
   ( ObservabilityHooks (..)
   , defaultJob
@@ -68,7 +70,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
                 , onJobUnavailable = \_ _ -> liftIO $ bumpRef unavailableCalls
                 }
 
-        Just inserted <- runM env $ HL.insertJob (defaultJob (mkSimple "slow"))
+        Inserted inserted <- runM env $ HL.insertJob (defaultJob (mkSimple "slow"))
         let jobId = primaryKey inserted
 
         let jobHandler _job = liftIO $ do
@@ -96,7 +98,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
         unavailableCount <- readIORef unavailableCalls
         unavailableCount `shouldBe` 1
 
-        allJobs <- runM env $ HL.listJobs @payload 10 0
+        allJobs <- runM env $ Admin.listJobs @payload 10 0
         map primaryKey allJobs `shouldContain` [jobId]
 
       it "onJobFailure fires when handler throws a retryable exception" $ \env -> do
@@ -142,7 +144,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
                 { onJobUnavailable = \_ _ -> liftIO $ bumpRef unavailableCalls
                 }
 
-        Just inserted <- runM env $ HL.insertJob (defaultJob (mkSimple "slow"))
+        Inserted inserted <- runM env $ HL.insertJob (defaultJob (mkSimple "slow"))
         let jobId = primaryKey inserted
 
         let jobHandler _job = liftIO $ do
@@ -167,7 +169,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
         completed <- readIORef handlerCompleted
         completed `shouldBe` False
 
-        allJobs <- runM env $ HL.listJobs @payload 10 0
+        allJobs <- runM env $ Admin.listJobs @payload 10 0
         map primaryKey allJobs `shouldContain` [jobId]
 
     describe "Worker Loop Exception Safety" $ do

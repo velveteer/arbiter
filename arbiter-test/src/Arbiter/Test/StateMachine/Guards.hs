@@ -6,8 +6,10 @@ module Arbiter.Test.StateMachine.Guards
   ( guardSpec
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Gates (arbiterGatesTable)
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Schema (jobQueueDLQTable, jobQueueTable)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
@@ -135,7 +137,7 @@ serializationGuard run schema table withConn reset = do
         actor = replicateM_ rounds $ do
           act <- Gen.sample (genAct ConcurrentMode)
           withRetry (void (run (interpret @sm (Env schema table withConn) act)))
-        reaper = replicateM_ (rounds * 2) $ withRetry (run (void (HL.refreshAllGroupsFully @sm)))
+        reaper = replicateM_ (rounds * 2) $ withRetry (run (void (Admin.refreshAllGroupsFully @sm)))
     mapConcurrently_ id (reaper : replicate nActors actor)
     hol <- withConn $ \conn -> holViolations conn schema table
     hol `shouldBe` []
@@ -276,7 +278,7 @@ starvationGuard run reset = do
   traverse_
     ( \index -> do
         inserted <- run (HL.insertJob (defaultGroupedJob (grp "susp-" index) (smPayload (grp "susp-" index))))
-        run (traverse_ (void . HL.suspendJob @SMPayload . primaryKey) inserted)
+        run (traverse_ (void . HL.suspendJob @SMPayload . primaryKey) (insertedJob inserted))
     )
     crowders
   ins "productive-g" "productive"
@@ -399,7 +401,7 @@ reclaimGuard run reset = do
   -- After a reaper recompute of in_flight_until.
   reset
   insClaimExpire "rc-reaper"
-  void (run (HL.refreshAllGroupsFully @sm))
+  void (run (Admin.refreshAllGroupsFully @sm))
   viaReaper <- claim1
   length viaReaper `shouldBe` 1
 
@@ -596,7 +598,7 @@ treeRetryFromDLQGuard run schema table withConn reset = do
         (toQuery ("SELECT id FROM " <> jobQueueDLQTable schema table <> " WHERE job_id = ?"))
         (Only (primaryKey parent))
     pure (rowId :: Int64)
-  void (run (HL.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload))))
+  void (run (Admin.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload))))
   mainCount >>= (`shouldBe` 3)
   dlqCount >>= (`shouldBe` 0)
   drainToEmpty @sm run 10
@@ -659,7 +661,7 @@ flaggedParentRetryGuard run schema table withConn reset = do
   parents <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
   run (traverse_ (void . HL.forceCancelJob @SMPayload . primaryKey) parents)
   dlqId <- lookupDlqId schema table withConn (primaryKey child)
-  restored <- run (HL.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload)))
+  restored <- run (Admin.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload)))
   map primaryKey (toList restored) `shouldBe` []
   lapseLeases schema table withConn
   run (runReaper @sm schema table)

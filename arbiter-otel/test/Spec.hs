@@ -11,6 +11,7 @@ import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Job.Archive (ArchiveJob (..))
 import Arbiter.Core.Job.DLQ (DLQJob (dlqPrimaryKey))
+import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Types
   ( CancelEvent (..)
@@ -462,4 +463,4 @@ spec = do
     enqueue env greeting = insertRaw env (defaultJob greeting)
     insertRaw env job = do
       inserted <- runSimpleDb env (Ops.insertJob schema queue job)
-      orFail "insert returned no row" inserted
+      orFail "insert returned no row" (insertedJob inserted)

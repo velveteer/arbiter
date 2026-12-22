@@ -11,6 +11,7 @@ module Arbiter.Test.ConcurrencyLimit
   , concurrencyLimitSpec
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Codec (Col (..), col, pval)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.Concurrency.Spec
@@ -31,6 +32,7 @@ import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
+import Arbiter.Core.Job.Insert (InsertResult (..), insertedJob)
 import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
@@ -63,7 +65,7 @@ import Data.Aeson (FromJSON, ToJSON)
 import Data.Foldable (for_, traverse_)
 import Data.Int (Int32, Int64)
 import Data.List.NonEmpty qualified as NE
-import Data.Maybe (listToMaybe)
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -149,7 +151,7 @@ concurrencyLimitSpec
 concurrencyLimitSpec runM = do
   let wid = UUID.nil
       tshow = T.pack . show :: Int -> Text
-      enqueue env jobs = void (runM env (HL.insertJobsBatch jobs) :: IO [JobRead CLPayload])
+      enqueue env jobs = void (runM env (HL.insertJobsBatch jobs) :: IO [InsertResult CLPayload])
       -- Claims are attributed.
       claimAs env = runM env (HL.claimNextVisibleJobsAs 100 60 wid) :: IO [JobRead CLPayload]
       rowOf env held = runM env (HL.getJobById (primaryKey held)) :: IO (Maybe (JobRead CLPayload))
@@ -158,12 +160,12 @@ concurrencyLimitSpec runM = do
       nackAll env jobs = runM env (traverse_ HL.nackJob jobs)
       overridePolicy env lim =
         void
-          ( runM env (HL.updateConcurrencyPolicyOverrides "declpolicy" ConcurrencyPolicyUpdate {patchLimit = Just lim})
+          ( runM env (Admin.updateConcurrencyPolicyOverrides "declpolicy" ConcurrencyPolicyUpdate {patchLimit = Just lim})
               :: IO Int64
           )
-      prune env = runM env HL.pruneConcurrencyKeys :: IO Int64
-      reconcile env = void (runM env HL.reconcileConcurrencyCounts :: IO Int64)
-      reconcileIfStale env = void (runM env HL.reconcileConcurrencyCountsIfStale) :: IO ()
+      prune env = runM env Admin.pruneConcurrencyKeys :: IO Int64
+      reconcile env = void (runM env Admin.reconcileConcurrencyCounts :: IO Int64)
+      reconcileIfStale env = void (runM env Admin.reconcileConcurrencyCountsIfStale) :: IO ()
       -- Empty the UNLOGGED count table the way a Postgres crash recovery would.
       truncateCounts env =
         runM env $ do
@@ -228,10 +230,10 @@ concurrencyLimitSpec runM = do
     enqueue env (replicate 5 (job "cap" "a"))
     first <- claimAs env
     length first `shouldBe` 3
-    stats <- runM env (HL.getQueueStats @CLPayload)
-    HL.inFlightJobs stats `shouldBe` 3
-    HL.readyJobs stats `shouldBe` 0
-    HL.blockedJobs stats `shouldBe` 2
+    stats <- runM env (Admin.getQueueStats @CLPayload)
+    Admin.inFlightJobs stats `shouldBe` 3
+    Admin.readyJobs stats `shouldBe` 0
+    Admin.blockedJobs stats `shouldBe` 2
     again <- claimAs env
     length again `shouldBe` 0
 
@@ -241,9 +243,9 @@ concurrencyLimitSpec runM = do
     first <- claimAs env
     length first `shouldBe` 1
     timeOut env 120
-    stats <- runM env (HL.getQueueStats @CLPayload)
-    HL.readyJobs stats `shouldBe` 1
-    HL.blockedJobs stats `shouldBe` 1
+    stats <- runM env (Admin.getQueueStats @CLPayload)
+    Admin.readyJobs stats `shouldBe` 1
+    Admin.blockedJobs stats `shouldBe` 1
 
   it "a policy with no seeded row runs uncapped (fail open)" $ \env -> do
     -- Claim well above any seeded limit.
@@ -372,7 +374,7 @@ concurrencyLimitSpec runM = do
     enqueue env (replicate 6 (job "patch" "a"))
     overridePolicy env (Just 1)
     void
-      ( runM env (HL.updateConcurrencyPolicyOverrides "declpolicy" ConcurrencyPolicyUpdate {patchLimit = Nothing})
+      ( runM env (Admin.updateConcurrencyPolicyOverrides "declpolicy" ConcurrencyPolicyUpdate {patchLimit = Nothing})
           :: IO Int64
       )
     claimed <- claimAs env
@@ -414,7 +416,7 @@ concurrencyLimitSpec runM = do
     enqueue env [job "delkey" "a"]
     claimed <- claimAs env
     length claimed `shouldBe` 1
-    waiting <- runM env (HL.insertJobsBatch [job "delkey" "a"]) :: IO [JobRead CLPayload]
+    waiting <- runM env (mapMaybe insertedJob <$> HL.insertJobsBatch [job "delkey" "a"]) :: IO [JobRead CLPayload]
     runM env (HL.cancelJobsBatch @CLPayload (map primaryKey waiting)) `shouldReturn` 1
     inFlight env (fullKey "delkey" "a") `shouldReturn` Just 1
     -- One statement deletes a claimed and an unclaimed row of the key.
@@ -465,7 +467,7 @@ concurrencyLimitSpec runM = do
     entered <- newEmptyMVar
     release <- newEmptyMVar
     enqueuer <- async $ runM env $ withDbTransaction $ do
-      _ <- HL.insertJobsBatch [job "skip" "a"] :: m [JobRead CLPayload]
+      _ <- mapMaybe insertedJob <$> HL.insertJobsBatch [job "skip" "a"] :: m [JobRead CLPayload]
       liftIO $ putMVar entered ()
       liftIO $ takeMVar release
     takeMVar entered
@@ -488,10 +490,10 @@ concurrencyLimitSpec runM = do
     entered <- newEmptyMVar
     pruneDone <- newEmptyMVar
     enqueuer <- async $ runM env $ withDbTransaction $ do
-      _ <- HL.insertJobsBatch [job "dk" "b"] :: m [JobRead CLPayload]
+      _ <- mapMaybe insertedJob <$> HL.insertJobsBatch [job "dk" "b"] :: m [JobRead CLPayload]
       liftIO $ putMVar entered ()
       liftIO $ takeMVar pruneDone
-      _ <- HL.insertJobsBatch [job "dk" "a"] :: m [JobRead CLPayload]
+      _ <- mapMaybe insertedJob <$> HL.insertJobsBatch [job "dk" "a"] :: m [JobRead CLPayload]
       pure ()
     takeMVar entered
     -- Prune sees both keys dead. It takes a and skips the held b.
@@ -509,10 +511,10 @@ concurrencyLimitSpec runM = do
     enqueue env [job "dlq" "a"]
     claimed <- claimAs env
     runM env (traverse_ (void . HL.moveToDLQ "boom") claimed)
-    dlqs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob CLPayload]
+    dlqs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob CLPayload]
     runM
       env
-      (traverse_ (\dlqJob -> void (HL.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob) :: m (Maybe (JobRead CLPayload)))) dlqs)
+      (traverse_ (\dlqJob -> void (Admin.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob) :: m (Maybe (JobRead CLPayload)))) dlqs)
     reclaimed <- claimAs env
     length reclaimed `shouldBe` 1
     inFlight env (fullKey "dlq" "a") `shouldReturn` Just 1
@@ -525,10 +527,10 @@ concurrencyLimitSpec runM = do
     parents <- claimAs env
     length parents `shouldBe` 1
     timeOut env 120
-    dlqs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob CLPayload]
+    dlqs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob CLPayload]
     runM
       env
-      (traverse_ (\dlqJob -> void (HL.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob) :: m (Maybe (JobRead CLPayload)))) dlqs)
+      (traverse_ (\dlqJob -> void (Admin.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob) :: m (Maybe (JobRead CLPayload)))) dlqs)
     reconcile env
     retried <- claimAs env
     map payload retried `shouldBe` map payload children
@@ -839,8 +841,8 @@ concurrencyLimitSpec runM = do
     enqueue env [job "declpolicy" "shared"]
     filled <- claimAs env
     length filled `shouldBe` 1
-    Just _urgent <- runM env (HL.insertJob (setPriority 0 (groupedJob "sg" "declpolicy" "shared")))
-    Just retrying <- runM env (HL.insertJob (setPriority 2 (groupedJob "sg" "declpolicy" "shared")))
+    Inserted _urgent <- runM env (HL.insertJob (setPriority 0 (groupedJob "sg" "declpolicy" "shared")))
+    Inserted retrying <- runM env (HL.insertJob (setPriority 2 (groupedJob "sg" "declpolicy" "shared")))
     runM env $ do
       schema <- getSchema
       void $
@@ -868,9 +870,9 @@ concurrencyLimitSpec runM = do
     enqueue env [job "declpolicy" "slot"]
     filled <- claimAs env
     length filled `shouldBe` 1
-    Just first <- runM env (HL.insertJob (setPriority 0 (groupedJob "og" "declpolicy" "ofree")))
-    Just second <- runM env (HL.insertJob (setPriority 5 (groupedJob "og" "declpolicy" "slot")))
-    Just _later <- runM env (HL.insertJob (setPriority 1 (job "declpolicy" "slot")))
+    Inserted first <- runM env (HL.insertJob (setPriority 0 (groupedJob "og" "declpolicy" "ofree")))
+    Inserted second <- runM env (HL.insertJob (setPriority 5 (groupedJob "og" "declpolicy" "slot")))
+    Inserted _later <- runM env (HL.insertJob (setPriority 1 (job "declpolicy" "slot")))
     claimed <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
     Set.fromList (map primaryKey (concatMap NE.toList claimed))
       `shouldBe` Set.fromList [primaryKey first, primaryKey second]

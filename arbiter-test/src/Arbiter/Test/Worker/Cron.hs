@@ -5,6 +5,7 @@
 -- | Cron scheduler tests, instantiated for each backend.
 module Arbiter.Test.Worker.Cron (cronSpec) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.CronSchedule (CronScheduleUpdate (..))
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.HighLevel (QueueOperation)
@@ -434,7 +435,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
 
         now <- getCurrentTime
         runM env $ runRequestsAt schema [cron] now
-        jobs <- runM env $ HL.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
         map payload jobs `shouldBe` []
 
         Just row <- runM env $ Ops.getCronScheduleByName schema "run-expire"
@@ -688,7 +689,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         now <- getCurrentTime
         runM env $ catchUpAt schema table [cron] now
 
-        jobs <- runM env $ HL.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
         -- Expect at least 5 missed minutes plus the current one.
         length jobs `shouldSatisfy` (>= 5)
 
@@ -713,7 +714,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         now <- getCurrentTime
         runM env $ catchUpAt schema table [cron] now
 
-        jobs <- runM env $ HL.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
         length jobs `shouldBe` 1
 
       it "fires only the current minute when last_checked_at is null" $ \env -> do
@@ -731,7 +732,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         now <- getCurrentTime
         runM env $ catchUpAt schema table [cron] now
 
-        jobs <- runM env $ HL.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
         length jobs `shouldBe` 1
 
       it "sets last_checked_at to currentTick" $ \env -> do
@@ -784,7 +785,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         runM env $ traverse_ (void . HL.ackJob) claimed
 
         runM env $ catchUpAt schema table [cron] tick
-        afterRetry <- runM env $ HL.listJobs 100 0 :: IO [JobRead payload]
+        afterRetry <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
         afterRetry `shouldBe` []
 
       it "DST fall-back: a fixed-time schedule fires once after its first job is acked" $ \env -> do
@@ -807,7 +808,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         runM env $ traverse_ (void . HL.ackJob) claimed
 
         runM env $ catchUpAt schema table [cron] secondPass
-        afterSecond <- runM env $ HL.listJobs 100 0 :: IO [JobRead payload]
+        afterSecond <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
         afterSecond `shouldBe` []
 
       it "gate prevents double-fire when last_fired_at already covers the minute" $ \env -> do
@@ -823,7 +824,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
               (cronUpdate schema "last_fired_at = ?")
               (tick, "skew-race" :: Text)
         runM env $ catchUpAt schema table [cron] tick
-        jobs <- runM env $ HL.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
         length jobs `shouldBe` 0
 
       it "gate lets the next minute through after firing the previous one" $ \env -> do
@@ -838,7 +839,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
               (cronUpdate schema "last_fired_at = ?")
               (tickPrev, "skew-advance" :: Text)
         runM env $ catchUpAt schema table [cron] tickNext
-        jobs <- runM env $ HL.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
         length jobs `shouldBe` 1
 
     describe "cron concurrency primitives" $ do

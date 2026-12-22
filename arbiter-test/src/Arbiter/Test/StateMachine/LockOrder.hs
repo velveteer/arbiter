@@ -6,6 +6,7 @@ module Arbiter.Test.StateMachine.LockOrder
   ( lockOrderSpec
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Schema (jobQueueGroupsTable, jobQueueTable)
@@ -394,7 +395,7 @@ respawnDLQDeleteLockOrder run schema table withConn reset = do
         takeMVar release
         PG.commit conn
       spawner = tryAny (run (void (HL.spawnChildren parent (smChildren Nothing "sm respawn" 1))))
-      deleter = tryAny (run (void (HL.deleteDLQJob @SMPayload dlqId)))
+      deleter = tryAny (run (void (Admin.deleteDLQJob @SMPayload dlqId)))
   withAsync holder $ \holding -> do
     link holding
     takeMVar held
@@ -437,8 +438,8 @@ retryDLQDeleteLockOrder run schema table withConn reset = do
         putMVar held ()
         takeMVar release
         PG.commit conn
-      deleter = tryAny (run (void (HL.deleteDLQJob @SMPayload dlqId)))
-      retrier = tryAny (run (void (HL.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload)))))
+      deleter = tryAny (run (void (Admin.deleteDLQJob @SMPayload dlqId)))
+      retrier = tryAny (run (void (Admin.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload)))))
   withAsync holder $ \holding -> do
     link holding
     takeMVar held
@@ -479,7 +480,7 @@ retryDLQCancelLockOrder run schema table withConn reset = do
         takeMVar release
         PG.commit conn
       canceller = tryAny (run (void (HL.cancelJobCascade @SMPayload (primaryKey live))))
-      retrier = tryAny (run (void (HL.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload)))))
+      retrier = tryAny (run (void (Admin.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload)))))
   withAsync holder $ \holding -> do
     link holding
     takeMVar held
@@ -565,7 +566,7 @@ deferralLockOrderGuard run schema table withConn reset = do
     PG.commit conn
   takeMVar held
   -- The ordered scan locks cap-a:s, then parks on the held cap-b:s.
-  reconciler <- async (void (run (HL.reconcileConcurrencyCounts :: sm Int64)))
+  reconciler <- async (void (run (Admin.reconcileConcurrencyCounts :: sm Int64)))
   threadDelay parkMicros
   claimer <- async (run (HL.claimNextVisibleJobsAs 10 60 smWorker :: sm [JobRead SMPayload]))
   threadDelay parkMicros

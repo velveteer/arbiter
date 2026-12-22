@@ -1,8 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Dead-letter queue types. Arbiter moves jobs here after a permanent failure or the last retry.
--- Recover a job with 'Arbiter.Core.HighLevel.retryFromDLQ' or delete it with
--- 'Arbiter.Core.HighLevel.deleteDLQJob'.
+-- Recover a job with 'Arbiter.Core.Admin.retryFromDLQ' or delete it with
+-- 'Arbiter.Core.Admin.deleteDLQJob'.
 module Arbiter.Core.Job.DLQ
   ( DLQJob (..)
   , JobSnapshot

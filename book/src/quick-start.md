@@ -108,8 +108,8 @@ ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" Arb.defaultPoolConfig $
 Enqueue in your own transaction: [arbiter-simple](backends/simple.md),
 [arbiter-hasql](backends/hasql.md), [arbiter-orville](backends/orville.md).
 
-`insertJob` returns `Nothing` when a [dedup key](features/deduplication.md)
-skips the insert.
+`insertJob` returns `Inserted`. With a [dedup key](features/deduplication.md), also
+`Replaced` or `Skipped`.
 
 ## Processing Jobs
 

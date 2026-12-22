@@ -5,6 +5,7 @@ module Test.Arbiter.Orville.WorkerAdapters
   ( spec
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
   ( JobRead
@@ -85,7 +86,7 @@ spec connStr =
         withLinkedAsync (run env $ runWorkerPool config {pollInterval = 0.05, observabilityHooks = orvilleHooks hooks}) $ \_ -> do
           waitUntil 10_000 $ (== 2) . length <$> readIORef successRef
           readIORef successRef >>= (`shouldMatchList` [SimpleTask "a", SimpleTask "b"])
-          remaining <- run env (HL.countJobs @WorkerTestPayload)
+          remaining <- run env (Admin.countJobs @WorkerTestPayload)
           remaining `shouldBe` 0
 
       it "runs a callback inside the handler's transaction" $ \env -> do

@@ -23,7 +23,7 @@ import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 
 -- | A rollup parent's immediate child results, keyed by child id, and its DLQ
--- errors, keyed by DLQ row id for 'Arbiter.Core.HighLevel.retryFromDLQ'. A 'Left'
+-- errors, keyed by DLQ row id for 'Arbiter.Core.Admin.retryFromDLQ'. A 'Left'
 -- is a DLQ child's error or a decode failure.
 childResults
   :: (FromJSON (ResultOf m payload), MonadArbiter m)

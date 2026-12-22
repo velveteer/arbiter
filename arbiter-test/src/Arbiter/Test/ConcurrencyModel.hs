@@ -5,9 +5,11 @@ module Arbiter.Test.ConcurrencyModel
   ( concurrencyModelSpec
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Insert (InsertResult)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
@@ -190,7 +192,7 @@ step run withConn schema (model, overrides, held) operation = do
   (model', overrides', held') <- case operation of
     OInsert prefix count -> do
       let job = setMaxAttempts (Just 1000) $ defaultJob (CLPayload prefix)
-      evalIO (void (run (HL.insertJobsBatch (replicate count job)) :: IO [JobRead CLPayload]))
+      evalIO (void (run (HL.insertJobsBatch (replicate count job)) :: IO [InsertResult CLPayload]))
       done held
     OClaim -> do
       claimed <- evalIO (run (HL.claimNextVisibleJobsAs claimBatch 60 worker) :: IO [JobRead CLPayload])
@@ -217,19 +219,19 @@ step run withConn schema (model, overrides, held) operation = do
       done (Map.insert prefix rest held)
     OOverride prefix newLimit -> do
       let update = ConcurrencyPolicyUpdate {patchLimit = Just (fromIntegral <$> newLimit)}
-      evalIO (void (run (HL.updateConcurrencyPolicyOverrides prefix update)))
+      evalIO (void (run (Admin.updateConcurrencyPolicyOverrides prefix update)))
       done held
     OPrune -> do
-      evalIO (void (run HL.pruneConcurrencyKeys))
+      evalIO (void (run Admin.pruneConcurrencyKeys))
       done held
     OReconcile -> do
-      evalIO (void (run HL.reconcileConcurrencyCounts))
+      evalIO (void (run Admin.reconcileConcurrencyCounts))
       done held
     OMove source destination dedup -> do
       let mkJob prefix = setDedupKey (Just (ReplaceDuplicate dedup)) $ setMaxAttempts (Just 1000) $ defaultJob (CLPayload prefix)
       -- Seed the source key, then dedup-replace onto the destination.
-      evalIO (void (run (HL.insertJobsBatch [mkJob source]) :: IO [JobRead CLPayload]))
-      evalIO (void (run (HL.insertJobsBatch [mkJob destination]) :: IO [JobRead CLPayload]))
+      evalIO (void (run (HL.insertJobsBatch [mkJob source]) :: IO [InsertResult CLPayload]))
+      evalIO (void (run (HL.insertJobsBatch [mkJob destination]) :: IO [InsertResult CLPayload]))
       done held
   -- A count row exists from the first insert until a prune drops it.
   stored <- evalIO (readCounts withConn schema)
@@ -255,7 +257,7 @@ prop_concurrent run withConn schema = withTests 30 $ property $ do
       jobCount = lim + extra
       job = setMaxAttempts (Just 1000) $ defaultJob (CLPayload prefix)
   evalIO (withConn $ \conn -> seedPolicy conn schema prefix lim)
-  evalIO (void (run (HL.insertJobsBatch (replicate jobCount job)) :: IO [JobRead CLPayload]))
+  evalIO (void (run (HL.insertJobsBatch (replicate jobCount job)) :: IO [InsertResult CLPayload]))
   results <-
     evalIO
       (mapConcurrently (const (run (HL.claimNextVisibleJobsAs claimBatch 60 worker) :: IO [JobRead CLPayload])) [1 .. claimers])
@@ -267,7 +269,7 @@ prop_concurrent run withConn schema = withTests 30 $ property $ do
   more <- evalIO (run (HL.claimNextVisibleJobsAs claimBatch 60 worker) :: IO [JobRead CLPayload])
   let claimed = total + length more
   claimed === lim
-  evalIO (void (run HL.reconcileConcurrencyCounts))
+  evalIO (void (run Admin.reconcileConcurrencyCounts))
   stored <- evalIO (readCounts withConn schema)
   Map.lookup (storedKey prefix) stored === Just (fromIntegral claimed)
 
@@ -288,7 +290,7 @@ prop_groupedDrain run withConn schema = withTests 40 $ property $ do
   keys <- forAll (Gen.list (Range.linear 2 16) (Gen.element (map fst modelPolicies)))
   evalIO (resetState withConn schema)
   -- Pin the hot policy at its cap with a claim that is never acked.
-  evalIO (void (run (HL.insertJobsBatch [defaultJob (CLPayload hotPolicy)]) :: IO [JobRead CLPayload]))
+  evalIO (void (run (HL.insertJobsBatch [defaultJob (CLPayload hotPolicy)]) :: IO [InsertResult CLPayload]))
   pinned <- evalIO (run (HL.claimNextVisibleJobsAs claimBatch 600 worker) :: IO [JobRead CLPayload])
   length pinned === limitOf hotPolicy
   let groupOf index = "dg" <> T.pack (show (index `div` perGroup :: Int))
@@ -312,7 +314,7 @@ prop_groupedDrain run withConn schema = withTests 40 $ property $ do
       loop remaining
         | remaining <= (0 :: Int) = pure ()
         | otherwise = round_ >>= \claimedCount -> if claimedCount == 0 then pure () else loop (remaining - 1)
-  evalIO (void (run (HL.insertJobsBatch jobs) :: IO [JobRead CLPayload]))
+  evalIO (void (run (HL.insertJobsBatch jobs) :: IO [InsertResult CLPayload]))
   evalIO (loop (length jobs + 4))
   left <- evalIO (remainingGroups withConn schema)
   filter (`elem` cold) left === []

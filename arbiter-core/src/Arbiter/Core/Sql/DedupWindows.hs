@@ -6,6 +6,7 @@
 -- Dedup window SQL templates.
 module Arbiter.Core.Sql.DedupWindows
   ( openDedupWindowsSQL
+  , keyHoldersSQL
   , startDedupWindowsSQL
   , deleteInsertedJobsSQL
   , purgeDedupWindowsSQL
@@ -13,6 +14,7 @@ module Arbiter.Core.Sql.DedupWindows
 
 import Data.Int (Int64)
 import Data.Text (Text)
+import Data.Time (UTCTime)
 
 import Arbiter.Core.DedupWindows (arbiterDedupWindowsTable)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueTable)
@@ -20,15 +22,24 @@ import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Core.SqlLiterals (intLiteral)
 
--- | The given keys whose windows are open. Takes no lock.
-openDedupWindowsSQL :: SchemaName -> TableName -> [Text] -> Query Text
+-- | The given keys whose windows are open, with the end of each window. Takes no lock.
+openDedupWindowsSQL :: SchemaName -> TableName -> [Text] -> Query (Text, UTCTime)
 openDedupWindowsSQL schemaName tableName keys =
   let windows = arbiterDedupWindowsTable schemaName
    in [sql|
-        SELECT @{dedup_key :: CText} FROM ${windows}
+        SELECT @{dedup_key :: CText}, @{expires_at :: CTimestamptz} FROM ${windows}
         WHERE queue_name = #{tableName :: CText}
           AND dedup_key = ANY(#{keys :: [CText]}::text[])
           AND expires_at > clock_timestamp()
+      |]
+
+-- | The given keys that a queued job holds, with the id of the job.
+keyHoldersSQL :: SchemaName -> TableName -> [Text] -> Query (Text, Int64)
+keyHoldersSQL schemaName tableName keys =
+  let tbl = jobQueueTable schemaName tableName
+   in [sql|
+        SELECT @{dedup_key :: CText}, @{id :: CInt8} FROM ${tbl}
+        WHERE dedup_key = ANY(#{keys :: [CText]}::text[])
       |]
 
 -- | Start a window for each distinct key and its length in seconds. Returns the keys

@@ -4,6 +4,7 @@
 module Arbiter.Core
   ( -- * Core types
     module Arbiter.Core.Job.DLQ
+  , module Arbiter.Core.Job.Insert
   , module Arbiter.Core.Job.Types
   , module Arbiter.Core.MonadArbiter
   , module Arbiter.Core.QueueRegistry
@@ -22,8 +23,7 @@ module Arbiter.Core
 
     -- * High-level operations
 
-    -- | The admin row records share field names with each other and with 'Job'.
-    -- Unqualified use needs @DuplicateRecordFields@ or @OverloadedRecordDot@.
+    -- | Operator functions are in "Arbiter.Core.Admin".
   , module Arbiter.Core.HighLevel
 
     -- * Job tree DSL
@@ -50,13 +50,6 @@ module Arbiter.Core
 
     -- | 'Arbiter.Core.Cron.RegistryCronSchedules' is in @Arbiter.Core.Cron@.
   , module Arbiter.Core.Cron
-
-    -- * Cron schedule and worker health helpers
-  , effectiveExpression
-  , effectiveOverlap
-  , effectiveTimezone
-  , workerHealthFromText
-  , workerHealthToText
 
     -- * Connection pool settings
   , module Arbiter.Core.PoolConfig
@@ -86,11 +79,6 @@ import Arbiter.Core.Backoff
   )
 import Arbiter.Core.Concurrency.Spec (HasConcurrency (..))
 import Arbiter.Core.Cron hiding (RegistryCronSchedules (..))
-import Arbiter.Core.CronSchedule
-  ( effectiveExpression
-  , effectiveOverlap
-  , effectiveTimezone
-  )
 import Arbiter.Core.Exceptions hiding
   ( displayEx
   , namedJobIds
@@ -105,6 +93,7 @@ import Arbiter.Core.Exceptions hiding
 import Arbiter.Core.HighLevel
 import Arbiter.Core.Job.Archive (ArchiveJob (..))
 import Arbiter.Core.Job.DLQ
+import Arbiter.Core.Job.Insert
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types hiding (JobRecord, PayloadColumns (..), dedupParts)
 import Arbiter.Core.JobResult
@@ -137,4 +126,3 @@ import Arbiter.Core.MonadArbiter hiding
 import Arbiter.Core.PoolConfig
 import Arbiter.Core.QueueRegistry
 import Arbiter.Core.RateLimit.Spec (HasRateLimit (..))
-import Arbiter.Core.Worker (workerHealthFromText, workerHealthToText)

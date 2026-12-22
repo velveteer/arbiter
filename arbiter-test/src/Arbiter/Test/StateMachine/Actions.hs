@@ -50,6 +50,7 @@ module Arbiter.Test.StateMachine.Actions
   , isDeadlock
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Concurrency.Spec
   ( HasConcurrency (..)
   , concurrencyBy
@@ -60,6 +61,7 @@ import Arbiter.Core.Concurrency.Spec
 import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueDLQTable, jobQueueTable)
 import Arbiter.Core.Job.Types
@@ -258,7 +260,7 @@ interpret env act = case act of
   AOnJobs op picks -> picked liveSql picks >>= onJobs @sm env op
   AOnParent op pick -> picked parentSql [pick] >>= maybe noCheck (onParent @sm env op) . listToMaybe
   AOnDlq op pick -> picked dlqSql [pick] >>= maybe noCheck (onDlq @sm env op) . listToMaybe
-  ADeleteDLQBatch picks -> picked dlqSql picks >>= unchecked . HL.deleteDLQJobsBatch @SMPayload
+  ADeleteDLQBatch picks -> picked dlqSql picks >>= unchecked . Admin.deleteDLQJobsBatch @SMPayload
   AReaper -> unchecked (runReaper @sm (envSchema env) (envTable env))
   ACrash -> unchecked (liftIO (lapseLeases (envSchema env) (envTable env) (envWithConn env)))
   ASuspendLapsed -> do
@@ -427,7 +429,7 @@ onParent env op parentId = case op of
 onDlq :: forall sm. (ArbiterC sm) => Env -> DlqOp -> Int64 -> sm Check
 onDlq env op dlqId = case op of
   DlqRetry -> do
-    restored <- HL.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload))
+    restored <- Admin.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload))
     pure $ case restored of
       Nothing -> pure []
       Just job -> do
@@ -435,7 +437,7 @@ onDlq env op dlqId = case op of
         still <- dlqRowExists env dlqId
         pure [violation op [dlqId] (primaryKey job) still live | still || isNothing live]
   DlqDelete -> do
-    reported <- HL.deleteDLQJob @SMPayload dlqId
+    reported <- Admin.deleteDLQJob @SMPayload dlqId
     pure $ do
       still <- dlqRowExists env dlqId
       pure [violation op [dlqId] reported () still | reported > 0, still]
@@ -567,7 +569,7 @@ mkInsert deco group delay prio maxAtts = do
           $ setNotVisibleUntil nvu
           $ maybe (defaultJob payload) (`defaultGroupedJob` payload) group
   inserted <- HL.insertJob (deco job)
-  maybe (liftIO (throwIO (userError "insert returned no row"))) (pure . primaryKey) inserted
+  maybe (liftIO (throwIO (userError "insert returned no row"))) (pure . primaryKey) (insertedJob inserted)
   where
     payload = smPayload "sm"
 
@@ -693,7 +695,7 @@ runReaper
   -> Text
   -> sm ()
 runReaper schema table = do
-  void (HL.refreshAllGroupsFully @sm)
+  void (Admin.refreshAllGroupsFully @sm)
   void (Ops.sweepExhaustedJobs schema [table])
   void (Ops.sweepCancelledJobs schema [table])
 

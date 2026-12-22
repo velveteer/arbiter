@@ -4,6 +4,7 @@
 module Test.Arbiter.Simple.Concurrency (spec) where
 
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Insert (InsertResult (..))
 import Arbiter.Core.Job.Types
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Test.Concurrency
@@ -79,7 +80,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
           _ <- PG.execute_ connSlow "BEGIN"
 
           -- Pod 1 inserts inside the slow transaction. The groups trigger holds the row lock.
-          Just jobA <-
+          Inserted jobA <-
             inTransaction @SimpleConcurrencyTestRegistry connSlow testSchema $
               HL.insertJob (setGroupKey (Just "serialize") $ defaultJob (TestMessage "SlowPod"))
 

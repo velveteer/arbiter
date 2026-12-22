@@ -470,7 +470,7 @@ createArchiveExpiresAtIndexSQL schemaName tableName =
     "archive_expires_at"
     Nothing
 
--- | Index on archive @job_id@ for by-id lookups ('Arbiter.Core.HighLevel.getArchiveJobById').
+-- | Index on archive @job_id@ for by-id lookups ('Arbiter.Core.Admin.getArchiveJobById').
 createArchiveJobIdIndexSQL :: SchemaName -> TableName -> Text
 createArchiveJobIdIndexSQL schemaName tableName =
   indexSQL (queueIndexName tableName "archive_job_id") (jobQueueArchiveTable schemaName tableName) "job_id" Nothing

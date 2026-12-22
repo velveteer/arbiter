@@ -12,11 +12,13 @@ module Arbiter.Test.RateLimit
   , rateLimitSpec
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Concurrency.Spec (HasConcurrency)
 import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
+import Arbiter.Core.Job.Insert (InsertResult (..))
 import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
@@ -133,7 +135,7 @@ rateLimitSpec
   => (forall a. env -> m a -> IO a)
   -> SpecWith env
 rateLimitSpec runM = do
-  let enqueue env jobs = void (runM env (HL.insertJobsBatch jobs) :: IO [JobRead RLPayload])
+  let enqueue env jobs = void (runM env (HL.insertJobsBatch jobs) :: IO [InsertResult RLPayload])
       claim env = runM env (HL.claimNextVisibleJobs 100 60) :: IO [JobRead RLPayload]
       tshow = T.pack . show :: Int -> Text
       -- Delete every bucket, as the reaper's prune does to a full idle bucket.
@@ -171,7 +173,7 @@ rateLimitSpec runM = do
         void $
           runM
             env
-            ( HL.updateRateLimitPolicyOverrides
+            ( Admin.updateRateLimitPolicyOverrides
                 "rl"
                 RateLimitPolicyUpdate
                   { patchMaxTokens = Just (Just maxTokens)
@@ -183,7 +185,7 @@ rateLimitSpec runM = do
         void $
           runM
             env
-            ( HL.updateRateLimitPolicyOverrides
+            ( Admin.updateRateLimitPolicyOverrides
                 "rl"
                 RateLimitPolicyUpdate
                   { patchMaxTokens = Just Nothing
@@ -202,9 +204,9 @@ rateLimitSpec runM = do
       setOverride env 3 0
       enqueue env [costJob "drained" 3, costJob "spare" 0]
       length <$> claim env `shouldReturn` 2
-      Just _refused <- runM env (HL.insertJob (setPriority 0 (defaultGroupedJob "cut" (RLPayload "drained" 1))))
-      Just _cut <- runM env (HL.insertJob (setPriority 0 (defaultGroupedJob "cut" (RLPayload "spare" 3))))
-      Just later <- runM env (HL.insertJob (setPriority 1 (costJob "spare" 1)))
+      Inserted _refused <- runM env (HL.insertJob (setPriority 0 (defaultGroupedJob "cut" (RLPayload "drained" 1))))
+      Inserted _cut <- runM env (HL.insertJob (setPriority 0 (defaultGroupedJob "cut" (RLPayload "spare" 3))))
+      Inserted later <- runM env (HL.insertJob (setPriority 1 (costJob "spare" 1)))
       claimed <- runM env (HL.claimNextVisibleJobsBatched 2 10 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
       map primaryKey (concatMap NE.toList claimed) `shouldBe` [primaryKey later]
 
@@ -219,9 +221,9 @@ rateLimitSpec runM = do
     length admitted `shouldBe` 3
     -- A drained key's fresh jobs are deferred at claim.
     enqueue env (replicate 3 (job "claimskip"))
-    stats <- runM env (HL.getQueueStats @RLPayload)
-    HL.readyJobs stats `shouldBe` 0
-    HL.blockedJobs stats `shouldBe` 3
+    stats <- runM env (Admin.getQueueStats @RLPayload)
+    Admin.readyJobs stats `shouldBe` 0
+    Admin.blockedJobs stats `shouldBe` 3
     skipped <- claim env
     length skipped `shouldBe` 0
 
@@ -386,13 +388,13 @@ rateLimitSpec runM = do
   it "reports a throttle-deferred job as throttled status" $ \env -> do
     enqueue env (replicate 5 (job "statuskey"))
     _ <- claim env
-    throttled <- runM env (HL.countJobsFiltered @RLPayload [HL.FilterStatus Throttled])
+    throttled <- runM env (Admin.countJobsFiltered @RLPayload [Admin.FilterStatus Throttled])
     throttled `shouldBe` 2
 
   it "names the queues that hold a policy's throttled jobs" $ \env -> do
     enqueue env (replicate 5 (job "holder"))
     _ <- claim env
-    policyView <- runM env (HL.getRateLimitPolicy "rl")
+    policyView <- runM env (Admin.getRateLimitPolicy "rl")
     fmap throttledQueues policyView `shouldBe` Just [rateLimitTable]
 
   it "spends a job's full cost" $ \env -> do
@@ -410,7 +412,7 @@ rateLimitSpec runM = do
       enqueue env (replicate 5 (job "debit"))
       kept <- claim env
       length kept `shouldBe` 3
-      remaining <- listToMaybe . map tokens <$> runM env (HL.listRateLimitBuckets "rl" 100 0)
+      remaining <- listToMaybe . map tokens <$> runM env (Admin.listRateLimitBuckets "rl" 100 0)
       remaining `shouldBe` Just 0
       -- The top-up refills the frozen bucket and wakes the two parked jobs. They
       -- run on their first attempt.
@@ -444,7 +446,7 @@ rateLimitSpec runM = do
       first <- claim env
       length first `shouldBe` 1
       void $ runM env (HL.addRateLimitTokens (rlKey "drain") (-1000))
-      remaining <- listToMaybe . map tokens <$> runM env (HL.listRateLimitBuckets "rl" 100 0)
+      remaining <- listToMaybe . map tokens <$> runM env (Admin.listRateLimitBuckets "rl" 100 0)
       remaining `shouldBe` Just 0
       enqueue env (replicate 3 (job "drain"))
       drained <- claim env
@@ -486,7 +488,7 @@ rateLimitSpec runM = do
     admitted <- claim env
     length admitted `shouldBe` 6
     void $ runM env (HL.addRateLimitTokens (rlKey "wake-a") 3)
-    runM env (HL.countJobsFiltered @RLPayload [HL.FilterStatus Throttled]) `shouldReturn` 2
+    runM env (Admin.countJobsFiltered @RLPayload [Admin.FilterStatus Throttled]) `shouldReturn` 2
 
   it "a reset refills only its own policy's buckets" $ \env -> do
     flip finally (clearOverride env) $ do
@@ -496,7 +498,7 @@ rateLimitSpec runM = do
       kept <- claim env
       length kept `shouldBe` 3
       _ <- runM env (HL.resetRateLimitBuckets "other")
-      remaining <- listToMaybe . map tokens <$> runM env (HL.listRateLimitBuckets "rl" 100 0)
+      remaining <- listToMaybe . map tokens <$> runM env (Admin.listRateLimitBuckets "rl" 100 0)
       remaining `shouldBe` Just 0
 
   it "clears a stale throttle marker on claim so a wake cannot double-claim it" $ \env -> do
@@ -532,10 +534,10 @@ rateLimitSpec runM = do
     case claimed of
       [claimedJob] -> do
         _ <- runM env (HL.moveToDLQ "boom" claimedJob)
-        dlqs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob RLPayload]
+        dlqs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob RLPayload]
         case find ((== "dlqkey") . rlTenant . payload . DLQ.jobSnapshot) dlqs of
           Just dlqJob -> do
-            retried <- runM env (HL.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob)) :: IO (Maybe (JobRead RLPayload))
+            retried <- runM env (Admin.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob)) :: IO (Maybe (JobRead RLPayload))
             (jobRateLimitKey . payloadKeys <$> retried) `shouldBe` Just (Just (rlKey "dlqkey"))
           Nothing -> expectationFailure "job did not reach the DLQ"
       _ -> expectationFailure ("expected exactly one claimed job, got " <> show (length claimed))
@@ -545,7 +547,7 @@ rateLimitSpec runM = do
     enqueue env (replicate 3 (job "pd"))
     drained <- claim env
     length drained `shouldBe` 3
-    _ <- runM env (HL.pruneRateLimitBuckets 0)
+    _ <- runM env (Admin.pruneRateLimitBuckets 0)
     enqueue env (replicate 3 (job "pd"))
     again <- claim env
     length again `shouldBe` 0
@@ -554,7 +556,7 @@ rateLimitSpec runM = do
     enqueue env (replicate 3 (job "pf"))
     _ <- claim env
     fastForward env 3
-    pruned <- runM env (HL.pruneRateLimitBuckets 0)
+    pruned <- runM env (Admin.pruneRateLimitBuckets 0)
     pruned `shouldSatisfy` (>= 1)
     enqueue env (replicate 10 (job "pf"))
     kept <- claim env
@@ -582,13 +584,13 @@ rateLimitSpec runM = do
   it "reports policy and bucket stats through the management plane" $ \env -> do
     enqueue env (replicate 2 (job "stat"))
     _ <- claim env
-    policies <- runM env HL.listRateLimitPolicies
+    policies <- runM env Admin.listRateLimitPolicies
     case filter ((== "rl") . prefix) policies of
       [policyView] -> do
         defaultMaxTokens policyView `shouldBe` 3
         bucketCount policyView `shouldSatisfy` (>= 1)
       _ -> expectationFailure "expected exactly the rl policy"
-    buckets <- runM env (HL.listRateLimitBuckets "rl" 100 0)
+    buckets <- runM env (Admin.listRateLimitBuckets "rl" 100 0)
     length buckets `shouldSatisfy` (>= 1)
     map rateLimitPrefix buckets `shouldSatisfy` all (== "rl")
 
@@ -598,7 +600,7 @@ rateLimitSpec runM = do
       updated <-
         runM
           env
-          ( HL.updateRateLimitPolicyOverrides
+          ( Admin.updateRateLimitPolicyOverrides
               "rl"
               RateLimitPolicyUpdate {patchMaxTokens = Just (Just 0), patchRefillAmount = Nothing, patchInterval = Nothing}
           )
@@ -635,7 +637,7 @@ rateLimitSpec runM = do
           deleteJobs env
           pure (not (null claimed))
         -- With zero refill the bucket view's token count is the raw stored count.
-        readStored = listToMaybe . map tokens <$> runM env (HL.listRateLimitBuckets "rl" 100 0)
+        readStored = listToMaybe . map tokens <$> runM env (Admin.listRateLimitBuckets "rl" 100 0)
         step balance operation = do
           balance' <- case operation of
             Consume cost -> do
@@ -647,7 +649,7 @@ rateLimitSpec runM = do
               evalIO (void (runM env (HL.addRateLimitTokens modelKey (fromIntegral amt))))
               pure (modelTopUp balance amt)
             Prune -> do
-              evalIO (void (runM env (HL.pruneRateLimitBuckets 0)))
+              evalIO (void (runM env (Admin.pruneRateLimitBuckets 0)))
               pure balance
           -- A pruned bucket reads as absent, which equals a full bucket.
           stored <- evalIO readStored

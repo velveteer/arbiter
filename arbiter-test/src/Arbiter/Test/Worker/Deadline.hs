@@ -5,10 +5,12 @@
 -- | Heartbeat guard, lease fence, and job deadline tests, instantiated for each backend.
 module Arbiter.Test.Worker.Deadline (deadlineSpec) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Exceptions (JobForceCancelled (..))
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ (DLQJob (..))
+import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Types
   ( JobRead
   , JobWrite
@@ -565,7 +567,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
           reasons `shouldBe` [leaseExpiredReason]
   where
     inserted :: env -> JobWrite payload -> IO (JobRead payload)
-    inserted env job = runM env (HL.insertJob job) >>= maybe (fail "insert returned no job") pure
+    inserted env job = runM env (HL.insertJob job) >>= maybe (fail "insert returned no job") pure . insertedJob
     insertedPlainId :: env -> IO Int64
     insertedPlainId env = primaryKey <$> inserted env (defaultJob (mkSimple "slow"))
     insertedId :: env -> IO Int64
@@ -573,7 +575,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
     idleHandler :: JobHandler m payload ()
     idleHandler = mkHandler (\_job -> pure ())
     listDLQ :: env -> IO [DLQJob payload]
-    listDLQ env = runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow)
+    listDLQ env = runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow)
 
 maskedSeconds :: Double
 maskedSeconds = fromIntegral maskedMicros / 1_000_000

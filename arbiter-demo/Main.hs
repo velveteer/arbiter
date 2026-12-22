@@ -500,7 +500,8 @@ seedQueues = do
           $ Arb.defaultJob (TestMessage "nightly-reindex")
       )
   paused <-
-    need =<< Arb.insertJob (Arb.setGroupKey (Just "maintenance") $ Arb.defaultJob (TestMessage "paused-migration"))
+    need . Arb.insertedJob
+      =<< Arb.insertJob (Arb.setGroupKey (Just "maintenance") $ Arb.defaultJob (TestMessage "paused-migration"))
   void $ Arb.suspendJob @DemoPayload (Arb.primaryKey paused)
 
   -- email_queue: a few ready, one scheduled, one bounced to the DLQ
@@ -519,7 +520,7 @@ seedQueues = do
     (["deploy finished", "build green", "nightly backup ok"] :: [Text])
   where
     need :: Maybe a -> DemoM a
-    need = maybe (liftIO (die "demo seed: insert returned Nothing")) pure
+    need = maybe (liftIO (die "demo seed: insert skipped")) pure
 
 -- | (group key, message) pairs for the demo_queue ready jobs.
 demoTasks :: [(Text, Text)]

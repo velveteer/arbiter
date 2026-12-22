@@ -47,6 +47,17 @@ module Arbiter.Concurrency
   , concurrencyPolicyExists
   ) where
 
+import Arbiter.Core.Admin
+  ( concurrencyPolicyExists
+  , getConcurrencyPolicy
+  , listConcurrencyKeys
+  , listConcurrencyPolicies
+  , pruneConcurrencyKeys
+  , reconcileAndPruneConcurrency
+  , reconcileConcurrencyCounts
+  , reconcileConcurrencyCountsIfStale
+  , updateConcurrencyPolicyOverrides
+  )
 import Arbiter.Core.Admission (AdmissionPolicy (..))
 import Arbiter.Core.Concurrency.Spec
   ( ConcurrencyFor
@@ -67,17 +78,5 @@ import Arbiter.Core.Concurrency.Stats
   , ConcurrencyPolicyView (..)
   , unchangedConcurrencyPolicy
   )
-import Arbiter.Core.HighLevel
-  ( clearConcurrencyLimit
-  , concurrencyPolicyExists
-  , getConcurrencyPolicy
-  , listConcurrencyKeys
-  , listConcurrencyPolicies
-  , pruneConcurrencyKeys
-  , reconcileAndPruneConcurrency
-  , reconcileConcurrencyCounts
-  , reconcileConcurrencyCountsIfStale
-  , setConcurrencyLimit
-  , updateConcurrencyPolicyOverrides
-  )
+import Arbiter.Core.HighLevel (clearConcurrencyLimit, setConcurrencyLimit)
 import Arbiter.Core.Selector (Selector)

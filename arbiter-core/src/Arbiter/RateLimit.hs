@@ -49,19 +49,16 @@ module Arbiter.RateLimit
   , rateLimitPolicyExists
   ) where
 
-import Arbiter.Core.Admission (AdmissionPolicy (..))
-import Arbiter.Core.HighLevel
-  ( addRateLimitTokens
-  , clearRateLimit
-  , getRateLimitPolicy
+import Arbiter.Core.Admin
+  ( getRateLimitPolicy
   , listRateLimitBuckets
   , listRateLimitPolicies
   , pruneRateLimitBuckets
   , rateLimitPolicyExists
-  , resetRateLimitBuckets
-  , setRateLimit
   , updateRateLimitPolicyOverrides
   )
+import Arbiter.Core.Admission (AdmissionPolicy (..))
+import Arbiter.Core.HighLevel (addRateLimitTokens, clearRateLimit, resetRateLimitBuckets, setRateLimit)
 import Arbiter.Core.RateLimit.Spec
   ( Durability (..)
   , HasRateLimit (..)

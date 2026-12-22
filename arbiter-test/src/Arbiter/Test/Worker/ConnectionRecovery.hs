@@ -4,6 +4,7 @@
 -- | Connection failure recovery tests, instantiated for each backend.
 module Arbiter.Test.Worker.ConnectionRecovery (connectionRecoverySpec) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Codec (Col (CInt4), col)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
@@ -126,7 +127,7 @@ connectionRecoverySpec TestBackend {schema, connStr, mkSimple, mkFreshEnv, destr
           completed `shouldBe` 2
 
           let remainingCount =
-                length <$> runM env (HL.listJobs @payload 10 0)
+                length <$> runM env (Admin.listJobs @payload 10 0)
           waitUntil 10_000 $ (== 0) <$> remainingCount
 
           remaining <- remainingCount

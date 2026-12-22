@@ -18,18 +18,21 @@ module Arbiter.Core.JobTree
 
     -- * Interpreter
   , insertJobTree
+  , TreeConflict (..)
   ) where
 
 import Control.Exception (Exception)
-import Control.Monad (when)
+import Control.Monad (zipWithM)
 import Data.Aeson (Object, Value (..))
 import Data.Function (on)
 import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
-import Data.Text (Text)
+import UnliftIO (IORef, newIORef, readIORef, writeIORef)
 import UnliftIO.Exception qualified as UE
 
+import Arbiter.Core.Exceptions (throwInternal)
+import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types
   ( JobPayload
@@ -41,8 +44,18 @@ import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Trace (markSpanError, withPublishSpan)
 
--- | Aborts a tree insertion transaction. 'insertJobTree' catches it and returns @Left@.
-newtype TreeInsertFailed = TreeInsertFailed Text
+-- | The job whose dedup key stopped a tree insert, and why. A
+-- 'Arbiter.Core.Job.Insert.HeldByJob' id can be that of another job in the same tree,
+-- which rolled back with it.
+data TreeConflict payload = TreeConflict
+  { conflictJob :: JobWrite payload
+  , conflictReason :: SkipReason
+  }
+  deriving stock (Eq, Show)
+
+-- | Aborts a tree insertion transaction. 'insertJobTree' catches it and returns the
+-- conflict it recorded.
+data TreeInsertFailed = TreeInsertFailed
   deriving stock (Show)
   deriving anyclass (Exception)
 
@@ -89,7 +102,7 @@ parent <~~ children = Finalizer parent (fmap Leaf children)
 infixr 6 <~~
 
 -- | Insert a 'JobTree' in one transaction, returning every inserted job in pre-order.
--- @Left@ on a dedup conflict at any node, with nothing committed. Application code uses
+-- @Left@ on the first dedup conflict, with nothing committed. Application code uses
 -- 'Arbiter.Core.HighLevel.insertJobTree'.
 insertJobTree
   :: forall m payload
@@ -97,14 +110,20 @@ insertJobTree
   => SchemaName
   -> TableName
   -> JobTree payload
-  -> m (Either Text (NonEmpty (JobRead payload)))
+  -> m (Either (TreeConflict payload) (NonEmpty (JobRead payload)))
 insertJobTree schemaName tableName tree =
   withPublishSpan tableName (treeWrites tree) $ do
+    -- The conflict behind a 'TreeInsertFailed'.
+    conflict <- newIORef Nothing
     inserted <- UE.try $ do
       stamp <- Ops.traceStamp
       -- A finalizer root waits suspended for its children.
-      withDbTransaction $ go stamp Nothing (not (isLeaf tree)) tree
-    either (\(TreeInsertFailed msg) -> Left msg <$ markSpanError msg) (pure . Right) inserted
+      withDbTransaction $ go conflict stamp Nothing (not (isLeaf tree)) tree
+    case inserted of
+      Right jobs -> pure (Right jobs)
+      Left TreeInsertFailed -> do
+        markSpanError "insertJobTree: dedup conflict"
+        readIORef conflict >>= maybe (throwInternal "insertJobTree: no conflict recorded") (pure . Left)
   where
     isLeaf :: JobTree payload -> Bool
     isLeaf (Leaf _) = True
@@ -114,36 +133,39 @@ insertJobTree schemaName tableName tree =
     treeWrites (Leaf job) = [job]
     treeWrites (Finalizer job children) = job : foldMap treeWrites children
 
-    orFail :: Text -> Maybe a -> m a
-    orFail msg = maybe (UE.throwIO (TreeInsertFailed msg)) pure
+    orConflict :: IORef (Maybe (TreeConflict payload)) -> JobWrite payload -> InsertResult payload -> m (JobRead payload)
+    orConflict conflict jobW result = case result of
+      Inserted job -> pure job
+      Replaced job -> pure job
+      Skipped reason -> do
+        writeIORef conflict (Just (TreeConflict jobW reason))
+        UE.throwIO TreeInsertFailed
 
     go
-      :: Ops.TraceStamp payload
+      :: IORef (Maybe (TreeConflict payload))
+      -> Ops.TraceStamp payload
       -> Maybe Int64
       -- \^ Parent primary key (Nothing for root)
       -> Bool
       -- \^ Whether this node should be inserted suspended
       -> JobTree payload
       -> m (NonEmpty (JobRead payload))
-    go stamp mParentId susp (Leaf jobW) = do
+    go conflict stamp mParentId susp (Leaf jobW) = do
       inserted <-
         Ops.insertJobTreeNodeStamped schemaName tableName stamp mParentId Nothing susp jobW
-          >>= orFail "insertJobTree: job insert failed (dedup conflict)"
+          >>= orConflict conflict jobW
       pure (inserted :| [])
-    go stamp mParentId susp (Finalizer jobW children) = do
+    go conflict stamp mParentId susp (Finalizer jobW children) = do
       inserted <-
         Ops.insertJobTreeNodeStamped schemaName tableName stamp mParentId (Just emptyState) susp jobW
-          >>= orFail "insertJobTree: parent insert failed (dedup conflict)"
+          >>= orConflict conflict jobW
       descendants <- concat <$> traverse (insertRun (primaryKey inserted)) (NE.groupBy ((==) `on` isLeaf) children)
       pure (inserted :| descendants)
       where
         -- Batch adjacent leaves. Nested trees keep their position.
         insertRun parentPK run@(Leaf _ :| _) = do
           let leafWrites = [job | Leaf job <- NE.toList run]
-          leafJobs <- Ops.insertJobTreeLeavesStamped schemaName tableName stamp parentPK leafWrites
-          when (length leafJobs /= length leafWrites)
-            $ UE.throwIO
-            $ TreeInsertFailed "insertJobTree: leaf batch insert had dedup conflicts"
-          pure leafJobs
+          results <- Ops.insertJobTreeLeavesStamped schemaName tableName stamp parentPK leafWrites
+          zipWithM (orConflict conflict) leafWrites results
         insertRun parentPK subTrees =
-          concatMap NE.toList <$> traverse (go stamp (Just parentPK) True) (NE.toList subTrees)
+          concatMap NE.toList <$> traverse (go conflict stamp (Just parentPK) True) (NE.toList subTrees)

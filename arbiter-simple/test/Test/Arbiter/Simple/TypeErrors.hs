@@ -7,6 +7,7 @@
 -- error deferred, then runs and checks the message GHC recorded.
 module Test.Arbiter.Simple.TypeErrors (spec) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Concurrency.Spec (HasConcurrency (..))
 import Arbiter.Core.Cron (HasCron (..))
 import Arbiter.Core.Defaults (Defaults (..))
@@ -85,7 +86,7 @@ spec connStr = describe "registry mistakes" $ do
       `failsWith` "Write cronSchedules or derive HasCron through Defaults"
 
   it "asks for the payload type a call can't infer" $
-    inRegistry (Proxy @Registry) (void (HL.listDLQJobs 50 0))
+    inRegistry (Proxy @Registry) (void (Admin.listDLQJobs 50 0))
       `failsWith` "Name its payload type with a type application"
 
   it "names a monad that can't run arbiter operations" $

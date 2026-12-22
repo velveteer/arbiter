@@ -1,12 +1,14 @@
 # Pausing Work
 
 ```haskell
+import Arbiter.Core.Admin qualified as Admin
+
 -- Hold the email queue during a vendor outage
-_ <- Arb.setQueuePaused @EmailPayload True
-_ <- Arb.setQueuePaused @EmailPayload False
+_ <- Admin.setQueuePaused @EmailPayload True
+_ <- Admin.setQueuePaused @EmailPayload False
 
 -- Pause one pool
-_ <- Arb.setWorkerPaused (Worker.workerId emailConfig) True
+_ <- Admin.setWorkerPaused (Worker.workerId emailConfig) True
 
 -- Hold one job, or every claimable job under a parent
 _ <- Arb.suspendJob @EmailPayload jobId

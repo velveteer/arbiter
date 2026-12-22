@@ -26,12 +26,15 @@ module Arbiter.Servant.Server
   , ServesRegistry
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (ConcurrencyPolicyUpdate))
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Health qualified as Health
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Dedup (isReplaceDuplicate)
+import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..), insertedJob)
 import Arbiter.Core.Job.Schema qualified as Schema
-import Arbiter.Core.Job.Types (DedupKey (..), JobPayload, JobStatus, isRollup, kindsFor)
+import Arbiter.Core.Job.Types (JobPayload, JobStatus, isRollup, kindsFor)
 import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.JobResult (EncodeJobResult, encodeJobResult)
 import Arbiter.Core.Listen (Notification (..), withChannels)
@@ -87,7 +90,7 @@ import Data.Int (Int64)
 import Data.Kind (Type)
 import Data.List (genericLength)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Ord (clamp)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -393,19 +396,20 @@ insertJobHandler
 insertJobHandler tableName config (ApiJobWrite jobWrite) = do
   let schemaName = serverSchema config
   found <- runDb config $ withPublishSpan tableName [jobWrite] $ do
-    inserted <- Ops.insertJob schemaName tableName jobWrite
-    case (inserted, Job.dedupKey jobWrite) of
-      (Just fresh, _) -> pure (Right fresh)
-      (Nothing, Just (IgnoreDuplicate duplicateKey)) ->
-        maybe (Left vanished) Right
-          <$> (Ops.getJobByDedupKey schemaName tableName duplicateKey >>= traverse Ops.typedRow)
-      (Nothing, Just (IgnoreWithin _ duplicateKey)) ->
-        maybe (Left windowOpen) Right
-          <$> (Ops.getJobByDedupKey schemaName tableName duplicateKey >>= traverse Ops.typedRow)
-      _ -> pure (Left blocked)
+    result <- Ops.insertJob schemaName tableName jobWrite
+    case result of
+      Inserted fresh -> pure (Right fresh)
+      Replaced fresh -> pure (Right fresh)
+      Skipped (HeldByJob holder)
+        | isReplaceDuplicate (Job.dedupKey jobWrite) -> pure (Left blocked)
+        | otherwise ->
+            maybe (Left vanished) Right
+              <$> (Ops.getJobById schemaName tableName holder >>= traverse Ops.typedRow)
+      Skipped (HeldByWindow _) -> pure (Left windowOpen)
+      Skipped HolderGone -> pure (Left vanished)
   either throwError (\fresh -> pure JobResponse {job = fresh}) found
   where
-    windowOpen = conflict "The dedup key is refused, by an open window or by a job that has since left the queue"
+    windowOpen = conflict "The window of the dedup key is open, and its job is no longer in the queue"
     vanished = conflict "Duplicate job was deleted before it could be read"
     blocked =
       conflict
@@ -424,8 +428,9 @@ insertJobsBatchHandler tableName config (BatchInsertRequest apiWrites) = do
       writes = map unApiJobWrite apiWrites
 
   inserted <-
-    runDb config
-      $ withPublishSpan tableName writes
+    fmap (mapMaybe insertedJob)
+      . runDb config
+      . withPublishSpan tableName writes
       $ Ops.insertJobsBatch schemaName tableName writes
   pure $ BatchInsertResponse {inserted = inserted, insertedCount = length inserted}
 
@@ -1377,7 +1382,7 @@ listRateLimitsHandler config =
     config
     (rateLimitPoliciesCache config)
     (\views -> RateLimitPoliciesResponse {policies = views})
-    HL.listRateLimitPolicies
+    Admin.listRateLimitPolicies
 
 -- | List a prefix's buckets with fill levels, paginated.
 listRateLimitBucketsHandler
@@ -1388,7 +1393,7 @@ listRateLimitBucketsHandler
   -> Maybe KeyPageLimit
   -> Maybe Int
   -> Handler RateLimitBucketsResponse
-listRateLimitBucketsHandler config prefix = keyPage config (HL.listRateLimitBuckets prefix)
+listRateLimitBucketsHandler config prefix = keyPage config (Admin.listRateLimitBuckets prefix)
 
 -- | Read one page of keys at a limit and offset.
 keyPage
@@ -1426,9 +1431,9 @@ updateRateLimitPolicyHandler config prefix upd@(RateLimitPolicyUpdate mMax mRefi
         | otherwise = Nothing
   traverse_ (throwError . badRequest) invalid
   -- An all-absent patch reads the view without rewriting the row.
-  let update = when (any isJust [mMax, mRefill, mInterval]) (void (HL.updateRateLimitPolicyOverrides prefix upd))
+  let update = when (any isJust [mMax, mRefill, mInterval]) (void (Admin.updateRateLimitPolicyOverrides prefix upd))
   invalidating (rateLimitPoliciesCache config) $
-    orNotFound config rateLimitPolicyNotFound (update >> HL.getRateLimitPolicy prefix)
+    orNotFound config rateLimitPolicyNotFound (update >> Admin.getRateLimitPolicy prefix)
 
 -- | Refill every bucket for a prefix to full. Returns the number reset. 404s an unknown prefix.
 resetRateLimitBucketsHandler
@@ -1445,7 +1450,7 @@ resetRateLimitBucketsHandler config prefix =
 -- | Run an action for a rate-limit policy. 'Nothing' for an unknown prefix.
 onRateLimitPolicy :: (MonadArbiter m) => Text -> m a -> m (Maybe a)
 onRateLimitPolicy prefix action =
-  HL.rateLimitPolicyExists prefix >>= \exists -> if exists then Just <$> action else pure Nothing
+  Admin.rateLimitPolicyExists prefix >>= \exists -> if exists then Just <$> action else pure Nothing
 
 -- | Add tokens to one bucket, named by its full key as the bucket listing shows it,
 -- and wake the key's throttled jobs. 404s an unknown prefix. 400s a key outside it.
@@ -1479,7 +1484,7 @@ pruneRateLimitBucketsHandler config mIdle = do
   let idle = maybe (maintenanceBucketIdle (serverMaintenance config)) realToFrac mIdle
   when (idle < 0) $ throwError (badRequest "idle must be >= 0")
   invalidating (rateLimitPoliciesCache config) $
-    PruneResponse <$> runDb config (HL.pruneRateLimitBuckets idle)
+    PruneResponse <$> runDb config (Admin.pruneRateLimitBuckets idle)
 
 -- | Concurrency management/observability handlers.
 concurrencyServer
@@ -1507,7 +1512,7 @@ listConcurrencyHandler config =
     config
     (concurrencyPoliciesCache config)
     (\views -> ConcurrencyPoliciesResponse {policies = views})
-    HL.listConcurrencyPolicies
+    Admin.listConcurrencyPolicies
 
 -- | List a prefix's keys with in-flight fill levels, paginated.
 listConcurrencyKeysHandler
@@ -1518,7 +1523,7 @@ listConcurrencyKeysHandler
   -> Maybe KeyPageLimit
   -> Maybe Int
   -> Handler ConcurrencyKeysResponse
-listConcurrencyKeysHandler config prefix = keyPage config (HL.listConcurrencyKeys prefix)
+listConcurrencyKeysHandler config prefix = keyPage config (Admin.listConcurrencyKeys prefix)
 
 -- | Set or clear a concurrency policy's override limit, then return the updated view.
 updateConcurrencyPolicyHandler
@@ -1531,7 +1536,7 @@ updateConcurrencyPolicyHandler
 updateConcurrencyPolicyHandler config prefix upd@(ConcurrencyPolicyUpdate mLimit) = do
   when (any (< 0) (join mLimit)) $ throwError (badRequest "override limit must be >= 0")
   -- An absent overrideLimit reads the view without rewriting the row.
-  let action = when (isJust mLimit) (void (HL.updateConcurrencyPolicyOverrides prefix upd)) >> HL.getConcurrencyPolicy prefix
+  let action = when (isJust mLimit) (void (Admin.updateConcurrencyPolicyOverrides prefix upd)) >> Admin.getConcurrencyPolicy prefix
   invalidating (concurrencyPoliciesCache config) $
     orNotFound config concurrencyPolicyNotFound action
 
@@ -1543,7 +1548,7 @@ reconcileConcurrencyHandler
   -> Handler ConcurrencyReconcileResponse
 reconcileConcurrencyHandler config =
   invalidating (concurrencyPoliciesCache config) $
-    ConcurrencyReconcileResponse <$> runDb config HL.reconcileConcurrencyCounts
+    ConcurrencyReconcileResponse <$> runDb config Admin.reconcileConcurrencyCounts
 
 -- | Delete drained concurrency keys with no live job. Returns rows deleted.
 pruneConcurrencyKeysHandler
@@ -1553,7 +1558,7 @@ pruneConcurrencyKeysHandler
   -> Handler PruneResponse
 pruneConcurrencyKeysHandler config =
   invalidating (concurrencyPoliciesCache config) $
-    PruneResponse <$> runDb config HL.pruneConcurrencyKeys
+    PruneResponse <$> runDb config Admin.pruneConcurrencyKeys
 
 -- | Server for the shared top-level routes.
 sharedServer

@@ -2,7 +2,7 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 
 -- | Job queue operations over the registry. A payload operation gets its table from the
--- payload's registry entry.
+-- payload's registry entry. Operator functions are in "Arbiter.Core.Admin".
 module Arbiter.Core.HighLevel
   ( -- * Constraint aliases
     QueueOperation
@@ -29,88 +29,27 @@ module Arbiter.Core.HighLevel
 
     -- * Rate-limit operations
   , addRateLimitTokens
-  , pruneRateLimitBuckets
   , resetRateLimitBuckets
-  , listRateLimitPolicies
-  , getRateLimitPolicy
-  , rateLimitPolicyExists
-  , listRateLimitBuckets
-  , updateRateLimitPolicyOverrides
   , setRateLimit
   , clearRateLimit
 
     -- * Concurrency operations
-  , listConcurrencyPolicies
-  , getConcurrencyPolicy
-  , concurrencyPolicyExists
-  , listConcurrencyKeys
-  , updateConcurrencyPolicyOverrides
   , setConcurrencyLimit
   , clearConcurrencyLimit
-  , pruneConcurrencyKeys
-  , reconcileConcurrencyCounts
-  , reconcileConcurrencyCountsIfStale
-  , reconcileAndPruneConcurrency
 
-    -- * Filtered query operations
-  , Ops.JobFilter (..)
-  , Ops.JobSortColumn (..)
-  , Ops.DLQSortColumn (..)
-  , Ops.ArchiveSortColumn (..)
-  , Ops.SortDir (..)
-  , listJobsFiltered
-  , countJobsFiltered
-  , listDLQFiltered
-  , countDLQFiltered
-  , listArchiveFiltered
-  , countArchiveFiltered
-
-    -- * Dead-letter queue operations
+    -- * Dead-letter moves
   , moveToDLQ
   , moveToDLQBatch
-  , listDLQJobs
-  , retryFromDLQ
-  , retryFromDLQWithPayload
-  , retryFromDLQBatch
-  , retryDLQFiltered
-  , dlqJobExists
-  , deleteDLQJob
-  , deleteDLQJobsBatch
 
-    -- * Archive operations
-  , listArchiveJobs
-  , getArchiveJobById
-  , listArchiveJobsByGroup
-  , deleteArchiveJob
-  , deleteArchiveJobsBatch
-  , reEnqueueFromArchive
-  , reEnqueueFromArchiveWithPayload
-
-    -- * Admin operations
-  , listJobs
+    -- * Job lookup, cancel and schedule
   , getJobById
   , jobExists
-  , listJobsByGroup
-  , listJobsByParent
   , cancelJob
   , cancelJobsBatch
   , forceCancelJob
   , forceCancelGroup
   , promoteJob
   , rescheduleJob
-  , Ops.QueueStats (..)
-  , Ops.QueueOverview (..)
-  , Ops.GroupSummary (..)
-  , getQueueStats
-
-    -- * Count operations
-  , countJobs
-  , countJobsByGroup
-  , countJobsByParent
-  , countDLQJobs
-  , countChildrenBatch
-  , countDLQChildren
-  , countDLQChildrenBatch
 
     -- * Job dependency operations
   , pauseChildren
@@ -127,33 +66,6 @@ module Arbiter.Core.HighLevel
   , getResultsByParent
   , getDLQChildErrorsByParent
 
-    -- * Groups table operations
-  , refreshAllGroupsFully
-
-    -- * Worker registry operations
-  , setWorkerPaused
-  , listWorkers
-  , sweepStaleWorkers
-  , WorkerRow (..)
-  , WorkerHealth (..)
-
-    -- * Queue operations
-  , ensureQueue
-  , setQueuePaused
-  , setQueueDLQRetention
-  , getQueue
-  , listQueues
-  , QueueRow (..)
-
-    -- * Cron schedule operations
-  , listCronSchedules
-  , getCronScheduleByName
-  , updateCronScheduleUnchecked
-  , CronScheduleRow (..)
-  , CronScheduleUpdate (patchExpression, patchOverlap, patchTimezone, patchEnabled)
-  , unchangedCronSchedule
-  , OverlapPolicy (..)
-
     -- * Global gate
   , runGated
 
@@ -168,7 +80,6 @@ module Arbiter.Core.HighLevel
   , getSchema
   ) where
 
-import Control.Monad (void, when)
 import Data.Aeson (Value)
 import Data.Foldable (toList)
 import Data.Int (Int64)
@@ -176,38 +87,26 @@ import Data.List (genericLength)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
-import Data.Text qualified as T
 import Data.Time (NominalDiffTime, UTCTime)
 import Data.UUID.Types (UUID)
-import GHC.TypeLits (ErrorMessage (..), KnownSymbol, TypeError, symbolVal)
+import GHC.TypeLits (KnownSymbol)
 import UnliftIO (MonadUnliftIO)
 
+import Arbiter.Core.Admin (updateConcurrencyPolicyOverrides, updateRateLimitPolicyOverrides)
 import Arbiter.Core.Admission (AdmissionPolicy (..))
 import Arbiter.Core.Concurrency.Spec (ConcurrencyPolicy (..))
-import Arbiter.Core.Concurrency.Stats (ConcurrencyKeyView, ConcurrencyPolicyUpdate (..), ConcurrencyPolicyView)
-import Arbiter.Core.CronSchedule
-  ( CronScheduleRow (..)
-  , CronScheduleUpdate (..)
-  , OverlapPolicy (..)
-  , unchangedCronSchedule
-  )
-import Arbiter.Core.Job.Archive qualified as Archive
-import Arbiter.Core.Job.DLQ qualified as DLQ
-import Arbiter.Core.Job.Schema (SchemaName, TableName)
+import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
+import Arbiter.Core.Job.Insert (InsertResult)
 import Arbiter.Core.Job.Types
   ( ClaimSeq
   , HasKind
   , JobId
-  , JobPayload
   , JobRead
   , JobWrite
   , RegistryAdmissionPolicies
-  , Stored
   , claimSeq
   , claimedBy
-  , kindsFor
   , primaryKey
   )
 import Arbiter.Core.Job.Types qualified as Job
@@ -215,62 +114,11 @@ import Arbiter.Core.JobResult (EncodeJobResult, encodeJobResult)
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf)
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.QueueRegistry (RegistryTables (..), Resolved, TableForPayload)
-import Arbiter.Core.Queues (QueueRow (..))
+import Arbiter.Core.QueueRegistry (RegistryTables (..), TableForPayload)
+import Arbiter.Core.QueueScope
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..), RateLimitPolicy (..))
-import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyUpdate (..), RateLimitPolicyView)
+import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (..))
 import Arbiter.Core.Trace (withPublishSpan)
-import Arbiter.Core.Worker (WorkerHealth (..), WorkerRow (..))
-
--- | Constraints for queue operations (requires table name lookup from registry).
-type QueueOperation m payload =
-  ( JobPayload payload
-  , Resolved (TypeError (NotArbiterMonad m)) (RegistryOf m)
-  , KnownSymbol (TableForPayload payload (RegistryOf m))
-  , MonadArbiter m
-  )
-
-type NotArbiterMonad m =
-  'Text "Can't run an arbiter operation in "
-    ':<>: 'ShowType m
-    ':<>: 'Text "."
-    ':$$: 'Text "Run it in a backend's monad, through runSimpleDb, runHasqlDb, runOrvilleDb or inTransaction."
-
--- | Constraints for job operations (table name stored in job).
-type JobOperation m payload = (JobPayload payload, MonadArbiter m)
-
--- | The table name @payload@'s entry in this monad's registry declares.
-queueTable :: forall payload m. (KnownSymbol (TableForPayload payload (RegistryOf m))) => Text
-queueTable = T.pack $ symbolVal (Proxy @(TableForPayload payload (RegistryOf m)))
-
--- | Run an operation against the schema and the table @payload@'s registry entry names.
-onQueue
-  :: forall payload m a
-   . (KnownSymbol (TableForPayload payload (RegistryOf m)), MonadArbiter m)
-  => (SchemaName -> TableName -> m a)
-  -> m a
-onQueue operation = getSchema >>= \schemaName -> operation schemaName (queueTable @payload @m)
-
--- | Run an operation against the schema.
-onSchema :: (MonadArbiter m) => (SchemaName -> m a) -> m a
-onSchema = (getSchema >>=)
-
--- | Run an operation against the schema and every table the registry names.
-onRegistry
-  :: forall m a
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => (SchemaName -> [TableName] -> m a)
-  -> m a
-onRegistry operation = getSchema >>= \schemaName -> operation schemaName (registryTableNames (Proxy @(RegistryOf m)))
-
--- | Run an operation against the schema and the table a job came from.
-onJob :: (MonadArbiter m) => JobRead payload -> (SchemaName -> TableName -> m a) -> m a
-onJob job operation = getSchema >>= \schemaName -> operation schemaName (Job.queueName job)
-
--- | 'onJob' keyed by a batch's first job, or @none@ for an empty batch.
-onJobs :: (MonadArbiter m) => (item -> JobRead payload) -> a -> [item] -> (SchemaName -> TableName -> m a) -> m a
-onJobs _ none [] _ = pure none
-onJobs jobOf _ (item : _) operation = onJob (jobOf item) operation
 
 publishSpan
   :: forall payload m a
@@ -280,24 +128,25 @@ publishSpan
   -> m a
 publishSpan = withPublishSpan (queueTable @payload @m)
 
--- | Insert a job. Returns the job inserted or replaced. 'Nothing' when its dedup key
--- refuses it. Each constructor of 'Arbiter.Core.Job.Dedup.DedupKey' says when that is.
+-- | Insert a job. Returns the job with its database-generated fields, or why its dedup key
+-- refused it.
 insertJob
   :: forall payload m
    . (QueueOperation m payload)
   => JobWrite payload
-  -> m (Maybe (JobRead payload))
+  -> m (InsertResult payload)
 insertJob job =
   publishSpan @payload [job] $ onQueue @payload $ \schemaName tableName ->
     Ops.insertJob schemaName tableName job
 
--- | Insert multiple jobs in one round-trip. Returns the jobs inserted or replaced. An
--- ignored duplicate is left out. Use 'insertJobTree' for parent-child relationships.
+-- | Insert a batch of jobs, with one result per job in input order. Jobs
+-- that share a dedup key within the batch collapse into one, and the others are
+-- 'Arbiter.Core.Job.Insert.HeldByJob' it. Use 'insertJobTree' for parent-child relationships.
 insertJobsBatch
   :: forall payload m
    . (QueueOperation m payload)
   => [JobWrite payload]
-  -> m [JobRead payload]
+  -> m [InsertResult payload]
 insertJobsBatch [] = pure []
 insertJobsBatch jobs =
   publishSpan @payload jobs $ onQueue @payload $ \schemaName tableName ->
@@ -532,15 +381,6 @@ addRateLimitTokens key amount =
   withDbTransaction $ onRegistry $ \schemaName queues ->
     Ops.addRateLimitTokens schemaName key amount *> Ops.wakeThrottledJobsForKey schemaName queues key
 
--- | Delete reclaimable idle (full) buckets. Returns the number pruned. The worker
--- pool reaper runs this. A full bucket re-seeds at full on next use.
-pruneRateLimitBuckets
-  :: forall m
-   . (MonadArbiter m)
-  => NominalDiffTime
-  -> m Int64
-pruneRateLimitBuckets idle = onSchema $ \schemaName -> Ops.pruneRateLimitBuckets schemaName idle
-
 -- | Reset every bucket for a prefix to full and wake its throttled jobs. Returns
 -- the number of buckets reset. A manual (0-refill) policy plus a cron calling this
 -- at the boundary is a fixed window.
@@ -552,60 +392,6 @@ resetRateLimitBuckets
 resetRateLimitBuckets prefix =
   withDbTransaction $ onRegistry $ \schemaName queues ->
     Ops.resetRateLimitBuckets schemaName prefix <* Ops.wakeThrottledJobs schemaName queues prefix
-
--- | List every rate-limit policy with its params, bucket stats, and a live count
--- of currently-throttled jobs per prefix across the registry's queues.
-listRateLimitPolicies
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => m [RateLimitPolicyView]
-listRateLimitPolicies = onRegistry Ops.listRateLimitPolicies
-
--- | One prefix's rate-limit policy with its params, bucket stats, and live throttled
--- count. 'Nothing' when the prefix has no policy.
-getRateLimitPolicy
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => Text
-  -> m (Maybe RateLimitPolicyView)
-getRateLimitPolicy prefix = onRegistry $ \schemaName queues -> Ops.getRateLimitPolicy schemaName queues prefix
-
--- | Whether a rate-limit policy exists for a prefix.
-rateLimitPolicyExists
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -> m Bool
-rateLimitPolicyExists prefix = onSchema $ \schemaName -> Ops.rateLimitPolicyExists schemaName prefix
-
--- | List a prefix's buckets with fill levels, emptiest first.
-listRateLimitBuckets
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -- ^ Prefix
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [RateLimitBucketView]
-listRateLimitBuckets prefix limit offset =
-  onSchema $ \schemaName ->
-    Ops.listRateLimitBuckets schemaName prefix limit offset
-
--- | Set or clear a policy's override params and wake the prefix's throttled jobs. Returns
--- rows affected (0 if absent).
-updateRateLimitPolicyOverrides
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => Text
-  -> RateLimitPolicyUpdate
-  -> m Int64
-updateRateLimitPolicyOverrides prefix upd = onRegistry $ \schemaName queues -> do
-  affected <- Ops.updateRateLimitPolicyOverrides schemaName prefix upd
-  -- Wake after the override commits.
-  when (affected > 0) $ void $ Ops.wakeThrottledJobs schemaName queues prefix
-  pure affected
 
 -- | Override a policy with this shape, until it is cleared. Returns rows affected.
 setRateLimit :: (MonadArbiter m, RegistryTables (RegistryOf m)) => RateLimitPolicy -> m Int64
@@ -627,59 +413,6 @@ clearRateLimit policy =
       , patchInterval = Just Nothing
       }
 
--- | List every concurrency policy with its default\/override limit and live key and
--- in-flight aggregates.
-listConcurrencyPolicies
-  :: forall m
-   . (MonadArbiter m)
-  => m [ConcurrencyPolicyView]
-listConcurrencyPolicies = onSchema Ops.listConcurrencyPolicies
-
--- | One prefix's concurrency policy with its default\/override limit and live aggregates.
--- 'Nothing' when the prefix has no policy.
-getConcurrencyPolicy
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -> m (Maybe ConcurrencyPolicyView)
-getConcurrencyPolicy prefix = onSchema $ \schemaName -> Ops.getConcurrencyPolicy schemaName prefix
-
--- | Whether a concurrency policy exists for a prefix.
-concurrencyPolicyExists
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -> m Bool
-concurrencyPolicyExists prefix = onSchema $ \schemaName -> Ops.concurrencyPolicyExists schemaName prefix
-
--- | List a prefix's keys with effective cap and in-flight fill fraction, fullest first.
-listConcurrencyKeys
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -- ^ Prefix
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [ConcurrencyKeyView]
-listConcurrencyKeys prefix limit offset =
-  onSchema $ \schemaName ->
-    Ops.listConcurrencyKeys schemaName prefix limit offset
-
--- | Apply a concurrency policy's override-limit patch on its policy row, retuning every key under
--- the prefix live. Lowering it never preempts in-flight jobs.
--- Returns rows affected.
-updateConcurrencyPolicyOverrides
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -> ConcurrencyPolicyUpdate
-  -> m Int64
-updateConcurrencyPolicyOverrides prefix upd =
-  onSchema $ \schemaName ->
-    Ops.updateConcurrencyPolicyOverrides schemaName prefix upd
-
 -- | Override the policy's limit with its 'cpLimit', until it is cleared. Returns rows affected.
 setConcurrencyLimit :: (MonadArbiter m) => ConcurrencyPolicy -> m Int64
 setConcurrencyLimit policy =
@@ -691,113 +424,6 @@ setConcurrencyLimit policy =
 clearConcurrencyLimit :: (MonadArbiter m) => ConcurrencyPolicy -> m Int64
 clearConcurrencyLimit policy =
   updateConcurrencyPolicyOverrides (policyPrefixOf policy) ConcurrencyPolicyUpdate {patchLimit = Just Nothing}
-
--- | Delete drained concurrency rows with no live job. Returns the number pruned.
-pruneConcurrencyKeys
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => m Int64
-pruneConcurrencyKeys = onRegistry Ops.pruneConcurrencyKeys
-
--- | Recompute the concurrency counts from live jobs, repairing any trigger drift.
--- Returns the rows repaired.
-reconcileConcurrencyCounts
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => m Int64
-reconcileConcurrencyCounts = onRegistry Ops.reconcileConcurrencyCounts
-
--- | Rebuild the concurrency counts when a crash truncated the UNLOGGED table. Returns the
--- rows repaired.
-reconcileConcurrencyCountsIfStale
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => m Int64
-reconcileConcurrencyCountsIfStale = onRegistry Ops.reconcileConcurrencyCountsIfStale
-
--- | Reconcile then prune. Skipped when no concurrency key exists. Returns the rows
--- repaired plus the rows pruned.
-reconcileAndPruneConcurrency
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => m Int64
-reconcileAndPruneConcurrency = onRegistry Ops.reconcileAndPruneConcurrency
-
--- | List filtered jobs, newest first.
-listJobsFiltered
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Ops.JobFilter]
-  -- ^ Composable filters
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [JobRead payload]
-listJobsFiltered filters limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobsFiltered schemaName tableName filters limit offset >>= traverse Ops.typedRow
-
--- | Count filtered jobs.
-countJobsFiltered
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Ops.JobFilter]
-  -- ^ Composable filters
-  -> m Int64
-countJobsFiltered filters =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.countJobsFiltered schemaName tableName filters
-
--- | List filtered DLQ jobs, most recently failed first. Payloads stay as stored, since
--- the DLQ holds payloads that failed to decode. Decode one with 'Arbiter.Core.Job.Types.decodeStored'.
-listDLQFiltered
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Ops.JobFilter]
-  -- ^ Composable filters
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [DLQ.DLQJob (Stored payload)]
-listDLQFiltered filters limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listDLQFiltered schemaName tableName filters limit offset
-
--- | Count filtered DLQ jobs.
-countDLQFiltered
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Ops.JobFilter]
-  -- ^ Composable filters
-  -> m Int64
-countDLQFiltered filters = onQueue @payload $ \schemaName tableName -> Ops.countDLQFiltered schemaName tableName filters
-
--- | List filtered archived jobs, most recently completed first.
-listArchiveFiltered
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Ops.JobFilter]
-  -- ^ Composable filters
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [Archive.ArchiveJob payload]
-listArchiveFiltered filters limit offset = onQueue @payload $ \schemaName tableName ->
-  Ops.listArchiveFiltered schemaName tableName filters limit offset >>= traverse Ops.typedArchiveRow
-
--- | Count filtered archived jobs.
-countArchiveFiltered
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Ops.JobFilter]
-  -- ^ Composable filters
-  -> m Int64
-countArchiveFiltered filters =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.countArchiveFiltered schemaName tableName filters
 
 -- | Move a job to the DLQ. Returns 0 for a job another worker holds.
 moveToDLQ
@@ -822,193 +448,6 @@ moveToDLQBatch
 moveToDLQBatch jobsWithErrors =
   onJobs fst 0 jobsWithErrors $ \schemaName tableName -> Ops.moveToDLQBatch schemaName tableName jobsWithErrors
 
--- | List DLQ jobs, most recently failed first. Payloads stay as stored, since the DLQ
--- holds payloads that failed to decode. Decode one with 'Arbiter.Core.Job.Types.decodeStored'.
-listDLQJobs
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [DLQ.DLQJob (Stored payload)]
-listDLQJobs limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listDLQJobs schemaName tableName limit offset
-
--- | Retry the whole DLQ tree that holds a DLQ row, with a fresh attempt count. The dedup
--- key is left behind. Returns the restored job for that row. 'Nothing' when the row is
--- gone or the root's parent no longer exists or is flagged for cancellation.
-retryFromDLQ
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ DLQ primary key ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
-  -> m (Maybe (JobRead payload))
-retryFromDLQ dlqId = onQueue @payload $ \schemaName tableName ->
-  withDbTransaction (Ops.retryFromDLQ schemaName tableName dlqId >>= traverse Ops.typedRow)
-
--- | 'retryFromDLQ' with a replacement payload. The columns the payload derives are
--- derived again from it.
-retryFromDLQWithPayload
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ DLQ primary key ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
-  -> payload
-  -> m (Maybe (JobRead payload))
-retryFromDLQWithPayload dlqId replacement = onQueue @payload $ \schemaName tableName ->
-  withDbTransaction
-    (Ops.retryFromDLQWithPayload schemaName tableName dlqId (Just replacement) >>= traverse Ops.typedRow)
-
--- | 'retryFromDLQ' over several DLQ rows, each tree in its own transaction. A row
--- restored with an earlier row's tree is skipped. Returns the number of rows whose
--- retry restored a tree.
-retryFromDLQBatch
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Int64]
-  -- ^ DLQ primary keys ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
-  -> m Int64
-retryFromDLQBatch dlqIds = onQueue @payload $ \schemaName tableName -> Ops.retryFromDLQBatch schemaName tableName dlqIds
-
--- | 'retryFromDLQBatch' over every DLQ row the filters match when it starts, oldest
--- first. No filters retries the whole DLQ.
-retryDLQFiltered
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Ops.JobFilter]
-  -- ^ Composable filters
-  -> m Int64
-retryDLQFiltered filters = onQueue @payload $ \schemaName tableName -> Ops.retryDLQFiltered schemaName tableName filters
-
--- | Whether a DLQ row with the given DLQ primary key exists.
-dlqJobExists
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ DLQ primary key ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
-  -> m Bool
-dlqJobExists dlqId = onQueue @payload $ \schemaName tableName -> Ops.dlqJobExists schemaName tableName dlqId
-
--- | Delete a DLQ job. Returns 0 when the row is already gone.
-deleteDLQJob
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ DLQ primary key ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
-  -> m Int64
-deleteDLQJob dlqId = onQueue @payload $ \schemaName tableName -> Ops.deleteDLQJob schemaName tableName dlqId
-
--- | Delete DLQ jobs by DLQ primary key. Returns the number deleted.
-deleteDLQJobsBatch
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Int64]
-  -- ^ DLQ primary keys ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
-  -> m Int64
-deleteDLQJobsBatch dlqIds =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.deleteDLQJobsBatch schemaName tableName dlqIds
-
--- | List archived jobs, most recently completed first.
-listArchiveJobs
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [Archive.ArchiveJob payload]
-listArchiveJobs limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listArchiveJobs schemaName tableName limit offset >>= traverse Ops.typedArchiveRow
-
--- | Fetch a single archived job by its original job id.
-getArchiveJobById
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ Original job id
-  -> m (Maybe (Archive.ArchiveJob payload))
-getArchiveJobById jobId =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.getArchiveJobById schemaName tableName jobId >>= traverse Ops.typedArchiveRow
-
--- | List archived jobs in a group, most recently completed first, with pagination.
-listArchiveJobsByGroup
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Text
-  -- ^ Group key
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [Archive.ArchiveJob payload]
-listArchiveJobsByGroup groupKey limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listArchiveJobsByGroup schemaName tableName groupKey limit offset >>= traverse Ops.typedArchiveRow
-
--- | Delete one archived job by its archive primary key. Returns rows deleted.
-deleteArchiveJob
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ Archive primary key
-  -> m Int64
-deleteArchiveJob archiveId =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.deleteArchiveJob schemaName tableName archiveId
-
--- | Delete archived jobs by archive primary key. Returns rows deleted.
-deleteArchiveJobsBatch
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Int64]
-  -- ^ Archive primary keys
-  -> m Int64
-deleteArchiveJobsBatch archiveIds =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.deleteArchiveJobsBatch schemaName tableName archiveIds
-
--- | Re-enqueue an archived job as a fresh standalone job, keeping the archive
--- row. Returns the new job, or @Nothing@ if the archive row no longer exists.
-reEnqueueFromArchive
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ Archive primary key
-  -> m (Maybe (JobRead payload))
-reEnqueueFromArchive archiveId = onQueue @payload $ \schemaName tableName ->
-  withDbTransaction (Ops.reEnqueueFromArchive schemaName tableName archiveId >>= traverse Ops.typedRow)
-
--- | 'reEnqueueFromArchive' with a replacement payload. The columns the payload
--- derives are derived again from it.
-reEnqueueFromArchiveWithPayload
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ Archive primary key
-  -> payload
-  -> m (Maybe (JobRead payload))
-reEnqueueFromArchiveWithPayload archiveId replacement = onQueue @payload $ \schemaName tableName ->
-  withDbTransaction
-    (Ops.reEnqueueFromArchiveWithPayload schemaName tableName archiveId (Just replacement) >>= traverse Ops.typedRow)
-
--- | List jobs, newest first.
-listJobs
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [JobRead payload]
-listJobs limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobs schemaName tableName limit offset >>= traverse Ops.typedRow
-
 -- | Fetch a job by id.
 getJobById
   :: forall payload m
@@ -1028,36 +467,6 @@ jobExists
   -- ^ Job id
   -> m Bool
 jobExists jobId = onQueue @payload $ \schemaName tableName -> Ops.jobExists schemaName tableName jobId
-
--- | A page of a group's jobs, newest first.
-listJobsByGroup
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Text
-  -- ^ Group key
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [JobRead payload]
-listJobsByGroup groupKey limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobsByGroup schemaName tableName groupKey limit offset >>= traverse Ops.typedRow
-
--- | List a parent's children, newest first.
-listJobsByParent
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ Parent id
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [JobRead payload]
-listJobsByParent pid limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobsByParent schemaName tableName pid limit offset >>= traverse Ops.typedRow
 
 -- | Delete a job by id. Returns 0 for a job with children. 'cancelJobCascade' deletes
 -- those.
@@ -1121,78 +530,6 @@ rescheduleJob
 rescheduleJob jobId runAt =
   onQueue @payload $ \schemaName tableName ->
     Ops.rescheduleJob schemaName tableName jobId runAt
-
--- | A queue's per-status counts and backlog ages.
-getQueueStats
-  :: forall payload m
-   . (QueueOperation m payload)
-  => m Ops.QueueStats
-getQueueStats = onQueue @payload $ \schemaName tableName -> Ops.getQueueStats schemaName tableName (kindsFor @payload)
-
--- | Count every job in the queue.
-countJobs
-  :: forall payload m
-   . (QueueOperation m payload)
-  => m Int64
-countJobs = onQueue @payload Ops.countJobs
-
--- | Count a group's jobs.
-countJobsByGroup
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Text
-  -- ^ Group key
-  -> m Int64
-countJobsByGroup groupKey =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.countJobsByGroup schemaName tableName groupKey
-
--- | Count a parent's children.
-countJobsByParent
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ Parent id
-  -> m Int64
-countJobsByParent pid = onQueue @payload $ \schemaName tableName -> Ops.countJobsByParent schemaName tableName pid
-
--- | Count the queue's DLQ jobs.
-countDLQJobs
-  :: forall payload m
-   . (QueueOperation m payload)
-  => m Int64
-countDLQJobs = onQueue @payload Ops.countDLQJobs
-
--- | Child counts as @(total, suspended)@ per parent id, over a batch. Parents with none
--- are absent.
-countChildrenBatch
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Int64]
-  -- ^ Parent job ids
-  -> m (Map Int64 (Int64, Int64))
-countChildrenBatch ids = onQueue @payload $ \schemaName tableName -> Ops.countChildrenBatch schemaName tableName ids
-
--- | Count a parent's children in the DLQ.
-countDLQChildren
-  :: forall payload m
-   . (QueueOperation m payload)
-  => Int64
-  -- ^ Parent job id
-  -> m Int64
-countDLQChildren parentJobId =
-  Map.findWithDefault 0 parentJobId <$> countDLQChildrenBatch @payload [parentJobId]
-
--- | DLQ child counts per parent id, over a batch. Parents with none are absent.
-countDLQChildrenBatch
-  :: forall payload m
-   . (QueueOperation m payload)
-  => [Int64]
-  -- ^ Parent job ids
-  -> m (Map Int64 Int64)
-countDLQChildrenBatch ids =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.countDLQChildrenBatch schemaName tableName ids
 
 -- | Suspend every unsuspended visible job in a parent's subtree, voiding lapsed claims.
 -- Jobs with a future visibility (delayed, backoff, throttled, leased) are skipped.
@@ -1305,81 +642,6 @@ getDLQChildErrorsByParent parentJobId =
   onQueue @payload $ \schemaName tableName ->
     Ops.getDLQChildErrorsByParent schemaName tableName parentJobId
 
--- | Refresh every registered queue's groups table to the end. Returns the rows rewritten
--- and the queues that failed, with their errors.
-refreshAllGroupsFully
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => m (Int64, [(Text, Text)])
-refreshAllGroupsFully = onRegistry Ops.refreshAllGroupsFully
-
--- | Set a worker's pause flag and notify the worker.
-setWorkerPaused :: (MonadArbiter m) => UUID -> Bool -> m Int64
-setWorkerPaused workerId paused = onSchema $ \schemaName -> Ops.setWorkerPaused schemaName workerId paused
-
--- | List workers, optionally filtered by queue and heartbeat age.
-listWorkers :: (MonadArbiter m) => Maybe Text -> Maybe NominalDiffTime -> m [WorkerRow]
-listWorkers queue liveSecs = onSchema $ \schemaName -> Ops.listWorkers schemaName queue liveSecs
-
--- | Delete workers whose last heartbeat is older than their stale threshold.
-sweepStaleWorkers :: (MonadArbiter m) => m Int64
-sweepStaleWorkers = onSchema Ops.sweepStaleWorkers
-
--- | Ensure the queue's row exists.
-ensureQueue :: forall payload m. (QueueOperation m payload) => m Int64
-ensureQueue = onQueue @payload Ops.ensureQueue
-
--- | Set the queue's pause flag and notify its workers.
-setQueuePaused :: forall payload m. (QueueOperation m payload) => Bool -> m Int64
-setQueuePaused paused = onQueue @payload $ \schemaName tableName -> Ops.setQueuePaused schemaName tableName paused
-
--- | Set the age in seconds at which the reaper purges the queue's DLQ jobs, creating
--- the queue's row if missing. 'Nothing' keeps them. The retention must be positive.
--- Every pool and server sharing the schema applies it.
-setQueueDLQRetention :: forall payload m. (QueueOperation m payload) => Maybe NominalDiffTime -> m ()
-setQueueDLQRetention retention =
-  onQueue @payload $ \schemaName tableName -> Ops.setQueueDLQRetention schemaName tableName retention
-
--- | Get the queue's row. 'Nothing' when no setting has created one.
-getQueue :: forall payload m. (QueueOperation m payload) => m (Maybe QueueRow)
-getQueue = onQueue @payload Ops.getQueue
-
--- | List the queue rows, ordered by queue name.
-listQueues :: (MonadArbiter m) => m [QueueRow]
-listQueues = onSchema Ops.listQueues
-
--- | List cron schedules ordered by name, optionally filtered by queue.
-listCronSchedules
-  :: forall m
-   . (MonadArbiter m)
-  => Maybe Text
-  -- ^ Queue filter. 'Nothing' returns schedules for all queues.
-  -> m [CronScheduleRow]
-listCronSchedules mQueue = onSchema $ \schemaName -> Ops.listCronSchedules schemaName mQueue
-
--- | Get a single cron schedule by name.
-getCronScheduleByName
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -- ^ Schedule name
-  -> m (Maybe CronScheduleRow)
-getCronScheduleByName scheduleName = onSchema $ \schemaName -> Ops.getCronScheduleByName schemaName scheduleName
-
--- | Patch a cron schedule, writing the overrides as given. Returns rows affected, 0 for
--- a name that is not there or an empty patch. @Arbiter.Worker.updateCronScheduleChecked@ rejects overrides
--- the scheduler cannot parse.
-updateCronScheduleUnchecked
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -- ^ Schedule name
-  -> CronScheduleUpdate
-  -> m Int64
-updateCronScheduleUnchecked scheduleName upd =
-  onSchema $ \schemaName ->
-    Ops.updateCronSchedule schemaName scheduleName upd
-
 -- | Run @work@ at most once per @interval@ across every worker pool sharing
 -- the same schema. 'Nothing' when the gate ran too recently or another pool holds the task.
 runGated
@@ -1394,12 +656,12 @@ runGated
 runGated task interval work = onSchema $ \schemaName -> Ops.runGated schemaName task interval work
 
 -- | Insert a t'Arbiter.Core.JobTree.JobTree' atomically. Returns all inserted jobs in pre-order.
--- @Left@ on a dedup conflict at any node, with nothing committed.
+-- @Left@ on the first dedup conflict, with nothing committed.
 insertJobTree
   :: forall payload m
    . (QueueOperation m payload)
   => JT.JobTree payload
-  -> m (Either Text (NonEmpty (JobRead payload)))
+  -> m (Either (JT.TreeConflict payload) (NonEmpty (JobRead payload)))
 insertJobTree tree = onQueue @payload $ \schemaName tableName -> JT.insertJobTree schemaName tableName tree
 
 -- | Insert children under a claimed job, making it a rollup finalizer. Settle it in the

@@ -22,6 +22,7 @@ module Arbiter.Worker.Cron.Types
   , oneMinute
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Cron
   ( Cron
   , CronDeclaration (..)
@@ -32,7 +33,6 @@ import Arbiter.Core.Cron
   )
 import Arbiter.Core.CronSchedule (OverlapPolicy (..))
 import Arbiter.Core.CronSchedule qualified as CS
-import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (JobWrite)
 import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Control.Applicative ((<|>))
@@ -80,7 +80,7 @@ validateCronScheduleUpdate
     where
       check field ok message = unless (all ok (join field)) (Left message)
 
--- | 'Arbiter.Core.HighLevel.updateCronScheduleUnchecked' behind
+-- | 'Arbiter.Core.Admin.updateCronScheduleUnchecked' behind
 -- 'validateCronScheduleUpdate'. Returns rows affected, 0 for an unknown name or an
 -- empty patch.
 updateCronScheduleChecked
@@ -90,7 +90,7 @@ updateCronScheduleChecked
   -> CS.CronScheduleUpdate
   -> m (Either Text Int64)
 updateCronScheduleChecked scheduleName upd =
-  traverse (const (HL.updateCronScheduleUnchecked scheduleName upd)) (validateCronScheduleUpdate upd)
+  traverse (const (Admin.updateCronScheduleUnchecked scheduleName upd)) (validateCronScheduleUpdate upd)
 
 -- | The schedules a worker for the payload's queue runs, from its 'HasCron' instance.
 queueCronJobs :: forall payload. (HasCron payload) => [CronJob payload]

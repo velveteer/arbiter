@@ -4,6 +4,7 @@
 module Test.Arbiter.Simple.Operations (spec) where
 
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Insert (InsertResult (..))
 import Arbiter.Core.Job.Types
 import Arbiter.Core.QueueRegistry (QueueWithResult)
 import Arbiter.Test.Fixtures (TestPayload (..))
@@ -47,7 +48,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         withResource sharedPool $ \conn ->
           PG.withTransaction conn $ do
-            Just _inserted <- inTransaction @SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
+            Inserted _inserted <- inTransaction @SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
             pure ()
 
         claimed <- runSimpleDb env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead TestPayload]
@@ -59,7 +60,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
         result <-
           ( withResource sharedPool $ \conn ->
               PG.withTransaction conn $ do
-                Just _inserted <- inTransaction @SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
+                Inserted _inserted <- inTransaction @SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
                 throwIO (userError "Intentional rollback")
           )
             `catch` \(exception :: SomeException) -> pure (show exception)
@@ -77,7 +78,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
           PG.withTransaction conn $ do
             execute_ conn "INSERT INTO test_tx_table VALUES ('test-value')"
-            Just _inserted <- inTransaction @SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
+            Inserted _inserted <- inTransaction @SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
             pure ()
 
           result <- PG.query_ conn "SELECT value FROM test_tx_table" :: IO [[Text]]
@@ -95,7 +96,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
           result <-
             ( PG.withTransaction conn $ do
                 execute_ conn "INSERT INTO test_rollback_table VALUES ('should-rollback')"
-                Just _inserted <- inTransaction @SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
+                Inserted _inserted <- inTransaction @SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
                 throwIO (userError "Force rollback")
             )
               `catch` \(exception :: SomeException) -> pure (show exception)
@@ -112,7 +113,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
       it "insertJob: grouped inserts serialize via groups table upsert" $ \env -> do
         withConn connStr $ \connA -> withConn connStr $ \connB -> do
           _ <- PG.execute_ connA "BEGIN"
-          Just _ <-
+          Inserted _ <-
             inTransaction @SimpleOpsTestRegistry connA testSchema
               $ HL.insertJob
               $ setGroupKey (Just "g1")
@@ -121,7 +122,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
           -- B blocks on the same-group upsert until A commits.
           asyncB <- async $ do
             _ <- PG.execute_ connB "BEGIN"
-            Just job <-
+            Inserted job <-
               inTransaction @SimpleOpsTestRegistry connB testSchema
                 $ HL.insertJob
                 $ setGroupKey (Just "g1")

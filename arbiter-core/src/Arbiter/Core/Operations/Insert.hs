@@ -15,13 +15,13 @@ module Arbiter.Core.Operations.Insert
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (Value)
-import Data.Foldable (toList)
+import Data.Foldable (find, toList)
 import Data.Int (Int64)
 import Data.List (mapAccumL)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Sequence ((|>))
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
@@ -37,6 +37,7 @@ import Arbiter.Core.Exceptions
   , throwScopedFailure
   )
 import Arbiter.Core.Job.Dedup (dedupKeyText, isReplaceDuplicate)
+import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueTable)
 import Arbiter.Core.Job.Types
   ( JobPayload
@@ -56,6 +57,7 @@ import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.DedupWindows (InsertedRow (..), windowOf, withDedupWindows)
 import Arbiter.Core.Operations.Rows (payloadWrite, typedRow)
 import Arbiter.Core.Operations.Tree (lockGrowthAncestors)
+import Arbiter.Core.Sql.DedupWindows qualified as Tmpl
 import Arbiter.Core.Sql.Groups qualified as Tmpl
 import Arbiter.Core.Sql.Insert (BatchSource (..), batchFrag, insertFrag, keyOrderedBatchFrag)
 import Arbiter.Core.Sql.Jobs qualified as Tmpl
@@ -100,7 +102,7 @@ insertJobTreeNodeStamped
   -> Maybe Value
   -> Bool
   -> JobWrite payload
-  -> m (Maybe (JobRead payload))
+  -> m (InsertResult payload)
 insertJobTreeNodeStamped schemaName tableName stamp parent state suspended job =
   insertJobSource schemaName tableName (internalStampedRow stamp parent state suspended job)
 
@@ -110,7 +112,7 @@ insertJobSource
   => SchemaName
   -> TableName
   -> JobWriteSource payload
-  -> m (Maybe (JobRead payload))
+  -> m (InsertResult payload)
 insertJobSource schemaName tableName source = do
   let job = sourceJob source
       valuesFrag = insertFrag (jobCodec tableName) source
@@ -118,12 +120,11 @@ insertJobSource schemaName tableName source = do
         | isReplaceDuplicate (JT.dedupKey job) = Tmpl.insertJobReplaceSQL schemaName tableName valuesFrag
         | otherwise = Tmpl.insertJobSQL schemaName tableName valuesFrag
 
-  inserted <- withDbTransaction $ withDedupWindows schemaName tableName insertedRow [job] (const (MA.executeQuery query))
-  case inserted of
-    raw : _ -> pure (Just raw {payload = JT.payload job})
-    []
-      | isJust (JT.dedupKey job) -> pure Nothing
-      | otherwise -> throwInternal "insertJob: No rows returned from INSERT"
+  withDbTransaction $ do
+    inserted <- withDedupWindows schemaName tableName insertedRow [job] (const (MA.executeQuery query))
+    let row = (\raw -> raw {payload = JT.payload job}) <$> listToMaybe inserted
+    results <- insertResults schemaName tableName [(job, row)]
+    maybe (throwInternal "insertJob: no result") pure (listToMaybe results)
 
 -- | Batch-insert direct tree leaves under one parent.
 insertJobTreeLeavesStamped
@@ -134,12 +135,13 @@ insertJobTreeLeavesStamped
   -> TraceStamp payload
   -> Int64
   -> [JobWrite payload]
-  -> m [JobRead payload]
+  -> m [InsertResult payload]
 insertJobTreeLeavesStamped _ _ _ _ [] = pure []
 insertJobTreeLeavesStamped schemaName tableName stamp parent jobs =
   insertBatch schemaName tableName stamp (Just parent) jobs
 
--- | The source of a batch, dedup-collapsed and stamped, under one parent.
+-- | The source of a batch, dedup-collapsed and stamped, under one parent. Ids follow the
+-- input order.
 batchSource
   :: (JobPayload payload)
   => SchemaName
@@ -159,7 +161,7 @@ batchSource schemaName tableName stamp parent jobs
     codec = jobCodec tableName
     sources = [internalStampedRow stamp parent Nothing False job | job <- collapsed]
 
--- | Insert a batch under one parent, returning the rows in input order.
+-- | Insert a batch under one parent, returning one result per job in input order.
 insertBatch
   :: forall m payload
    . (JobPayload payload, MonadArbiter m)
@@ -168,42 +170,103 @@ insertBatch
   -> TraceStamp payload
   -> Maybe Int64
   -> [JobWrite payload]
-  -> m [JobRead payload]
+  -> m [InsertResult payload]
 insertBatch schemaName tableName stamp parent jobs =
-  withDbTransaction $ inserted >>= traverse typedRow
-  where
-    insertSource =
-      MA.executeQuery . Tmpl.insertJobsBatchSQL schemaName tableName . batchSource schemaName tableName stamp parent
-    inserted
-      | hasWindow jobs = inputOrder jobs <$> withDedupWindows schemaName tableName insertedRow jobs insertSource
-      | otherwise = inputOrder jobs <$> insertSource jobs
+  withDbTransaction $
+    insertBatchRows schemaName tableName stamp parent jobs >>= insertResults schemaName tableName
 
--- | Whether a batch has a job with a dedup window.
-hasWindow :: [JobWrite payload] -> Bool
-hasWindow = any (isJust . windowOf)
-
--- | The rows of a batch insert in the order of its jobs. A row with a key goes at the
--- first job of that key. The rows with no key are already in order.
-inputOrder :: [JobWrite payload] -> [JobRead stored] -> [JobRead stored]
-inputOrder jobs inserted = catMaybes . snd $ mapAccumL place (byKey, unkeyed) jobs
+-- | 'insertBatch' returning each job with the row it wrote. Run it in a transaction.
+insertBatchRows
+  :: forall m payload
+   . (JobPayload payload, MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> TraceStamp payload
+  -> Maybe Int64
+  -> [JobWrite payload]
+  -> m [(JobWrite payload, Maybe (JobRead payload))]
+insertBatchRows schemaName tableName stamp parent jobs =
+  inserted >>= traverse (traverse (traverse typedRow)) . matchRows jobs
   where
-    keyOf :: JT.Job p k q i a -> Maybe Text
-    keyOf job = dedupKeyText <$> JT.dedupKey job
+    inserted =
+      withDedupWindows schemaName tableName insertedRow jobs $
+        MA.executeQuery . Tmpl.insertJobsBatchSQL schemaName tableName . batchSource schemaName tableName stamp parent
+
+-- | Each job with the row it wrote, if any, in the order of the jobs. The rows with no key
+-- are already in order.
+matchRows :: [JobWrite payload] -> [JobRead stored] -> [(JobWrite payload, Maybe (JobRead stored))]
+matchRows jobs inserted = snd (mapAccumL place (filter (isNothing . JT.dedupKey) inserted) indexed)
+  where
+    indexed = zip [0 :: Int ..] jobs
     byKey = Map.fromList [(key, row) | row <- inserted, Just key <- [keyOf row]]
-    unkeyed = filter (isNothing . JT.dedupKey) inserted
-    place (keyed, plain) job = case (keyOf job, plain) of
-      (Just key, _) -> ((Map.delete key keyed, plain), Map.lookup key keyed)
-      (Nothing, row : rest) -> ((keyed, rest), Just row)
-      (Nothing, []) -> ((keyed, []), Nothing)
+    runs = Map.fromListWith (flip (<>)) [(key, (idx, job) :| []) | (idx, job) <- indexed, Just key <- [keyOf job]]
+    writers = Map.intersectionWith writerOf byKey runs
+    place unkeyed (idx, job) = case (keyOf job, unkeyed) of
+      (Just key, _) -> (unkeyed, (job, if Map.lookup key writers == Just idx then Map.lookup key byKey else Nothing))
+      (Nothing, row : rest) -> (rest, (job, Just row))
+      (Nothing, []) -> ([], (job, Nothing))
 
--- | What a dedup window needs from an inserted job. A replaced job has a claim sequence
--- above zero.
+-- | The index of the job that wrote a key's row, among the jobs with the key. The last
+-- replace wins, as in 'dedupBatch'. With no replace it is the first job of the row's
+-- strategy, because an open window can refuse the jobs before it.
+writerOf :: JobRead stored -> NonEmpty (Int, JobWrite payload) -> Int
+writerOf row run = case NE.nonEmpty (NE.filter (isReplaceDuplicate . JT.dedupKey . snd) run) of
+  Just replaces -> fst (NE.last replaces)
+  Nothing -> maybe (fst (NE.head run)) fst (find sameStrategy run)
+  where
+    sameStrategy (_, job) = dedupParts (JT.dedupKey job) == dedupParts (JT.dedupKey row)
+
+keyOf :: JT.Job p k q i a -> Maybe Text
+keyOf job = dedupKeyText <$> JT.dedupKey job
+
+-- | The result of each job, given the row it wrote. Reads what holds the key of a job with
+-- no row, so run it in the insert's transaction.
+insertResults
+  :: (MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> [(JobWrite payload, Maybe (JobRead payload))]
+  -> m [InsertResult payload]
+insertResults schemaName tableName matched = do
+  holders <- byDedupKey (Tmpl.keyHoldersSQL schemaName tableName) (mapMaybe keyOf refused)
+  -- Only a job with a window reads the window table.
+  windows <-
+    byDedupKey
+      (Tmpl.openDedupWindowsSQL schemaName tableName)
+      (filter (`Map.notMember` holders) (map fst (mapMaybe windowOf refused)))
+  let reasonFor job key
+        | Just jobId <- Map.lookup key holders = HeldByJob jobId
+        | isJust (windowOf job), Just openUntil <- Map.lookup key windows = HeldByWindow openUntil
+        | otherwise = HolderGone
+      result (_, Just row) = pure (written row)
+      result (job, Nothing) = case keyOf job of
+        Just key -> pure (Skipped (reasonFor job key))
+        Nothing -> throwInternal "insertJob: No rows returned from INSERT"
+  traverse result matched
+  where
+    refused = [job | (job, Nothing) <- matched]
+
+-- | The rows a lookup by dedup key returns, by key. Runs no statement for no keys.
+byDedupKey :: (MonadArbiter m) => ([Text] -> MA.Query (Text, a)) -> [Text] -> m (Map.Map Text a)
+byDedupKey _ [] = pure Map.empty
+byDedupKey statement keys = Map.fromList <$> MA.executeQuery (statement (Set.toAscList (Set.fromList keys)))
+
+-- | A replaced job has a claim sequence above zero.
+written :: JobRead payload -> InsertResult payload
+written row
+  | isNewRow (claimSeq row) = Inserted row
+  | otherwise = Replaced row
+
+isNewRow :: Int64 -> Bool
+isNewRow = (== 0)
+
+-- | What a dedup window needs from an inserted job.
 insertedRow :: JobRead payload -> InsertedRow
 insertedRow job =
   InsertedRow
     { rowId = primaryKey job
-    , rowKey = dedupKeyText <$> JT.dedupKey job
-    , rowIsNew = claimSeq job == 0
+    , rowKey = keyOf job
+    , rowIsNew = isNewRow (claimSeq job)
     }
 
 -- | Insert children under a job this worker holds, making it a rollup finalizer.
@@ -229,7 +292,7 @@ spawnChildren schemaName tableName job children = withDbTransaction $ do
     void $ MA.executeStatement (Tmpl.deleteResultsByParentSQL schemaName tableName jobId)
     void $ MA.executeStatement (Tmpl.detachDLQChildrenSQL schemaName tableName jobId)
   stamp <- traceStamp
-  inserted <- insertBatch schemaName tableName stamp (Just jobId) (toList children)
+  inserted <- mapMaybe snd <$> insertBatchRows schemaName tableName stamp (Just jobId) (toList children)
   let writes = dedupBatch (toList children)
       missing = length writes - length inserted
   case NE.nonEmpty inserted of
@@ -259,22 +322,21 @@ spawnChildren schemaName tableName job children = withDbTransaction $ do
             "spawnChildren: job " <> showText jobId <> " already spawned children in this round"
         else throwJobGoneIds "no longer claimed by this worker" [jobId]
 
--- | Insert a job, returning it with its database-generated fields. 'Nothing' when its
--- dedup key refuses it. Each constructor of 'DedupKey' says when that is. Parent and
--- rollup state come from 'Arbiter.Core.JobTree.insertJobTree'.
+-- | Insert a job, returning it with its database-generated fields, or why its dedup key
+-- refused it. Parent and rollup state come from 'Arbiter.Core.JobTree.insertJobTree'.
 insertJob
   :: forall m payload
    . (JobPayload payload, MonadArbiter m)
   => SchemaName
   -> TableName
   -> JobWrite payload
-  -> m (Maybe (JobRead payload))
+  -> m (InsertResult payload)
 insertJob schemaName tableName job =
   traceStamp >>= \stamp -> insertJobSource schemaName tableName (internalStampedRow stamp Nothing Nothing False job)
 
--- | 'insertJob' over a batch in one statement, or up to three with dedup windows, returning the jobs inserted or
--- replaced. Jobs sharing a dedup key within the batch collapse the way
--- sequential 'insertJob' calls would.
+-- | 'insertJob' over a batch, returning one result per job in input order. It is one
+-- statement, plus one when a key refuses a job and more for dedup windows. Jobs
+-- sharing a dedup key within the batch collapse into one. The others are 'HeldByJob' it.
 insertJobsBatch
   :: forall m payload
    . (JobPayload payload, MonadArbiter m)
@@ -282,7 +344,7 @@ insertJobsBatch
   -> TableName
   -> [JobWrite payload]
   -- ^ Jobs to insert
-  -> m [JobRead payload]
+  -> m [InsertResult payload]
 insertJobsBatch _ _ [] = pure []
 insertJobsBatch schemaName tableName jobs =
   traceStamp >>= \stamp -> insertBatch schemaName tableName stamp Nothing jobs
@@ -299,14 +361,14 @@ insertJobsBatch_ _ _ [] = pure 0
 insertJobsBatch_ schemaName tableName jobs =
   traceStamp >>= \stamp ->
     withDbTransaction $
-      if hasWindow jobs
+      if any (isJust . windowOf) jobs
         then
           fmap (fromIntegral . length) . withDedupWindows schemaName tableName keysRow jobs $
             MA.executeQuery . Tmpl.insertJobsBatchKeysSQL schemaName tableName . source stamp
         else MA.executeStatement (Tmpl.insertJobsBatchSQL_ schemaName tableName (source stamp jobs))
   where
     source stamp = batchSource schemaName tableName stamp Nothing
-    keysRow (jobId, key, sequenceNo) = InsertedRow {rowId = jobId, rowKey = key, rowIsNew = sequenceNo == 0}
+    keysRow (jobId, key, sequenceNo) = InsertedRow {rowId = jobId, rowKey = key, rowIsNew = isNewRow sequenceNo}
 
 -- | Collapse a batch's own dedup keys in input order, matching sequential 'insertJob'
 -- calls. An ignore key keeps its first job, a replace key its last, and a replace

@@ -13,10 +13,19 @@ sync = Arb.defaultJob (SyncSettings accountId newSettings)
 webhook = Arb.defaultJob (HandleWebhook event)
   & Arb.setDedupKey (Just $ Arb.IgnoreWithin (24 * 3600) ("webhook-" <> eventId))
 
--- Nothing when skipped, or when the queued job can't be replaced (in flight, flagged for cancel, under another parent, has children, or is a suspended finalizer)
-mJob <- Arb.insertJob sync
+Arb.insertJob sync >>= \case
+  Arb.Inserted job -> ...
+  Arb.Replaced job -> ...                          -- same id as the queued job
+  Arb.Skipped (Arb.HeldByJob jobId) -> ...
+  Arb.Skipped (Arb.HeldByWindow openUntil) -> ...  -- an open IgnoreWithin window
+  Arb.Skipped Arb.HolderGone -> ...                -- the key is free again, insert again
+
+mJob <- Arb.insertedJob <$> Arb.insertJob sync     -- Nothing when skipped
+results <- Arb.insertJobsBatch [charge, sync]      -- one result per job, in order
 ```
 
+- `ReplaceDuplicate` can't replace a job that is in flight, flagged for cancel,
+  under another parent, has children, or is a suspended finalizer.
 - Keys are scoped to one queue.
 - A job releases its key when it completes or moves to the DLQ. A later insert
   with the same key runs again.

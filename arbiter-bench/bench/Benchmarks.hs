@@ -4,6 +4,7 @@
 
 module Main (main) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Concurrency.Spec (HasConcurrency (..), concurrencyBy, concurrencyPolicy)
 import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.Defaults (Defaults (..))
@@ -634,7 +635,7 @@ runWorkerTrial runM statsConn configs totalJobs durationUs =
       (mapConcurrently_ (\config -> runM $ runWorkerPool config) configs)
       (threadDelay durationUs)
     end <- getCurrentTime
-    remaining <- runM (HL.countJobs @BenchPayload)
+    remaining <- runM (Admin.countJobs @BenchPayload)
     let processed = totalJobs - fromIntegral remaining :: Int
         elapsed = realToFrac (diffUTCTime end start) :: Double
     pure (fromIntegral processed / elapsed, processed)
@@ -1033,7 +1034,7 @@ setupQueue simpleEnv totalJobs flavor = withBenchConn $ \conn -> do
   go 0
   execute_ conn ("ALTER TABLE " <> benchSchema <> ".bench_queue ENABLE TRIGGER USER")
   execute_ conn ("ANALYZE " <> benchSchema <> ".bench_queue")
-  runSimpleDb simpleEnv $ void HL.refreshAllGroupsFully
+  runSimpleDb simpleEnv $ void Admin.refreshAllGroupsFully
 
   execute_ conn ("ANALYZE " <> benchSchema <> ".bench_queue")
   execute_ conn ("ANALYZE " <> benchSchema <> ".bench_queue_groups")

@@ -2,7 +2,7 @@
 
 -- | Completed-job archive types. Arbiter archives an acked job when @archiveFor@
 -- is positive and removes it after the retention period. Re-enqueue entries with
--- 'Arbiter.Core.HighLevel.reEnqueueFromArchive'.
+-- 'Arbiter.Core.Admin.reEnqueueFromArchive'.
 module Arbiter.Core.Job.Archive
   ( ArchiveJob (..)
   ) where

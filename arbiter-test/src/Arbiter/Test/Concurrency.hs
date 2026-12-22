@@ -13,8 +13,10 @@ module Arbiter.Test.Concurrency
   , removeHolDetector
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Codec (Col (..), col)
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Insert (InsertResult (..), insertedJob)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
 import Arbiter.Core.MonadArbiter (MonadArbiter, executeQuery, getSchema, withDbTransaction)
@@ -28,6 +30,7 @@ import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
 import Data.List (sort)
 import Data.List.NonEmpty qualified as NE
+import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -190,22 +193,23 @@ concurrencySpec mkMessage runM = do
               map primaryKey claimed `shouldBe` map primaryKey free
 
     it "claims past many locked ready ungrouped rows at capacity one" $ \env -> do
-      inserted <- runM env $ HL.insertJobsBatch (replicate 31 (defaultJob (mkMessage "ready")))
+      inserted <- runM env $ mapMaybe insertedJob <$> HL.insertJobsBatch (replicate 31 (defaultJob (mkMessage "ready")))
       claimsPastLocked env inserted
 
     it "claims past many locked due ungrouped rows at capacity one" $ \env -> do
       now <- getCurrentTime
       let dueJob i = setNotVisibleUntil (Just (addUTCTime (fromIntegral (i - 3600 :: Int)) now)) (defaultJob (mkMessage "due"))
-      inserted <- runM env $ HL.insertJobsBatch (map dueJob [1 .. 31])
+      inserted <- runM env $ mapMaybe insertedJob <$> HL.insertJobsBatch (map dueJob [1 .. 31])
       claimsPastLocked env inserted
 
     it "leaves ungrouped rows it does not claim unlocked" $ \env -> do
       [grouped, ungrouped] <-
         runM env $
-          HL.insertJobsBatch
-            [ setPriority 0 (defaultGroupedJob "first" (mkMessage "grouped"))
-            , setPriority 5 (defaultJob (mkMessage "ungrouped"))
-            ]
+          mapMaybe insertedJob
+            <$> HL.insertJobsBatch
+              [ setPriority 0 (defaultGroupedJob "first" (mkMessage "grouped"))
+              , setPriority 5 (defaultJob (mkMessage "ungrouped"))
+              ]
       held <- newEmptyMVar
       release <- newEmptyMVar
       withAsync
@@ -223,47 +227,50 @@ concurrencySpec mkMessage runM = do
     it "claims healthy work beyond exhausted group heads" $ \env -> do
       void
         $ runM env
-        $ HL.insertJobsBatch
-          [ setMaxAttempts (Just 1) $ defaultGroupedJob ("exhausted-" <> T.pack (show i)) (mkMessage "old") | i <- [1 .. 12 :: Int]
-          ]
+        $ mapMaybe insertedJob
+          <$> HL.insertJobsBatch
+            [ setMaxAttempts (Just 1) $ defaultGroupedJob ("exhausted-" <> T.pack (show i)) (mkMessage "old") | i <- [1 .. 12 :: Int]
+            ]
       exhausted <- runM env (HL.claimNextVisibleJobs 12 60) :: IO [JobRead payload]
       for_ exhausted $ \job -> void $ runM env (HL.setVisibilityTimeout 0 job)
-      Just healthy <- runM env $ HL.insertJob (defaultGroupedJob "healthy" (mkMessage "healthy"))
+      Inserted healthy <- runM env $ HL.insertJob (defaultGroupedJob "healthy" (mkMessage "healthy"))
       claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
       map primaryKey claimed `shouldBe` [primaryKey healthy]
 
     it "claims healthy work beyond exhausted due group heads" $ \env -> do
       void
         $ runM env
-        $ HL.insertJobsBatch
-          [ setMaxAttempts (Just 1) $ defaultGroupedJob ("exhausted-due-" <> T.pack (show i)) (mkMessage "old")
-          | i <- [1 .. 12 :: Int]
-          ]
+        $ mapMaybe insertedJob
+          <$> HL.insertJobsBatch
+            [ setMaxAttempts (Just 1) $ defaultGroupedJob ("exhausted-due-" <> T.pack (show i)) (mkMessage "old")
+            | i <- [1 .. 12 :: Int]
+            ]
       exhausted <- runM env (HL.claimNextVisibleJobs 12 0.2) :: IO [JobRead payload]
       length exhausted `shouldBe` 12
       threadDelay pastShortLeaseMicros
-      Just healthy <- runM env $ HL.insertJob (defaultGroupedJob "healthy-due" (mkMessage "healthy"))
+      Inserted healthy <- runM env $ HL.insertJob (defaultGroupedJob "healthy-due" (mkMessage "healthy"))
       claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
       map primaryKey claimed `shouldBe` [primaryKey healthy]
 
     it "claims healthy work beyond force-cancelled heads whose lease lapsed" $ \env -> do
       void
         $ runM env
-        $ HL.insertJobsBatch
-          [defaultGroupedJob ("flagged-due-" <> T.pack (show i)) (mkMessage "old") | i <- [1 .. 12 :: Int]]
+        $ mapMaybe insertedJob
+          <$> HL.insertJobsBatch
+            [defaultGroupedJob ("flagged-due-" <> T.pack (show i)) (mkMessage "old") | i <- [1 .. 12 :: Int]]
       flagged <- runM env (HL.claimNextVisibleJobs 12 1) :: IO [JobRead payload]
       length flagged `shouldBe` 12
       runM env $ withDbTransaction $ for_ flagged $ \job -> HL.forceCancelJob @payload (primaryKey job)
       threadDelay pastOneSecondLeaseMicros
-      Just healthy <- runM env $ HL.insertJob (defaultGroupedJob "healthy-flagged" (mkMessage "healthy"))
+      Inserted healthy <- runM env $ HL.insertJob (defaultGroupedJob "healthy-flagged" (mkMessage "healthy"))
       claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
       map primaryKey claimed `shouldBe` [primaryKey healthy]
-      live <- runM env (HL.listJobs @payload 20 0)
+      live <- runM env (Admin.listJobs @payload 20 0)
       length live `shouldBe` 13
 
     it "concurrent workers claim disjoint ungrouped jobs" $ \env -> do
       -- Insert 6 ungrouped jobs, remembering their ids.
-      inserted <- runM env $ HL.insertJobsBatch (replicate 6 $ defaultJob (mkMessage "Concurrent"))
+      inserted <- runM env $ mapMaybe insertedJob <$> HL.insertJobsBatch (replicate 6 $ defaultJob (mkMessage "Concurrent"))
       let insertedIds = Set.fromList (map primaryKey inserted)
 
       [claimsA, claimsB, claimsC] <-
@@ -299,7 +306,8 @@ concurrencySpec mkMessage runM = do
         -- Insert 5 jobs in one group
         void
           $ runM env
-          $ HL.insertJobsBatch (replicate seedPerRound $ setGroupKey (Just "hol-stress") $ defaultJob (mkMessage "Grouped"))
+          $ mapMaybe insertedJob
+            <$> HL.insertJobsBatch (replicate seedPerRound $ setGroupKey (Just "hol-stress") $ defaultJob (mkMessage "Grouped"))
         atomicModifyIORef' insertedRef (\count -> (count + seedPerRound + insertersPerRound, ()))
 
         -- Race the claimers and inserters on the same group.
@@ -386,8 +394,9 @@ raceConditionSpec mkMessage runM = do
           let groupName = "stress-group-" <> T.pack (show groupIndex)
           void
             $ runM env
-            $ HL.insertJobsBatch
-              (replicate jobsPerGroup $ setGroupKey (Just groupName) $ defaultJob (mkMessage "grouped"))
+            $ mapMaybe insertedJob
+              <$> HL.insertJobsBatch
+                (replicate jobsPerGroup $ setGroupKey (Just groupName) $ defaultJob (mkMessage "grouped"))
 
         claimedRef <- newIORef ([] :: [Int64])
 
@@ -417,7 +426,7 @@ raceConditionSpec mkMessage runM = do
               id
               ( [ do
                     -- Inserter
-                    jobs <- runM env $ HL.insertJobsBatch (replicate jobsPerRound $ defaultJob (mkMessage "race"))
+                    jobs <- runM env $ mapMaybe insertedJob <$> HL.insertJobsBatch (replicate jobsPerRound $ defaultJob (mkMessage "race"))
                     let ids = Set.fromList $ map primaryKey jobs
                     atomicModifyIORef' insertedRef (\acc -> (Set.union acc ids, ()))
                 ]
@@ -504,8 +513,9 @@ raceConditionSpec mkMessage runM = do
           let groupName = "batch-stress-" <> T.pack (show groupIndex)
           void
             $ runM env
-            $ HL.insertJobsBatch
-              (replicate jobsPerGroup $ setGroupKey (Just groupName) $ defaultJob (mkMessage "batched"))
+            $ mapMaybe insertedJob
+              <$> HL.insertJobsBatch
+                (replicate jobsPerGroup $ setGroupKey (Just groupName) $ defaultJob (mkMessage "batched"))
 
         claimedRef <- newIORef ([] :: [Int64])
 
@@ -531,8 +541,9 @@ raceConditionSpec mkMessage runM = do
           for_ [1 .. numGroups] $ \(groupIndex :: Int) ->
             void
               $ runM env
-              $ HL.insertJobsBatch
-                (replicate jobsPerGroup $ setGroupKey (Just ("split-" <> T.pack (show groupIndex))) $ defaultJob (mkMessage "split"))
+              $ mapMaybe insertedJob
+                <$> HL.insertJobsBatch
+                  (replicate jobsPerGroup $ setGroupKey (Just ("split-" <> T.pack (show groupIndex))) $ defaultJob (mkMessage "split"))
 
           resultsRef <- newIORef ([] :: [(Int, [(Maybe Text, Int64)])])
           _ <-
@@ -581,8 +592,9 @@ raceConditionSpec mkMessage runM = do
           let groupName = "mixed-mode-" <> T.pack (show groupIndex)
           void
             $ runM env
-            $ HL.insertJobsBatch
-              (replicate jobsPerGroup $ setGroupKey (Just groupName) $ defaultJob (mkMessage "mixed"))
+            $ mapMaybe insertedJob
+              <$> HL.insertJobsBatch
+                (replicate jobsPerGroup $ setGroupKey (Just groupName) $ defaultJob (mkMessage "mixed"))
 
         claimedRef <- newIORef ([] :: [Int64])
 

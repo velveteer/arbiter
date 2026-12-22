@@ -47,6 +47,7 @@ library
   exposed-modules:
     Arbiter.Concurrency
     Arbiter.Core
+    Arbiter.Core.Admin
     Arbiter.Core.Admission
     Arbiter.Core.Backoff
     Arbiter.Core.Backend
@@ -68,6 +69,7 @@ library
     Arbiter.Core.Job.Archive
     Arbiter.Core.Job.Dedup
     Arbiter.Core.Job.DLQ
+    Arbiter.Core.Job.Insert
     Arbiter.Core.Job.Kind
     Arbiter.Core.Job.Schema
     Arbiter.Core.Job.Schema.Groups
@@ -116,6 +118,7 @@ library
     Arbiter.RateLimit
 
   other-modules:
+    Arbiter.Core.QueueScope
     Arbiter.Core.Operations.Ack
     Arbiter.Core.Operations.Archive
     Arbiter.Core.Operations.Claim

@@ -18,6 +18,7 @@ import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Job.Types (DedupKey (IgnoreDuplicate), JobWrite, dedupKey, setDedupKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter, getSchema, withDbTransaction)
@@ -264,7 +265,7 @@ insertCronJob schemaName cron effectiveOv kind tick = do
   void $ Ops.touchCronChecked schemaName [name cron] tick
   pure fired
 
-data RunNowOutcome = Fired | Skipped | NotRequested
+data RunNowOutcome = Fired | RunSkipped SkipReason | NotRequested
 
 -- | Claim and fire every schedule with a pending run request. A 'SkipOverlap'
 -- schedule reuses its constant dedup key, so its manual run is skipped while one
@@ -293,15 +294,22 @@ processRunRequests cronLog schemaName jobs now = do
         Right NotRequested -> pure ()
         Right Fired ->
           logCron cronLog Info $ cronLabel cron <> " run-now fired at " <> formatMinute tick
-        Right Skipped ->
-          logCron cronLog Warning $ cronLabel cron <> " run-now skipped, a job or an open dedup window holds its key"
+        Right (RunSkipped reason) ->
+          logCron cronLog Warning $ cronLabel cron <> " run-now skipped, " <> skipText reason
     fireClaimed cron row = do
-      inserted <- HL.insertJob . withScheduleKey cron (CS.effectiveOverlap row) Nothing $ builder cron OnSchedule tick
-      case inserted of
-        Just _ -> do
+      result <- HL.insertJob . withScheduleKey cron (CS.effectiveOverlap row) Nothing $ builder cron OnSchedule tick
+      case result of
+        Skipped reason -> pure (RunSkipped reason)
+        _ -> do
           void $ Ops.touchCronManualRun schemaName (name cron) tick
           pure Fired
-        Nothing -> pure Skipped
+
+-- | What held a skipped run's dedup key.
+skipText :: SkipReason -> Text
+skipText reason = case reason of
+  HeldByJob jobId -> "job " <> showText jobId <> " holds its dedup key"
+  HeldByWindow openUntil -> "its dedup window is open until " <> formatMinute openUntil
+  HolderGone -> "the job that held its dedup key has left the queue"
 
 -- | The scheduler's logger with the gates its repeating failures report through.
 data CronLog = CronLog

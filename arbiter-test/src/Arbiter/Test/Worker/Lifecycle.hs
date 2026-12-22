@@ -7,12 +7,14 @@ module Arbiter.Test.Worker.Lifecycle
   ( lifecycleSpec
   ) where
 
+import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Codec (Col (..), pval)
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Exceptions (throwBranchCancel, throwRetryable, throwTreeCancel)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
+import Arbiter.Core.Job.Insert (InsertResult (..), insertedJob)
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.Job.Types
   ( JobRead
@@ -82,7 +84,7 @@ import Data.Int (Int32, Int64)
 import Data.List (find)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (NominalDiffTime, diffUTCTime, getCurrentTime)
@@ -137,9 +139,9 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               , maintenanceBucketIdle = 0
               , maintenanceTimeout = 5
               }
-          dlqPayloads env = map (payload . DLQ.jobSnapshot) <$> runM env (HL.listDLQJobs @payload 10 0 >>= traverse Ops.typedDLQRow)
+          dlqPayloads env = map (payload . DLQ.jobSnapshot) <$> runM env (Admin.listDLQJobs @payload 10 0 >>= traverse Ops.typedDLQRow)
           deadLetterAged env name = do
-            Just inserted <- runM env (HL.insertJob (defaultJob (mkSimple name)))
+            Inserted inserted <- runM env (HL.insertJob (defaultJob (mkSimple name)))
             [claimed] <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
             void $ runM env (HL.moveToDLQ "boom" claimed)
             runM env $
@@ -151,7 +153,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                 )
 
       it "deletes a flagged job whose lease lapsed" $ \env -> do
-        Just inserted <- runM env (HL.insertJob (defaultJob (mkSimple "orphan-flagged")))
+        Inserted inserted <- runM env (HL.insertJob (defaultJob (mkSimple "orphan-flagged")))
         [_] <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
         runM env (HL.forceCancelJob @payload (primaryKey inserted)) `shouldReturn` 1
         Just flaggedRow <- runM env (HL.getJobById @payload (primaryKey inserted))
@@ -163,7 +165,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
       it "purges DLQ jobs past the queue's retention" $ \env -> do
         deadLetterAged env "dlq-aged"
-        runM env (HL.setQueueDLQRetention @payload (Just 3600))
+        runM env (Admin.setQueueDLQRetention @payload (Just 3600))
         purgedRef <- newIORef (0 :: Int64)
         let report operation count = when (operation == PurgeDLQ) (liftIO (writeIORef purgedRef count))
 
@@ -256,10 +258,10 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1})
           $ \_ -> do
             waitUntil 10_000 $ do
-              dlqJobs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+              dlqJobs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
               pure (length dlqJobs == 1)
 
-            dlqJobs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+            dlqJobs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
             length dlqJobs `shouldBe` 1
 
             count <- opsCount
@@ -302,10 +304,10 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1})
           $ \_ -> do
             waitUntil 10_000 $ do
-              dlqJobs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+              dlqJobs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
               pure (length dlqJobs == 1)
 
-            dlqJobs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+            dlqJobs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
             length dlqJobs `shouldBe` 1
 
             -- User's manual commit survives despite handler failure
@@ -597,7 +599,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         void $ runM env $ HL.insertJobsBatch jobs
         config :: WorkerConfig m payload <- batchedWorkerConfig 1 10 batchHandler
         withLinkedAsync (runM env $ runWorkerPool (config {pollInterval = 0.05})) $ \_ ->
-          waitUntil 10_000 $ (== 0) <$> runM env (HL.countJobs @payload)
+          waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
 
       it "rollup ackAllWith stores each job's result for the parent" $ \env -> do
         finalRef <- newIORef ([] :: [Text])
@@ -854,16 +856,16 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         cfg <- newConfig
         withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
           waitUntil 10_000 $ do
-            dlqJobs <- runM env (HL.listDLQJobs @payload 10 0 >>= traverse Ops.typedDLQRow)
+            dlqJobs <- runM env (Admin.listDLQJobs @payload 10 0 >>= traverse Ops.typedDLQRow)
             pure $ any (\dlqJob -> payload (DLQ.jobSnapshot dlqJob) == mkSimple "dlq-reducer") dlqJobs
 
         -- Verify reducer is in DLQ with snapshot
-        dlqJobs <- runM env (HL.listDLQJobs @payload 10 0 >>= traverse Ops.typedDLQRow)
+        dlqJobs <- runM env (Admin.listDLQJobs @payload 10 0 >>= traverse Ops.typedDLQRow)
         let reducerDlq = find (\dlqJob -> payload (DLQ.jobSnapshot dlqJob) == mkSimple "dlq-reducer") dlqJobs
 
         -- Phase 2: Retry from DLQ - reducer should see preserved results from snapshot
         dlqId <- maybe (fail "dlq-reducer is not in the DLQ") (pure . DLQ.dlqPrimaryKey) reducerDlq
-        mRetried <- runM env $ HL.retryFromDLQ @payload dlqId
+        mRetried <- runM env $ Admin.retryFromDLQ @payload dlqId
         case mRetried of
           Nothing -> expectationFailure "retryFromDLQ returned Nothing"
           Just retried -> payload retried `shouldBe` mkSimple "dlq-reducer"
@@ -911,11 +913,11 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         cfg <- newConfig
         withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
           waitUntil 15_000 $ do
-            dlqJobs <- runM env (HL.listDLQJobs @payload 10 0 >>= traverse Ops.typedDLQRow)
+            dlqJobs <- runM env (Admin.listDLQJobs @payload 10 0 >>= traverse Ops.typedDLQRow)
             pure (length dlqJobs == 2)
 
         -- Both child-fail and reducer should be in DLQ
-        dlqJobs <- runM env (HL.listDLQJobs @payload 10 0 >>= traverse Ops.typedDLQRow)
+        dlqJobs <- runM env (Admin.listDLQJobs @payload 10 0 >>= traverse Ops.typedDLQRow)
         let dlqPayloads = map (payload . DLQ.jobSnapshot) dlqJobs
         dlqPayloads `shouldContain` [mkSimple "recover-child-fail"]
         dlqPayloads `shouldContain` [mkSimple "recover-reducer"]
@@ -924,7 +926,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         childDlq <-
           maybe (fail "recover-child-fail is not in the DLQ") pure $
             find (\dlqJob -> payload (DLQ.jobSnapshot dlqJob) == mkSimple "recover-child-fail") dlqJobs
-        mRetried <- runM env $ HL.retryFromDLQ @payload (DLQ.dlqPrimaryKey childDlq)
+        mRetried <- runM env $ Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey childDlq)
         case mRetried of
           Nothing -> expectationFailure "retryFromDLQ returned Nothing"
           Just retried -> payload retried `shouldBe` mkSimple "recover-child-fail"
@@ -1330,7 +1332,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
         let config = baseConfig {workerCount = 1, pollInterval = 0.2}
 
-        Just job <- runM env $ HL.insertJob (defaultJob (mkSimple "long"))
+        Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "long"))
 
         withLinkedAsync (runM env $ runWorkerPool config) $ \_ -> do
           waitUntil 5_000 $ readIORef startedRef
@@ -1351,7 +1353,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           completed `shouldBe` False
 
           -- The cancel produced no DLQ entry.
-          dlqJobs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+          dlqJobs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
           dlqJobs `shouldBe` []
 
       it "interrupts a CPU-bound handler (no DB I/O)" $ \env -> do
@@ -1371,7 +1373,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
         let config = baseConfig {workerCount = 1, pollInterval = 0.2}
 
-        Just job <- runM env $ HL.insertJob (defaultJob (mkSimple "cpu"))
+        Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "cpu"))
 
         withLinkedAsync (runM env $ runWorkerPool config) $ \_ -> do
           waitUntil 5_000 $ readIORef startedRef
@@ -1400,7 +1402,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               [ setGroupKey (Just "bc") $ defaultJob (mkSimple "bc-1")
               , setGroupKey (Just "bc") $ defaultJob (mkSimple "bc-2")
               ]
-        inserted <- runM env $ HL.insertJobsBatch jobs
+        inserted <- runM env $ mapMaybe insertedJob <$> HL.insertJobsBatch jobs
         let firstId = primaryKey (head inserted)
 
         config :: WorkerConfig m payload <- batchedWorkerConfig 1 10 batchHandler
@@ -1422,7 +1424,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           -- The handler was interrupted.
           readIORef completedRef `shouldReturn` False
           -- No DLQ entries from the cancel.
-          dlqJobs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+          dlqJobs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
           dlqJobs `shouldBe` []
 
       it "interrupts a running handler in poll-only mode via the flag" $ \env -> do
@@ -1446,7 +1448,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                 , visibilityTimeout = 3
                 }
 
-        Just job <- runM env $ HL.insertJob (defaultJob (mkSimple "poll-cancel"))
+        Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "poll-cancel"))
 
         withLinkedAsync (runM pollEnv $ runWorkerPool config) $ \_ -> do
           waitUntil 5_000 $ readIORef startedRef
@@ -1462,11 +1464,11 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           elapsed `shouldSatisfy` (< 3.0)
 
           readIORef completedRef `shouldReturn` False
-          dlqJobs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+          dlqJobs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
           dlqJobs `shouldBe` []
 
       it "flags a job that is claimed concurrently with the force-cancel" $ \env -> do
-        Just job <- runM env $ HL.insertJob (defaultJob (mkSimple "concurrent-claim"))
+        Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "concurrent-claim"))
         let jid = primaryKey job
             claimSql =
               toQuery $
@@ -1497,7 +1499,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
       it "notifies the worker when force-cancel deletes its lease-lapsed claimed job" $ \env -> do
         wid <- UUID.nextRandom
-        Just job <- runM env $ HL.insertJob (defaultJob (mkSimple "lapsed-cancel"))
+        Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "lapsed-cancel"))
         let jid = primaryKey job
         claimed <- runM env (HL.claimNextVisibleJobsAs 1 60 wid) :: IO [JobRead payload]
         length claimed `shouldBe` 1
@@ -1553,7 +1555,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               [ setMaxAttempts (Just 1) $ setGroupKey (Just "dlb") $ defaultJob (mkSimple "dlb-1")
               , setMaxAttempts (Just 1) $ setGroupKey (Just "dlb") $ defaultJob (mkSimple "dlb-2")
               ]
-        inserted <- runM env $ HL.insertJobsBatch jobs
+        inserted <- runM env $ mapMaybe insertedJob <$> HL.insertJobsBatch jobs
         let ids = map primaryKey inserted
         config :: WorkerConfig m payload <- batchedWorkerConfig 1 10 batchHandler
 
@@ -1575,7 +1577,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
             eLo `shouldSatisfy` isRight
             waitUntil 10_000 $ do
-              dlqJobs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+              dlqJobs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
               pure (length dlqJobs == 2)
 
       for_ [False, True] $ \nested ->
@@ -1597,7 +1599,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                         )
                   pure (primaryKey child, primaryKey root)
                 else do
-                  Just job <- runM env $ HL.insertJob (defaultJob (mkSimple "branch-lock-order"))
+                  Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "branch-lock-order"))
                   pure (primaryKey job, primaryKey job)
             let handler _jobs _callbacks = throwBranchCancel "cancel branch"
             base :: WorkerConfig m payload <- batchedWorkerConfig 1 1 handler
@@ -1646,7 +1648,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               [ setGroupKey (Just "fcn") $ defaultJob (mkSimple "fcn-1")
               , setGroupKey (Just "fcn") $ defaultJob (mkSimple "fcn-2")
               ]
-        inserted <- runM env $ HL.insertJobsBatch jobs
+        inserted <- runM env $ mapMaybe insertedJob <$> HL.insertJobsBatch jobs
         let firstId = primaryKey (head inserted)
             batchHandler batch cbs = do
               traverse_ (\job -> when (primaryKey job == firstId) (nack cbs job)) batch
@@ -1665,14 +1667,14 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
             mJob <- runM env $ HL.getJobById @payload firstId
             pure (isNothing mJob)
 
-          dlqJobs <- runM env (HL.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+          dlqJobs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
           dlqJobs `shouldBe` []
 
       it "refuses a stale worker's ack after a reclaim and nack restored attempts" $ \env -> do
         -- A nack restores the attempt it consumed. The attempts value repeats across claims.
         staleWorker <- UUID.nextRandom
         holdingWorker <- UUID.nextRandom
-        Just job <- runM env $ HL.insertJob (defaultJob (mkSimple "aba"))
+        Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "aba"))
         let jid = primaryKey job
 
         [stale] <- runM env (HL.claimNextVisibleJobsAs 1 60 staleWorker) :: IO [JobRead payload]
@@ -1856,7 +1858,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         config :: WorkerConfig m payload <-
           transactionalWorkerConfig 10 $
             mkHandler (noResult (\job -> liftIO $ atomicModifyIORef' completedRef (\seen -> (payload job : seen, ()))))
-        Just poison <- runM env $ HL.insertJob (defaultJob (mkSimple "poison"))
+        Inserted poison <- runM env $ HL.insertJob (defaultJob (mkSimple "poison"))
         void $ runM env $ HL.insertJob (defaultJob (mkSimple "sibling"))
         updateJob connStr schema table "payload = '{\"bogus\": 1}'" (primaryKey poison)
 
@@ -1883,13 +1885,13 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               ( toQuery $
                   "UPDATE " <> Schema.jobQueueTable schema table <> " SET payload = '{\"bogus\": 1}' WHERE id IN ?"
               )
-              (Only (PG.In (map primaryKey (catMaybes poison))))
+              (Only (PG.In (map primaryKey (mapMaybe insertedJob poison))))
 
         withAsync (runM env $ runWorkerPool config {workerCount = 2, pollInterval = 30, visibilityTimeout = 60}) $ \_ ->
           waitUntil 5_000 $ (== [mkSimple "sibling"]) <$> readIORef completedRef
 
       it "keeps the decoded jobs of a claim when a rejected row cannot be dead-lettered" $ \env -> do
-        Just poison <- runM env $ HL.insertJob (defaultJob (mkSimple "poison"))
+        Inserted poison <- runM env $ HL.insertJob (defaultJob (mkSimple "poison"))
         void $ runM env $ HL.insertJob (defaultJob (mkSimple "sibling"))
         let dlqTbl = Schema.jobQueueDLQTable schema table
             poisonId = T.pack (show (primaryKey poison))
@@ -1905,12 +1907,12 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         claimedBy held `shouldSatisfy` isJust
 
       it "lists and encodes a row its payload type rejects, decoding only on request" $ \env -> do
-        Just poison <- runM env $ HL.insertJob (defaultJob (mkSimple "poison"))
+        Inserted poison <- runM env $ HL.insertJob (defaultJob (mkSimple "poison"))
         updateJob connStr schema table "payload = '{\"bogus\": 1}'" (primaryKey poison)
         moved <- runM env $ Ops.moveToDLQ Ops.TakeLocks schema table "poison" poison
         moved `shouldBe` 1
 
-        [entry] <- runM env (HL.listDLQJobs @payload 100 0)
+        [entry] <- runM env (Admin.listDLQJobs @payload 100 0)
         let row = DLQ.jobSnapshot entry
         primaryKey row `shouldBe` primaryKey poison
         -- JSONB spaces its output. A payload spliced from the row keeps that spacing.

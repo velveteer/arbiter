@@ -49,7 +49,7 @@ withDedupWindows
 withDedupWindows schemaName tableName describe jobs insert
   | Map.null wanted = insert jobs
   | otherwise = do
-      open <- Set.fromList <$> MA.executeQuery (Tmpl.openDedupWindowsSQL schemaName tableName (Map.keys wanted))
+      open <- Set.fromList . map fst <$> MA.executeQuery (Tmpl.openDedupWindowsSQL schemaName tableName (Map.keys wanted))
       let admitted = filter (maybe True ((`Set.notMember` open) . fst) . windowOf) jobs
       inserted <- if null admitted then pure [] else insert admitted
       let new = Map.fromList [(key, rowId row) | row <- map describe inserted, rowIsNew row, Just key <- [rowKey row]]
