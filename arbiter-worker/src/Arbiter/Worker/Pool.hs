@@ -36,6 +36,7 @@ import Data.ByteString (ByteString)
 import Data.Foldable (traverse_)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (NominalDiffTime)
 import System.Directory (removeFile)
@@ -111,12 +112,13 @@ runWorkerPoolWithCron
   => [CronJob payload]
   -> WorkerConfig m payload
   -> m ()
-runWorkerPoolWithCron cronJobs cfg = do
+runWorkerPoolWithCron schedules cfg = do
   let config = cfg {logConfig = withIdentity ("worker_id" .= workerId cfg) (logConfig cfg)}
   throwIfInvalid config
   (`finally` resetRuntime config) $ do
     let workerCap = workerCount config
         queueName = Arb.queueTable @payload @m
+        cronJobs = if cronEnabled config then schedules else []
         -- Built once for the pool.
         consumeSpan = consumeSpanFor queueName (poolSpanShape config)
 
@@ -144,6 +146,12 @@ runWorkerPoolWithCron cronJobs cfg = do
     dispatcherNotifVar <- newTVarIO Nothing
     cronRunVar <- newTVarIO False
     let handlers = poolChannels config cronJobs guard schemaName queueName dispatcherNotifVar cronRunVar
+
+    unless (cronEnabled config || null schedules) $
+      tryLog
+        (logConfig config)
+        Info
+        ("Cron scheduling is off for this pool, schedules: " <> T.intercalate ", " (map name schedules))
 
     evalContT $ do
       withLivenessFile config

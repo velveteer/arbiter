@@ -43,6 +43,13 @@ Migrations write a row for each schedule. A worker for the queue runs the schedu
 
 A payload with no schedules derives `HasCron` through `Defaults`.
 
+## A Worker That Fires No Schedules
+
+```haskell
+-- A canary or a local worker. It still runs the jobs. Keep one worker for the queue with it on.
+config {Worker.cronEnabled = False}
+```
+
 ## A Schedule from an Env Var
 
 Declare a default, then override it at startup, after migrations. A bad expression returns `Left`.

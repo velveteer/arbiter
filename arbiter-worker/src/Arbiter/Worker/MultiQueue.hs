@@ -475,7 +475,7 @@ poolConnections :: NamedWorkerPool m -> Int
 poolConnections (NamedWorkerPool _ (cfg :: WorkerConfig m payload)) =
   connectionsPerWorker * workerCount cfg
     + backgroundConnections
-    + (if null (queueCronJobs @payload) then 0 else cronConnections)
+    + (if cronEnabled cfg && not (null (queueCronJobs @payload)) then cronConnections else 0)
 
 -- | The pools @ARBITER_ENABLED_QUEUES@ selects, or every pool when it is unset or
 -- blank. Throws for a bad selection or an invalid selected config.

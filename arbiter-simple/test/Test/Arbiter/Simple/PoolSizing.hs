@@ -108,7 +108,7 @@ spec connStr = do
       config <- transactionalWorkerConfig 1 handler :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
       validateWorkerConfig config {jobHeartbeatInterval = visibilityTimeout config} `shouldSatisfy` isLeft
 
-    it "adds a connection for a pool with cron schedules" $ do
+    it "adds a connection for a pool that fires cron schedules" $ do
       let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
           handler _conn _job = pure ()
           cronHandler :: JobHandler (SimpleDb SizingCronRegistry IO) SizingCronPayload ()
@@ -122,6 +122,8 @@ spec connStr = do
       plain <- poolConfigForWorkers plainConfig
       withCron <- poolConfigForWorkers cronConfig
       poolSize withCron `shouldBe` poolSize plain + 1
+      cronOff <- poolConfigForWorkers cronConfig {cronEnabled = False}
+      poolSize cronOff `shouldBe` poolSize plain
 
   beforeAll (setupOnce connStr testSchema testSchema True) $
     describe "pool sizing" $

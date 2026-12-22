@@ -19,6 +19,7 @@ module Arbiter.Worker.Config
       , workerHost
       , workerMetadata
       , workerStaleThreshold
+      , cronEnabled
       )
   , workerId
   , transactionalWorkerConfig
@@ -211,6 +212,10 @@ data WorkerConfig m payload = WorkerConfig
   -- ^ The reaper's stale-worker sweep removes this worker's row when its heartbeat
   -- is older than this many seconds. Keep it well above 'workerHeartbeatInterval',
   -- 'pollInterval' and 'jobHeartbeatInterval'. Default: @300@ (5 minutes).
+  , cronEnabled :: Bool
+  -- ^ Whether this pool fires its queue's cron schedules and "run now" requests. The pool
+  -- runs the jobs of a schedule either way. A queue whose pools all turn it off fires no
+  -- schedule. Default: @True@.
   }
 
 -- | Per-job finalizers passed to a batched handler. When the handler returns, untouched
@@ -345,6 +350,7 @@ fieldInvariants config =
     <*> waived (workerHost config)
     <*> waived (workerMetadata config)
     <*> positive "workerStaleThreshold" (workerStaleThreshold config)
+    <*> waived (cronEnabled config)
 
 -- | Invariants spanning more than one field.
 crossFieldInvariants :: WorkerConfig m payload -> Validation ()
@@ -561,6 +567,7 @@ mkDefaultConfig workerCnt mode = do
       , workerHost = Just (T.pack host)
       , workerMetadata = Nothing
       , workerStaleThreshold = defaultWorkerStaleThreshold
+      , cronEnabled = True
       }
 
 -- | This pool's worker registry id, a random UUID the config constructor generated.

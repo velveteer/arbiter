@@ -432,6 +432,29 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           query conn (toQuery ("SELECT count(*) FROM " <> queueTable)) ()
         remaining `shouldBe` [Only (0 :: Int64)]
 
+    describe "cronEnabled" $
+      it "leaves a requested schedule to a pool that has it on" $ \env -> do
+        ranRef <- newIORef []
+        let handler :: JobRead payload -> m ()
+            handler job = liftIO $ atomicModifyIORef' ranRef (\seen -> (payload job : seen, ()))
+            requested = either error id (cronJob "cron-off" "0 3 1 1 *" AllowOverlap (\_ _ -> defaultJob (mkSimple "cron")))
+            runUntil cronOn done = do
+              config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+              let cfg = config {cronEnabled = cronOn, pollInterval = 0.1}
+              withLinkedAsync (runM env $ runWorkerPoolWithCron [requested] cfg) $ \worker -> do
+                waitUntil 10_000 (elem (mkSimple done) <$> readIORef ranRef)
+                shutdownWorkerPool cfg
+                Async.wait worker
+        runM env $ do
+          void $ Ops.upsertCronDefault schema "cron-off" table "0 3 1 1 *" AllowOverlap Nothing True
+          void $ Ops.requestCronRun schema "cron-off"
+          void $ HL.insertJob (defaultJob (mkSimple "plain"))
+        -- The pool that has it off runs its jobs and leaves the request.
+        runUntil False "plain"
+        readIORef ranRef `shouldReturn` [mkSimple "plain"]
+        runM env (Ops.pendingCronRuns schema ["cron-off"]) `shouldReturn` ["cron-off"]
+        runUntil True "cron"
+
     describe "Liveness Probe" $ do
       it "creates a health check file when liveness is enabled" $ \env -> do
         let handler :: JobRead payload -> m ()
