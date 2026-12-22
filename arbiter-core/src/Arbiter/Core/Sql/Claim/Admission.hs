@@ -202,11 +202,14 @@ judgeCtes admission conc rate =
         ${rateJoin}
       |]
   , -- The walk, one row per step. @conc_used@ and @rl_used@ hold the total that the admitted
-    -- rows took from each key. @cuts@ holds the gates that cut each group.
+    -- rows took from each key. @cut_group@ is the last group with a refused row, and @cut_conc@
+    -- and @cut_rl@ are the gates that refused it. One group is enough, because the rows of a
+    -- group are adjacent in judging order.
     cte
       "judged_walk"
       [text|
-        SELECT 0::bigint AS ord, '{}'::jsonb AS conc_used, '{}'::jsonb AS rl_used, '{}'::jsonb AS cuts,
+        SELECT 0::bigint AS ord, '{}'::jsonb AS conc_used, '{}'::jsonb AS rl_used,
+               NULL::text AS cut_group, FALSE AS cut_conc, FALSE AS cut_rl,
                NULL::boolean AS conc_admit, NULL::boolean AS rl_admit
         UNION ALL
         SELECT step_row.ord,
@@ -218,29 +221,28 @@ judgeCtes admission conc rate =
                     THEN jsonb_set(walk.rl_used, ARRAY[${rateKey}], ${rateAfter})
                     ELSE walk.rl_used
                END,
-               CASE WHEN NOT (verdict.conc_admit AND verdict.rl_admit)
-                         AND step_row.group_key IS NOT NULL AND seen.cut IS NULL
-                    THEN walk.cuts || jsonb_build_object(
-                           step_row.group_key,
-                           jsonb_build_object('conc', NOT room.conc_room, 'rl', NOT room.rl_room)
-                         )
-                    ELSE walk.cuts
-               END,
+               CASE WHEN refusal.first THEN step_row.group_key ELSE walk.cut_group END,
+               CASE WHEN refusal.first THEN NOT room.conc_room ELSE walk.cut_conc END,
+               CASE WHEN refusal.first THEN NOT room.rl_room ELSE walk.cut_rl END,
                verdict.conc_admit, verdict.rl_admit
         FROM judged_walk walk
         INNER JOIN judged_input step_row ON step_row.ord = walk.ord + 1
         CROSS JOIN LATERAL (
           SELECT ${concBefore} AS conc_before,
                  ${rateBefore} AS rl_before,
-                 walk.cuts -> step_row.group_key AS cut
+                 COALESCE(walk.cut_group = step_row.group_key, FALSE) AS cut
         ) seen
         CROSS JOIN LATERAL (
           SELECT (${concRoom}) AS conc_room, (${rateRoom}) AS rl_room
         ) room
         CROSS JOIN LATERAL (
-          SELECT room.conc_room AND NOT COALESCE((seen.cut ->> 'conc')::boolean, FALSE) AS conc_admit,
-                 room.rl_room AND NOT COALESCE((seen.cut ->> 'rl')::boolean, FALSE) AS rl_admit
+          SELECT room.conc_room AND NOT (seen.cut AND walk.cut_conc) AS conc_admit,
+                 room.rl_room AND NOT (seen.cut AND walk.cut_rl) AS rl_admit
         ) verdict
+        CROSS JOIN LATERAL (
+          SELECT step_row.group_key IS NOT NULL AND NOT seen.cut
+                 AND NOT (verdict.conc_admit AND verdict.rl_admit) AS first
+        ) refusal
       |]
   , materialized
       "judged"

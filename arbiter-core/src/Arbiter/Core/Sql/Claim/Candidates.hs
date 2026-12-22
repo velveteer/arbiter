@@ -36,7 +36,7 @@ import Arbiter.Core.SqlLiterals (attemptsLeftSQL)
 -- after that. It also skips a group in which it cannot lock every lapsed lease, because the
 -- holder may be extending one.
 groupCtes :: ClaimShape -> [Cte]
-groupCtes shape@ClaimShape {jobs, groups, groupWindow} =
+groupCtes shape@ClaimShape {jobs, groups, slotBudget} =
   [ cte "ready_groups" (groupSource shape "ready_count > 0 AND in_flight_until IS NULL" "min_priority ASC, min_id ASC")
   , cte "due_groups" (groupSource shape "next_due <= NOW()" "next_due ASC")
   , cte
@@ -56,7 +56,7 @@ groupCtes shape@ClaimShape {jobs, groups, groupWindow} =
           AND summary.in_flight_until IS NOT DISTINCT FROM candidate.in_flight_until
           AND (summary.in_flight_until IS NULL OR summary.in_flight_until <= NOW())
         ORDER BY summary.min_priority ASC, summary.min_id ASC
-        LIMIT ${groupWindow}
+        LIMIT ${slotBudget}
       |]
   , -- Every lapsed lease in those groups. OFFSET 0 keeps the probe correlated, one index
     -- lookup per group.
@@ -106,15 +106,16 @@ groupCtes shape@ClaimShape {jobs, groups, groupWindow} =
 --
 -- A group is skipped when a job row in it holds a live lease, because a lease extension
 -- leaves a summary locked by another transaction behind. It is also skipped when another
--- transaction holds its summary or its head, which keeps its later rows waiting. Skipped
--- groups take none of the limit. The head is locked in the filter, so the limit sits on the
--- ordered scan and stops it early. OFFSET 0 keeps the live-lease probe correlated.
+-- transaction holds its summary or its head, which keeps its later rows waiting, or when its
+-- head has no concurrency headroom. All of these are filters, so a skipped group takes none
+-- of the limit, and the limit sits on the ordered scan and stops it early. After the limit,
+-- only a group whose lease changed or whose lapsed lease is held drops out, which leaves the
+-- claim short until the next one. OFFSET 0 keeps the live-lease probe correlated.
 groupSource :: ClaimShape -> Text -> Text -> Text
-groupSource shape@ClaimShape {jobs, groups, groupWindow} found order =
+groupSource shape@ClaimShape {jobs, groups, slotBudget} found order =
   [text|
     SELECT candidate_group.group_key, candidate_group.in_flight_until FROM ${groups} candidate_group
     WHERE ${found}
-      ${headGate}
       AND NOT EXISTS (
         SELECT 1 FROM ${jobs} live
         WHERE live.group_key = candidate_group.group_key AND ${inFlight}
@@ -126,14 +127,15 @@ groupSource shape@ClaimShape {jobs, groups, groupWindow} found order =
         WHERE job.id = (SELECT head.id FROM (${headRow}) head)
           AND job.group_key = candidate_group.group_key
           AND ${claimable}
+          ${headroom}
         FOR UPDATE OF job SKIP LOCKED
       )
     ORDER BY ${order}
-    LIMIT ${groupWindow}
+    LIMIT ${slotBudget}
     FOR UPDATE OF candidate_group SKIP LOCKED
   |]
   where
-    headGate = headRoomFilter shape "candidate_group.group_key"
+    headroom = jobRoomFilter shape
     inFlight = inFlightPredicate "live."
     claimable = claimablePred "job"
     headRow = groupHeadBatch jobs "candidate_group.group_key" [] "1"
@@ -430,22 +432,3 @@ concHeadroomPred concTbl policies alias =
 jobRoomFilter :: ClaimShape -> Text
 jobRoomFilter ClaimShape {admission, keyCounts, concPolicies} =
   mwhen (admitConcurrent admission) ("AND " <> concHeadroomPred keyCounts concPolicies "job")
-
--- | Under the concurrency gate, an @AND@ that keeps the groups whose head has headroom.
--- It comes before the group limit, so a full key cannot pin every poll to the same prefix
--- of blocked groups.
-headRoomFilter :: ClaimShape -> Text -> Text
-headRoomFilter ClaimShape {admission, jobs, keyCounts, concPolicies} groupKey =
-  let headRow = groupHeadBatch jobs groupKey ["concurrency_key", "claimed_by"] "1"
-      headroom = concHeadroomPred keyCounts concPolicies "gated_head"
-   in mwhen
-        (admitConcurrent admission)
-        [text|
-          AND EXISTS (
-            SELECT 1
-            FROM (
-              ${headRow}
-            ) gated_head
-            WHERE ${headroom}
-          )
-        |]

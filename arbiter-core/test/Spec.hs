@@ -298,15 +298,13 @@ main = hspec $ do
       rendered `shouldSatisfy` T.isInfixOf "claim_seq = job.claim_seq + 1,"
       rendered `shouldSatisfy` (not . T.isInfixOf "WHEN verdict._admit THEN job.claim_seq + 1")
 
-    it "reads the gated group head as two ordered runs" $ do
+    it "reads a group head as two ordered runs" $ do
       let rendered = squished (claimSQL concurrencyOnly)
       rendered
         `shouldSatisfy` T.isInfixOf
-          "AND job.attempts > 0 ORDER BY job.attempts DESC, job.priority ASC, job.id ASC LIMIT 1 ) UNION ALL ( SELECT job.concurrency_key, job.claimed_by, job.attempts, job.priority, job.id"
+          "AND job.attempts > 0 ORDER BY job.attempts DESC, job.priority ASC, job.id ASC LIMIT 1 ) UNION ALL ( SELECT job.attempts, job.priority, job.id"
       rendered
-        `shouldSatisfy` T.isInfixOf "merged.id FROM ( ( SELECT job.concurrency_key, job.claimed_by, job.attempts, job.priority, job.id"
-      rendered
-        `shouldSatisfy` T.isInfixOf "ORDER BY merged.attempts DESC, merged.priority ASC, merged.id ASC LIMIT 1 ) gated_head WHERE"
+        `shouldSatisfy` T.isInfixOf "ORDER BY merged.attempts DESC, merged.priority ASC, merged.id ASC LIMIT 1) head)"
       rendered `shouldSatisfy` (not . T.isInfixOf "ORDER BY head_batch.priority ASC, head_batch.id ASC")
 
     it "judges every gate in one materialized pass over the locked rows" $ do

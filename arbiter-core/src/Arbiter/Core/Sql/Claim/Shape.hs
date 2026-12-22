@@ -50,8 +50,6 @@ data ClaimShape = ClaimShape
   -- ^ The most batches in one claim.
   , rowBudget :: Text
   -- ^ The most jobs in one claim, @batchRows * slotBudget@.
-  , groupWindow :: Text
-  -- ^ The most groups each group source locks.
   }
 
 -- | The shape of a claim of at most @maxBatches@ batches of @size@ jobs.
@@ -69,25 +67,7 @@ claimShape schemaName tableName gates size maxBatches =
     , batchRows = intLiteral size
     , slotBudget = intLiteral maxBatches
     , rowBudget = intLiteral (maxBatches * size)
-    , groupWindow = intLiteral (maxBatches * overfetchFactor gates)
     }
-
--- | Group candidates fetched per batch of budget, ahead of the admission filters.
-groupOverfetchFactor :: Int
-groupOverfetchFactor = 10
-
--- | Group candidates fetched per batch of budget when no gate is rendered. A group whose
--- summary or head another transaction holds is skipped before the limit. After it, only a
--- group whose lease changed or whose lapsed lease is held drops out, which leaves the
--- claim short until the next one.
-ungatedOverfetchFactor :: Int
-ungatedOverfetchFactor = 1
-
--- | The overfetch factor for the gates a claim renders.
-overfetchFactor :: ClaimAdmission -> Int
-overfetchFactor gates
-  | isGated gates = groupOverfetchFactor
-  | otherwise = ungatedOverfetchFactor
 
 -- | Keeps @alias@'s scan on the primary key, bounded by the ids in @source@.
 idsIn :: Text -> Text -> Text
