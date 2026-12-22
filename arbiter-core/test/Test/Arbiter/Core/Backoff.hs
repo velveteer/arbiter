@@ -22,10 +22,10 @@ spec :: Spec
 spec = describe "backoff" $ do
   it "starts an exponential delay at its initial value" $
     map (`delayAt` exponentialBackoff 30 2 200) [1, 2, 3, 4] `shouldBe` [30, 60, 120, 200]
-  it "retries a default job for hours before its attempts run out" $
-    sum (map (`delayAt` defaultBackoff) [1 .. defaultMaxAttempts - 1]) `shouldBe` 12_712.32421875
+  it "retries a default job for about 40 minutes before its attempts run out" $
+    sum (map (`delayAt` defaultBackoff) [1 .. defaultMaxAttempts - 1]) `shouldBe` 2_555
   it "waits a day at most between retries of a default job" $
-    map (`delayAt` defaultBackoff) [1, 2, 20] `shouldBe` [5, 12.5, 86_400]
+    map (`delayAt` defaultBackoff) [1, 2, 20] `shouldBe` [5, 10, 86_400]
   it "caps large attempt counts before converting to a time interval" $
     delayAt 10_000 (exponentialBackoff 1 2 300) `shouldBe` 300
   it "returns a fractional cap exactly" $

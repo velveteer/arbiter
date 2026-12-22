@@ -22,6 +22,6 @@ processExport conn job = do
 
 - A retry on the last attempt goes to the [DLQ](dead-letter-queue.md). So does a payload that fails to decode.
 - A job that waits for a retry holds its [group](../architecture.md#group-ordering).
-- The wait comes from the job's [backoff](backoff.md). By default, the retries of a job take about 2.6 hours.
+- The wait comes from the job's [backoff](backoff.md). By default, the retries of a job take about 32 minutes.
 - In a batched handler, a throw fails every job that is not yet completed. Use the callbacks to fail one job.
 - To stop a whole job tree, see [Job Trees](job-trees.md). Batched handlers use the matching `BatchCallbacks` ([Batched Handlers](../worker/batched-handlers.md)).

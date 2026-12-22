@@ -189,7 +189,7 @@ defaultBackoffInitial = 5
 
 -- | Base of the default exponential backoff.
 defaultBackoffBase :: Double
-defaultBackoffBase = 2.5
+defaultBackoffBase = 2
 
 -- | Cap of the default exponential backoff.
 defaultBackoffCap :: NominalDiffTime

@@ -12,12 +12,11 @@ Arb.withJitter Arb.FullJitter backoff   -- random(0, delay)
 Arb.withJitter Arb.NoJitter backoff
 ```
 
-- Default: `exponentialBackoff 5 2.5 86400` with `EqualJitter`. The first retry
-  waits 2.5 to 5 seconds. With the default 10 attempts, a job goes to the DLQ after
-  about 2.6 hours of waiting, and 3.5 hours at most.
+- Default: `exponentialBackoff 5 2 86400` with `EqualJitter`. With the default 10
+  attempts, a job goes to the DLQ after about 32 minutes of waiting, 43 at most.
 - A grouped job holds its group while it waits. Call `failPermanent` on a job that
   cannot succeed, so that its group continues. Set a shorter backoff or fewer attempts
-  when the group must not wait for hours.
+  when the group must not wait that long.
 - The first failure is attempt 1.
 - Exponential and linear waits stop growing at the cap. No backoff waits more than one year.
 - The job keeps its backoff when it is retried from the DLQ or enqueued again from
