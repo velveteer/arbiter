@@ -5,6 +5,7 @@ import Arbiter.Worker.Testing qualified as Testing
 
 it "sends one welcome email" $ do
   config <- Worker.workerConfig 1 processEmail
+  -- runDb and signUp are your own code
   runDb $ do
     signUp "alice@example.com"
 
@@ -20,6 +21,7 @@ it "sends one welcome email" $ do
 ```haskell
 -- How each job ended, in order
 [(job, Testing.Completed)]
+[(parent, Testing.Spawned), (child, Testing.Completed), (parent, Testing.Completed)]
 [(job, Testing.Retrying 30)]
 [(job, Testing.DeadLettered "bad input")]
 [(job, Testing.Cancelled "upstream gone")]

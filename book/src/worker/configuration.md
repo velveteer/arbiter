@@ -72,7 +72,6 @@ Worker.RetryAfter 30 "busy"      -- retry after 30 seconds
 Worker.DeadLetter "bad input"    -- straight to the dead-letter queue
 Worker.CancelTree "stop"         -- delete the whole job tree
 Worker.CancelBranch "stop"       -- delete the parent and its descendants
-Worker.Release                   -- run again when the lease ends, attempt not spent
 Worker.ReleaseAfter 60           -- run again in 60 seconds, attempt not spent
 ```
 

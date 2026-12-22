@@ -23,7 +23,7 @@ void $ clearConcurrencyLimit syncPolicy  -- back to the declared limit
 
 ## A Limit from IO
 
-The declared limit is the default the migration seeds. To take the limit from IO, such as a vendor's seat count, set an override. Every replica reads it at claim time. A cron job keeps it current:
+The declared limit is the default. An override applies to every replica at the next claim.
 
 ```haskell
 -- At most as many exports at once as the vendor has seats, across every replica
@@ -50,5 +50,5 @@ refreshSeats _conn _job = do
 ```
 
 > [!IMPORTANT]
-> A job holds its slot from claim until ack, retry, nack, suspend or reclaim. A
+> A job holds its slot from claim until ack, retry, release, suspend or reclaim. A
 > lease expiry does not release it. A later claim in the job's group does.

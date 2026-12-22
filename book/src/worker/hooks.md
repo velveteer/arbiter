@@ -25,7 +25,7 @@ let instrumented = config {Worker.observabilityHooks = Arb.hoistObservabilityHoo
 
 - Each hook takes the job and its own event record.
 - A throwing hook is logged and ignored.
-- A nack, an unsettled job and a job still running at shutdown fire no outcome hook.
+- A released job, an unsettled job and a job still running at shutdown fire no outcome hook.
 
 Orville: `orvilleHooks` in [arbiter-orville](../backends/orville.md).
 Every hook: [`ObservabilityHooks` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-Job-Types.html#t:ObservabilityHooks).

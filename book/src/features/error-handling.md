@@ -19,10 +19,16 @@ processExport conn job = do
   ready <- liftIO $ upstreamReady (Arb.payload job)
   unless ready (Arb.throwNackAfter 60)
   runExport conn job
+
+-- batchedWorkerConfig: settle each job. A throw fails every job that is not settled.
+processImages jobs cbs = for_ jobs $ \job ->
+  liftIO (scoreImage (Arb.payload job)) >>= \case
+    Left (Corrupt reason) -> Worker.deadLetter cbs job reason
+    Left Busy -> Worker.retryAfter cbs job 30 "model busy"
+    Right score -> Worker.ackWith cbs job score
 ```
 
 - A retry on the last attempt goes to the [DLQ](dead-letter-queue.md). So does a payload that fails to decode.
 - A job that waits for a retry holds its [group](../architecture.md#group-ordering).
-- The wait comes from the job's [backoff](backoff.md). By default, the retries of a job take about 32 minutes.
-- In a batched handler, a throw fails every job that is not yet completed. Use the callbacks to fail one job.
-- To stop a whole job tree, see [Job Trees](job-trees.md). Batched handlers use the matching `BatchCallbacks` ([Batched Handlers](../worker/batched-handlers.md)).
+- The wait comes from the job's [backoff](backoff.md).
+- To stop a whole job tree, see [Job Trees](job-trees.md).

@@ -16,14 +16,16 @@ requeued <- Admin.retryFromDLQ @OrderPayload dlqId  -- dlqId is DLQ.dlqPrimaryKe
 
 -- After an outage, retry what it killed
 count <- Admin.retryDLQFiltered @OrderPayload [Admin.FilterErrorText "connection refused"]
+count <- Admin.retryDLQFiltered @OrderPayload []  -- everything, oldest first
+count <- Admin.retryFromDLQBatch @OrderPayload dlqIds
 
 -- Delete entries for good
 _ <- Admin.deleteDLQJob @OrderPayload dlqId
 _ <- Admin.deleteDLQJobsBatch @OrderPayload dlqIds
 ```
 
-- A retry restores the whole tree that holds the entry, with attempts and error cleared. An entry whose parent has left the main queue is not restored.
-- `retryDLQFiltered []` retries the whole DLQ, oldest first. `retryFromDLQBatch` takes a list of ids. Each tree retries in its own transaction.
+- A retry clears attempts and error, and restores the entry's whole tree in one transaction.
+- An entry whose parent has left the main queue is not restored.
 
 > [!IMPORTANT]
 > A retry drops the deduplication key. Once a job is in the DLQ, a new insert

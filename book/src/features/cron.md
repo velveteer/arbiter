@@ -1,7 +1,5 @@
 # Cron Jobs
 
-A payload type declares its queue's schedules with a `HasCron` instance. Each schedule has a name, an expression and the job it inserts on each tick.
-
 ```haskell
 import Data.Time.Zones.All (TZLabel (..))  -- from the tz package
 
@@ -31,12 +29,15 @@ instance Arb.HasCron ReportPayload where
           & Arb.setPriority (if kind == Arb.Replayed then 10 else 0)
 ```
 
-A schedule starts in UTC, skips a tick while the last job is pending or running, and replays no missed tick.
+| Setting | Default |
+| --- | --- |
+| Time zone | UTC |
+| Overlap | skip a tick while the last job is pending or running |
+| Backfill | none, missed ticks are dropped |
 
-Migrations write a row for each schedule. A worker for the queue runs the schedules. It needs no cron configuration. A schedule fires once a migration has written its row, so run migrations before deploying a new one.
-
+- Run migrations before you deploy a new schedule. They write the row that a worker fires.
 - An invalid expression or time zone is a type error.
-- A schedule name is unique in the schema. A repeated name fails the migration.
+- A name is unique in the schema. A repeated name fails the migration.
 - `SkipOverlap` replaces the [dedup key](deduplication.md) of the job with its own. `AllowOverlap` keeps a key that the builder sets.
 - DST: a skipped local time does not run. A repeated one runs once, or twice with `*` in the minute or hour.
 - The [REST API and admin UI](../rest-api.md) override a schedule at run time.
@@ -52,21 +53,20 @@ config {Worker.cronEnabled = False}
 
 ## A Schedule from an Env Var
 
-Declare a default, then override it at startup, after migrations. A bad expression returns `Left`.
-
 ```haskell
 import Arbiter.Core.Admin qualified as Admin
 
--- expression :: Text, read from the env var
+-- At startup, after migrations. A bad expression returns Left.
 Worker.updateCronScheduleChecked "nightly-report"
   Admin.unchangedCronSchedule {Admin.patchExpression = Just (Just expression)}
 ```
 
 ## Removing a Schedule
 
-Delete it from the instance. Its row stays, with its overrides, and no worker fires it. To delete the rows of removed schedules, set `pruneCron` in the migration config:
+Delete it from the instance. No worker fires it then.
 
 ```haskell
+-- Also delete the rows of removed schedules, with their overrides
 Mig.runMigrationsForRegistry (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig {Mig.pruneCron = True}
 ```
 

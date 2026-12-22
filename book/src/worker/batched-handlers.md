@@ -19,13 +19,27 @@ batchHandler jobs cbs =
     Arb.withDbTransaction $ do
       saveScore (Arb.payload job) score
       Worker.ackWith cbs job score
+```
 
--- Other callbacks
-Worker.ack cbs job
-Worker.failRetry cbs job "vendor timeout"
-Worker.failPermanentAll cbs rejected "bad input" -- one transaction
-Worker.nack cbs job                              -- give it back, attempt not spent
-Worker.spawn cbs job children                    -- see Job Trees
+Each callback matches an [outcome](configuration.md#outcomes):
+
+```haskell
+Worker.ack cbs job                            -- done
+Worker.ackWith cbs job score                  -- Done
+Worker.spawn cbs job children                 -- Spawn
+Worker.retry cbs job "timeout"                -- Retry
+Worker.retryAfter cbs job 30 "busy"           -- RetryAfter
+Worker.deadLetter cbs job "bad input"         -- DeadLetter
+Worker.cancelTree cbs job "stop"              -- CancelTree
+Worker.cancelBranch cbs job "stop"            -- CancelBranch
+Worker.releaseAfter cbs job 60                -- ReleaseAfter
+Worker.releaseAfterLease cbs job              -- run again when the lease ends, attempt not spent
+
+-- Many jobs in one transaction
+Worker.ackAll cbs accepted
+Worker.ackAllWith cbs (zip accepted scores)   -- if a score throws, acks none of them
+Worker.retryAll cbs busy "busy"
+Worker.deadLetterAll cbs rejected "bad input"
 ```
 
 > [!IMPORTANT]
@@ -36,9 +50,6 @@ Worker.spawn cbs job children                    -- see Job Trees
 > [!IMPORTANT]
 > A job the handler returns without settling is redelivered after its lease
 > expires, with the attempt spent.
-
-> [!NOTE]
-> If a result passed to `ackAllWith` throws, no job in the call is acked.
 
 Orville handlers: `orvilleBatchedHandler` in [arbiter-orville](../backends/orville.md).
 Every callback: [`BatchCallbacks` Haddocks](https://arbiterq.dev/arbiter-worker/Arbiter-Worker-Config.html#t:BatchCallbacks).

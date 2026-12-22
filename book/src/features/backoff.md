@@ -12,17 +12,32 @@ Arb.withJitter Arb.FullJitter backoff   -- random(0, delay)
 Arb.withJitter Arb.NoJitter backoff
 ```
 
-- Default: `exponentialBackoff 5 2 86400` with `EqualJitter`. With the default 10
-  attempts, a job goes to the DLQ after about 32 minutes of waiting, 43 at most.
-- A grouped job holds its group while it waits. Call `failPermanent` on a job that
-  cannot succeed, so that its group continues. Set a shorter backoff or fewer attempts
-  when the group must not wait that long.
-- The first failure is attempt 1.
-- Exponential and linear waits stop growing at the cap. No backoff waits more than one year.
-- The job keeps its backoff when it is retried from the DLQ or enqueued again from
-  the archive.
-- `nack` skips the backoff and redelivers after the lease. `nackAfter` and
-  `failRetryAfter` take their own delay. See [Error Handling](error-handling.md).
-- For a delay that depends on the error, call `failRetryAfter` on that job. A
-  single-job handler can also throw `throwRetryableAfter`. In a batched handler, a
-  throw fails every job that is not yet completed.
+## Failing a Job From a Handler
+
+```haskell
+-- workerConfig
+pure (Worker.Retry "timeout")            -- wait for the job's backoff
+pure (Worker.RetryAfter 30 "busy")       -- wait 30 seconds
+pure (Worker.DeadLetter "no such user")  -- no wait, and the job's group continues
+
+-- transactionalWorkerConfig
+Arb.throwRetryableAfter 30 "busy"
+
+-- Batched: a throw fails every job that is not settled, so fail one job with its callback
+Worker.retryAfter cbs job 30 "busy"
+```
+
+## A Group That Must Not Wait Long
+
+```haskell
+-- A job that waits for a retry holds its group. This one waits 6 seconds at most.
+Arb.defaultJob payload
+  & Arb.setGroupKey (Just accountId)
+  & Arb.setBackoff (Just (Arb.constantBackoff 2))
+  & Arb.setMaxAttempts (Just 4)
+```
+
+- Default: `exponentialBackoff 5 2 86400`. With the default 10 attempts, a job goes to
+  the DLQ after about 32 minutes of waiting, 43 at most.
+- No backoff waits more than one year.
+- A retry from the DLQ or the archive keeps the job's backoff.
