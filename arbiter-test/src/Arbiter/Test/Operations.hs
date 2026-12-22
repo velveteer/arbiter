@@ -1353,21 +1353,6 @@ operationsSpec mkMessage mkResult runM = do
         endWindows env
         commitOnceWaitedOn env (insert "second") (insert "third") `shouldReturn` (1, 0)
 
-    it "refuses a key without reading the window table for the other strategies" $ \env -> do
-      let refusedBy dedup = setDedupKey (Just (dedup "plain-key")) (defaultJob (mkMessage "refused"))
-      Inserted holder <-
-        runM env . HL.insertJob $ setDedupKey (Just (IgnoreDuplicate "plain-key")) (defaultJob (mkMessage "holder"))
-      void $ claimJobs env 1
-      results <- runM env . withDbTransaction $ do
-        schemaName <- getSchema
-        let windows = arbiterDedupWindowsTable schemaName
-        void $ execStatement ("ALTER TABLE " <> windows <> " RENAME TO dedup_windows_aside") []
-        single <- traverse (HL.insertJob . refusedBy) [IgnoreDuplicate, ReplaceDuplicate]
-        batch <- HL.insertJobsBatch [refusedBy IgnoreDuplicate]
-        void $ execStatement ("ALTER TABLE " <> schemaName <> ".dedup_windows_aside RENAME TO arbiter_dedup_windows") []
-        pure (single <> batch)
-      results `shouldBe` replicate 3 (Skipped (HeldByJob (primaryKey holder)))
-
     it "two batches with the same keys in opposite order do not deadlock" $ \env ->
       for_ [1 .. 5 :: Int] $ \attempt -> do
         let keyed n =

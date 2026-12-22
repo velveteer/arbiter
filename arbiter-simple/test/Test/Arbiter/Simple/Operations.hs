@@ -3,8 +3,9 @@
 
 module Test.Arbiter.Simple.Operations (spec) where
 
+import Arbiter.Core.DedupWindows (arbiterDedupWindowsTable)
 import Arbiter.Core.HighLevel qualified as HL
-import Arbiter.Core.Job.Insert (InsertResult (..))
+import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Types
 import Arbiter.Core.QueueRegistry (QueueWithResult)
 import Arbiter.Test.Fixtures (TestPayload (..))
@@ -41,6 +42,20 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedEnv <- runIO (createSimpleEnvWithPool (Proxy @SimpleOpsTestRegistry) sharedPool testSchema)
   around (\action -> withResource sharedPool (cleanupData testSchema testTable) >> action sharedEnv) $ do
     operationsSpec @TestPayload TestMessage pure runSimpleDb
+
+    it "refuses a key without reading the window table for IgnoreDuplicate and ReplaceDuplicate" $ \env -> do
+      let keyed dedup label = setDedupKey (Just (dedup "plain-key")) (defaultJob (TestMessage label))
+          rename from to = "ALTER TABLE " <> from <> " RENAME TO " <> to
+          inTx conn = inTransaction @SimpleOpsTestRegistry conn testSchema
+      Inserted holder <- runSimpleDb env $ HL.insertJob (keyed IgnoreDuplicate "holder")
+      void (runSimpleDb env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead TestPayload])
+      results <- withResource sharedPool $ \conn -> PG.withTransaction conn $ do
+        execute_ conn (rename (arbiterDedupWindowsTable testSchema) "dedup_windows_aside")
+        single <- traverse (\dedup -> inTx conn (HL.insertJob (keyed dedup "refused"))) [IgnoreDuplicate, ReplaceDuplicate]
+        batch <- inTx conn (HL.insertJobsBatch [keyed IgnoreDuplicate "refused"])
+        execute_ conn (rename (testSchema <> ".dedup_windows_aside") "arbiter_dedup_windows")
+        pure (single <> batch)
+      results `shouldBe` replicate 3 (Skipped (HeldByJob (primaryKey holder)))
 
     describe "Transaction Participation (inTransaction)" $ do
       it "commits job insertion within user transaction" $ \env -> do
