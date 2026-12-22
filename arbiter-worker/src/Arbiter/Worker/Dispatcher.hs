@@ -53,12 +53,12 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
 
     claimAndEnqueue :: Int -> m ()
     claimAndEnqueue freeWorkers = do
+      let claimSingles = first (map (:| [])) <$> Ops.claimJobsCached statements freeWorkers
       eJobs <- tryReported (logConfig config) Error claimGate "Dispatcher claim" $
         case handlerMode config of
-          SingleJobMode _ ->
-            first (map (:| [])) <$> Ops.claimJobsCached statements freeWorkers
-          BatchedJobsMode _ _ ->
-            Ops.claimJobsBatchedCached statements freeWorkers
+          SingleJobMode _ -> claimSingles
+          OutcomeMode _ -> claimSingles
+          BatchedJobsMode _ _ -> Ops.claimJobsBatchedCached statements freeWorkers
       case eJobs of
         Left _ -> STM.atomically (STM.writeTVar retryDelay Nothing)
         Right (jobs, rejected) -> do

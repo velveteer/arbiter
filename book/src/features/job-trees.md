@@ -61,9 +61,13 @@ handler _conn job = case Arb.payload job of
 ```
 
 ```haskell
--- Abort from any job in the tree
-Arb.throwTreeCancel "upstream gone"   -- deletes the root and every descendant
-Arb.throwBranchCancel "section bad"   -- deletes the job's parent and its descendants
+-- Abort from any job in the tree. With workerConfig, return:
+Worker.CancelTree "upstream gone"     -- deletes the root and every descendant
+Worker.CancelBranch "section bad"     -- deletes the job's parent and its descendants
+
+-- With transactionalWorkerConfig, throw:
+Arb.throwTreeCancel "upstream gone"
+Arb.throwBranchCancel "section bad"
 ```
 
 ## Spawning Children at Runtime
@@ -81,6 +85,16 @@ handler _conn job = do
     Just cs -> do
       Arb.spawnChildren job (fmap (Arb.defaultJob . ProcessChunk) cs)
       pure mempty
+```
+
+```haskell
+-- workerConfig: return the children
+handler job = do
+  (results, _) <- Worker.mergedChildResults job
+  chunks <- discoverChunks (Arb.payload job) results
+  pure $ case NE.nonEmpty chunks of
+    Nothing -> Worker.Commit (results <$ saveResults results)
+    Just cs -> Worker.Spawn (fmap (Arb.defaultJob . ProcessChunk) cs)
 ```
 
 ```haskell

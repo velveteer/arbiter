@@ -145,8 +145,37 @@ poolMode config statements = do
           handlerResult <- runHandlerWithConnection handler job
           ackOrGone statements job
           storeJobResult job handlerResult
+    OutcomeMode handler ->
+      BatchedMode $ \(job :| _) callbacks -> run (handler job >>= settleOutcome statements callbacks job)
     BatchedJobsMode _ handler ->
       BatchedMode $ \jobs callbacks -> run (handler jobs (batchCallbacks callbacks))
+
+-- | Settle a job as its handler's outcome says.
+settleOutcome
+  :: (EncodeJobResult (ResultOf m payload), MonadArbiter m)
+  => Ops.JobStatements
+  -> Callbacks IO (UnliftIO m) (Job.JobRead payload) (NonEmpty (Job.JobWrite payload)) Value
+  -> Job.JobRead payload
+  -> Outcome m payload (ResultOf m payload)
+  -> m ()
+settleOutcome statements callbacks job = \case
+  Done result -> ackWith settling job result
+  Commit action -> do
+    ctx@(UnliftIO run) <- askUnliftIO
+    liftIO . callbackCommit callbacks ctx job . run . withDbTransaction $ do
+      result <- action
+      ackOrGone statements job
+      storeJobResult job result
+  Spawn children -> spawn settling job children
+  Retry msg -> failRetry settling job msg
+  RetryAfter delay msg -> failRetryAfter settling job delay msg
+  DeadLetter msg -> failPermanent settling job msg
+  CancelTree msg -> cancelTree settling job msg
+  CancelBranch msg -> cancelBranch settling job msg
+  Release -> nack settling job
+  ReleaseAfter delay -> nackAfter settling job delay
+  where
+    settling = batchCallbacks callbacks
 
 -- | The handler's callbacks over the batch's settle operations. Each captures the
 -- handler's context at the call.
@@ -231,7 +260,7 @@ failAllLocked
   -> Failure
   -> [Job.JobRead payload]
   -> [Job.JobRead payload]
-  -> m [(Job.JobRead payload, Either Text Outcome)]
+  -> m [(Job.JobRead payload, Either Text FailureOutcome)]
 failAllLocked schemaName queue failure@(_, kind) unhandled unowned = do
   held <-
     if cancelsTree kind
@@ -283,7 +312,7 @@ handleJobFailure
   -> Failure
   -- ^ The handler exception, classified once for the whole batch.
   -> Job.JobRead payload
-  -> m (Either Text Outcome)
+  -> m (Either Text FailureOutcome)
 handleJobFailure locks (errorMsg, failureKind) job
   -- A batch sibling's cancel takes out the whole tree. Zero rows still means gone.
   | cancelsTree failureKind = do

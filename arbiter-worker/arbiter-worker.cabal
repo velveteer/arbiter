@@ -53,6 +53,7 @@ library
     Arbiter.Worker.Logger
     Arbiter.Worker.Pool
     Arbiter.Worker.Reaper
+    Arbiter.Worker.Testing
     Arbiter.Worker.WorkQueue
 
   other-modules:

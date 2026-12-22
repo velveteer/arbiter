@@ -122,20 +122,34 @@ import Data.Proxy (Proxy (..))
 
 main :: IO ()
 main = do
-  -- Five worker threads. The handler settles each job.
-  config <- Worker.manualWorkerConfig 5 processEmail
+  -- Five worker threads. The returned outcome settles each job.
+  config <- Worker.workerConfig 5 processEmail
   Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") config
 
-processEmail
-    :: Arb.JobRead EmailPayload
-    -> Worker.BatchCallbacks (ArbS.SimpleDb AppRegistry IO) EmailPayload ()
-    -> ArbS.SimpleDb AppRegistry IO ()
-processEmail job cbs = do
+type App = ArbS.SimpleDb AppRegistry IO
+
+processEmail :: Worker.OutcomeHandler App EmailPayload
+processEmail job = do
   result <- liftIO $ case Arb.payload job of
     SendWelcome recipient name -> sendEmail recipient ("Welcome, " <> name)
     SendReceipt recipient _ -> sendEmail recipient "Your receipt"
   -- A failure retries after backoff, or dead-letters on the last attempt
-  either (Worker.failRetry cbs job) (\() -> Worker.ack cbs job) result
+  pure $ either Worker.Retry Worker.Done result
+```
+
+To save something with the ack, return `Commit`:
+
+```haskell
+handler job = do
+  receipt <- liftIO $ chargeCard (Arb.payload job)
+  pure $ Worker.Commit (saveReceipt receipt)
+
+-- withConn is the transaction's connection. A write on another one commits on its own.
+saveReceipt :: Receipt -> App ()
+saveReceipt receipt = ArbS.withConn $ \conn ->
+  void $ liftIO $ PG.execute conn
+    "INSERT INTO receipts (charge_id) VALUES (?)"
+    (PG.Only (chargeId receipt))
 ```
 
 For database work, run the handler in the worker's transaction:
@@ -155,5 +169,5 @@ logEmail conn job =
     (PG.Only (Aeson.toJSON (Arb.payload job)))
 ```
 
-See [Worker Configuration](worker/configuration.md) and
-[Batched Handlers](worker/batched-handlers.md).
+See [Worker Configuration](worker/configuration.md),
+[Batched Handlers](worker/batched-handlers.md) and [Testing](worker/testing.md).

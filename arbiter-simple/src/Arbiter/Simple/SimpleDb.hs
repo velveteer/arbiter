@@ -20,6 +20,7 @@ module Arbiter.Simple.SimpleDb
   , HasPoolState (..)
   , runSimpleDb
   , inTransaction
+  , withConn
 
     -- * Environment creation
   , createSimpleEnv
@@ -42,6 +43,7 @@ import Arbiter.Core.Backend
   , destroyEnv
   , disableListener
   , runDb
+  , withConn
   )
 import Arbiter.Core.Backend qualified as Backend
 import Arbiter.Core.Job.Schema (SchemaName)

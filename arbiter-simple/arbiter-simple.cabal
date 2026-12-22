@@ -78,6 +78,7 @@ test-suite arbiter-simple-tests
     Test.Arbiter.Simple.PoolSizing
     Test.Arbiter.Simple.RateLimit
     Test.Arbiter.Simple.StateMachine
+    Test.Arbiter.Simple.Testing
     Test.Arbiter.Simple.TypeErrors
     Test.Arbiter.Simple.Worker
 
@@ -94,4 +95,5 @@ test-suite arbiter-simple-tests
     , postgresql-simple  >=0.6     && <0.8
     , resource-pool      >=0.4     && <0.6
     , text               >=1.2     && <2.2
+    , time               >=1.12    && <1.17
     , unliftio           >=0.2     && <0.3

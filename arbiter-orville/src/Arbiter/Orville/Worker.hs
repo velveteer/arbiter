@@ -4,19 +4,20 @@
 -- import Arbiter.Orville.Worker qualified as ArbO
 -- import Arbiter.Worker qualified as Worker
 --
--- config <- Worker.manualWorkerConfig 5 (ArbO.orvilleBatchedHandler processJob)
+-- config <- Worker.workerConfig 5 (ArbO.orvilleHandler processJob)
 -- let config' = config {Worker.observabilityHooks = ArbO.orvilleHooks appHooks}
 -- Worker.runWorkerPoolsIn (ArbO.withOrvilleDb connStr (\\st -> runAppM st . ArbO.runOrvilleDb arbiterEnv)) config'
 -- @
 module Arbiter.Orville.Worker
   ( withOrvilleDb
+  , orvilleHandler
   , orvilleBatchedHandler
   , orvilleHooks
   ) where
 
 import Arbiter.Core.Job.Types (ObservabilityHooks, hoistObservabilityHooks)
 import Arbiter.Worker (DbBracket)
-import Arbiter.Worker.Config (BatchCallbacks, hoistBatchCallbacks)
+import Arbiter.Worker.Config (BatchCallbacks, Outcome, hoistBatchCallbacks, hoistOutcome)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Reader (ReaderT (..))
 import Data.ByteString (ByteString)
@@ -37,7 +38,16 @@ withOrvilleDb connStr runWith poolCfg body = do
   pool <- O.createConnectionPool (toOrvilleConnectionOptions connStr poolCfg)
   body (runWith (O.newOrvilleState O.defaultErrorDetailLevel pool))
 
--- | A batched or manual handler written in the base monad. Its callbacks run in the
+-- | A 'Arbiter.Worker.Config.workerConfig' handler written in the base monad. A
+-- 'Arbiter.Worker.Config.Commit' action runs on the connection that acks the job.
+orvilleHandler
+  :: (Monad m)
+  => (job -> m (Outcome m payload result))
+  -> job
+  -> OrvilleDb registry m (Outcome (OrvilleDb registry m) payload result)
+orvilleHandler handler = lift . fmap (hoistOutcome lift) . handler
+
+-- | A batched handler written in the base monad. Its callbacks run in the
 -- worker's own 'OrvilleDb' env, on the handler's connection and inside any
 -- transaction the handler opens.
 orvilleBatchedHandler

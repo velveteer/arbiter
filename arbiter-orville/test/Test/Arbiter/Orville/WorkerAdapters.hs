@@ -20,8 +20,17 @@ import Arbiter.Test.Fixtures (WorkerTestPayload (..))
 import Arbiter.Test.Poll (waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup qualified as TestSetup
 import Arbiter.Worker (runWorkerPoolsIn)
-import Arbiter.Worker.Config (BatchCallbacks, WorkerConfig (..), ack, ackAll, batchedWorkerConfig)
+import Arbiter.Worker.Config
+  ( BatchCallbacks
+  , Outcome (..)
+  , WorkerConfig (..)
+  , ack
+  , ackAll
+  , batchedWorkerConfig
+  , workerConfig
+  )
 import Arbiter.Worker.Pool (runWorkerPool)
+import Arbiter.Worker.Testing (Settled (..), drainQueue, enqueuedJobs)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
@@ -32,11 +41,11 @@ import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Text (Text)
 import Orville.PostgreSQL qualified as O
-import Test.Hspec (Spec, afterAll, beforeAll, it, shouldBe, shouldMatchList)
+import Test.Hspec (Spec, afterAll, beforeAll, it, shouldBe, shouldMatchList, shouldSatisfy)
 import UnliftIO.Exception (Exception, throwIO, try)
 
 import Arbiter.Orville.OrvilleDb (OrvilleEnv, runOrvilleDb, toOrvilleEnv)
-import Arbiter.Orville.Worker (orvilleBatchedHandler, orvilleHooks, withOrvilleDb)
+import Arbiter.Orville.Worker (orvilleBatchedHandler, orvilleHandler, orvilleHooks, withOrvilleDb)
 import Test.Arbiter.Orville.TestHelpers
   ( OrvilleTestEnv
   , TestOrville
@@ -58,6 +67,9 @@ data RollbackAck = RollbackAck
 adapterSchema :: Text
 adapterSchema = "arbiter_orville_adapter_test"
 
+adapterEnv :: OrvilleEnv AdapterRegistry
+adapterEnv = toOrvilleEnv adapterSchema
+
 spec :: ByteString -> Spec
 spec connStr =
   beforeAll
@@ -66,6 +78,24 @@ spec connStr =
     )
     $ afterAll destroyOrvilleTestEnv
     $ do
+      it "commits or rolls back a base-monad Commit with the ack" $ \env -> do
+        cleanupOrvilleTest env
+        let write = void $ runOrvilleDb adapterEnv (HL.insertJob (defaultJob (SimpleTask "write")))
+            handler :: JobRead WorkerTestPayload -> Base (Outcome Base WorkerTestPayload ())
+            handler job = pure $ case payload job of
+              SimpleTask "keep" -> Commit write
+              FailingTask _ -> Commit (write *> throwIO RollbackAck)
+              SimpleTask _ -> ReleaseAfter 3600
+        config <- workerConfig 1 (orvilleHandler handler)
+        void . run env $ HL.insertJobsBatch [defaultJob (FailingTask 1), defaultJob (SimpleTask "keep")]
+        settled <- run env (drainQueue config)
+        map (payload . fst) settled `shouldBe` [FailingTask 1, SimpleTask "keep"]
+        map snd settled `shouldSatisfy` \case
+          [Retrying _, Completed] -> True
+          _ -> False
+        left <- run env (enqueuedJobs @WorkerTestPayload)
+        map payload left `shouldBe` [FailingTask 1, SimpleTask "write"]
+
       it "runs a handler and hooks written in the base monad" $ \env -> do
         cleanupOrvilleTest env
         successRef <- newIORef []
@@ -118,14 +148,13 @@ spec connStr =
           handler jobs callbacks = do
             liftIO $ atomicModifyIORef' doneRef $ \seen -> (map payload (toList jobs) <> seen, ())
             ackAll callbacks (toList jobs)
-          arbiterEnv = toOrvilleEnv adapterSchema :: OrvilleEnv AdapterRegistry
 
         void . run env $ HL.insertJob (defaultJob (SimpleTask "bracketed"))
         config <- batchedWorkerConfig 1 10 (orvilleBatchedHandler handler)
 
         withLinkedAsync
           ( runWorkerPoolsIn
-              (withOrvilleDb connStr (\st -> flip runReaderT st . runOrvilleDb arbiterEnv))
+              (withOrvilleDb connStr (\st -> flip runReaderT st . runOrvilleDb adapterEnv))
               config {pollInterval = 0.05}
           )
           $ \_ -> waitUntil 10_000 $ (== [SimpleTask "bracketed"]) <$> readIORef doneRef

@@ -82,7 +82,7 @@ type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), HasCron payl
 --   deriving stock (Generic)
 --   deriving (WorkerPools App) via (Generically Workers)
 --
--- workers <- Workers \<$\> Worker.transactionalWorkerConfig 5 processEmail \<*\> Worker.manualWorkerConfig 2 processImage
+-- workers <- Workers \<$\> Worker.transactionalWorkerConfig 5 processEmail \<*\> Worker.workerConfig 2 processImage
 -- Worker.runWorkerPools workers
 -- @
 --

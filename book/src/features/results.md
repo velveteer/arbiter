@@ -17,7 +17,10 @@ syncHandler _conn job = do
   report <- runSync (Arb.payload job)
   pure $ if rowsChanged report == 0 then Nothing else Just report  -- Nothing stores nothing
 
--- Manual and batched handlers
+-- workerConfig handlers
+pure (Worker.Done (Just report))
+
+-- Batched handlers
 Worker.ackWith cbs job (Just report)
 
 -- A parent reads its children's results

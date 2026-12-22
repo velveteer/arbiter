@@ -185,7 +185,8 @@ createEnvWithPool drv connPool schemaName = liftIO $ do
       , driverConfig = initialConfig drv
       }
 
--- | The pinned connection, or one checked out of the pool.
+-- | Run an action on the open transaction's connection, or on one checked out of the pool
+-- when no connection is pinned.
 withConn :: (HasPoolState conn m, MonadUnliftIO m) => (conn -> m a) -> m a
 withConn action = do
   pool <- getPoolState

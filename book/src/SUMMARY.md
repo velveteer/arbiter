@@ -33,6 +33,7 @@
 - [Liveness Probes](worker/liveness.md)
 - [Maintenance](worker/maintenance.md)
 - [Pausing Work](worker/pause.md)
+- [Testing](worker/testing.md)
 
 # Integration
 

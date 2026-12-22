@@ -10,13 +10,13 @@ Side effects outside it must be idempotent.
 ## Lifecycle
 
 ```haskell
--- manualWorkerConfig: the handler settles the job
-handler job cbs = do
-  outcome <- liftIO $ chargeCard (Arb.payload job)
-  case outcome of
-    Charged -> Worker.ack cbs job                            -- acked
-    GatewayTimeout -> Worker.failRetry cbs job "timeout"     -- retried after backoff
-    Declined -> Worker.failPermanent cbs job "declined"      -- dead-lettered
+-- workerConfig: the returned outcome settles the job
+handler job = do
+  charge <- liftIO $ chargeCard (Arb.payload job)
+  pure $ case charge of
+    Charged receipt -> Worker.Commit (saveReceipt receipt)  -- acked, in one transaction with the write
+    GatewayTimeout -> Worker.Retry "timeout"                -- retried after backoff
+    Declined -> Worker.DeadLetter "declined"                -- dead-lettered
 ```
 
 - A retry on the last attempt also dead-letters.

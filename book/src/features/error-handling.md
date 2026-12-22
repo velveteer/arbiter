@@ -1,18 +1,19 @@
 # Error Handling
 
 ```haskell
--- No transaction held across the external call. A throw settles the job.
-processCharge job cbs = do
+-- workerConfig: the returned outcome settles the job
+processCharge job = do
   result <- liftIO $ chargeCard (Arb.payload job)
-  case result of
-    -- Retry after the job's backoff. Any other exception does the same.
-    Left Timeout -> Arb.throwRetryable "gateway timeout"
+  pure $ case result of
+    -- Retry after the job's backoff. An exception does the same.
+    Left Timeout -> Worker.Retry "gateway timeout"
     -- Retry after the gateway's delay
-    Left (RateLimited retryAfter) -> Arb.throwRetryableAfter retryAfter "gateway busy"
+    Left (RateLimited retryAfter) -> Worker.RetryAfter retryAfter "gateway busy"
     -- Straight to the dead-letter queue
-    Left (CardDeclined reason) -> Arb.throwPermanent ("declined: " <> reason)
-    Right receipt -> Worker.ackWith cbs job receipt
+    Left (CardDeclined reason) -> Worker.DeadLetter ("declined: " <> reason)
+    Right receipt -> Worker.Done receipt
 
+-- transactionalWorkerConfig: throw, with throwRetryable, throwRetryableAfter or throwPermanent
 processExport conn job = do
   -- Upstream not ready: try again in a minute without spending an attempt
   ready <- liftIO $ upstreamReady (Arb.payload job)

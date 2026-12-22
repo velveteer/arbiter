@@ -288,7 +288,7 @@ cancelTreeRows :: Statement [JobId]
 cancelTreeRows _ rows = (Map.keys rows, Map.empty)
 
 -- | One job's failure write: the outcome it reports and the ops that landed.
-failWrite :: Failure -> Job -> Statement (Either Text Outcome, [(JobId, Op)])
+failWrite :: Failure -> Job -> Statement (Either Text FailureOutcome, [(JobId, Op)])
 failWrite (_, kind) job now rows
   | cancelsTree kind =
       let (deleted, rows') = cancelTreeRows now rows
@@ -302,7 +302,7 @@ failWrite (_, kind) job now rows
        in ((if landed then Right outcome else Left reason, [(jobId job, op) | landed]), rows')
 
 -- | The whole failure write, as the one transaction the pool runs for it.
-failWrites :: Failure -> [Job] -> [Job] -> Statement ([(Job, Either Text Outcome)], [(JobId, Op)])
+failWrites :: Failure -> [Job] -> [Job] -> Statement ([(Job, Either Text FailureOutcome)], [(JobId, Op)])
 failWrites failure unhandled unowned now rows =
   let (rows', failed) = mapAccumL onFail rows unhandled
       (rows'', cancelled) = mapAccumL onCancel rows' unowned

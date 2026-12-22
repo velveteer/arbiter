@@ -10,6 +10,7 @@ import Test.Arbiter.Simple.PlainResult qualified as PlainResult
 import Test.Arbiter.Simple.PoolSizing qualified as PoolSizing
 import Test.Arbiter.Simple.RateLimit qualified as RateLimit
 import Test.Arbiter.Simple.StateMachine qualified as StateMachine
+import Test.Arbiter.Simple.Testing qualified as Testing
 import Test.Arbiter.Simple.TypeErrors qualified as TypeErrors
 import Test.Arbiter.Simple.Worker qualified as Worker
 
@@ -32,4 +33,5 @@ main = do
     describe "Arbiter.Simple.PlainResult" $ PlainResult.spec connStr
     describe "Arbiter.Simple.RateLimit" $ RateLimit.spec connStr
     describe "Arbiter.Simple.ConcurrencyLimit" $ ConcurrencyLimit.spec connStr
+    describe "Arbiter.Simple.Testing" $ Testing.spec connStr
     describe "Arbiter.Simple.TypeErrors" $ TypeErrors.spec connStr

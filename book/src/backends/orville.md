@@ -30,7 +30,7 @@ Worker.runWorkerPoolsIn (withOrvilleDb connStr (\st -> runAppM st . ArbO.runOrvi
 ```
 
 ```haskell
-import Arbiter.Orville.Worker (orvilleBatchedHandler, orvilleHooks)
+import Arbiter.Orville.Worker (orvilleHandler, orvilleHooks)
 
 -- A single-job handler receives only the job. It runs in AppM inside the worker's
 -- Orville transaction. To enqueue, it calls runOrvilleDb. The insert uses AppM's
@@ -44,9 +44,9 @@ processOrder job = case Arb.payload job of
 -- Wire it with no adapter
 orderPool <- Worker.transactionalWorkerConfig 5 processOrder
 
--- Batched and manual handlers, and hooks, written in AppM and adapted
--- processEmail :: Arb.JobRead EmailPayload -> Worker.BatchCallbacks AppM EmailPayload () -> AppM ()
-config <- Worker.manualWorkerConfig 5 (orvilleBatchedHandler processEmail)
+-- Other handlers and hooks, written in AppM. For a batched one, orvilleBatchedHandler.
+-- processEmail :: Arb.JobRead EmailPayload -> AppM (Worker.Outcome AppM EmailPayload ())
+config <- Worker.workerConfig 5 (orvilleHandler processEmail)
 let emailPool = config {Worker.observabilityHooks = orvilleHooks appHooks}
 ```
 

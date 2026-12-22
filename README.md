@@ -98,16 +98,15 @@ import Control.Monad.IO.Class (liftIO)
 
 main :: IO ()
 main = do
-  -- One pool of five worker threads. The handler acks each job.
-  config <- Worker.manualWorkerConfig 5 processEmail
+  -- One pool of five worker threads. The returned outcome settles each job.
+  config <- Worker.workerConfig 5 processEmail
   Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") config
 
-processEmail
-    :: Arb.JobRead EmailPayload
-    -> Worker.BatchCallbacks (ArbS.SimpleDb AppRegistry IO) EmailPayload ()
-    -> ArbS.SimpleDb AppRegistry IO ()
-processEmail job cbs = case Arb.payload job of
+type App = ArbS.SimpleDb AppRegistry IO
+
+processEmail :: Worker.OutcomeHandler App EmailPayload
+processEmail job = case Arb.payload job of
   SendWelcome recipient name -> do
     liftIO $ sendEmail recipient ("Welcome, " <> name)
-    Worker.ack cbs job
+    pure Worker.done
 ```

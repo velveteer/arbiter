@@ -4,9 +4,9 @@
 import System.Timeout (timeout)
 
 -- A slow external call, with no transaction held open. Each job gets its own bound.
-config <- Worker.manualWorkerConfig 4 $ \job cbs -> do
+config <- Worker.workerConfig 4 $ \job -> do
   done <- liftIO (timeout (microsFor (Arb.payload job)) (callVendor (Arb.payload job)))
-  maybe (Worker.failRetry cbs job "vendor timeout") (\_ -> Worker.ack cbs job) done
+  pure $ maybe (Worker.Retry "vendor timeout") Worker.Done done
 
 -- The pool's ceiling, above the longest per-job bound
 let vendorConfig = config {Worker.maxJobDuration = Just 600}

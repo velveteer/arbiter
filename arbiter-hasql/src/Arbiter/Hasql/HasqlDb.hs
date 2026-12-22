@@ -23,6 +23,7 @@ module Arbiter.Hasql.HasqlDb
   , runHasqlDb
   , inTransaction
   , inTransactionWith
+  , withConn
 
     -- * Environment creation
   , HasqlConnect
@@ -57,6 +58,7 @@ import Arbiter.Core.Backend
   , destroyEnv
   , disableListener
   , runDb
+  , withConn
   )
 import Arbiter.Core.Backend qualified as Backend
 import Arbiter.Core.Job.Schema (SchemaName)

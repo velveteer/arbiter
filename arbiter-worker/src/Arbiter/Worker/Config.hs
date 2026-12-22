@@ -23,7 +23,11 @@ module Arbiter.Worker.Config
       )
   , workerId
   , transactionalWorkerConfig
-  , manualWorkerConfig
+  , workerConfig
+  , OutcomeHandler
+  , Outcome (..)
+  , done
+  , hoistOutcome
   , batchedWorkerConfig
   , withHooks
   , HandlerMode (..)
@@ -166,8 +170,7 @@ data WorkerConfig m payload = WorkerConfig
   { workerCount :: Int
   -- ^ Number of concurrent worker threads.
   , handlerMode :: HandlerMode m payload
-  -- ^ Job handler and claiming strategy. Set by 'transactionalWorkerConfig',
-  -- 'manualWorkerConfig' and 'batchedWorkerConfig'.
+  -- ^ Job handler and claiming strategy. Set by the config constructors.
   , pollInterval :: NominalDiffTime
   -- ^ Longest wait in seconds between dispatcher polls. A NOTIFY or a freed
   -- worker wakes the dispatcher sooner. After a claim comes back empty while the
@@ -301,16 +304,17 @@ hoistBatchCallbacks nat callbacks =
     , spawn = \job children -> nat (spawn callbacks job children)
     }
 
--- | Job claim and handler mode. Set by 'transactionalWorkerConfig',
--- 'manualWorkerConfig' and 'batchedWorkerConfig'.
+-- | Job claim and handler mode. Set by the config constructors.
 data HandlerMode m payload
   = -- | Automatic single-job mode: claim one job per group and run the handler
     -- in a worker transaction, storing its result and acking atomically.
     SingleJobMode (JobHandler m payload (ResultOf m payload))
+  | -- | One job per handler call, no worker transaction. The returned 'Outcome' settles
+    -- the job.
+    OutcomeMode (OutcomeHandler m payload)
   | -- | Batched callback mode: claim batches of up to N jobs and hand each batch to
     -- the handler with a 'BatchCallbacks' record to finalize each job. No worker
-    -- transaction. A batch is one group, or ungrouped jobs. Batch size 1 is the manual
-    -- single-job case.
+    -- transaction. A batch is one group, or ungrouped jobs.
     BatchedJobsMode
       Int
       -- ^ N, the maximum jobs in a batch.
@@ -320,6 +324,7 @@ data HandlerMode m payload
 handlerBatchSize :: WorkerConfig m payload -> Int
 handlerBatchSize config = case handlerMode config of
   SingleJobMode _ -> singleJobBatchSize
+  OutcomeMode _ -> singleJobBatchSize
   BatchedJobsMode batchSize _ -> batchSize
 
 -- | Validate all invariants required for safe worker execution. Return all
@@ -413,17 +418,70 @@ batchedWorkerConfig
 batchedWorkerConfig workerCnt batchSize handler =
   mkDefaultConfig workerCnt (BatchedJobsMode batchSize handler)
 
--- | Create a t'WorkerConfig' that passes one job per handler call, no worker transaction.
--- The handler finalizes the job through 'BatchCallbacks'.
-manualWorkerConfig
+-- | A 'workerConfig' handler for @payload@'s queue.
+type OutcomeHandler m payload = JobRead payload -> m (Outcome m payload (ResultOf m payload))
+
+-- | How a job ends, returned by a 'workerConfig' handler.
+data Outcome m payload result
+  = -- | Ack the job and store its result for the parent rollup or the archive entry.
+    Done result
+  | -- | 'Done' with the result of an action that runs in the ack's transaction. When the
+    -- action throws, or another worker holds the job, its writes roll back. Run your own SQL
+    -- through the backend's @withConn@. A write on any other connection commits apart from
+    -- the ack.
+    Commit (m result)
+  | -- | Insert children under the job and suspend it, in one transaction. The job runs again
+    -- when no child is left in the main queue.
+    Spawn (NonEmpty (JobWrite payload))
+  | -- | Retry with the job's backoff, or move to the DLQ when no attempts are left.
+    Retry Text
+  | -- | 'Retry' after this delay in seconds in place of the backoff.
+    RetryAfter NominalDiffTime Text
+  | -- | Move to the DLQ now.
+    DeadLetter Text
+  | -- | Delete the job's whole tree from its root, for this reason.
+    CancelTree Text
+  | -- | Delete the job's parent with all its descendants, for this reason. Without a parent,
+    -- delete the job with its descendants.
+    CancelBranch Text
+  | -- | Give the job back without using its attempt. It runs again after its lease expires.
+    Release
+  | -- | 'Release' that runs again after this delay in seconds in place of the lease's end.
+    ReleaseAfter NominalDiffTime
+  deriving stock (Functor)
+
+-- | 'Done' on a queue that stores no result.
+done :: Outcome m payload ()
+done = Done ()
+
+-- | Change the monad of an outcome's 'Commit' action through a natural transformation. It
+-- must keep the worker's connection, as in 'hoistBatchCallbacks'.
+hoistOutcome :: (forall a. m a -> n a) -> Outcome m payload result -> Outcome n payload result
+hoistOutcome nat = \case
+  Done result -> Done result
+  Commit action -> Commit (nat action)
+  Spawn children -> Spawn children
+  Retry msg -> Retry msg
+  RetryAfter delay msg -> RetryAfter delay msg
+  DeadLetter msg -> DeadLetter msg
+  CancelTree msg -> CancelTree msg
+  CancelBranch msg -> CancelBranch msg
+  Release -> Release
+  ReleaseAfter delay -> ReleaseAfter delay
+
+-- | Create a t'WorkerConfig' that runs one job per handler call, no worker transaction.
+-- The returned 'Outcome' settles the job. A throw settles it too, as in
+-- "Arbiter.Core.Exceptions". The ack commits after the handler returns, apart from the
+-- handler's own transactions. Return 'Commit' for the writes that must commit with it.
+workerConfig
   :: (MonadArbiter n, MonadIO m)
   => Int
   -- ^ Worker count
-  -> (JobRead payload -> BatchCallbacks n payload (ResultOf n payload) -> n ())
+  -> OutcomeHandler n payload
   -- ^ Job handler
   -> m (WorkerConfig n payload)
-manualWorkerConfig workerCnt handler =
-  batchedWorkerConfig workerCnt singleJobBatchSize (\(job :| _) -> handler job)
+workerConfig workerCnt handler =
+  mkDefaultConfig workerCnt (OutcomeMode handler)
 
 -- | Transform a pool's observability hooks.
 withHooks

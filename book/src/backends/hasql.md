@@ -22,6 +22,10 @@ _ <- ArbH.inTransaction @AppRegistry conn "arbiter" $
   Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 _ <- Hasql.use conn (Session.script "COMMIT")
 
+-- Your own sessions inside Worker.Commit. Throw on a Left to roll back.
+ArbH.withConn $ \conn ->
+  liftIO $ Hasql.use conn (insertOrder orderId) >>= either (fail . show) pure
+
 -- Your own pool. The listener holds one of its slots.
 let acquire = Hasql.acquire Ffi.adapter (ArbH.hasqlSettings connStr) >>= either (fail . show) pure
 pool <- newPool (defaultPoolConfig acquire Hasql.release 60 10)

@@ -12,7 +12,7 @@ module Arbiter.Worker.Batch
   , Report (..)
   , Failure
   , FailureKind (..)
-  , Outcome (..)
+  , FailureOutcome (..)
   , cancelsTree
   , Mode (..)
   , Callbacks (..)
@@ -78,7 +78,7 @@ data Report job
   | -- | The job was acked. Its start and end times.
     Succeeded job UTCTime UTCTime
   | -- | A handler failure, written as the outcome says.
-    Failed job Text UTCTime UTCTime Outcome
+    Failed job Text UTCTime UTCTime FailureOutcome
   | -- | A force-cancel or a tree cancel took the job, for the reason given.
     Cancelled job Text
   | -- | This worker can no longer act on the job.
@@ -102,7 +102,7 @@ data FailureKind
 type Failure = (Text, FailureKind)
 
 -- | Where a failure write left the job. A tree cancel carries the ids it deleted.
-data Outcome
+data FailureOutcome
   = -- | Scheduled for retry after this backoff delay.
     Retrying NominalDiffTime
   | -- | Moved to the DLQ.
@@ -123,9 +123,9 @@ data Effects n ctx job kids stored = Effects
   -- ^ Ack one job and store its result. Throws 'JobGoneException' for a job held elsewhere.
   , effectAckAll :: ctx -> [(job, Maybe stored)] -> n ([job], [job])
   -- ^ Ack in bulk. The jobs acked, and the jobs found held elsewhere.
-  , effectFail :: ctx -> Failure -> job -> n (Either Text Outcome)
+  , effectFail :: ctx -> Failure -> job -> n (Either Text FailureOutcome)
   -- ^ Write one job's failure. 'Left' why no row was written.
-  , effectFailAll :: ctx -> Failure -> [job] -> [job] -> n [(job, Either Text Outcome)]
+  , effectFailAll :: ctx -> Failure -> [job] -> [job] -> n [(job, Either Text FailureOutcome)]
   -- ^ Write the failures of the jobs left unfinalized, and cancel the jobs held
   -- elsewhere when the failure cancels a tree, in one transaction.
   , effectDeleteCancelled :: ctx -> [job] -> n (Set JobId)
@@ -154,6 +154,8 @@ data Callbacks n ctx job kids stored = Callbacks
   -- ^ Ack one job and store its result.
   , callbackAckAll :: ctx -> [(job, Maybe stored)] -> n ()
   -- ^ Ack in bulk, storing each result.
+  , callbackCommit :: ctx -> job -> n () -> n ()
+  -- ^ Run a transaction that acks one job, and settle the job when it commits.
   , callbackFail :: ctx -> Failure -> job -> n ()
   -- ^ Write one job's failure.
   , callbackFailAll :: ctx -> Failure -> [job] -> n ()
@@ -328,10 +330,7 @@ runBatch effects guard mode handoff jobs = do
         $ do
           traverse_ (reportClaimed run) jobs
           case mode of
-            -- The commit stays interruptible. The transaction contains the handler.
-            SingleMode transaction ->
-              settleWith run (\restore -> restore (transaction firstJob)) (const (finalized [firstJob])) $ \at () ->
-                reportSuccess at startTime firstJob
+            SingleMode transaction -> settleTransaction run startTime firstJob (transaction firstJob)
             BatchedMode handler -> handler jobs (callbacks run jobs startTime)
     endTime <- getCurrentTime
     reportBatchOutcome run jobs startTime endTime result
@@ -388,6 +387,15 @@ settle
   => Run n ctx job kids stored -> Settled job -> n a -> (Run n ctx job kids stored -> a -> n ()) -> n a
 settle run settled commit = settleWith run (\_ -> commit) (const settled)
 
+-- | Settle a job by a transaction that runs the handler's code and acks the job. The
+-- transaction stays interruptible.
+settleTransaction
+  :: (MonadMask n, MonadSTM n, MonadTime n)
+  => Run n ctx job kids stored -> UTCTime -> job -> n () -> n ()
+settleTransaction run startTime job transaction =
+  settleWith run (\restore -> restore transaction) (const (finalized [job])) $ \at () ->
+    reportSuccess at startTime job
+
 -- | Mark a job in one of the progress sets. Whether it was unmarked.
 markOnce
   :: (MonadSTM n)
@@ -420,7 +428,7 @@ reportSuccess run startTime job = reportOnce run job (getCurrentTime >>= report 
 -- | Report a failure's write.
 reportFailed
   :: (MonadMask n, MonadSTM n)
-  => Run n ctx job kids stored -> Text -> UTCTime -> UTCTime -> job -> Either Text Outcome -> n ()
+  => Run n ctx job kids stored -> Text -> UTCTime -> UTCTime -> job -> Either Text FailureOutcome -> n ()
 reportFailed run msg startTime endTime job = traverse_ (reportOnce run job . report run . toReport)
   where
     toReport (TreeCancelled _) = Cancelled job msg
@@ -437,6 +445,8 @@ callbacks base jobs startTime =
         settle run (finalized [job]) (effect effectAck run job stored) $ \at () ->
           reportSuccess at startTime job
     , callbackAckAll = \ctx pairs -> within ctx $ \run -> dropHandled base fst pairs >>= ackJobs run startTime
+    , callbackCommit = \ctx job transaction -> unlessHandled "commit" job $ within ctx $ \run ->
+        settleTransaction run startTime job transaction
     , callbackFail = \ctx failure job -> unlessHandled "failure" job $ within ctx $ \run ->
         failJob run jobs startTime failure job
     , callbackFailAll = \ctx failure targets -> within ctx $ \run ->
@@ -505,7 +515,7 @@ failJob run jobs startTime failure@(msg, _) job = do
         settleUnwritten at [(job, outcome)]
 
 -- | The pending jobs a tree cancel deleted, other than the one it failed.
-cancelledSiblings :: Handoff n job -> [job] -> job -> Either Text Outcome -> [job]
+cancelledSiblings :: Handoff n job -> [job] -> job -> Either Text FailureOutcome -> [job]
 cancelledSiblings handoff pending job = \case
   Right (TreeCancelled deleted) ->
     filter (\sibling -> hasIdIn handoff (Set.fromList deleted) sibling && key sibling /= key job) pending

@@ -17,7 +17,11 @@ module Arbiter.Worker
   , WorkerConfig (..)
   , workerId
   , transactionalWorkerConfig
-  , manualWorkerConfig
+  , workerConfig
+  , OutcomeHandler
+  , Outcome (..)
+  , done
+  , hoistOutcome
   , batchedWorkerConfig
   , withHooks
   , HandlerMode (..)
@@ -72,18 +76,21 @@ import Arbiter.Worker.Config
   , HandlerMode (..)
   , MaintenanceConfig (..)
   , MaintenanceOp (..)
+  , Outcome (..)
+  , OutcomeHandler
   , ResultOf
   , WorkerConfig (..)
   , WorkerConfigException (..)
   , WorkerPoolCrashed (..)
   , batchedWorkerConfig
   , defaultMaintenanceConfig
+  , done
   , getListenerReady
   , getWorkerState
   , handlerBatchSize
   , hoistBatchCallbacks
+  , hoistOutcome
   , maintenanceOpName
-  , manualWorkerConfig
   , readEffectiveState
   , shutdownWorkerPool
   , transactionalWorkerConfig
@@ -91,6 +98,7 @@ import Arbiter.Worker.Config
   , validateWorkerConfig
   , withHooks
   , withMaintenanceReport
+  , workerConfig
   , workerId
   )
 import Arbiter.Worker.Cron.Types

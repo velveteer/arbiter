@@ -38,14 +38,14 @@ Mig.runMigrationsForRegistryOrThrow (Proxy @AppRegistry) connStr "arbiter"
 ## Vendor Returns HTTP 429
 
 ```haskell
-processEmail job cbs = do
-  outcome <- liftIO $ postToVendor (Arb.payload job)
-  case outcome of
+processEmail job = do
+  response <- liftIO $ postToVendor (Arb.payload job)
+  case response of
     TooManyRequests retryAfter -> do
       -- Empty this key's bucket. Tokens stop at zero.
       traverse_ (\key -> addRateLimitTokens key (-1000)) (Arb.jobRateLimitKey (Arb.payloadKeys job))
-      Worker.nackAfter cbs job retryAfter
-    Sent -> Worker.ack cbs job
+      pure (Worker.ReleaseAfter retryAfter)
+    Sent -> pure Worker.done
 
 -- The whole vendor is throttled: halve the refill, restore it later
 void $ setRateLimit standard {policyRefill = policyRefill standard / 2}
