@@ -271,8 +271,17 @@ spec connStr =
       let parent = SpawnOne (Finish "child")
       void $ HL.insertJob (defaultJob parent)
       drained <- drain
-      liftIO $ drained `shouldBe` [(parent, Completed), (Finish "child", Completed), (parent, Completed)]
+      liftIO $ drained `shouldBe` [(parent, Spawned), (Finish "child", Completed), (parent, Completed)]
       leaves []
+
+    for_ spawningModes $ \(mode, config) ->
+      it ("reports a job that spawns children through " <> mode) $ withTasks $ do
+        let parent = SpawnOne (Finish "child")
+        void $ HL.insertJob (defaultJob parent)
+        drained <- config >>= \cfg -> drainQueue cfg {logConfig = silentLogConfig}
+        liftIO $
+          [(payload job, settled) | (job, settled) <- drained]
+            `shouldBe` [(parent, Spawned), (Finish "child", Completed), (parent, Completed)]
 
     it "spawns no children when the claim is lost" $ withTasks $ do
       void $ HL.insertJob (defaultJob SpawnStolen)
@@ -285,7 +294,7 @@ spec connStr =
           root = SpawnOne middle
       void $ HL.insertJob (defaultJob root)
       drained <- drain
-      liftIO $ drained `shouldBe` [(root, Completed), (middle, Completed), (StopTree, Cancelled "stop")]
+      liftIO $ drained `shouldBe` [(root, Spawned), (middle, Spawned), (StopTree, Cancelled "stop")]
       leaves []
 
     it "deletes the parent's branch on CancelBranch and runs the root again" $ withTasks $ do
@@ -295,7 +304,7 @@ spec connStr =
       drained <- drain
       liftIO $
         drained
-          `shouldBe` [(root, Completed), (middle, Completed), (StopBranch, Cancelled "stop"), (root, Completed)]
+          `shouldBe` [(root, Spawned), (middle, Spawned), (StopBranch, Cancelled "stop"), (root, Completed)]
       leaves []
 
     it "moves a Retry on the last attempt to the DLQ" $ withTasks $ do
@@ -327,6 +336,17 @@ spec connStr =
       liftIO $ drained `shouldBe` [(Finish "later", Completed)]
       leaves []
   where
+    spawningModes :: [(String, TaskDb (WorkerConfig TaskDb Task))]
+    spawningModes =
+      [ ("spawnChildren", transactionalWorkerConfig 1 (\_conn job -> "" <$ for_ (childOf job) (HL.spawnChildren job)))
+      ,
+        ( "the spawn callback"
+        , batchedWorkerConfig 1 1 (\jobs cbs -> for_ jobs (\job -> maybe (ack cbs job) (spawn cbs job) (childOf job)))
+        )
+      ]
+    childOf job = case payload job of
+      SpawnOne task | not (isRollup job) -> Just (defaultJob task :| [])
+      _ -> Nothing
     settlingModes :: [(String, (JobRead Task -> Text) -> TaskDb (WorkerConfig TaskDb Task))]
     settlingModes =
       [ ("Done", \result -> workerConfig 1 (pure . Done . result))

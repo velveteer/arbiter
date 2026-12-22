@@ -451,7 +451,7 @@ callbacks base jobs startTime =
         failJob run jobs startTime failure job
     , callbackFailAll = \ctx failure targets -> within ctx $ \run ->
         dropHandled base id targets >>= failJobsTogether run startTime failure
-    , callbackNack = \ctx delay job -> unlessHandled "nack" job $ within ctx $ \run -> releaseJobs run delay [job]
+    , callbackNack = \ctx delay job -> unlessHandled "release" job $ within ctx $ \run -> releaseJobs run delay [job]
     , callbackSpawn = \ctx job kids -> unlessHandled "spawn" job $ within ctx $ \run ->
         settle run (finalized [job]) (effect effectSpawn run job kids) $ \at () ->
           reportSuccess at startTime job

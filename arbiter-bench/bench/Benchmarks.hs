@@ -337,7 +337,7 @@ flakyBatch
   :: (Monad m) => BatchCallbacks m BenchPayload () -> NonEmpty (JobRead BenchPayload) -> m Int
 flakyBatch callbacks jobs = do
   let (toFail, toAck) = partition isFlakyFirst (toList jobs)
-  traverse_ (\job -> failRetry callbacks job "bench-induced backoff") toFail
+  traverse_ (\job -> retry callbacks job "bench-induced backoff") toFail
   ackAll callbacks toAck
   pure (length toAck)
 

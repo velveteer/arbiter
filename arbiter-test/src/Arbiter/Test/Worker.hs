@@ -103,13 +103,13 @@ import Arbiter.Worker.Config
   , batchedWorkerConfig
   , cancelBranch
   , cancelTree
-  , failPermanent
-  , failPermanentAll
-  , failRetry
-  , failRetryAfter
-  , failRetryAll
-  , nack
-  , nackAfter
+  , deadLetter
+  , deadLetterAll
+  , releaseAfter
+  , releaseAfterLease
+  , retry
+  , retryAfter
+  , retryAll
   , spawn
   , transactionalWorkerConfig
   )
@@ -1206,11 +1206,11 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         occurrences (mkSimple "G1-2") `shouldSatisfy` (>= 2)
         occurrences (mkSimple "G1-3") `shouldSatisfy` (>= 2)
 
-    it "failRetryAfter and nackAfter park their jobs for the delay" $ \env -> do
+    it "retryAfter and releaseAfter park their jobs for the delay" $ \env -> do
       let batchHandler jobs cbs = for_ jobs $ \job ->
             if payload job == mkSimple "cb-retry-after"
-              then failRetryAfter cbs job 3600 "slow down"
-              else nackAfter cbs job 3600
+              then retryAfter cbs job 3600 "slow down"
+              else releaseAfter cbs job 3600
       Inserted retried <-
         runM env $
           HL.insertJob (setGroupKey (Just "cba") $ setBackoff (Just (constantBackoff 0)) $ defaultJob (mkSimple "cb-retry-after"))
@@ -1354,7 +1354,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         length successes `shouldBe` 3
         runM env (Admin.countJobs @payload) `shouldReturn` 0
 
-    it "failPermanent callback DLQs one job while the rest complete" $ \env -> do
+    it "deadLetter callback DLQs one job while the rest complete" $ \env -> do
       successRef <- newIORef ([] :: [payload])
       let hooks =
             defaultObservabilityHooks
@@ -1362,7 +1362,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
               }
       let batchHandler jobs cbs =
             traverse_
-              (\job -> if payload job == mkSimple "fp-bad" then failPermanent cbs job "bad input" else ack cbs job)
+              (\job -> if payload job == mkSimple "fp-bad" then deadLetter cbs job "bad input" else ack cbs job)
               (toList jobs)
       let jobs =
             [ setGroupKey (Just "fp") $ defaultJob (mkSimple "fp-good1")
@@ -1379,11 +1379,11 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         successes <- readIORef successRef
         successes `shouldMatchList` [mkSimple "fp-good1", mkSimple "fp-good2"]
 
-    it "failRetry callback retries a job and DLQs it at its maxAttempts" $ \env -> do
+    it "retry callback retries a job and DLQs it at its maxAttempts" $ \env -> do
       callsRef <- newIORef (0 :: Int)
       let batchHandler jobs cbs = do
             liftIO $ bumpRef callsRef
-            traverse_ (\job -> failRetry cbs job "transient") (toList jobs)
+            traverse_ (\job -> retry cbs job "transient") (toList jobs)
       let jobs = [setMaxAttempts (Just 2) $ setGroupKey (Just "fr") $ defaultJob (mkSimple "fr-job")]
       runM env $ traverse_ HL.insertJob jobs
       config <- mkBatchedConfig 1 10 batchHandler
@@ -1397,7 +1397,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         calls <- readIORef callsRef
         calls `shouldBe` 2
 
-    it "failPermanentAll DLQs every job it names while the rest complete" $ \env -> do
+    it "deadLetterAll DLQs every job it names while the rest complete" $ \env -> do
       failureRef <- newIORef ([] :: [payload])
       let hooks =
             defaultObservabilityHooks
@@ -1406,7 +1406,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
           isBad = (`elem` [mkSimple "fpa-bad1", mkSimple "fpa-bad2"]) . payload
           batchHandler jobs cbs = do
             let (bad, good) = partition isBad (toList jobs)
-            failPermanentAll cbs bad "bad input"
+            deadLetterAll cbs bad "bad input"
             ackAll cbs good
       runM env $
         traverse_
@@ -1420,11 +1420,11 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       map (payload . DLQ.jobSnapshot) dlq `shouldMatchList` [mkSimple "fpa-bad1", mkSimple "fpa-bad2"]
       readIORef failureRef >>= (`shouldMatchList` [mkSimple "fpa-bad1", mkSimple "fpa-bad2"])
 
-    it "failRetryAll retries every job and DLQs each at its maxAttempts" $ \env -> do
+    it "retryAll retries every job and DLQs each at its maxAttempts" $ \env -> do
       callsRef <- newIORef (0 :: Int)
       let batchHandler jobs cbs = do
             liftIO $ bumpRef callsRef
-            failRetryAll cbs (toList jobs) "transient"
+            retryAll cbs (toList jobs) "transient"
       runM env $
         traverse_
           (\name -> HL.insertJob (setMaxAttempts (Just 2) $ setGroupKey (Just "fra") $ defaultJob (mkSimple name)))
@@ -1441,7 +1441,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       callsRef <- newIORef (0 :: Int)
       let batchHandler jobs cbs = do
             call <- liftIO $ atomicModifyIORef' callsRef (\count -> (count + 1, count + 1))
-            if call == 1 then traverse_ (nack cbs) (toList jobs) else traverse_ (ack cbs) (toList jobs)
+            if call == 1 then traverse_ (releaseAfterLease cbs) (toList jobs) else traverse_ (ack cbs) (toList jobs)
       let jobs = [setGroupKey (Just "nk") $ defaultJob (mkSimple "nk-job")]
       runM env $ traverse_ HL.insertJob jobs
       config <- mkBatchedConfig 1 10 batchHandler
@@ -1460,7 +1460,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
             call <- liftIO $ atomicModifyIORef' callsRef (\count -> (count + 1, count + 1))
             let (firstJob :| _) = jobs
             if call == 1
-              then traverse_ (nack cbs) (toList jobs)
+              then traverse_ (releaseAfterLease cbs) (toList jobs)
               else do
                 liftIO $ writeIORef seenAttemptsRef (Just (fromIntegral (attempts firstJob)))
                 traverse_ (ack cbs) (toList jobs)
@@ -1486,7 +1486,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
               }
       let batchHandler jobs cbs = do
             call <- liftIO $ atomicModifyIORef' callsRef (\count -> (count + 1, count + 1))
-            if call == 1 then traverse_ (nack cbs) (toList jobs) else traverse_ (ack cbs) (toList jobs)
+            if call == 1 then traverse_ (releaseAfterLease cbs) (toList jobs) else traverse_ (ack cbs) (toList jobs)
       let jobs = [setGroupKey (Just "nks") $ defaultJob (mkSimple "nk-success")]
       runM env $ traverse_ HL.insertJob jobs
       config <- mkBatchedConfig 1 10 batchHandler
@@ -1512,7 +1512,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       let isNacked job = payload job == mkSimple "hb-nacked"
           batchHandler jobs cbs = do
             liftIO $ bumpRef callsRef
-            traverse_ (nack cbs) (filter isNacked (toList jobs))
+            traverse_ (releaseAfterLease cbs) (filter isNacked (toList jobs))
             -- Outlast a heartbeat tick. The tick reads the nack's given-back attempt as a steal.
             liftIO $ threadDelay heartbeatTickMicros
             traverse_ (ack cbs) (filter (not . isNacked) (toList jobs))
@@ -1641,7 +1641,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
               }
           batchHandler jobs cbs = do
             traverse_
-              (\job -> failRetry cbs job "transient")
+              (\job -> retry cbs job "transient")
               (find ((== mkSimple "fcr-retried") . payload) jobs)
             liftIO $ atomicModifyIORef' failedRef (const (True, ()))
             liftIO $ threadDelay longHandlerMicros
@@ -1688,7 +1688,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
             -- matches no row.
             traverse_ (void . HL.setVisibilityTimeout 0) (toList jobs)
             void (HL.claimNextVisibleJobs @payload 10 60)
-            traverse_ (nack cbs) (toList jobs)
+            traverse_ (releaseAfterLease cbs) (toList jobs)
       let jobs = [setGroupKey (Just "nkg") $ defaultJob (mkSimple "nk-gone")]
       runM env $ traverse_ HL.insertJob jobs
       config <- mkBatchedConfig 1 10 batchHandler
@@ -1952,7 +1952,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
                     failedOnce <- liftIO $ atomicModifyIORef' failedRef (\done -> (True, done))
                     if failedOnce
                       then spawn cbs job (defaultJob (mkSimple "sp2-child") :| [])
-                      else failRetry cbs job "sp2 first round"
+                      else retry cbs job "sp2 first round"
       runM env
         $ void
         $ HL.insertJob (setMaxAttempts (Just 4) $ setBackoff (Just (constantBackoff 0)) $ defaultJob (mkSimple "sp2-root"))
@@ -2019,8 +2019,8 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
                     if failedOnce
                       then do
                         spawn cbs job (defaultJob (mkSimple "sp7-child") :| [])
-                        nack cbs job
-                      else failRetry cbs job "sp7 first round"
+                        releaseAfterLease cbs job
+                      else retry cbs job "sp7 first round"
       runM env
         $ void
         $ HL.insertJob (setMaxAttempts (Just 4) $ setBackoff (Just (constantBackoff 0)) $ defaultJob (mkSimple "sp7-root"))
@@ -2036,7 +2036,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
             where
               each job
                 | isRollup job = ack cbs job >> liftIO (writeIORef finalizedRef True)
-                | payload job == mkSimple "sp4-child" = failPermanent cbs job "child gave up"
+                | payload job == mkSimple "sp4-child" = deadLetter cbs job "child gave up"
                 | otherwise = spawn cbs job (defaultJob (mkSimple "sp4-child") :| [])
       runM env $ void $ HL.insertJob (setMaxAttempts (Just 2) $ defaultJob (mkSimple "sp4-root"))
       config <- mkBatchedConfig 1 10 batchHandler
@@ -2081,7 +2081,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
                 | payload job == mkSimple "sp8-child" = ack cbs job
                 | otherwise = do
                     spawn cbs job (defaultJob (mkSimple "sp8-child") :| [])
-                    failPermanent cbs job "the handler changed its mind"
+                    deadLetter cbs job "the handler changed its mind"
       runM env $ void $ HL.insertJob (setMaxAttempts (Just 5) $ defaultJob (mkSimple "sp8-root"))
       config <- mkBatchedConfig 1 10 batchHandler
 
@@ -2157,7 +2157,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       let batchHandler jobs cbs = traverse_ each (toList jobs)
             where
               each job
-                | payload job == mkSimple "sp13-c1" = failPermanent cbs job "c1 gave up"
+                | payload job == mkSimple "sp13-c1" = deadLetter cbs job "c1 gave up"
                 | payload job == mkSimple "sp13-c2" = ackWith cbs job (Just ["c2 done"])
                 | isRollup job = do
                     (seen, _) <- childResults job

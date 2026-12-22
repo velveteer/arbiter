@@ -59,7 +59,7 @@ import Arbiter.Worker.Config
   , batchedWorkerConfig
   , getListenerReady
   , getWorkerState
-  , nack
+  , releaseAfterLease
   , shutdownWorkerPool
   , transactionalWorkerConfig
   , workerId
@@ -1674,7 +1674,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         inserted <- runM env $ mapMaybe insertedJob <$> HL.insertJobsBatch jobs
         let firstId = primaryKey (head inserted)
             batchHandler batch cbs = do
-              traverse_ (\job -> when (primaryKey job == firstId) (nack cbs job)) batch
+              traverse_ (\job -> when (primaryKey job == firstId) (releaseAfterLease cbs job)) batch
               liftIO $ writeIORef nackedRef True
               liftIO $ threadDelay stuckHandlerMicros
 

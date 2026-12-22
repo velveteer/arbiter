@@ -166,13 +166,12 @@ settleOutcome statements callbacks job = \case
       ackOrGone statements job
       storeJobResult job result
   Spawn children -> spawn settling job children
-  Retry msg -> failRetry settling job msg
-  RetryAfter delay msg -> failRetryAfter settling job delay msg
-  DeadLetter msg -> failPermanent settling job msg
+  Retry msg -> retry settling job msg
+  RetryAfter delay msg -> retryAfter settling job delay msg
+  DeadLetter msg -> deadLetter settling job msg
   CancelTree msg -> cancelTree settling job msg
   CancelBranch msg -> cancelBranch settling job msg
-  Release -> nack settling job
-  ReleaseAfter delay -> nackAfter settling job delay
+  ReleaseAfter delay -> releaseAfter settling job delay
   where
     settling = batchCallbacks callbacks
 
@@ -191,15 +190,15 @@ batchCallbacks callbacks =
     , ackAllWith = \pairs -> do
         evaluated <- traverse (traverse evaluateJobResult) pairs
         here (\ctx -> callbackAckAll callbacks ctx evaluated)
-    , failRetry = failAs RetryFailure
-    , failRetryAfter = \job delay -> failAs (RetryAfterFailure delay) job
-    , failPermanent = failAs PermanentFailure
-    , failRetryAll = failAllAs RetryFailure
-    , failPermanentAll = failAllAs PermanentFailure
+    , retry = failAs RetryFailure
+    , retryAfter = \job delay -> failAs (RetryAfterFailure delay) job
+    , deadLetter = failAs PermanentFailure
+    , retryAll = failAllAs RetryFailure
+    , deadLetterAll = failAllAs PermanentFailure
     , cancelBranch = failAs BranchCancelFailure
     , cancelTree = failAs TreeCancelFailure
-    , nack = \job -> here (\ctx -> callbackNack callbacks ctx Nothing job)
-    , nackAfter = \job delay -> here (\ctx -> callbackNack callbacks ctx (Just delay) job)
+    , releaseAfterLease = \job -> here (\ctx -> callbackNack callbacks ctx Nothing job)
+    , releaseAfter = \job delay -> here (\ctx -> callbackNack callbacks ctx (Just delay) job)
     , spawn = \job children -> here (\ctx -> callbackSpawn callbacks ctx job children)
     }
   where

@@ -252,30 +252,30 @@ data BatchCallbacks m payload result = BatchCallbacks
   , ackAllWith :: [(JobRead payload, result)] -> m ()
   -- ^ 'ackAll' storing each job's result for its parent rollup or archive entry.
   -- If a result throws, no job in the call is acked.
-  , failRetry :: JobRead payload -> Text -> m ()
+  , retry :: JobRead payload -> Text -> m ()
   -- ^ Retry with backoff, then DLQ at the job's @maxAttempts@. Fires
   -- 'Arbiter.Core.Job.Types.onJobFailure', then 'Arbiter.Core.Job.Types.onJobRetry' or
   -- 'Arbiter.Core.Job.Types.onJobFailedAndMovedToDLQ'.
-  , failRetryAfter :: JobRead payload -> NominalDiffTime -> Text -> m ()
-  -- ^ 'failRetry' after a delay in seconds in place of the backoff.
-  , failPermanent :: JobRead payload -> Text -> m ()
+  , retryAfter :: JobRead payload -> NominalDiffTime -> Text -> m ()
+  -- ^ 'retry' after a delay in seconds in place of the backoff.
+  , deadLetter :: JobRead payload -> Text -> m ()
   -- ^ Straight to the DLQ. Fires 'Arbiter.Core.Job.Types.onJobFailure' and
   -- 'Arbiter.Core.Job.Types.onJobFailedAndMovedToDLQ'.
-  , failRetryAll :: [JobRead payload] -> Text -> m ()
-  -- ^ 'failRetry' for every job, in one transaction.
-  , failPermanentAll :: [JobRead payload] -> Text -> m ()
-  -- ^ 'failPermanent' for every job, in one transaction.
+  , retryAll :: [JobRead payload] -> Text -> m ()
+  -- ^ 'retry' for every job, in one transaction.
+  , deadLetterAll :: [JobRead payload] -> Text -> m ()
+  -- ^ 'deadLetter' for every job, in one transaction.
   , cancelBranch :: JobRead payload -> Text -> m ()
   -- ^ Cancel the job's branch: its parent with all descendants, or the job's own
   -- subtree when it has no parent. Fires 'Arbiter.Core.Job.Types.onJobCancelled'.
   , cancelTree :: JobRead payload -> Text -> m ()
   -- ^ Cancel the whole tree from the root down. Fires
   -- 'Arbiter.Core.Job.Types.onJobCancelled'.
-  , nack :: JobRead payload -> m ()
+  , releaseAfterLease :: JobRead payload -> m ()
   -- ^ Reprocess after the lease expires. Records no failure and consumes no attempt.
   -- Fires no hook unless the job is no longer this worker's.
-  , nackAfter :: JobRead payload -> NominalDiffTime -> m ()
-  -- ^ 'nack' that reprocesses after a delay in seconds in place of the lease's end.
+  , releaseAfter :: JobRead payload -> NominalDiffTime -> m ()
+  -- ^ 'releaseAfterLease' with a delay in seconds in place of the lease's end.
   , spawn :: JobRead payload -> NonEmpty (JobWrite payload) -> m ()
   -- ^ Insert children under this job and suspend it, in one transaction. Fires
   -- 'Arbiter.Core.Job.Types.onJobSuccess'. The children are claimable once it
@@ -293,15 +293,15 @@ hoistBatchCallbacks nat callbacks =
     , ackWith = \job result -> nat (ackWith callbacks job result)
     , ackAll = nat . ackAll callbacks
     , ackAllWith = nat . ackAllWith callbacks
-    , failRetry = \job msg -> nat (failRetry callbacks job msg)
-    , failRetryAfter = \job delay msg -> nat (failRetryAfter callbacks job delay msg)
-    , failPermanent = \job msg -> nat (failPermanent callbacks job msg)
-    , failRetryAll = \jobs msg -> nat (failRetryAll callbacks jobs msg)
-    , failPermanentAll = \jobs msg -> nat (failPermanentAll callbacks jobs msg)
+    , retry = \job msg -> nat (retry callbacks job msg)
+    , retryAfter = \job delay msg -> nat (retryAfter callbacks job delay msg)
+    , deadLetter = \job msg -> nat (deadLetter callbacks job msg)
+    , retryAll = \jobs msg -> nat (retryAll callbacks jobs msg)
+    , deadLetterAll = \jobs msg -> nat (deadLetterAll callbacks jobs msg)
     , cancelBranch = \job msg -> nat (cancelBranch callbacks job msg)
     , cancelTree = \job msg -> nat (cancelTree callbacks job msg)
-    , nack = nat . nack callbacks
-    , nackAfter = \job delay -> nat (nackAfter callbacks job delay)
+    , releaseAfterLease = nat . releaseAfterLease callbacks
+    , releaseAfter = \job delay -> nat (releaseAfter callbacks job delay)
     , spawn = \job children -> nat (spawn callbacks job children)
     }
 
@@ -445,9 +445,8 @@ data Outcome m payload result
   | -- | Delete the job's parent with all its descendants, for this reason. Without a parent,
     -- delete the job with its descendants.
     CancelBranch Text
-  | -- | Give the job back without using its attempt. It runs again after its lease expires.
-    Release
-  | -- | 'Release' that runs again after this delay in seconds in place of the lease's end.
+  | -- | Give the job back without using its attempt. It runs again after this delay in
+    -- seconds.
     ReleaseAfter NominalDiffTime
   deriving stock (Functor)
 
@@ -467,7 +466,6 @@ hoistOutcome nat = \case
   DeadLetter msg -> DeadLetter msg
   CancelTree msg -> CancelTree msg
   CancelBranch msg -> CancelBranch msg
-  Release -> Release
   ReleaseAfter delay -> ReleaseAfter delay
 
 -- | Create a t'WorkerConfig' that runs one job per handler call, no worker transaction.

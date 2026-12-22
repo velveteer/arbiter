@@ -27,6 +27,7 @@ import Arbiter.Core.Job.Types
   , ObservabilityHooks (..)
   , RetryEvent (..)
   , defaultObservabilityHooks
+  , primaryKey
   )
 import Arbiter.Core.JobResult (EncodeJobResult)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf)
@@ -48,8 +49,10 @@ import Arbiter.Worker.Settlement (poolEffects, poolMode)
 
 -- | How a drained job ended.
 data Settled
-  = -- | Acked, or suspended until the children it spawned finish.
+  = -- | Acked.
     Completed
+  | -- | Spawned children, and waits for them to finish. It settles again after them.
+    Spawned
   | -- | Failed, with a retry after this delay in seconds.
     Retrying NominalDiffTime
   | -- | Moved to the DLQ with this error.
@@ -105,7 +108,10 @@ drainQueue poolConfig = do
   where
     recording ref =
       defaultObservabilityHooks
-        { onJobSuccess = \job _ -> record ref job Completed
+        { onJobSuccess = \job _ -> do
+            -- A job that waits for its children is still in the queue.
+            waiting <- Arb.jobExists @payload (primaryKey job)
+            record ref job (if waiting then Spawned else Completed)
         , onJobRetry = \job RetryEvent {retryDelay = delay} -> record ref job (Retrying delay)
         , onJobFailedAndMovedToDLQ = \job DeadLetterEvent {errorMessage = msg} -> record ref job (DeadLettered msg)
         , onJobCancelled = \job CancelEvent {errorMessage = msg} -> record ref job (Cancelled msg)
