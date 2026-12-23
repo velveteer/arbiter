@@ -185,9 +185,10 @@ setVisibilityTimeoutSQL schemaName tableName secs jobId cseq =
 -- the update landed alongside its claim token, holder, cancel flag and suspension.
 -- A positive @secs@ only moves an existing lease later. It keeps a longer lease and leaves a
 -- cleared one cleared. It does not extend a cancel-flagged row. @secs@ at or below 0 clears
--- the lease. The statement never waits on a lock. A row another transaction holds reads
--- back unchanged, as does a clear whose group summary another transaction holds. The
--- caller attaches the row decoder.
+-- the lease. A row that another transaction holds reads back unchanged, as does a clear whose
+-- group summary another transaction holds. The caller attaches the row decoder.
+--
+-- The locks are job rows by descending id, then group summaries by ascending key.
 setVisibilityTimeoutBatchSQL :: SchemaName -> TableName -> Double -> [JobRead payload] -> Query ()
 setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
   let tbl = jobQueueTable schemaName tableName
@@ -207,12 +208,12 @@ setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
           [sql|
         held_groups AS MATERIALIZED (
           SELECT group_key FROM ${groupsTbl}
-          WHERE group_key IN (SELECT group_key FROM ${tbl} WHERE id = ANY(#{ids :: [CInt8]}) AND group_key IS NOT NULL)
+          WHERE group_key IN (SELECT group_key FROM locked WHERE group_key IS NOT NULL)
           ORDER BY group_key
           FOR UPDATE SKIP LOCKED
         ),
           |]
-      lockable =
+      groupFree =
         mwhen
           clearing
           [sql|
@@ -235,14 +236,13 @@ setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
                  input_values.expected_claimed_by::uuid AS expected_claimed_by
           FROM (VALUES ${valuesFrag}) AS input_values(id, expected_claim_seq, expected_claimed_by)
         ),
-        ${groupLocks}
-        locked AS (
-          SELECT id FROM ${tbl} job
+        locked AS MATERIALIZED (
+          SELECT id, group_key FROM ${tbl} job
           WHERE job.id = ANY(#{ids :: [CInt8]})
-            ${lockable}
           ORDER BY id DESC
           FOR UPDATE SKIP LOCKED
         ),
+        ${groupLocks}
         updated AS (
           UPDATE ${tbl} job
           SET not_visible_until = ${deadline},
@@ -251,6 +251,7 @@ setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
           WHERE job.id = input_job.id AND job.id IN (SELECT id FROM locked)
             AND job.claim_seq = input_job.expected_claim_seq AND NOT job.suspended
             AND job.claimed_by IS NOT DISTINCT FROM input_job.expected_claimed_by
+            ${groupFree}
             ${leased}
           RETURNING job.id
         )

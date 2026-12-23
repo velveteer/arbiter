@@ -7,32 +7,39 @@ module Arbiter.Test.StateMachine.LockOrder
   ) where
 
 import Arbiter.Core.Admin qualified as Admin
+import Arbiter.Core.Codec (Col (..), col, jobRowCodec, ncol)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Id (DLQId (..), JobId (..))
+import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Schema (jobQueueGroupsTable, jobQueueTable)
 import Arbiter.Core.Job.Types (JobRead, primaryKey, setNotVisibleUntil)
 import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (withDbTransaction)
+import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTable)
+import Arbiter.Core.Sql.Claim (ClaimAdmission (..), claimJobsBatchedSQL)
+import Arbiter.Core.Sql.Lifecycle (setVisibilityTimeoutBatchSQL)
+import Arbiter.Core.Sql.Query (Piece (..), Query (..), mkQuery, rows)
 import Arbiter.Core.Sql.Tree (jobLockKey)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Exception (finally, throwIO)
 import Control.Monad (replicateM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
-import Data.List (isInfixOf, sortOn)
+import Data.List (isInfixOf, sort, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock (addUTCTime, getCurrentTime)
+import Data.UUID.Types qualified as UUID
 import Database.PostgreSQL.Simple (Only (..))
 import Database.PostgreSQL.Simple qualified as PG
 import Test.Hspec
@@ -123,6 +130,21 @@ lockOrderSpec run schema table withConn reset = do
       (descendingSettleLockOrder @sm (void . HL.moveToDLQBatch . map (,"sm dlq")) run schema table withConn reset)
   it "concurrent spawns, dead-letter moves and cascade cancels never deadlock" $
     withinSecs 150 (spawnDeadlockGuard @sm run schema table withConn reset)
+  for_ [("single", 1), ("batched", 3)] $ \(mode, size) ->
+    for_ claimLockCases $ \lockCase ->
+      it ("a " <> mode <> " claim that waits on each of its locks does not deadlock with " <> label lockCase) $
+        withinSecs 30 (claimLockOrder @sm size lockCase run schema table withConn reset)
+  for_ [("ungrouped", const Nothing), ("grouped", Just . ("side-" <>) . T.pack . show)] $ \(kind, groupOf) -> do
+    it ("two " <> kind <> " claims side by side are both full") $
+      withinSecs 30 (claimsSideBySide @sm beforeRowLocks groupOf run schema table withConn reset)
+    it ("a claim passes over " <> kind <> " jobs that another claim took before it reserved them") $
+      withinSecs 30 (claimsSideBySide @sm beforeReservation groupOf run schema table withConn reset)
+    it ("a claim after a write in its transaction passes over held " <> kind <> " jobs") $
+      withinSecs 30 (claimAfterWrite @sm groupOf run schema table withConn reset)
+  it "a claim looks at the jobs of only the groups that it needs" $
+    withinSecs 30 (claimReadsFewGroups @sm run schema table reset)
+  it "a batch clear that waits on each of its locks does not deadlock with a holder of its job" $
+    withinSecs 30 (clearLockOrder @sm run schema table withConn reset)
   it "a claim's throttle deferral does not deadlock with an ordered concurrency scan" $
     withinSecs 60 (deferralLockOrderGuard @sm run schema table withConn reset)
   it "a stale-leased job is not deferred while another claimer holds its count row" $
@@ -525,6 +547,353 @@ spawnDeadlockGuard run schema table withConn reset = do
   readIORef spawns >>= (`shouldSatisfy` (>= rounds `div` 2))
   deadlockCount <- readIORef deadlocks
   deadlockCount `shouldBe` 0
+
+-- | One of the two jobs of a 'ClaimLockCase'.
+data ClaimedJob = Urgent | Later
+
+-- | A row that another transaction locks beside a statement.
+data LockedRow
+  = JobRow ClaimedJob
+  | SummaryRow Text
+  | CountRow Text
+  | BucketRow Text
+
+-- | A claim beside a transaction that locks two rows in the canonical order: job rows by
+-- descending id, then group summaries, count rows and buckets, each by ascending key.
+data ClaimLockCase = ClaimLockCase
+  { label :: String
+  -- ^ The other transaction.
+  , urgentJob :: (Maybe Text, Extras)
+  -- ^ The group and the gate keys of the job claimed first.
+  , laterJob :: (Maybe Text, Extras)
+  , laterLapsed :: Bool
+  -- ^ Whether the later job is a spent lease that the claim voids.
+  , held :: LockedRow
+  , reached :: LockedRow
+  }
+
+claimLockCases :: [ClaimLockCase]
+claimLockCases =
+  [ ClaimLockCase
+      { label = "a grouped job's holder that takes another group"
+      , urgentJob = (Just "aa", ungated)
+      , laterJob = (Just "bb", ungated)
+      , laterLapsed = False
+      , held = JobRow Later
+      , reached = SummaryRow "aa"
+      }
+  , ClaimLockCase
+      { label = "an ungrouped job's holder that takes a group"
+      , urgentJob = (Just "aa", ungated)
+      , laterJob = (Nothing, ungated)
+      , laterLapsed = False
+      , held = JobRow Later
+      , reached = SummaryRow "aa"
+      }
+  , ClaimLockCase
+      { label = "a holder of the higher job that takes the lower one"
+      , urgentJob = (Just "aa", ungated)
+      , laterJob = (Just "bb", ungated)
+      , laterLapsed = False
+      , held = JobRow Later
+      , reached = JobRow Urgent
+      }
+  , ClaimLockCase
+      { label = "a holder of the lower group that takes the higher one"
+      , urgentJob = (Just "bb", ungated)
+      , laterJob = (Just "aa", ungated)
+      , laterLapsed = False
+      , held = SummaryRow "aa"
+      , reached = SummaryRow "bb"
+      }
+  , ClaimLockCase
+      { label = "a holder of the lower count row that takes the higher one"
+      , urgentJob = (Nothing, Extras (Just "cap-c") Nothing)
+      , laterJob = (Nothing, Extras (Just "cap-a") Nothing)
+      , laterLapsed = False
+      , held = CountRow "cap-a:s"
+      , reached = CountRow "cap-c:s"
+      }
+  , ClaimLockCase
+      { label = "a holder of a lapsed lease's count row that takes the claimed job's"
+      , urgentJob = (Just "aa", Extras (Just "cap-c") Nothing)
+      , laterJob = (Just "aa", Extras (Just "cap-a") Nothing)
+      , laterLapsed = True
+      , held = CountRow "cap-a:s"
+      , reached = CountRow "cap-c:s"
+      }
+  , ClaimLockCase
+      { label = "a holder of the lower bucket that takes the higher one"
+      , urgentJob = (Nothing, Extras Nothing (Just "rk-2"))
+      , laterJob = (Nothing, Extras Nothing (Just "rk-1"))
+      , laterLapsed = False
+      , held = BucketRow "smrl:rk-1"
+      , reached = BucketRow "smrl:rk-2"
+      }
+  , ClaimLockCase
+      { label = "a holder of a count row that takes a bucket"
+      , urgentJob = (Nothing, Extras Nothing (Just "rk-1"))
+      , laterJob = (Nothing, Extras (Just "cap-a") Nothing)
+      , laterLapsed = False
+      , held = CountRow "cap-a:s"
+      , reached = BucketRow "smrl:rk-1"
+      }
+  ]
+  where
+    ungated = Extras Nothing Nothing
+
+-- | A claim of two jobs that waits on every lock, beside the transaction of a
+-- 'ClaimLockCase'.
+claimLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => Int
+  -- ^ Batch size
+  -> ClaimLockCase
+  -> (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+claimLockOrder size lockCase run schema table withConn reset = do
+  resetSeeded reset schema withConn
+  urgent <- insertAt 0 (urgentJob lockCase)
+  later <- insertAt 1 (laterJob lockCase)
+  let jobRow = \case
+        Urgent -> urgent
+        Later -> later
+      rowOf = lockedRowSql schema table jobRow
+  when (laterLapsed lockCase) $ withConn $ \conn ->
+    execute_
+      conn
+      ( "UPDATE "
+          <> jobQueueTable schema table
+          <> " SET claimed_by = '00000000-0000-0000-0000-000000000009', attempts = 1, max_attempts = 1,"
+          <> " not_visible_until = NOW() - interval '1 second' WHERE id = "
+          <> T.pack (show later)
+      )
+  claimed <- besideHolder withConn (rowOf (held lockCase)) (rowOf (reached lockCase)) (run waitingClaim)
+  sort claimed `shouldBe` urgent : [later | not (laterLapsed lockCase)]
+  where
+    insertAt priority (group, extras) = do
+      inserted <- run (HL.insertJob (applyExtras extras (Job.setPriority priority (smJob group "sm claim order"))))
+      maybe (fail "the job was not inserted") (pure . primaryKey) (insertedJob inserted)
+    waitingClaim :: sm [JobId SMPayload]
+    waitingClaim =
+      let gates = ClaimAdmission {admitRateLimited = True, admitConcurrent = True}
+          claim = claimJobsBatchedSQL schema table gates size 2 60 UUID.nil
+          decode = jobRowCodec table :: MA.RowCodec (Job.StoredJob SMPayload)
+       in map primaryKey <$> MA.executeQuery (rows decode (waitingOnLocks claim))
+
+-- | The jobs that each claim of 'claimsSideBySide' and 'claimAfterWrite' asks for.
+sideClaimSize :: Int
+sideClaimSize = 10
+
+-- | Takes the lock that stops the first claim of 'claimsSideBySide'.
+pauseLock :: Text
+pauseLock = "pg_advisory_xact_lock(7219)::text"
+
+-- | Stops a claim after it reserved its jobs and before it locks them.
+beforeRowLocks :: Text -> Text
+beforeRowLocks = T.replace anchor (anchor <> " AND (SELECT " <> pauseLock <> ") IS NOT NULL")
+  where
+    anchor = "AND job.group_key IS NOT DISTINCT FROM selected.expected_group"
+
+-- | Stops a claim after it chose its jobs and before it reserves them. The pause sits in the
+-- lock's argument, because PostgreSQL runs a filter without columns before the scan.
+beforeReservation :: Text -> Text
+beforeReservation = T.replace anchor (anchor <> "length((SELECT " <> pauseLock <> ")) + ")
+  where
+    anchor = "pg_try_advisory_xact_lock("
+
+-- | Two claims over twice as many jobs as each asks for. The first stops where @pause@ puts
+-- it, while the second runs and commits.
+claimsSideBySide
+  :: forall sm
+   . (ArbiterC sm)
+  => (Text -> Text)
+  -- ^ Puts the pause in the claim's text
+  -> (Int -> Maybe Text)
+  -- ^ Group of the nth job
+  -> (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+claimsSideBySide pause groupOf run schema table withConn reset = do
+  reset
+  void (run (HL.insertJobsBatch [smJob (groupOf n) "sm side by side" | n <- [1 .. 2 * sideClaimSize]]))
+  isHeld <- newEmptyMVar
+  resume <- newEmptyMVar
+  let holder = withConn $ \conn -> do
+        PG.begin conn
+        void (PG.query_ conn (toQuery ("SELECT 1 FROM (SELECT " <> pauseLock <> ") paused")) :: IO [Only Int])
+        putMVar isHeld ()
+        takeMVar resume
+        PG.commit conn
+  (first, second) <- withAsync holder $ \holding -> releasing resume $ do
+    takeMVar isHeld
+    withAsync (run pausedClaim) $ \paused -> releasing resume $ do
+      awaitLockWaiters withConn 1
+      second <- run (HL.claimNextVisibleJobs sideClaimSize 60) :: IO [JobRead SMPayload]
+      putMVar resume ()
+      wait holding
+      first <- wait paused
+      pure (first, map primaryKey second)
+  (length first, length second) `shouldBe` (sideClaimSize, sideClaimSize)
+  filter (`elem` first) second `shouldBe` []
+  where
+    pausing = \case
+      Lit literal -> Lit (pause literal)
+      hole -> hole
+    pausedClaim :: sm [JobId SMPayload]
+    pausedClaim =
+      let gates = ClaimAdmission {admitRateLimited = False, admitConcurrent = False}
+          claim = claimJobsBatchedSQL schema table gates 1 sideClaimSize 60 UUID.nil
+          decode = jobRowCodec table :: MA.RowCodec (Job.StoredJob SMPayload)
+       in map primaryKey <$> MA.executeQuery (mkQuery (map pausing (qPieces claim)) (qParams claim) decode)
+
+-- | A claim over many more groups than it asks for. It reads the jobs of a few groups, also
+-- when the planner has no statistics and sorts the groups.
+claimReadsFewGroups
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> IO ()
+  -> IO ()
+claimReadsFewGroups run schema table reset = do
+  reset
+  void (run (HL.insertJobsBatch_ [smJob (Just (T.pack (show n))) "sm many groups" | n <- [1 .. groupCount]]))
+  (claimed, scans) <- run . withDbTransaction $ do
+    before <- jobScans
+    jobs <- HL.claimNextVisibleJobs sideClaimSize 60 :: sm [JobRead SMPayload]
+    after <- jobScans
+    pure (length jobs, sum after - sum before)
+  claimed `shouldBe` sideClaimSize
+  scans `shouldSatisfy` (< fromIntegral groupCount)
+  where
+    groupCount = 2000 :: Int
+    jobScans :: sm [Int64]
+    jobScans =
+      MA.executeQuery . rows (col "scans" CInt8) $
+        mkQuery
+          [ Lit
+              ("SELECT idx_scan AS scans FROM pg_stat_xact_user_tables WHERE relid = '" <> jobQueueTable schema table <> "'::regclass")
+          ]
+          []
+          (pure ())
+
+-- | A claim in a transaction that already wrote, while another transaction holds the first
+-- jobs. The claim fills up from the jobs behind them and takes the job that it wrote.
+claimAfterWrite
+  :: forall sm
+   . (ArbiterC sm)
+  => (Int -> Maybe Text)
+  -- ^ Group of the nth job
+  -> (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+claimAfterWrite groupOf run schema table withConn reset = do
+  reset
+  void (run (HL.insertJobsBatch [smJob (groupOf n) "sm held" | n <- [1 .. 2 * sideClaimSize]]))
+  (own, claimed) <- withConn $ \conn -> do
+    PG.begin conn
+    held <-
+      PG.query_ conn . toQuery $
+        "SELECT id FROM " <> jobQueueTable schema table <> " ORDER BY id LIMIT " <> T.pack (show sideClaimSize) <> " FOR UPDATE"
+        :: IO [Only Int64]
+    length held `shouldBe` sideClaimSize
+    outcome <- run . withDbTransaction $ do
+      own <- withDbTransaction (HL.insertJob (Job.setPriority (-1) (smJob (Just "own") "sm own")))
+      jobs <- HL.claimNextVisibleJobs sideClaimSize 60 :: sm [JobRead SMPayload]
+      pure (primaryKey <$> insertedJob own, map primaryKey jobs)
+    outcome <$ PG.rollback conn
+  length claimed `shouldBe` sideClaimSize
+  claimed `shouldSatisfy` \ids -> any (`elem` ids) own
+
+-- | A batch clear that waits on every lock, beside a holder of its job row that takes the
+-- job's group.
+clearLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+clearLockOrder run schema table withConn reset = do
+  reset
+  void (run (HL.insertJob (smJob (Just "aa") "sm clear order")))
+  jobs <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
+  let rowOf = lockedRowSql schema table (const (maybe (JobId 0) primaryKey (listToMaybe jobs)))
+      changed =
+        col "id" CInt8
+          *> col "was_heartbeated" CBool
+          <* ncol "current_db_claim_seq" CInt8
+          <* col "cancel_requested" CBool
+          <* col "suspended" CBool
+          <* ncol "claimed_by" CUuid
+      clear = rows changed (waitingOnLocks (setVisibilityTimeoutBatchSQL schema table 0 jobs))
+  cleared <- besideHolder withConn (rowOf (JobRow Urgent)) (rowOf (SummaryRow "aa")) (run (MA.executeQuery clear))
+  cleared `shouldBe` [True]
+
+-- | The statement with @SKIP LOCKED@ and the check for busy rows taken out. PostgreSQL can
+-- wait on a row under @SKIP LOCKED@ when an update of the row commits during the lock
+-- attempt, so the statement's own lock order must be safe.
+waitingOnLocks :: Query () -> Query ()
+waitingOnLocks query = mkQuery (map waiting (qPieces query)) (qParams query) (pure ())
+  where
+    waiting = \case
+      Lit literal ->
+        Lit
+          ( T.replace
+              " SKIP LOCKED"
+              ""
+              (T.replace "AND CASE WHEN pg_visible_in_snapshot(" "AND FALSE AND CASE WHEN pg_visible_in_snapshot(" literal)
+          )
+      hole -> hole
+
+-- | Lock one row by its key.
+lockedRowSql :: Text -> Text -> (ClaimedJob -> JobId SMPayload) -> LockedRow -> Text
+lockedRowSql schema table idOf = \case
+  JobRow which -> from (jobQueueTable schema table) ("id = " <> T.pack (show (idOf which)))
+  SummaryRow key -> from (jobQueueGroupsTable schema table) ("group_key = '" <> key <> "'")
+  CountRow key -> from (arbiterConcurrencyTable schema) ("concurrency_key = '" <> key <> "'")
+  BucketRow key -> from (arbiterRateLimitsTable schema) ("rate_limit_key = '" <> key <> "'")
+  where
+    from tbl match = "SELECT 1 FROM " <> tbl <> " WHERE " <> match <> " FOR UPDATE"
+
+-- | Run @statement@ while a transaction holds one row. Once the statement waits, the
+-- transaction takes a second row. Neither side may fail.
+besideHolder :: WithConn -> Text -> Text -> IO a -> IO a
+besideHolder withConn heldSql reachedSql statement = do
+  isHeld <- newEmptyMVar
+  reach <- newEmptyMVar
+  let lockRow conn sqlText = PG.query_ conn (toQuery sqlText) `shouldReturn` [Only (1 :: Int)]
+      holder = withConn $ \conn -> do
+        PG.begin conn
+        lockRow conn heldSql
+        putMVar isHeld ()
+        takeMVar reach
+        lockRow conn reachedSql
+        PG.commit conn
+  withAsync (tryAny holder) $ \holding -> releasing reach $ do
+    takeMVar isHeld
+    withAsync (tryAny statement) $ \running -> releasing reach $ do
+      awaitLockWaiters withConn 1
+      putMVar reach ()
+      heldOutcome <- wait holding
+      outcome <- wait running
+      [show err | Left err <- [heldOutcome, void outcome]] `shouldBe` []
+      either throwIO pure outcome
 
 -- | Deterministic guard for the claim-trigger lock inversion. A claim's throttle
 -- deferral row references a count row the claim never locked. The update trigger

@@ -68,13 +68,16 @@ openGate before after =
 --
 -- Whoever holds the count row gates that key this cycle. @eff_limit@ is the override, else
 -- the default. An undeclared prefix leaves it NULL and runs uncapped.
+--
+-- The count rows go in one pass by ascending key, the order of the maintenance triggers. The
+-- pass includes the keys of the lapsed leases that the claim can void.
 concurrencyGate :: ClaimShape -> Gate
 concurrencyGate ClaimShape {admission, keyCounts, concPolicies}
   | not (admitConcurrent admission) = openGate "0::bigint" countAfter
   | otherwise =
       Gate
         { gateSetup =
-            [ cte
+            [ materialized
                 "conc_locked"
                 [text|
                   SELECT counts.concurrency_key, counts.in_flight,
@@ -83,7 +86,12 @@ concurrencyGate ClaimShape {admission, keyCounts, concPolicies}
                   LEFT JOIN ${concPolicies} policy ON policy.prefix_id = counts.concurrency_prefix
                   WHERE counts.concurrency_key IN (
                     SELECT concurrency_key FROM locked WHERE concurrency_key IS NOT NULL
+                    UNION
+                    SELECT lapsed.concurrency_key FROM lapsed_held lapsed
+                    WHERE lapsed.concurrency_key IS NOT NULL
+                      AND lapsed.group_key IN (SELECT group_key FROM locked)
                   )
+                  ORDER BY counts.concurrency_key ASC
                   FOR UPDATE OF counts SKIP LOCKED
                 |]
             ]
@@ -119,7 +127,9 @@ rateLimitGate shape@ClaimShape {admission, buckets, ratePolicies}
       Gate
         { -- Seed a bucket for each candidate key without one. This claim does not see it.
           gateSetup =
-            [cte "rl_seed" (bucketSeedInsert buckets ratePolicies "locked n" "n.rate_limit_key IS NOT NULL")]
+            [ cte "rl_seed" (bucketSeedInsert buckets ratePolicies "locked n" "n.rate_limit_key IS NOT NULL")
+            , materialized "buckets_locked" (lockedBuckets shape)
+            ]
         , gateColumns =
             [text|,
               (bucket.rate_limit_key IS NOT NULL) AS bucket_held,
@@ -130,7 +140,7 @@ rateLimitGate shape@ClaimShape {admission, buckets, ratePolicies}
                   SELECT 1 FROM ${ratePolicies} policy WHERE policy.prefix_id = candidate.rate_limit_prefix
                 )) AS rl_unpoliced
             |]
-        , gateJoin = bucketJoin shape
+        , gateJoin = "LEFT JOIN buckets_locked bucket ON bucket.rate_limit_key = candidate.rate_limit_key"
         , gateKey = "step_row.rate_limit_key"
         , gateBefore = "COALESCE((walk.rl_used ->> step_row.rate_limit_key)::float8, 0)"
         , gateRoom =
@@ -146,24 +156,27 @@ rateLimitGate shape@ClaimShape {admission, buckets, ratePolicies}
   where
     cost = clampedCost "candidate" "bucket.max_tokens"
 
--- | The candidate's bucket, locked and refilled under its policy. Absent when another
--- claimer holds it.
-bucketJoin :: ClaimShape -> Text
-bucketJoin ClaimShape {buckets, ratePolicies} =
+-- | The buckets of the locked rows, refilled under their policies. Leaves out a bucket that
+-- another claimer holds. They are locked after the count rows, by ascending key.
+lockedBuckets :: ClaimShape -> Text
+lockedBuckets ClaimShape {admission, buckets, ratePolicies} =
   let maxCol = effectivePolicyCol "policy" "max_tokens"
       refillCol = effectivePolicyCol "policy" "refill_amount"
       intervalCol = effectivePolicyCol "policy" "interval"
       availCol = refilledExpr maxCol "stored_bucket.tokens" "stored_bucket.last_refill" refillCol intervalCol
+      afterCounts = mwhen (admitConcurrent admission) "CROSS JOIN (SELECT count(*) FROM conc_locked) counted"
    in [text|
-        LEFT JOIN LATERAL (
-          SELECT stored_bucket.rate_limit_key,
-                 ${maxCol} AS max_tokens, ${refillCol} AS refill_amount, ${intervalCol} AS refill_interval,
-                 ${availCol} AS available
-          FROM ${buckets} stored_bucket
-          JOIN ${ratePolicies} policy ON policy.prefix_id = stored_bucket.policy_prefix
-          WHERE stored_bucket.rate_limit_key = candidate.rate_limit_key
-          FOR UPDATE OF stored_bucket SKIP LOCKED
-        ) bucket ON TRUE
+        SELECT stored_bucket.rate_limit_key,
+               ${maxCol} AS max_tokens, ${refillCol} AS refill_amount, ${intervalCol} AS refill_interval,
+               ${availCol} AS available
+        FROM ${buckets} stored_bucket
+        JOIN ${ratePolicies} policy ON policy.prefix_id = stored_bucket.policy_prefix
+        WHERE stored_bucket.rate_limit_key = ANY(ARRAY(
+          SELECT candidate.rate_limit_key FROM locked candidate ${afterCounts}
+          WHERE candidate.rate_limit_key IS NOT NULL
+        ))
+        ORDER BY stored_bucket.rate_limit_key ASC
+        FOR UPDATE OF stored_bucket SKIP LOCKED
       |]
 
 -- | The cost of the job row @alias@, floored at 0 and capped at @maxExpr@.
@@ -284,7 +297,7 @@ rankedCandidates =
              COALESCE(slot.head_priority, candidate.priority) AS slot_priority,
              COALESCE(slot.head_id, candidate.id) AS slot_id
       FROM locked candidate
-      LEFT JOIN eligible_heads slot ON slot.group_key = candidate.group_key
+      LEFT JOIN group_candidates slot ON slot.group_key = candidate.group_key
     ) candidate
   |]
 

@@ -168,8 +168,9 @@ insertJobsBatch_ jobs =
     Ops.insertJobsBatch_ schemaName tableName jobs
 
 -- | Claim visible jobs, at most one per group, and fewer than the limit once the groups
--- run out. Stamps the anonymous claimant. A concurrency policy caps this path as it
--- caps any other claim. A row whose payload fails to decode moves to the DLQ.
+-- run out. A claim of more than 1000 jobs can also come back short of ungrouped jobs
+-- beside another claim. Stamps the anonymous claimant. A concurrency policy caps this path
+-- as it caps any other claim. A row whose payload fails to decode moves to the DLQ.
 claimNextVisibleJobs
   :: forall payload m
    . (QueueOperation m payload)

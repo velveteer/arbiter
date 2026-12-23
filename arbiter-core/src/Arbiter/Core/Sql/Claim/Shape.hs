@@ -6,6 +6,7 @@ module Arbiter.Core.Sql.Claim.Shape
   , isGated
   , ClaimShape (..)
   , claimShape
+  , maxReservedJobs
   , idsIn
   ) where
 
@@ -50,6 +51,8 @@ data ClaimShape = ClaimShape
   -- ^ The most batches in one claim.
   , rowBudget :: Text
   -- ^ The most jobs in one claim, @batchRows * slotBudget@.
+  , reservesJobs :: Bool
+  -- ^ Whether the claim reserves its ungrouped jobs. See 'maxReservedJobs'.
   }
 
 -- | The shape of a claim of at most @maxBatches@ batches of @size@ jobs.
@@ -67,7 +70,14 @@ claimShape schemaName tableName gates size maxBatches =
     , batchRows = intLiteral size
     , slotBudget = intLiteral maxBatches
     , rowBudget = intLiteral (maxBatches * size)
+    , reservesJobs = maxBatches * size <= maxReservedJobs
     }
+
+-- | The most jobs in a claim that reserves its ungrouped jobs. Each one takes a place in the
+-- lock table that all connections share. A larger claim can come back short beside another
+-- claim. A group takes one place for all of its jobs, so a claim always reserves its groups.
+maxReservedJobs :: Int
+maxReservedJobs = 1000
 
 -- | Keeps @alias@'s scan on the primary key, bounded by the ids in @source@.
 idsIn :: Text -> Text -> Text
