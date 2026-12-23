@@ -68,42 +68,42 @@ const StatsTab = {
       <div class="toolbar"><refresh-control :view="view"/></div>
       <h2 class="stat-section-label">Jobs by state</h2>
       <div class="row g-3">
-        <div v-for="c in STATE_CARDS" :key="c.label" class="col-sm-6 col-lg-3">
-          <a class="card text-center stat-card" :title="c.title" v-bind="queueLink(queue, 'jobs', { status: c.status })">
-            <div class="card-body">
-              <h3 class="card-title text-muted">{{ c.label }}</h3>
-              <p class="display-6" :class="c.warn && value(c) > 0 ? 'warn' : zeroClass(value(c))">{{ value(c) ?? EMPTY }}</p>
-              <p v-if="c.status === 'ready' && stats?.blockedJobs > 0" class="stat-card-sub" :title="BLOCKED_TITLE">{{ stats.readyJobs }} ready &middot; {{ stats.blockedJobs }} blocked</p>
+        <div v-for="c in STATE_CARDS" :key="c.label" class="col-6 col-lg-3">
+          <a class="card stat-card" :title="c.title" v-bind="queueLink(queue, 'jobs', { status: c.status })">
+            <h3 class="card-title text-muted">{{ c.label }}</h3>
+            <div class="stat-card-line">
+              <p class="display-6" :class="c.warn && value(c) > 0 ? 'warn' : zeroClass(value(c))">{{ formatCount(value(c)) }}</p>
+              <p v-if="c.status === 'ready' && stats?.blockedJobs > 0" class="stat-card-sub" :title="BLOCKED_TITLE"><span class="text-nowrap">{{ formatCount(stats.readyJobs) }} ready</span> &middot; <span class="text-nowrap">{{ formatCount(stats.blockedJobs) }} blocked</span></p>
             </div>
           </a>
         </div>
       </div>
       <h2 class="stat-section-label">Health</h2>
       <div class="row g-3">
-        <div class="col-sm-6 col-lg-4">
-          <a class="card text-center stat-card" :class="{ 'is-danger': stats?.dlqJobs > 0 }" title="Entries in this queue's dead-letter queue" :href="url('dlq')" @click="openDlq">
-            <div class="card-body">
-              <h3 class="card-title text-muted">DLQ</h3>
-              <p class="display-6" :class="stats?.dlqJobs > 0 ? 'bad' : zeroClass(stats?.dlqJobs)">{{ stats?.dlqJobs ?? EMPTY }}</p>
-              <p class="stat-card-sub" v-if="stats?.exhaustedJobs > 0" title="Visible jobs out of attempts, awaiting the reaper's sweep into the DLQ">{{ stats.exhaustedJobs }} exhausted</p>
+        <div class="col-6 col-lg-4">
+          <a class="card stat-card" :class="{ 'is-danger': stats?.dlqJobs > 0 }" title="Entries in this queue's dead-letter queue" :href="url('dlq')" @click="openDlq">
+            <h3 class="card-title text-muted">DLQ</h3>
+            <div class="stat-card-line">
+              <p class="display-6" :class="stats?.dlqJobs > 0 ? 'bad' : zeroClass(stats?.dlqJobs)">{{ formatCount(stats?.dlqJobs) }}</p>
+              <p class="stat-card-sub" v-if="stats?.exhaustedJobs > 0" title="Visible jobs out of attempts, awaiting the reaper's sweep into the DLQ">{{ formatCount(stats.exhaustedJobs) }} exhausted</p>
             </div>
           </a>
         </div>
-        <div class="col-sm-6 col-lg-4">
-          <div class="card text-center" :title="OLDEST_READY_TITLE">
-            <div class="card-body">
-              <h3 class="card-title text-muted">Oldest ready</h3>
+        <div class="col-6 col-lg-4">
+          <a class="card stat-card" :title="OLDEST_READY_TITLE" v-bind="queueLink(queue, 'jobs', { status: 'ready' })">
+            <h3 class="card-title text-muted">Oldest ready</h3>
+            <div class="stat-card-line">
               <p class="display-6" :class="zeroClass(stats?.oldestReadyAgeSeconds)">{{ formatDuration(stats?.oldestReadyAgeSeconds) }}</p>
             </div>
-          </div>
+          </a>
         </div>
-        <div class="col-sm-6 col-lg-4">
-          <div class="card text-center" :title="OLDEST_RUNNING_TITLE">
-            <div class="card-body">
-              <h3 class="card-title text-muted">Oldest running</h3>
+        <div class="col-6 col-lg-4">
+          <a class="card stat-card" :title="OLDEST_RUNNING_TITLE" v-bind="queueLink(queue, 'jobs', { status: 'in_flight' })">
+            <h3 class="card-title text-muted">Oldest running</h3>
+            <div class="stat-card-line">
               <p class="display-6" :class="zeroClass(stats?.oldestInFlightAgeSeconds)">{{ formatDuration(stats?.oldestInFlightAgeSeconds) }}</p>
             </div>
-          </div>
+          </a>
         </div>
       </div>
       <section v-if="kindRows.length" class="kind-breakdown" aria-labelledby="kindBreakdownLabel">

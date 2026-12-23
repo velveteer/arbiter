@@ -54,7 +54,7 @@
   --arb-danger-border: #dc2626;
   --arb-danger-on-bg: #b91c1c;
 
-  --arb-gate-rate-fg: #b45309;
+  --arb-gate-rate-fg: #a34a07;
   --arb-gate-rate-border: #fbbf24;
   --arb-gate-conc-fg: #6d28d9;
   --arb-gate-conc-border: #a78bfa;
@@ -97,7 +97,7 @@
   --arb-glow: 0 0 8px rgba(0, 212, 255, 0.12);
 
   --arb-teal-on-bg: var(--arb-teal);
-  --arb-purple-on-bg: var(--arb-purple);
+  --arb-purple-on-bg: #c4b5fd;
   --arb-gold-on-bg: var(--arb-gold);
 
   --arb-pause-bg: #422006;
@@ -461,12 +461,25 @@ label.queue-sort-label,
   border-color: var(--arb-danger-border) !important;
 }
 
-/* A secondary count under a stat, in the same voice as the queue card's blocked figure. */
+.stat-card {
+  height: 100%;
+  padding: 0.9rem 1.1rem;
+}
+
+.stat-card-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 0.75rem;
+}
+
+.stat-card .display-6 {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A secondary count beside a stat, in the same voice as the queue card's blocked figure. */
 .stat-card-sub {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0.45rem;
   margin: 0;
   font-size: 0.72rem;
   text-transform: uppercase;
@@ -482,6 +495,10 @@ label.queue-sort-label,
   --bs-table-border-color: var(--arb-border);
   --bs-table-striped-bg: var(--arb-stripe);
   --bs-table-hover-bg: var(--arb-hover);
+  --bs-table-active-bg: var(--arb-nav-active);
+  --bs-table-active-color: var(--arb-text);
+  --bs-table-striped-color: var(--arb-text);
+  --bs-table-hover-color: var(--arb-text);
 }
 
 .table td,
@@ -521,8 +538,38 @@ label.queue-sort-label,
   min-width: 1100px;
 }
 
-/* Phones show only the narrow columns, so nothing compresses. */
+/* Where the window is narrower than a floor, the table scrolls in its own box, so the
+   page and the navbar hold still. Each limit is the floor plus the page padding and a
+   scrollbar. The header cannot stick inside that box. */
+@media (max-width: 1190px) {
+  #tab-jobs .table-responsive {
+    overflow-x: auto;
+  }
+}
+
+@media (max-width: 1240px) {
+  #tab-dlq .table-responsive {
+    overflow-x: auto;
+  }
+}
+
+@media (max-width: 1140px) {
+  #tab-cron .table-responsive,
+  #view-cron .table-responsive,
+  #view-workers .table-responsive {
+    overflow-x: auto;
+  }
+}
+
+/* Phones show only the narrow columns, so nothing compresses. A long payload is cut,
+   so the status beside it stays on screen. */
 @media (max-width: 640px) {
+  #tab-jobs td.text-truncate,
+  #tab-dlq td.text-truncate,
+  #tab-archive td.text-truncate {
+    max-width: 7.5rem;
+  }
+
   #tab-jobs table,
   #tab-dlq table {
     min-width: 0;
@@ -626,6 +673,11 @@ label.queue-sort-label,
   background: var(--arb-nav-active);
 }
 
+/* The tint behind the active link takes contrast from the usual teal. */
+[data-bs-theme="light"] .nav-primary-link.active {
+  color: var(--arb-teal-dim);
+}
+
 [data-bs-theme="dark"] .nav-primary-link.active {
   text-shadow: 0 0 8px rgba(0, 212, 255, 0.25);
 }
@@ -706,8 +758,8 @@ label.queue-sort-label,
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 1.35rem;
-  padding: 1.5rem 1.6rem 1.65rem;
+  gap: 1.1rem;
+  padding: 1.25rem 1.5rem 1.25rem;
   background-color: var(--arb-surface);
   border: 1px solid var(--arb-border-accent);
   border-radius: 0.6rem;
@@ -721,10 +773,6 @@ label.queue-sort-label,
   box-shadow: 0 0 14px rgba(0, 212, 255, 0.12);
 }
 
-.queue-card.is-throttled {
-  border-color: var(--arb-gold-dim);
-}
-
 .queue-card.is-paused {
   border-color: var(--arb-pause-border);
 }
@@ -733,15 +781,44 @@ label.queue-sort-label,
   border-color: var(--arb-danger-border);
 }
 
-/* Always occupies its line, so hero counts share a baseline across the grid. */
-.queue-card-flags {
+/* The worker count and any flags. It sits at the card's foot, so hero counts share
+   a baseline across the grid. */
+.queue-card-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.35rem;
   min-height: 1.35rem;
-  margin-top: -0.75rem;
-  margin-bottom: -0.35rem;
+  margin-top: auto;
+}
+
+.queue-card-workers {
+  position: relative;
+  z-index: 2;
+  margin-right: auto;
+  font-size: 0.8rem;
+  color: var(--arb-text-muted);
+  text-decoration: none;
+}
+
+.queue-card-workers:hover {
+  color: var(--arb-teal-on-bg);
+}
+
+/* Work waits and nothing claims it. */
+.queue-card-workers.is-unserved {
+  padding: 0.15rem 0.5rem;
+  border-radius: 0.35rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--arb-danger-fg);
+  background-color: var(--arb-danger-bg);
+}
+
+.queue-card-workers.is-unserved:hover {
+  filter: brightness(1.15);
 }
 
 .queue-card-pause {
@@ -830,7 +907,9 @@ label.queue-sort-label,
 
 .queue-card-head:focus-visible,
 .queue-card-hero:focus-visible,
-.queue-card-stat:focus-visible {
+.queue-card-stat:focus-visible,
+.queue-card-workers:focus-visible,
+.queue-card-dlq:focus-visible {
   outline: 2px solid var(--arb-focus-outline);
   outline-offset: 3px;
   border-radius: 3px;
@@ -872,7 +951,7 @@ label.queue-sort-label,
 .queue-card-body {
   display: flex;
   flex-direction: column;
-  gap: 1.2rem;
+  gap: 0.95rem;
 }
 
 .queue-card-hero {
@@ -905,7 +984,7 @@ label.queue-sort-label,
   text-shadow: 0 0 18px rgba(0, 212, 255, 0.45);
 }
 
-/* The waiting hero over its ready and blocked split. Both lines always render so
+/* The waiting hero over its ready and blocked split. Every line always renders, so
    every card is the same height. */
 .queue-card-headline {
   display: flex;
@@ -913,9 +992,33 @@ label.queue-sort-label,
   gap: 0.6rem;
 }
 
+/* The waiting jobs as one bar: ready in teal, blocked in purple. */
+.queue-card-bar {
+  display: flex;
+  gap: 2px;
+  height: 0.3rem;
+  border-radius: 999px;
+  background-color: var(--arb-inert-bg);
+  overflow: hidden;
+}
+
+.queue-card-bar-ready {
+  flex: 1 1 0;
+  min-width: 4px;
+  background-color: var(--arb-teal-on-bg);
+}
+
+/* A small share keeps a visible sliver. */
+.queue-card-bar-blocked {
+  flex: 0 1 auto;
+  min-width: 4px;
+  background-color: var(--arb-purple-on-bg);
+}
+
 .queue-card-split {
   display: flex;
   align-items: baseline;
+  min-height: 1.4rem;
   gap: 0.9rem;
   white-space: nowrap;
 }
@@ -956,7 +1059,7 @@ label.queue-sort-label,
   grid-template-columns: repeat(2, 1fr);
   gap: 0.7rem 1.25rem;
   margin: 0;
-  padding-top: 1.1rem;
+  padding-top: 0.95rem;
   border-top: 1px solid var(--arb-border);
 }
 
@@ -1284,6 +1387,7 @@ label.queue-sort-label,
      dense layout the tables are for. */
   .queue-card-stat,
   .queue-card-dlq,
+  .queue-card-workers,
   .queue-card-age,
   .queue-sort-select {
     min-height: 24px;
@@ -1404,6 +1508,9 @@ label.queue-sort-label,
   --bs-btn-hover-color: var(--arb-text);
   --bs-btn-hover-bg: var(--arb-surface-hover);
   --bs-btn-hover-border-color: var(--arb-text-muted);
+  --bs-btn-active-color: var(--arb-text);
+  --bs-btn-active-bg: var(--arb-surface-hover);
+  --bs-btn-active-border-color: var(--arb-teal-dim);
 }
 
 .btn-outline-primary {
@@ -1532,6 +1639,11 @@ tr:hover .btn-row-actions:not(:disabled) {
 }
 
 /* ---- Fill bars: muted so they do not glare, mostly in dark mode ---- */
+/* The track shows on the page and on a drawer's surface alike. */
+.progress {
+  --bs-progress-bg: color-mix(in srgb, var(--arb-text-muted) 18%, transparent);
+}
+
 .progress-bar.bg-success {
   background-color: var(--arb-fill-ok) !important;
 }
@@ -1548,6 +1660,12 @@ tr:hover .btn-row-actions:not(:disabled) {
 /* A policy holding work back marks its row, so the table scans like the queue
    cards. Bootstrap paints striping and hover with an inset box-shadow, so the
    accent is drawn on top of the cell instead of competing for that property. */
+/* Clears the accent, and keeps the header over its column. */
+.policy-table > thead > tr > th:first-child,
+.policy-table > tbody > tr > td:first-child {
+  padding-left: 0.75rem;
+}
+
 tr.policy-warn td:first-child,
 tr.policy-bad td:first-child {
   position: relative;
@@ -1598,6 +1716,20 @@ tr.policy-bad td:first-child::before {
 @keyframes skeleton-in {
   from { opacity: 0; }
   to { opacity: 1; }
+}
+
+/* The height of a filled card, so the grid holds still when the stats land. */
+.queue-card.is-loading {
+  min-height: 22.4rem;
+}
+
+.queue-card.is-loading .skeleton-bar {
+  height: 1rem;
+  margin: 0 0 1.25rem;
+}
+
+.queue-card.is-loading .skeleton-bar:nth-child(even) {
+  width: 60%;
 }
 
 /* Matches the height of a filled row in the main tables. */
@@ -1857,6 +1989,10 @@ tr.policy-bad td:first-child::before {
   color: var(--arb-text-muted);
 }
 
+.drawer-sub .badge {
+  font-size: 0.7rem;
+}
+
 .drawer-actions {
   display: flex;
   align-items: center;
@@ -1955,6 +2091,10 @@ tr.policy-bad td:first-child::before {
   margin: 0;
 }
 
+.detail-drawer .payload-display {
+  margin-bottom: 0;
+}
+
 .detail-drawer dt,
 .detail-drawer dd {
   padding: 0.42rem 0;
@@ -1968,12 +2108,17 @@ tr.policy-bad td:first-child::before {
   font-size: 0.72rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  line-height: 1.35;
+  /* The line height of the value beside it, so the two share a line. */
+  line-height: 1.32rem;
 }
 
 .detail-drawer dd {
   word-break: break-word;
   font-size: 0.88rem;
+}
+
+.detail-drawer dd .badge {
+  font-size: 0.75rem;
 }
 
 /* A full-width label owns the block below it, so it drops its own divider. */
@@ -1985,6 +2130,26 @@ tr.policy-bad td:first-child::before {
 
 .detail-drawer dd.col-12 {
   border-bottom: 0;
+}
+
+/* Phones stack each label over its value, so the pair shares one divider. */
+@media (max-width: 575.98px) {
+  .detail-drawer dt {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .detail-drawer dd {
+    padding-top: 0;
+  }
+}
+
+/* Names a group of rows in a drawer. */
+.drawer-section {
+  margin: 1.5rem 0 0.25rem;
+  font-family: 'Electrolize', sans-serif;
+  font-size: 0.95rem;
+  letter-spacing: 0.02em;
+  color: var(--arb-teal-on-bg);
 }
 
 /* Override editors, which live in a drawer panel. */
@@ -2297,7 +2462,9 @@ a.gate-badge.is-empty {
   align-items: center;
   gap: 0.4rem;
   min-height: 1.9rem;
-  padding-left: calc(var(--tree-n, 0) * var(--tree-w));
+  /* Clears the marker on the current row. */
+  --tree-left: 0.25rem;
+  padding-left: calc(var(--tree-left) + var(--tree-n, 0) * var(--tree-w));
   padding-right: 0.35rem;
   border-radius: 0.25rem;
   cursor: pointer;
@@ -2539,8 +2706,9 @@ th.sortable:focus-visible {
   --bs-btn-border-color: #b02a37;
 }
 
-[data-bs-theme="light"] code {
-  color: #a1265f;
+/* The face alone marks an id or a key. */
+code {
+  color: var(--arb-text);
 }
 
 /* The same, for the one variant a dark ground gets wrong. */
@@ -2549,10 +2717,15 @@ th.sortable:focus-visible {
   --bs-btn-border-color: #3d8bfd;
 }
 
-/* Bootstrap's link blue is tuned for a white ground and falls short on this one. */
+/* Links take the accent teal, one shade darker on hover in the light theme. */
 [data-bs-theme="light"] {
-  --bs-link-color-rgb: 10, 88, 202;
-  --bs-link-hover-color-rgb: 8, 66, 152;
+  --bs-link-color-rgb: 14, 116, 144;
+  --bs-link-hover-color-rgb: 11, 100, 128;
+}
+
+[data-bs-theme="dark"] {
+  --bs-link-color-rgb: 0, 212, 255;
+  --bs-link-hover-color-rgb: 103, 232, 249;
 }
 
 /* ---- Phones: undo the tablet density ----
@@ -2877,7 +3050,9 @@ th.sortable:focus-visible {
 }
 
 .groups-table th.num + th:not(.num),
-.groups-table td.num + td:not(.num) {
+.groups-table td.num + td:not(.num),
+.policy-table th.num + th:not(.num),
+.policy-table td.num + td:not(.num) {
   padding-left: 1.5rem;
 }
 

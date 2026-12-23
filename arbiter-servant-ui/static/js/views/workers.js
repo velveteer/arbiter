@@ -140,7 +140,7 @@ export const WorkersView = {
         <tbody>
           <tr v-for="w in sort.rows" :key="w.workerId" class="detail-row" v-row-open="[d, w]">
             <td class="text-truncate"><code class="small" :title="w.workerId">{{ shortId(w.workerId) }}</code></td>
-            <td v-if="global" class="text-truncate"><a v-bind="queueLink(w.queueName, 'workers')" :title="'Open ' + w.queueName">{{ w.queueName }}</a></td>
+            <td v-if="global" class="text-truncate"><a class="queue-row-name" v-bind="queueLink(w.queueName, 'workers')" :title="'Open ' + w.queueName">{{ w.queueName }}</a></td>
             <td class="text-truncate" :title="w.hostName ?? ''">{{ w.hostName ?? EMPTY }}</td>
             <td>{{ w.workerCount ?? EMPTY }}</td>
             <td><span :title="formatTime(w.lastHeartbeat)">{{ formatAge(w.lastHeartbeat) }}</span></td>
@@ -165,15 +165,14 @@ export const WorkersView = {
       <div v-if="d.cur" class="offcanvas-body" tabindex="0">
         <dl class="row">
           <kv l="Worker ID"><code class="small">{{ d.cur.workerId }}</code></kv>
-          <kv l="Queue">{{ d.cur.queueName }}</kv>
+          <kv l="Queue"><a v-bind="queueLink(d.cur.queueName, 'workers')">{{ d.cur.queueName }}</a></kv>
           <kv l="Host">{{ d.cur.hostName ?? EMPTY }}</kv>
           <kv l="Threads">{{ d.cur.workerCount ?? EMPTY }}</kv>
           <kv l="Started at">{{ formatTime(d.cur.startedAt, EMPTY) }}</kv>
           <kv l="Last heartbeat">{{ formatTime(d.cur.lastHeartbeat, EMPTY) }} <span class="text-muted ms-2">({{ formatAge(d.cur.lastHeartbeat) }})</span></kv>
           <kv l="Stale threshold">{{ d.cur.staleThresholdSecs }}s</kv>
-          <kv l="Health"><span :class="healthClass(d.cur)">{{ d.cur.health }}</span></kv>
           <kv l="Paused">{{ d.cur.paused ? 'Yes' : 'No' }}</kv>
-          <kv l="Metadata" wide><copy-block :text="formatJson(d.cur.metadata)"/></kv>
+          <kv v-if="d.cur.metadata != null" l="Metadata" wide><copy-block :text="formatJson(d.cur.metadata)"/></kv>
         </dl>
       </div>
     </drawer>

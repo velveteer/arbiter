@@ -230,10 +230,10 @@ const RL_SORT_KEYS = {
 
 const RL_COLS = [
   { key: 'prefix', label: 'Prefix', weight: 38, sort: 'prefix' },
-  { key: 'rate', label: 'Rate', weight: 12, sort: 'rate' },
-  { key: 'burst', label: 'Burst', weight: 8, sort: 'burst' },
-  { key: 'keys', label: 'Keys', weight: 8, sort: 'keys' },
-  { key: 'throttled', label: 'Throttled', weight: 10, sort: 'throttled' },
+  { key: 'rate', label: 'Rate', weight: 12, sort: 'rate', cls: 'num' },
+  { key: 'burst', label: 'Burst', weight: 8, sort: 'burst', cls: 'num' },
+  { key: 'keys', label: 'Keys', weight: 8, sort: 'keys', cls: 'num' },
+  { key: 'throttled', label: 'Throttled', weight: 10, sort: 'throttled', cls: 'num' },
   { key: 'fill', label: 'Avg fill', weight: 16, sort: 'fill' },
   { key: 'actions', label: 'Actions', weight: 8, cls: 'cell-actions' },
 ];
@@ -388,15 +388,15 @@ export const RateLimitsView = {
         title="Delete full buckets that had no use for the server's idle time" label="Prune idle buckets" confirm="Confirm prune" @fire="prune"/>
     </div>
     <div v-scroll-edges class="table-responsive" :aria-busy="P.view.loading" v-show="P.view.ready">
-      <table class="table table-hover table-sm sticky-head table-fixed">
+      <table class="table table-hover table-sm sticky-head table-fixed policy-table">
         <t-head :cols="RL_COLS" :sort="P.sort"/>
         <tbody>
           <tr v-for="p in P.sort.rows" :key="p.prefix" class="detail-row" v-row-open="[P.d, p]" :class="{ 'policy-warn': p.throttledCount > 0, 'table-active': P.d.is(p) }">
             <td class="text-break">{{ p.prefix }} <span v-if="overridden(p)" :class="tone('info')" class="badge ms-1">override</span></td>
-            <td>{{ rate(p) }}</td>
-            <td>{{ fmtNum(effMax(p)) }}</td>
-            <td>{{ p.bucketCount }}</td>
-            <td><rl-throttled :p="p"/></td>
+            <td class="num">{{ rate(p) }}</td>
+            <td class="num">{{ fmtNum(effMax(p)) }}</td>
+            <td class="num">{{ p.bucketCount }}</td>
+            <td class="num"><rl-throttled :p="p"/></td>
             <td><rl-fill :p="p"/></td>
             <td class="cell-actions"><action-menu row :detail="() => P.d.view(p)" v-slot="{ close }"><rl-menu :p="p" :close="close"/></action-menu></td>
           </tr>
@@ -411,7 +411,7 @@ export const RateLimitsView = {
         <action-menu v-if="P.d.cur" v-slot="{ close }"><rl-menu :p="P.d.cur" :close="close"/></action-menu>
       </template>
       <override-editor v-if="P.editing" :ctx="P" id-prefix="rl-" step="any"
-        note="Overrides take effect on the next consume. Uncheck a field to revert it to the declared default."/>
+        note="Overrides take effect on the next consume. Turn a field off to revert it to the declared default."/>
       <div v-else-if="P.d.cur" class="offcanvas-body" tabindex="0">
         <dl class="row">
           <kv l="Rate">{{ rate(P.d.cur) }}</kv>
@@ -477,9 +477,9 @@ const CC_SORT_KEYS = {
 
 const CC_COLS = [
   { key: 'prefix', label: 'Prefix', weight: 36, sort: 'prefix' },
-  { key: 'limit', label: 'Limit', weight: 12, sort: 'limit' },
-  { key: 'keys', label: 'Keys', weight: 10, sort: 'keys' },
-  { key: 'inFlight', label: 'In-flight', weight: 12, sort: 'inFlight' },
+  { key: 'limit', label: 'Limit', weight: 12, sort: 'limit', cls: 'num' },
+  { key: 'keys', label: 'Keys', weight: 10, sort: 'keys', cls: 'num' },
+  { key: 'inFlight', label: 'In-flight', weight: 12, sort: 'inFlight', cls: 'num' },
   { key: 'busiest', label: 'Busiest key', weight: 22, sort: 'busiest' },
   { key: 'actions', label: 'Actions', weight: 8, cls: 'cell-actions' },
 ];
@@ -536,14 +536,14 @@ export const ConcurrencyView = {
         title="Delete keys that hold no slot and have no live job" label="Prune keys" confirm="Confirm prune" @fire="prune"/>
     </div>
     <div v-scroll-edges class="table-responsive" :aria-busy="P.view.loading" v-show="P.view.ready">
-      <table class="table table-hover table-sm sticky-head table-fixed">
+      <table class="table table-hover table-sm sticky-head table-fixed policy-table">
         <t-head :cols="CC_COLS" :sort="P.sort"/>
         <tbody>
           <tr v-for="p in P.sort.rows" :key="p.prefix" class="detail-row" v-row-open="[P.d, p]" :class="{ 'policy-bad': saturated(p), 'table-active': P.d.is(p) }">
             <td class="text-break">{{ p.prefix }} <span v-if="p.overrideLimit != null" :class="tone('info')" class="badge ms-1">override</span></td>
-            <td>{{ effLimit(p) }}</td>
-            <td>{{ p.keyCount }}</td>
-            <td>{{ p.totalInFlight }}</td>
+            <td class="num">{{ effLimit(p) }}</td>
+            <td class="num">{{ p.keyCount }}</td>
+            <td class="num">{{ p.totalInFlight }}</td>
             <td><busiest :p="p"/></td>
             <td class="cell-actions">
               <action-menu row :detail="() => P.d.view(p)" v-slot="{ close }">
@@ -564,7 +564,7 @@ export const ConcurrencyView = {
         </action-menu>
       </template>
       <override-editor v-if="P.editing" :ctx="P" id-prefix="cc-" step="1"
-        note="A lower limit does not preempt in-flight jobs. It applies as they drain. Uncheck to revert to the declared default."/>
+        note="A lower limit does not preempt in-flight jobs. It applies as they drain. Turn it off to revert to the declared default."/>
       <div v-else-if="P.d.cur" class="offcanvas-body" tabindex="0">
         <dl class="row">
           <kv l="Limit per key">{{ effLimit(P.d.cur) }}</kv>

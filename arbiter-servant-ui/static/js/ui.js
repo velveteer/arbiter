@@ -345,7 +345,7 @@ export const Modal = {
               <div class="modal-body"><slot></slot></div>
               <div class="modal-footer">
                 <small class="alert alert-danger mb-0 inline-error me-auto" v-if="error">{{ error }}</small>
-                <button type="button" class="btn btn-secondary btn-sm" @click="close">{{ dismiss }}</button>
+                <button type="button" class="btn btn-outline-secondary btn-sm" @click="close">{{ dismiss }}</button>
                 <slot name="footer"></slot>
               </div>
             </div>
@@ -693,9 +693,9 @@ export const Pager = {
         <button class="btn btn-outline-secondary" :disabled="t.page === 1" @click="t.goTo(t.page - 1)">Prev</button>
         <button class="btn btn-outline-secondary" :disabled="t.page >= t.pages" @click="t.goTo(t.page + 1)">Next</button>
       </div>
-      <span v-if="bottom" class="text-muted small">Page {{ t.page }} of {{ t.pages }}</span>
+      <span v-if="bottom" class="text-muted small">Page {{ formatCount(t.page) }} of {{ formatCount(t.pages) }}</span>
       <template v-else>
-        <span class="text-muted small">{{ t.total }} {{ pluralize(t.total, one, many) }}<template v-if="t.pages > 1"> · page {{ t.page }} of {{ t.pages }}</template></span>
+        <span class="text-muted small">{{ formatCount(t.total) }} {{ pluralize(t.total, one, many) }}<template v-if="t.pages > 1"> · page {{ formatCount(t.page) }} of {{ formatCount(t.pages) }}</template></span>
         <input type="number" class="form-control form-control-sm page-jump" min="1" :max="t.pages" v-show="t.pages > 1"
           :placeholder="t.page" @keyup.enter="t.goTo($event.target.value); $event.target.value = ''" title="Jump to page" aria-label="Jump to page">
         <div class="btn-group btn-group-sm ms-auto">

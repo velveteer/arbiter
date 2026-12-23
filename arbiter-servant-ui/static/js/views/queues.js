@@ -2,8 +2,8 @@
 import { ref, shallowRef, computed } from '../../vendor/vue.esm-browser.prod.js';
 import { api } from '../api.js';
 import { TIMING } from '../config.js';
-import { BLOCKED_TITLE, READY_TITLE, WAITING_TITLE, formatCompact, pluralize, statusCount, waitingJobs, zeroClass } from '../format.js';
-import { toast } from '../store.js';
+import { BLOCKED_TITLE, READY_TITLE, WAITING_TITLE, formatCompact, pct, pluralize, statusCount, waitingJobs, zeroClass } from '../format.js';
+import { app, toast } from '../store.js';
 import { useArm, useBusy, useSort, useStored, useView } from '../use.js';
 /** @import { Schema } from '../../../types/client' */
 
@@ -65,6 +65,12 @@ const CARD_STATS = [
   ['throttled', 'throttled'],
 ];
 
+// Jobs wait and no live worker can claim them.
+const unserved = (r) => !r.workersLive && waitingJobs(r.stats) > 0;
+
+// The blocked share of the waiting jobs, for the split bar.
+const blockedShare = (r) => pct(r.stats.blockedJobs / waitingJobs(r.stats));
+
 const statusClass = (r, status) => {
   const n = statusCount(r.stats, status);
   return status === 'throttled' && n > 0 ? 'warn' : zeroClass(n);
@@ -99,7 +105,7 @@ export const QueueList = {
     const chosen = useStored('arb.queueView', '');
     // Until the reader picks one, a long queue list opens as a list.
     const mode = computed({
-      get: () => chosen.value || (rows.value.length > TIMING.queueListThreshold ? 'list' : 'cards'),
+      get: () => chosen.value || ((rows.value.length || app.queues.length) > TIMING.queueListThreshold ? 'list' : 'cards'),
       set: (v) => {
         chosen.value = v;
       },
@@ -139,6 +145,7 @@ export const QueueList = {
       );
 
     return {
+      names: computed(() => [...app.queues].sort()),
       rows,
       search,
       mode,
@@ -151,11 +158,13 @@ export const QueueList = {
       CARD_SORTS,
       CARD_STATS,
       statusClass,
+      unserved,
+      blockedShare,
     };
   },
   template: /* html */ `
     <load-error :view="view"/>
-    <div class="queue-toolbar" v-show="view.ready && rows.length">
+    <div class="queue-toolbar" v-show="view.ready && (rows.length || !view.loaded)">
       <refresh-control :view="view"/>
       <div class="queue-search">
         <svg class="queue-search-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -200,29 +209,42 @@ export const QueueList = {
     </div>
 
     <div class="queue-grid" v-if="view.ready && mode !== 'list'">
-      <div v-for="r in sort.rows" :key="r.queue" class="queue-card" :class="{ 'is-throttled': r.stats.throttledJobs > 0, 'is-paused': r.paused, 'is-failing': r.stats.dlqJobs > 0 }">
+      <template v-if="!view.loaded">
+        <div v-for="q in names" :key="q" class="queue-card is-loading">
+          <a class="queue-card-head" v-bind="queueLink(q)">
+            <span class="queue-card-name" :title="q">{{ q }}</span>
+            <span class="queue-card-arrow" aria-hidden="true">&rarr;</span>
+          </a>
+          <div aria-hidden="true"><span v-for="i in 4" :key="i" class="skeleton-bar"></span></div>
+        </div>
+      </template>
+      <div v-for="r in sort.rows" :key="r.queue" class="queue-card" :class="{ 'is-paused': r.paused, 'is-failing': r.stats.dlqJobs > 0 }">
         <a class="queue-card-head" v-bind="queueLink(r.queue)">
           <span class="queue-card-name" :title="r.queue">{{ r.queue }}</span>
           <span class="queue-card-arrow" aria-hidden="true">&rarr;</span>
         </a>
-        <div class="queue-card-flags">
-          <pause-badge :row="r"/>
-          <a v-if="r.stats.dlqJobs > 0" class="queue-card-dlq" v-bind="queueLink(r.queue, 'dlq')"
-            :title="'Open the dead-letter queue for ' + r.queue">{{ formatCompact(r.stats.dlqJobs) }} in DLQ</a>
-        </div>
         <div class="queue-card-body">
           <div class="queue-card-headline">
             <a class="queue-card-hero" v-bind="queueLink(r.queue, 'jobs', { status: 'ready' })">
               <span class="queue-card-ready" :class="zeroClass(waitingJobs(r.stats))">{{ formatCompact(waitingJobs(r.stats)) }}</span>
               <span class="queue-card-ready-label">waiting</span>
             </a>
+            <span class="queue-card-bar" aria-hidden="true">
+              <template v-if="waitingJobs(r.stats) > 0">
+                <span v-if="r.stats.readyJobs > 0" class="queue-card-bar-ready"></span>
+                <span v-if="r.stats.blockedJobs > 0" class="queue-card-bar-blocked" :style="{ width: blockedShare(r) + '%' }"></span>
+              </template>
+            </span>
             <span class="queue-card-split">
-              <span class="queue-card-split-ready" :title="READY_TITLE">
-                <span class="qc-val" :class="zeroClass(r.stats.readyJobs)">{{ formatCompact(r.stats.readyJobs) }}</span><span class="qc-lbl">ready</span>
-              </span>
-              <span class="queue-card-split-blocked" :class="zeroClass(r.stats.blockedJobs)" :title="BLOCKED_TITLE">
-                <span class="qc-val">{{ formatCompact(r.stats.blockedJobs) }}</span><span class="qc-lbl">blocked</span>
-              </span>
+              <template v-if="r.stats.blockedJobs > 0">
+                <span class="queue-card-split-ready" :title="READY_TITLE">
+                  <span class="qc-val" :class="zeroClass(r.stats.readyJobs)">{{ formatCompact(r.stats.readyJobs) }}</span><span class="qc-lbl">ready</span>
+                </span>
+                <span class="queue-card-split-blocked" :title="BLOCKED_TITLE">
+                  <span class="qc-val">{{ formatCompact(r.stats.blockedJobs) }}</span><span class="qc-lbl">blocked</span>
+                </span>
+              </template>
+              <span v-else class="qc-lbl" :title="BLOCKED_TITLE">none blocked</span>
             </span>
           </div>
           <div class="queue-card-stats">
@@ -243,6 +265,14 @@ export const QueueList = {
             </a>
           </div>
         </div>
+        <div class="queue-card-foot">
+          <a class="queue-card-workers" :class="{ 'is-unserved': unserved(r) }" v-bind="queueLink(r.queue, 'workers')"
+            :title="unserved(r) ? 'Jobs wait and no live worker serves this queue' : 'Show the workers for ' + r.queue"
+            >{{ r.workersLive ? formatCompact(r.workersLive) + ' ' + pluralize(r.workersLive, 'worker') : 'no workers' }}</a>
+          <pause-badge :row="r"/>
+          <a v-if="r.stats.dlqJobs > 0" class="queue-card-dlq" v-bind="queueLink(r.queue, 'dlq')"
+            :title="'Open the dead-letter queue for ' + r.queue">{{ formatCompact(r.stats.dlqJobs) }} in DLQ</a>
+        </div>
       </div>
     </div>
 
@@ -261,11 +291,13 @@ export const QueueList = {
             <td class="num"><a class="queue-row-num" :class="r.stats.dlqJobs > 0 ? 'bad' : 'is-zero'" v-bind="queueLink(r.queue, 'dlq')">{{ formatCompact(r.stats.dlqJobs) }}</a></td>
             <td class="num" :class="zeroClass(r.stats.oldestReadyAgeSeconds)">{{ formatDuration(r.stats.oldestReadyAgeSeconds) }}</td>
             <td class="num" :class="zeroClass(r.stats.oldestInFlightAgeSeconds)">{{ formatDuration(r.stats.oldestInFlightAgeSeconds) }}</td>
-            <td class="num" :class="zeroClass(r.workersLive)">{{ r.workersLive ?? 0 }}</td>
+            <td class="num"><a class="queue-row-num" :class="unserved(r) ? 'warn' : zeroClass(r.workersLive)" v-bind="queueLink(r.queue, 'workers')"
+              :title="unserved(r) ? 'Jobs wait and no live worker serves this queue' : null">{{ r.workersLive ?? 0 }}</a></td>
             <td><pause-badge :row="r" placeholder/></td>
           </tr>
           <tr v-if="!sort.rows.length && rows.length"><td :colspan="COLS.length" class="text-muted text-center">No queue matches that filter.</td></tr>
         </tbody>
+        <skeleton-rows :view="view" :span="COLS.length" :empty="false"/>
       </table>
     </div>
 

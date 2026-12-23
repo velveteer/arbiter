@@ -31,19 +31,19 @@ import { ancestors, fillAncestors, submitForm, useArm, useBusy, useColumns, useD
 // Header and cell order. weight is a share of the width among the columns shown.
 const COLS = [
   { key: 'select', label: '', weight: 3, required: true, narrow: false },
-  { key: 'id', label: 'ID', weight: 4, required: true, sort: 'id' },
+  { key: 'id', label: 'ID', weight: 5, required: true, sort: 'id' },
   { key: 'kind', label: 'Kind', weight: 8, autoHide: true, narrow: false },
   { key: 'payload', label: 'Payload', weight: 14 },
   { key: 'group', label: 'Group', weight: 7, autoHide: true, narrow: false, sort: 'group_key' },
   { key: 'parent', label: 'Parent', weight: 7, autoHide: true, narrow: false, sort: 'parent_id' },
   { key: 'children', label: 'Children', weight: 9, autoHide: true, narrow: false },
   { key: 'priority', label: 'Priority', weight: 8, autoHide: true, narrow: false, sort: 'priority' },
-  { key: 'attempts', label: 'Attempts', weight: 8, autoHide: true, narrow: false, sort: 'attempts' },
+  { key: 'attempts', label: 'Attempts', weight: 9, autoHide: true, narrow: false, sort: 'attempts' },
   { key: 'status', label: 'Status', weight: 7 },
   { key: 'inserted', label: 'Inserted', weight: 8, sort: 'inserted_at' },
   { key: 'visible', label: 'Visible', weight: 10, autoHide: true, narrow: false, sort: 'not_visible_until' },
   { key: 'gates', label: 'Gates', weight: 10, autoHide: true, narrow: false },
-  { key: 'actions', label: 'Actions', weight: 4, cls: 'cell-actions' },
+  { key: 'actions', label: 'Actions', weight: 7, cls: 'cell-actions' },
 ];
 
 const SORTS = ['id', 'priority', 'attempts', 'inserted_at', 'not_visible_until', 'group_key', 'parent_id', 'last_attempted_at'];
@@ -56,7 +56,10 @@ const TREE_SORTS = ['', 'id', 'inserted_at'];
 // The levels of indent the table draws. A deeper row stays at the cap.
 const TREE_CAP = 4;
 // The ID column's added weight per level of indent, about one guide column wide.
-const ID_WEIGHT_PER_LEVEL = 1.2;
+const ID_WEIGHT_PER_LEVEL = 1.7;
+// The ID column's base weight holds this many digits. Each further digit adds its own width.
+const ID_BASE_DIGITS = 4;
+const ID_WEIGHT_PER_DIGIT = 0.95;
 
 // Statuses a reschedule is refused for.
 /** @type {Schema<'JobStatus'>[]} */
@@ -216,11 +219,12 @@ export const JobsTab = {
       return out;
     });
 
-    // The ID column widens with the deepest open level. The guides never squeeze the id.
+    // The ID column widens with the deepest open level and the longest id, so neither squeezes the id.
     const anyParents = computed(() => mode.value === 'tree' && rows.value.some((j) => j._childCount > 0));
     const headCols = computed(() => {
       const deepest = rows.value.reduce((n, j) => Math.max(n, treeUnits(j._depth, TREE_CAP)), 0);
-      const extra = (deepest + (anyParents.value ? 1 : 0)) * ID_WEIGHT_PER_LEVEL;
+      const digits = rows.value.reduce((n, j) => (j._more ? n : Math.max(n, String(j.primaryKey).length)), ID_BASE_DIGITS);
+      const extra = (deepest + (anyParents.value ? 1 : 0)) * ID_WEIGHT_PER_LEVEL + (digits - ID_BASE_DIGITS) * ID_WEIGHT_PER_DIGIT;
       return cols.shown.map((c) => (c.key === 'id' ? { ...c, weight: c.weight + extra } : c));
     });
     const selectable = computed(() => rows.value.filter((j) => !j._more));
@@ -672,7 +676,7 @@ export const JobsTab = {
             </template>
           </tr>
         </tbody>
-        <skeleton-rows :view="view" :span="cols.shown.length" :empty="!rows.length">No jobs found.</skeleton-rows>
+        <skeleton-rows :view="view" :span="cols.shown.length" :empty="!rows.length">{{ t.filtered ? 'No jobs match these filters.' : 'No jobs found.' }}</skeleton-rows>
       </table>
     </div>
     <pager :t="t" :view="view" bottom/>
@@ -701,45 +705,54 @@ export const JobsTab = {
           </li>
         </ul>
         <job-tree v-if="showTree" :job="drawerRow"/>
-        <dl v-else class="row">
-          <kv l="Queue">{{ d.cur.queueName }}</kv>
-          <kv l="Status">{{ statusLabel(d.cur.status) || EMPTY }}</kv>
-          <kv l="Group key">{{ d.cur.groupKey || EMPTY }}</kv>
-          <kv l="Parent ID">{{ d.cur.parentId || EMPTY }}</kv>
-          <kv l="Suspended">{{ d.cur.suspended ? 'Yes' : 'No' }}</kv>
-          <kv l="Priority">{{ d.cur.priority }}</kv>
-          <kv l="Attempts">{{ d.cur.attempts }}</kv>
-          <kv l="Max attempts">{{ d.cur.maxAttempts ?? EMPTY }}</kv>
-          <kv l="Dedup key">{{ d.cur.dedupKey ? d.cur.dedupKey.key + ' (' + d.cur.dedupKey.strategy + (d.cur.dedupKey.windowSeconds ? ' ' + formatDuration(d.cur.dedupKey.windowSeconds) : '') + ')' : EMPTY }}</kv>
-          <kv v-for="[g, label, v] in [[d.cur.rateLimit, 'Rate limit', 'ratelimits'], [d.cur.concurrency, 'Concurrency', 'concurrency']]" :key="v" :l="label">
-            <a v-if="g" v-bind="policyLink(v, g.prefix)" class="font-monospace small" title="Open policy">{{ gateLabel(g) }}</a>
-            <template v-else>{{ EMPTY }}</template>
-          </kv>
-          <kv l="Inserted at">{{ formatTime(d.cur.insertedAt, EMPTY) }}</kv>
-          <kv l="Updated at">{{ formatTime(d.cur.updatedAt, EMPTY) }}</kv>
-          <kv l="Last attempt">{{ formatTime(d.cur.lastAttemptedAt, EMPTY) }}</kv>
-          <kv l="Visible at">{{ formatTime(d.cur.notVisibleUntil, EMPTY) }}</kv>
-          <kv l="Claimed by">
-            <span v-if="d.cur.claimedBy" class="d-flex flex-column align-items-start gap-1">
-              <code class="small">{{ d.cur.claimedBy }}</code>
-              <a class="drill-link" :href="workerUrl(d.cur.claimedBy)" @click="workerJobs($event, d.cur.claimedBy)" title="Every job this worker holds">siblings &rarr;</a>
-            </span>
-            <template v-else>{{ EMPTY }}</template>
-          </kv>
-          <kv l="Claim seq">{{ d.cur.claimSeq ?? EMPTY }}</kv>
-          <kv l="Archive for">{{ d.cur.archiveFor ? formatDuration(d.cur.archiveFor) : EMPTY }}</kv>
-          <kv l="Backoff">{{ backoffLabel(d.cur.backoff) }}</kv>
-          <kv l="Trace">
-            <copy-block v-if="d.cur.traceparent" class="font-monospace small" :text="d.cur.traceparent + (d.cur.tracestate ? '\\n' + d.cur.tracestate : '')"/>
-            <template v-else>{{ EMPTY }}</template>
-          </kv>
-          <kv v-if="d.cur.parentState != null" l="Child results" wide><copy-block :text="formatJson(d.cur.parentState)"/></kv>
-          <kv l="Last error" wide>
-            <copy-block v-if="d.cur.lastError" :text="d.cur.lastError"/>
-            <template v-else>{{ EMPTY }}</template>
-          </kv>
-          <kv l="Payload" wide><copy-block :text="formatJson(d.cur.payload)"/></kv>
-        </dl>
+        <template v-else>
+          <dl class="row">
+            <kv v-if="d.cur.lastError" l="Last error" wide><copy-block :text="d.cur.lastError"/></kv>
+            <kv l="Payload" wide><copy-block :text="formatJson(d.cur.payload)"/></kv>
+            <kv v-if="d.cur.parentState != null" l="Child results" wide><copy-block :text="formatJson(d.cur.parentState)"/></kv>
+          </dl>
+          <h3 class="drawer-section">Job</h3>
+          <dl class="row">
+            <kv l="Queue">{{ d.cur.queueName }}</kv>
+            <kv v-if="d.cur.kind" l="Kind">{{ d.cur.kind }}</kv>
+            <kv v-if="d.cur.groupKey" l="Group key">{{ d.cur.groupKey }}</kv>
+            <kv v-if="d.cur.parentId" l="Parent ID">{{ d.cur.parentId }}</kv>
+            <kv l="Priority">{{ d.cur.priority }}</kv>
+            <kv v-if="d.cur.dedupKey" l="Dedup key">{{ d.cur.dedupKey.key + ' (' + d.cur.dedupKey.strategy + (d.cur.dedupKey.windowSeconds ? ' ' + formatDuration(d.cur.dedupKey.windowSeconds) : '') + ')' }}</kv>
+            <kv v-if="d.cur.traceparent" l="Trace">
+              <copy-block class="font-monospace small" :text="d.cur.traceparent + (d.cur.tracestate ? '\\n' + d.cur.tracestate : '')"/>
+            </kv>
+          </dl>
+          <h3 class="drawer-section">Timing</h3>
+          <dl class="row">
+            <kv l="Inserted at">{{ formatTime(d.cur.insertedAt, EMPTY) }}</kv>
+            <kv v-if="d.cur.updatedAt" l="Updated at">{{ formatTime(d.cur.updatedAt) }}</kv>
+            <kv v-if="d.cur.lastAttemptedAt" l="Last attempt">{{ formatTime(d.cur.lastAttemptedAt) }}</kv>
+            <kv v-if="d.cur.notVisibleUntil" l="Visible at">{{ formatTime(d.cur.notVisibleUntil) }}</kv>
+            <kv v-if="d.cur.archiveFor" l="Archive for">{{ formatDuration(d.cur.archiveFor) }}</kv>
+          </dl>
+          <h3 class="drawer-section">Claim</h3>
+          <dl class="row">
+            <kv l="Attempts">{{ d.cur.attempts }}</kv>
+            <kv v-if="d.cur.maxAttempts != null" l="Max attempts">{{ d.cur.maxAttempts }}</kv>
+            <kv v-if="d.cur.backoff" l="Backoff">{{ backoffLabel(d.cur.backoff) }}</kv>
+            <kv v-if="d.cur.claimedBy" l="Claimed by">
+              <span class="d-flex flex-column align-items-start gap-1">
+                <code class="small">{{ d.cur.claimedBy }}</code>
+                <a class="drill-link" :href="workerUrl(d.cur.claimedBy)" @click="workerJobs($event, d.cur.claimedBy)" title="Every job this worker holds">siblings &rarr;</a>
+              </span>
+            </kv>
+            <kv v-if="d.cur.claimSeq != null" l="Claim seq">{{ d.cur.claimSeq }}</kv>
+          </dl>
+          <template v-if="d.cur.rateLimit || d.cur.concurrency">
+            <h3 class="drawer-section">Policy</h3>
+            <dl class="row">
+              <template v-for="[g, label, v] in [[d.cur.rateLimit, 'Rate limit', 'ratelimits'], [d.cur.concurrency, 'Concurrency', 'concurrency']]" :key="v">
+                <kv v-if="g" :l="label"><a v-bind="policyLink(v, g.prefix)" class="font-monospace small" title="Open policy">{{ gateLabel(g) }}</a></kv>
+              </template>
+            </dl>
+          </template>
+        </template>
       </div>
     </drawer>
 

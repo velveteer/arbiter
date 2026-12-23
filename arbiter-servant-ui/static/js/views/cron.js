@@ -53,16 +53,16 @@ const SORT_KEYS = {
 };
 
 const COLS = [
-  { key: 'name', label: 'Name', weight: 11, sort: 'name' },
-  { key: 'queue', label: 'Queue', weight: 10, sort: 'queue', global: true },
-  { key: 'expression', label: 'Expression', weight: 17 },
-  { key: 'overlap', label: 'Overlap policy', weight: 9, sort: 'overlap' },
-  { key: 'timezone', label: 'Timezone', weight: 10, sort: 'timezone' },
-  { key: 'enabled', label: 'Enabled', weight: 5, sort: 'enabled' },
-  { key: 'nextRun', label: 'Next run', weight: 12, sort: 'nextRun' },
-  { key: 'lastFired', label: 'Last fired', weight: 11, sort: 'lastFired' },
-  { key: 'lastChecked', label: 'Last checked', weight: 10, sort: 'lastChecked' },
-  { key: 'actions', label: 'Actions', weight: 5, cls: 'cell-actions' },
+  { key: 'name', label: 'Name', weight: 10, sort: 'name' },
+  { key: 'queue', label: 'Queue', weight: 12, sort: 'queue', global: true },
+  { key: 'expression', label: 'Expression', weight: 15 },
+  { key: 'overlap', label: 'Overlap', weight: 9, sort: 'overlap' },
+  { key: 'timezone', label: 'Timezone', weight: 9, sort: 'timezone' },
+  { key: 'enabled', label: 'Enabled', weight: 7, sort: 'enabled' },
+  { key: 'nextRun', label: 'Next run', weight: 10, sort: 'nextRun' },
+  { key: 'lastFired', label: 'Last fired', weight: 9, sort: 'lastFired' },
+  { key: 'lastChecked', label: 'Last checked', weight: 12, sort: 'lastChecked' },
+  { key: 'actions', label: 'Actions', weight: 7, cls: 'cell-actions' },
 ];
 
 // Suggestions only. The server refuses a zone it cannot resolve.
@@ -242,7 +242,7 @@ export const CronView = {
         <tbody>
           <tr v-for="s in sort.rows" :key="s.name" class="detail-row" v-row-open="[d, s]">
             <td class="text-truncate" :title="s.name">{{ s.name }}</td>
-            <td v-if="global" class="text-truncate"><a v-bind="queueLink(s.queueName)" :title="'Open ' + s.queueName">{{ s.queueName }}</a></td>
+            <td v-if="global" class="text-truncate"><a class="queue-row-name" v-bind="queueLink(s.queueName)" :title="'Open ' + s.queueName">{{ s.queueName }}</a></td>
             <td>
               <div class="d-flex flex-column">
                 <div class="d-flex flex-wrap align-items-center gap-1">
@@ -286,7 +286,7 @@ export const CronView = {
         <action-menu v-if="d.cur" :disabled="busy.has(d.cur.name)" v-slot="{ close }"><cron-menu :s="d.cur" :close="close"/></action-menu>
       </template>
       <div v-if="edit.on" class="offcanvas-body drawer-edit arb-edit" tabindex="0">
-        <p class="edit-note">Overrides take effect on the next tick. Uncheck a field to revert it to the declared default.</p>
+        <p class="edit-note">Overrides take effect on the next tick. Turn a field off to revert it to the declared default.</p>
         <div class="edit-field">
           <div class="form-check form-switch">
             <input class="form-check-input" type="checkbox" id="cronExprOn" v-model="edit.exprOn">
@@ -321,13 +321,12 @@ export const CronView = {
       </div>
       <div v-else-if="d.cur" class="offcanvas-body" tabindex="0">
         <dl class="row">
-          <kv l="Queue">{{ d.cur.queueName }}</kv>
+          <kv l="Queue"><a v-bind="queueLink(d.cur.queueName)">{{ d.cur.queueName }}</a></kv>
           <kv l="Expression"><span class="font-monospace small">{{ expression(d.cur) }}</span></kv>
           <kv l="Runs">{{ describe(expression(d.cur)) || EMPTY }}</kv>
-          <kv l="Declared expression"><span class="font-monospace small">{{ d.cur.defaultExpression }}</span></kv>
+          <kv v-if="overridden(d.cur, 'overrideExpression')" l="Declared expression"><span class="font-monospace small">{{ d.cur.defaultExpression }}</span></kv>
           <kv l="Overlap policy">{{ overlapLabel(overlap(d.cur)) }}</kv>
           <kv l="Timezone">{{ timezone(d.cur) }}</kv>
-          <kv l="Enabled">{{ d.cur.enabled ? 'Yes' : 'No' }}</kv>
           <kv l="Last fired">{{ formatTime(lastFired(d.cur).at, 'Never') }}</kv>
           <kv l="Next run"><span :title="formatTime(d.cur.nextRunAt)"><tick>{{ nextRun(d.cur) }}</tick></span></kv>
           <kv l="Last checked">{{ formatTime(d.cur.lastCheckedAt, 'Never') }}</kv>

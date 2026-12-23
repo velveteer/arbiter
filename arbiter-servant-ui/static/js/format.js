@@ -68,6 +68,13 @@ export function formatCompact(n) {
   return n == null ? EMPTY : compactFmt.format(n);
 }
 
+const countFmt = new Intl.NumberFormat('en');
+
+// Every digit, grouped: 1,284,567.
+export function formatCount(n) {
+  return n == null ? EMPTY : countFmt.format(n);
+}
+
 // Pass an explicit plural where an added "s" is wrong.
 export function pluralize(n, one, many) {
   return n === 1 ? one : many || one + 's';
@@ -252,12 +259,12 @@ const STATUS_COUNTS = {
 export const tone = (color) => `bg-${color}-subtle text-${color}-emphasis`;
 
 const STATUS_BADGES = {
-  suspended: tone('warning'),
+  suspended: tone('info'),
   cancelled: tone('dark'),
   in_flight: tone('primary'),
   backoff: tone('danger'),
   scheduled: tone('secondary'),
-  throttled: tone('info'),
+  throttled: tone('warning'),
   exhausted: tone('danger'),
   ready: tone('success'),
   blocked: 'blocked-badge',

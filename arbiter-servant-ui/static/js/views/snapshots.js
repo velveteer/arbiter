@@ -13,7 +13,6 @@ const DLQ = {
   many: 'DLQ entries',
   id: 'dlqPrimaryKey',
   title: 'DLQ entry',
-  idLabel: 'DLQ ID',
   cols: [
     { key: 'select', label: '', weight: 4, required: true, narrow: false },
     { key: 'id', label: 'DLQ ID', weight: 7, narrow: false, sort: 'id' },
@@ -50,6 +49,7 @@ const DLQ = {
   bulkSend: { label: 'Retry selected', confirm: 'Confirm retry ' },
   bulkDelNote: 'A deleted DLQ entry is gone for good. It cannot be retried.',
   empty: 'No DLQ entries.',
+  noMatch: 'No DLQ entries match these filters.',
 };
 
 const ARCHIVE = {
@@ -58,15 +58,14 @@ const ARCHIVE = {
   many: 'archived jobs',
   id: 'archivePrimaryKey',
   title: 'Archived job',
-  idLabel: 'Archive ID',
   cols: [
     { key: 'select', label: '', weight: 4, required: true, narrow: false },
-    { key: 'id', label: 'Archive ID', weight: 6, narrow: false, sort: 'id' },
+    { key: 'id', label: 'Archive ID', weight: 8, narrow: false, sort: 'id' },
     { key: 'jobid', label: 'Job ID', weight: 6, sort: 'job_id' },
     { key: 'parent', label: 'Parent', weight: 6, narrow: false, sort: 'parent_id' },
     { key: 'group', label: 'Group', weight: 8, narrow: false, sort: 'group_key' },
     { key: 'kind', label: 'Kind', weight: 8, autoHide: true, narrow: false },
-    { key: 'payload', label: 'Payload', weight: 18 },
+    { key: 'payload', label: 'Payload', weight: 16 },
     { key: 'result', label: 'Result', weight: 7, narrow: false },
     { key: 'inserted', label: 'Inserted', weight: 12, narrow: false, sort: 'inserted_at' },
     { key: 'completed', label: 'Completed', weight: 12, sort: 'completed_at' },
@@ -95,6 +94,7 @@ const ARCHIVE = {
   bulkSend: { label: 'Re-enqueue selected', confirm: 'Confirm re-enqueue ' },
   bulkDelNote: 'A deleted archived job is gone for good. It cannot be re-enqueued.',
   empty: 'No archived jobs.',
+  noMatch: 'No archived jobs match these filters.',
 };
 
 // Row actions, shared by the row menu and the drawer header.
@@ -337,7 +337,7 @@ function snapshotTab(cfg) {
               </td>
             </tr>
           </tbody>
-          <skeleton-rows :view="view" :span="cols.shown.length" :empty="!rows.length">{{ cfg.empty }}</skeleton-rows>
+          <skeleton-rows :view="view" :span="cols.shown.length" :empty="!rows.length">{{ t.filtered ? cfg.noMatch : cfg.empty }}</skeleton-rows>
         </table>
       </div>
       <pager :t="t" :view="view" bottom/>
@@ -359,21 +359,24 @@ function snapshotTab(cfg) {
         </div>
         <div v-else-if="d.cur" class="offcanvas-body" tabindex="0">
           <dl class="row">
-            <kv :l="cfg.idLabel">{{ id(d.cur) }}</kv>
-            <kv l="Inserted at">{{ formatTime(d.cur.jobSnapshot?.insertedAt, EMPTY) }}</kv>
-            <kv v-if="d.cur.failedAt" l="Failed at">{{ formatTime(d.cur.failedAt, EMPTY) }}</kv>
-            <kv v-if="d.cur.completedAt" l="Completed at">{{ formatTime(d.cur.completedAt, EMPTY) }}</kv>
-            <kv l="Original job ID">{{ d.cur.jobSnapshot?.primaryKey }}</kv>
-            <kv l="Parent ID">{{ d.cur.jobSnapshot?.parentId || EMPTY }}</kv>
-            <kv l="Group key">{{ d.cur.jobSnapshot?.groupKey || EMPTY }}</kv>
-            <kv l="Attempts">{{ d.cur.jobSnapshot?.attempts }}</kv>
-            <kv v-if="cfg.tab === 'dlq'" l="Last error" wide>
-              <copy-block v-if="d.cur.jobSnapshot?.lastError" :text="d.cur.jobSnapshot.lastError"/>
-              <template v-else>{{ EMPTY }}</template>
-            </kv>
+            <kv v-if="cfg.tab === 'dlq' && d.cur.jobSnapshot?.lastError" l="Last error" wide><copy-block :text="d.cur.jobSnapshot.lastError"/></kv>
+            <kv v-if="d.cur.result != null" l="Result" wide><copy-block :text="formatJson(d.cur.result)"/></kv>
             <kv l="Payload" wide><copy-block :text="formatJson(d.cur.jobSnapshot?.payload)"/></kv>
             <kv v-if="d.cur.jobSnapshot?.parentState != null" l="Child results" wide><copy-block :text="formatJson(d.cur.jobSnapshot.parentState)"/></kv>
-            <kv v-if="d.cur.result != null" l="Result" wide><copy-block :text="formatJson(d.cur.result)"/></kv>
+          </dl>
+          <h3 class="drawer-section">Job</h3>
+          <dl class="row">
+            <kv l="Original job ID">{{ d.cur.jobSnapshot?.primaryKey }}</kv>
+            <kv v-if="d.cur.jobSnapshot?.kind" l="Kind">{{ d.cur.jobSnapshot.kind }}</kv>
+            <kv v-if="d.cur.jobSnapshot?.groupKey" l="Group key">{{ d.cur.jobSnapshot.groupKey }}</kv>
+            <kv v-if="d.cur.jobSnapshot?.parentId" l="Parent ID">{{ d.cur.jobSnapshot.parentId }}</kv>
+            <kv l="Attempts">{{ d.cur.jobSnapshot?.attempts }}</kv>
+          </dl>
+          <h3 class="drawer-section">Timing</h3>
+          <dl class="row">
+            <kv l="Inserted at">{{ formatTime(d.cur.jobSnapshot?.insertedAt, EMPTY) }}</kv>
+            <kv v-if="d.cur.failedAt" l="Failed at">{{ formatTime(d.cur.failedAt) }}</kv>
+            <kv v-if="d.cur.completedAt" l="Completed at">{{ formatTime(d.cur.completedAt) }}</kv>
           </dl>
         </div>
       </drawer>
