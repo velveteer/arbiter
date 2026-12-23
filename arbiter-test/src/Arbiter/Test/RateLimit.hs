@@ -479,7 +479,7 @@ rateLimitSpec runM = do
     admitted <- claim env
     length admitted `shouldBe` 3
     -- Reset wakes the deferred jobs.
-    _ <- runM env (HL.resetRateLimitBuckets "rl")
+    _ <- runM env (HL.resetRateLimitBuckets rlPolicy)
     afterReset <- claim env
     length afterReset `shouldBe` 3
 
@@ -497,7 +497,7 @@ rateLimitSpec runM = do
       enqueue env (replicate 3 (job "resetscope"))
       kept <- claim env
       length kept `shouldBe` 3
-      _ <- runM env (HL.resetRateLimitBuckets "other")
+      _ <- runM env (HL.resetRateLimitBuckets (tokenBucket "other" 3 2))
       remaining <- listToMaybe . map tokens <$> runM env (Admin.listRateLimitBuckets "rl" 100 0)
       remaining `shouldBe` Just 0
 
@@ -515,7 +515,7 @@ rateLimitSpec runM = do
           []
     claimed <- claim env
     length claimed `shouldBe` 1
-    _ <- runM env (HL.resetRateLimitBuckets "rl")
+    _ <- runM env (HL.resetRateLimitBuckets rlPolicy)
     reclaimed <- claim env
     length reclaimed `shouldBe` 0
 

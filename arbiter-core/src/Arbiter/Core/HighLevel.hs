@@ -93,7 +93,11 @@ import Data.UUID.Types (UUID)
 import GHC.TypeLits (KnownSymbol)
 import UnliftIO (MonadUnliftIO)
 
-import Arbiter.Core.Admin (updateConcurrencyPolicyOverrides, updateRateLimitPolicyOverrides)
+import Arbiter.Core.Admin
+  ( resetRateLimitBucketsByPrefix
+  , updateConcurrencyPolicyOverrides
+  , updateRateLimitPolicyOverrides
+  )
 import Arbiter.Core.Admission (AdmissionPolicy (..))
 import Arbiter.Core.Concurrency.Spec (ConcurrencyPolicy (..))
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
@@ -216,6 +220,9 @@ claimNextVisibleJobsBatched batchSize maxBatches timeout =
 -- running. Either way the claim is over. Returns 1, or 0 for a job that is gone, was
 -- already acked or reclaimed, or whose lapsed claim was voided by a later claim in its
 -- group or by a suspend.
+--
+-- Pass only a job that you claimed. A job from a lookup or an 'Arbiter.Core.Admin' list is
+-- deleted without a run, even while a worker runs it. To delete a job, use 'cancelJob'.
 ackJob
   :: forall payload m
    . (MonadArbiter m)
@@ -386,17 +393,15 @@ addRateLimitTokens key amount =
   withDbTransaction $ onRegistry $ \schemaName queues ->
     Ops.addRateLimitTokens schemaName key amount *> Ops.wakeThrottledJobsForKey schemaName queues key
 
--- | Reset every bucket for a prefix to full and wake its throttled jobs. Returns
+-- | Reset every bucket of a policy to full and wake its throttled jobs. Returns
 -- the number of buckets reset. A manual (0-refill) policy plus a cron calling this
 -- at the boundary is a fixed window.
 resetRateLimitBuckets
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => Text
+  => RateLimitPolicy
   -> m Int64
-resetRateLimitBuckets prefix =
-  withDbTransaction $ onRegistry $ \schemaName queues ->
-    Ops.resetRateLimitBuckets schemaName prefix <* Ops.wakeThrottledJobs schemaName queues prefix
+resetRateLimitBuckets = resetRateLimitBucketsByPrefix . policyPrefixOf
 
 -- | Override a policy with this shape, until it is cleared. Returns rows affected.
 setRateLimit :: (MonadArbiter m, RegistryTables (RegistryOf m)) => RateLimitPolicy -> m Int64

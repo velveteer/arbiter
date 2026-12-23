@@ -99,6 +99,7 @@ module Arbiter.Core.Admin
   , rateLimitPolicyExists
   , updateRateLimitPolicyOverrides
   , listRateLimitBuckets
+  , resetRateLimitBucketsByPrefix
   , pruneRateLimitBuckets
 
     -- * Concurrency policies
@@ -205,6 +206,17 @@ updateRateLimitPolicyOverrides prefix upd = onRegistry $ \schemaName queues -> d
   -- Wake after the override commits.
   when (affected > 0) $ void $ Ops.wakeThrottledJobs schemaName queues prefix
   pure affected
+
+-- | 'Arbiter.Core.HighLevel.resetRateLimitBuckets' for a policy named by its prefix. An
+-- unknown prefix resets nothing.
+resetRateLimitBucketsByPrefix
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  => Text
+  -> m Int64
+resetRateLimitBucketsByPrefix prefix =
+  withDbTransaction $ onRegistry $ \schemaName queues ->
+    Ops.resetRateLimitBuckets schemaName prefix <* Ops.wakeThrottledJobs schemaName queues prefix
 
 -- | List every concurrency policy with its default\/override limit and live key and
 -- in-flight aggregates.

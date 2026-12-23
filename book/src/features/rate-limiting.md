@@ -25,7 +25,7 @@ api = RateLimitPolicy {policyPrefix = "api", policyMax = 50, policyRefill = 10, 
 
 -- Daily quota: no refill, reset by a cron at midnight
 daily = RateLimitPolicy {policyPrefix = "daily", policyMax = 1000, policyRefill = 0, policyInterval = 86400}
-void $ resetRateLimitBuckets (policyPrefixOf daily)
+void $ resetRateLimitBuckets daily
 
 -- Buckets survive a crash (unlogged by default, slower when durable)
 Mig.runMigrationsForRegistryOrThrow (Proxy @AppRegistry) connStr "arbiter"

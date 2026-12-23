@@ -1450,7 +1450,7 @@ resetRateLimitBucketsHandler
 resetRateLimitBucketsHandler config prefix =
   invalidating (rateLimitPoliciesCache config) $
     RateLimitResetResponse
-      <$> orNotFound config rateLimitPolicyNotFound (onRateLimitPolicy prefix (HL.resetRateLimitBuckets prefix))
+      <$> orNotFound config rateLimitPolicyNotFound (onRateLimitPolicy prefix (Admin.resetRateLimitBucketsByPrefix prefix))
 
 -- | Run an action for a rate-limit policy. 'Nothing' for an unknown prefix.
 onRateLimitPolicy :: (MonadArbiter m) => Text -> m a -> m (Maybe a)
