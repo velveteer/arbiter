@@ -141,7 +141,7 @@ lockOrderSpec run schema table withConn reset = do
       withinSecs 30 (claimsSideBySide @sm beforeReservation groupOf run schema table withConn reset)
     it ("a claim after a write in its transaction passes over held " <> kind <> " jobs") $
       withinSecs 30 (claimAfterWrite @sm groupOf run schema table withConn reset)
-  it "a claim looks at the jobs of only the groups that it needs" $
+  it "a claim looks at only the groups that it needs" $
     withinSecs 30 (claimReadsFewGroups @sm run schema table reset)
   it "a batch clear that waits on each of its locks does not deadlock with a holder of its job" $
     withinSecs 30 (clearLockOrder @sm run schema table withConn reset)
@@ -755,8 +755,8 @@ claimsSideBySide pause groupOf run schema table withConn reset = do
           decode = jobRowCodec table :: MA.RowCodec (Job.StoredJob SMPayload)
        in map primaryKey <$> MA.executeQuery (mkQuery (map pausing (qPieces claim)) (qParams claim) decode)
 
--- | A claim over many more groups than it asks for. It reads the jobs of a few groups, also
--- when the planner has no statistics and sorts the groups.
+-- | A claim over many more groups than it asks for. It reads a few groups and their jobs, also
+-- when the planner has no statistics.
 claimReadsFewGroups
   :: forall sm
    . (ArbiterC sm)
@@ -768,22 +768,25 @@ claimReadsFewGroups
 claimReadsFewGroups run schema table reset = do
   reset
   void (run (HL.insertJobsBatch_ [smJob (Just (T.pack (show n))) "sm many groups" | n <- [1 .. groupCount]]))
-  (claimed, scans) <- run . withDbTransaction $ do
-    before <- jobScans
+  (claimed, jobScans, groupReads) <- run . withDbTransaction $ do
+    scansBefore <- jobScanCount
+    readsBefore <- groupReadCount
     jobs <- HL.claimNextVisibleJobs sideClaimSize 60 :: sm [JobRead SMPayload]
-    after <- jobScans
-    pure (length jobs, sum after - sum before)
+    scansAfter <- jobScanCount
+    readsAfter <- groupReadCount
+    pure (length jobs, scansAfter - scansBefore, readsAfter - readsBefore)
   claimed `shouldBe` sideClaimSize
-  scans `shouldSatisfy` (< fromIntegral groupCount)
+  jobScans `shouldSatisfy` (< fromIntegral groupCount)
+  groupReads `shouldSatisfy` (< fromIntegral groupCount)
   where
-    groupCount = 2000 :: Int
-    jobScans :: sm [Int64]
-    jobScans =
-      MA.executeQuery . rows (col "scans" CInt8) $
+    groupCount = 10_000 :: Int
+    jobScanCount = statistic "idx_scan" (jobQueueTable schema table)
+    groupReadCount = statistic "seq_tup_read + idx_tup_fetch" (jobQueueGroupsTable schema table)
+    statistic :: Text -> Text -> sm Int64
+    statistic counter tbl =
+      fmap sum . MA.executeQuery . rows (col "counted" CInt8) $
         mkQuery
-          [ Lit
-              ("SELECT idx_scan AS scans FROM pg_stat_xact_user_tables WHERE relid = '" <> jobQueueTable schema table <> "'::regclass")
-          ]
+          [Lit ("SELECT " <> counter <> " AS counted FROM pg_stat_xact_user_tables WHERE relid = '" <> tbl <> "'::regclass")]
           []
           (pure ())
 

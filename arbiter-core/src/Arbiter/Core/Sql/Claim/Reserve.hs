@@ -16,8 +16,9 @@ import NeatInterpolation (text)
 import Arbiter.Core.Sql.Cte (Cte, materialized)
 import Arbiter.Core.SqlLiterals (textLiteral)
 
--- | The claim's snapshot, a recent full transaction id, from which 'busyPred' widens the
--- 32-bit ids on rows, and the claim's own transaction id if it has one.
+-- | The claim's snapshot, a recent full transaction id with its age, and the claim's own
+-- transaction id if it has one. Rows hold only the low half of an id. 'busyPred' finds the
+-- full id from the difference in age.
 xidEpoch :: Cte
 xidEpoch =
   materialized
@@ -25,6 +26,7 @@ xidEpoch =
     [text|
       SELECT pg_current_snapshot() AS snapshot,
              pg_snapshot_xmax(pg_current_snapshot())::text::bigint AS recent_xid,
+             age(pg_snapshot_xmax(pg_current_snapshot())::xid) AS recent_age,
              pg_current_xact_id_if_assigned()::text::bigint AS own_xid
     |]
 
@@ -48,7 +50,7 @@ busyPred :: Text -> Text
 busyPred alias =
   [text|
     COALESCE(CASE WHEN ${alias}.xmax <> '0'::xid AND ${alias}.xmax <> ${alias}.xmin THEN (
-      SELECT CASE WHEN marked.full_xid >= 3 AND (marked.own_xid IS NOT NULL OR age(marked.xid) > 0)
+      SELECT CASE WHEN marked.full_xid > 0 AND (marked.own_xid IS NOT NULL OR age(marked.xid) > 0)
                   THEN marked.full_xid IS DISTINCT FROM marked.own_xid
                        AND CASE WHEN pg_visible_in_snapshot(marked.full_xid::text::xid8, marked.snapshot)
                                 THEN pg_xact_status(marked.full_xid::text::xid8) = 'in progress'
@@ -56,8 +58,7 @@ busyPred alias =
              END
       FROM (
         SELECT mark.xid, epoch.own_xid, epoch.snapshot,
-               epoch.recent_xid - 2147483648
-                 + ((mark.xid::text::bigint - epoch.recent_xid + 2147483648) & 4294967295) AS full_xid
+               epoch.recent_xid + epoch.recent_age - age(mark.xid) AS full_xid
         FROM (SELECT ${alias}.xmax AS xid) mark
         CROSS JOIN xid_epoch epoch
       ) marked

@@ -126,8 +126,12 @@ freeGroups ClaimShape {admission, jobs, keyCounts, concPolicies} ordered =
         (["xmin", "xmax"] <> mwhen gated ["concurrency_key", "claimed_by"])
         "1"
 
--- | The group summaries that match @found@, in @order@, with no other checks. OFFSET 0 keeps
--- the sort here, so a plan that sorts does not first run the other filters for each group.
+-- | The group summaries that match @found@, in @order@, with no other checks. So a plan that
+-- sorts does not first run the other filters for each group.
+--
+-- The limit is NULL, which is no limit. The planner cannot see its value, and then expects to
+-- read only the first rows. That favors an index in order over a sort of every group, also with
+-- old statistics.
 orderedGroups :: Text -> Text -> Text -> Text
 orderedGroups groups found order =
   [text|
@@ -136,7 +140,7 @@ orderedGroups groups found order =
     FROM ${groups} ordered
     WHERE ${found} AND ordered.job_count > 0
     ORDER BY ${order}
-    OFFSET 0
+    LIMIT (SELECT NULL::bigint)
   |]
 
 -- | A group's claimable rows in claim order: the two index-served head runs,
