@@ -30,10 +30,13 @@ import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Dedup (DedupKey (IgnoreDuplicate), maxWindowSeconds)
 import Arbiter.Core.Job.TraceContext (toTraceContext)
 import Arbiter.Core.Job.Types
-  ( JobRead
+  ( Job
+  , JobId (..)
+  , JobRead
   , JobStatus
   , PayloadKeys (PayloadKeys)
   , Stored
+  , StoredJob
   , jobStatusToText
   )
 import Arbiter.Core.Job.Types.Internal (JobRecord (Job))
@@ -60,6 +63,7 @@ import Data.HashMap.Strict.InsOrd qualified as InsOrd
 import Data.HashSet.InsOrd qualified as InsOrdSet
 import Data.Int (Int32, Int64)
 import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.OpenApi
   ( Definitions
@@ -578,10 +582,10 @@ admissionKeySchema mkKey name =
 -- | Fields written by the 'JobRead' encoder. The record
 -- constructor checks their types and order. Reconstruct the trace context and
 -- payload keys from their flattened fields. The encoder derives @isRollup@.
-jobFields :: forall payload. (ToSchema payload) => Fields (JobRead payload)
+jobFields :: forall payload queue. (ToSchema payload) => Fields (Job payload (JobId queue) Text UTCTime PayloadKeys)
 jobFields =
   Job
-    <$> prop @Int64 "primaryKey"
+    <$> (JobId <$> prop @Int64 "primaryKey")
     <*> payloadProp @payload "payload"
     <*> prop @Text "queueName"
     <*> opt @Text "groupKey"
@@ -594,7 +598,7 @@ jobFields =
     <*> opt @UTCTime "notVisibleUntil"
     <*> opt @DedupKey "dedupKey"
     <*> opt @Int32 "maxAttempts"
-    <*> opt @Int64 "parentId"
+    <*> (fmap JobId <$> opt @Int64 "parentId")
     <*> opt @Value "parentState"
     <*> (toTraceContext <$> opt @Text "traceparent" <*> opt @Text "tracestate")
     <*> prop @Bool "suspended"
@@ -613,15 +617,15 @@ jobFields =
 instance (ToSchema payload) => ToSchema (Stored payload) where
   declareNamedSchema _ = declareNamedSchema (Proxy @payload)
 
-instance (ToSchema payload) => ToSchema (JobRead payload) where
-  declareNamedSchema _ = carrying @payload $ closedSchema "Job" (jobFields @payload)
+instance (ToSchema payload, Typeable queue) => ToSchema (Job payload (JobId queue) Text UTCTime PayloadKeys) where
+  declareNamedSchema _ = carrying @payload $ closedSchema "Job" (jobFields @payload @payload)
 
 instance (ToSchema payload) => ToSchema (ApiJobWithStatus payload) where
   declareNamedSchema _ =
     carrying @payload $
       closedSchema
         "JobWithStatus"
-        (jobFields @payload <* prop @JobStatus "status")
+        (jobFields @payload @payload <* prop @JobStatus "status")
 
 instance (ToSchema payload) => ToSchema (ApiJobWrite payload) where
   declareNamedSchema _ =
@@ -642,16 +646,16 @@ instance (ToSchema payload) => ToSchema (DLQ.DLQJob payload) where
     carrying @payload
       $ closedSchema "DLQEntry"
       $ DLQ.DLQJob
-        <$> prop @Int64 "dlqPrimaryKey"
+        <$> (DLQ.DLQId <$> prop @Int64 "dlqPrimaryKey")
         <*> prop @UTCTime "failedAt"
-        <*> prop @(JobRead payload) "jobSnapshot"
+        <*> prop @(StoredJob payload) "jobSnapshot"
 
 instance (ToSchema payload) => ToSchema (Archive.ArchiveJob payload) where
   declareNamedSchema _ =
     carrying @payload
       $ closedSchema "ArchiveEntry"
       $ Archive.ArchiveJob
-        <$> prop @Int64 "archivePrimaryKey"
+        <$> (Archive.ArchiveId <$> prop @Int64 "archivePrimaryKey")
         <*> prop @UTCTime "completedAt"
         <*> prop @(JobRead payload) "jobSnapshot"
         <*> opt @Value "result"
@@ -910,9 +914,9 @@ instance (ToSchema payload) => ToSchema (JobsResponse payload) where
       $ closedSchema "JobsResponse"
       $ JobsResponse @payload
         <$> pageFields
-        <*> prop @(Map Int64 Int64) "childCounts"
-        <*> prop @[Int64] "pausedParents"
-        <*> prop @(Map Int64 Int64) "dlqChildCounts"
+        <*> (Map.mapKeysMonotonic JobId <$> prop @(Map Int64 Int64) "childCounts")
+        <*> (map JobId <$> prop @[Int64] "pausedParents")
+        <*> (Map.mapKeysMonotonic JobId <$> prop @(Map Int64 Int64) "dlqChildCounts")
 
 instance (ToSchema payload) => ToSchema (JobResponse (JobRead payload)) where
   declareNamedSchema = carrying @payload . renamed "JobResponse"
@@ -930,7 +934,7 @@ instance (ToSchema payload) => ToSchema (BatchInsertResponse payload) where
   declareNamedSchema = carrying @payload . renamed "BatchInsertResponse"
 
 instance (ToSchema payload) => ToSchema (DLQResponse payload) where
-  declareNamedSchema _ = carrying @payload $ closedSchema "DLQResponse" (pageFields @(DLQ.DLQJob (Stored payload)))
+  declareNamedSchema _ = carrying @payload $ closedSchema "DLQResponse" (pageFields @(DLQ.DLQJob payload))
 
 instance (ToSchema payload) => ToSchema (ArchiveResponse payload) where
   declareNamedSchema _ = carrying @payload $ closedSchema "ArchiveResponse" (pageFields @(Archive.ArchiveJob (Stored payload)))

@@ -9,6 +9,7 @@ module Arbiter.Test.StateMachine.LockOrder
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Id (DLQId (..), JobId (..))
 import Arbiter.Core.Job.Schema (jobQueueGroupsTable, jobQueueTable)
 import Arbiter.Core.Job.Types (JobRead, primaryKey, setNotVisibleUntil)
 import Arbiter.Core.Job.Types qualified as Job
@@ -38,6 +39,7 @@ import Test.Hspec
 import UnliftIO (tryAny)
 import UnliftIO.Async (async, link, mapConcurrently_, wait, withAsync)
 
+import Arbiter.Test.Ids (jobKey)
 import Arbiter.Test.Poll (bumpRef)
 import Arbiter.Test.Setup (execute_, toQuery)
 import Arbiter.Test.StateMachine.Actions
@@ -104,7 +106,7 @@ lockOrderSpec run schema table withConn reset = do
       ( \job -> do
           holder <- maybe (liftIO (throwIO (userError "the claimed job names no holder"))) pure (Job.claimedBy job)
           deleted <- Ops.deleteCancelledJobs schema table (Ops.HeldBy holder [job])
-          liftIO (deleted `shouldBe` [primaryKey job])
+          liftIO (deleted `shouldBe` [jobKey job])
       )
       run
       schema
@@ -379,7 +381,7 @@ respawnDLQDeleteLockOrder run schema table withConn reset = do
   void (run (HL.moveToDLQ "sm dlq" failed))
   void (run (HL.ackJob done))
   [parent] <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
-  dlqId <- lookupDlqId schema table withConn (primaryKey failed)
+  dlqId <- lookupDlqId schema table withConn (jobKey failed)
   held <- newEmptyMVar
   release <- newEmptyMVar
   let holder = withConn $ \conn -> do
@@ -388,14 +390,14 @@ respawnDLQDeleteLockOrder run schema table withConn reset = do
           ( PG.query
               conn
               (toQuery ("SELECT 1 FROM " <> jobQueueTable schema table <> " WHERE id = ? FOR UPDATE"))
-              (Only (primaryKey parent))
+              (Only (jobKey parent))
               :: IO [Only Int]
           )
         putMVar held ()
         takeMVar release
         PG.commit conn
       spawner = tryAny (run (void (HL.spawnChildren parent (smChildren Nothing "sm respawn" 1))))
-      deleter = tryAny (run (void (Admin.deleteDLQJob @SMPayload dlqId)))
+      deleter = tryAny (run (void (Admin.deleteDLQJob @SMPayload (DLQId dlqId))))
   withAsync holder $ \holding -> do
     link holding
     takeMVar held
@@ -424,7 +426,7 @@ retryDLQDeleteLockOrder run schema table withConn reset = do
   [failed, done] <- run (HL.claimNextVisibleJobs 2 60) :: IO [JobRead SMPayload]
   void (run (HL.moveToDLQ "sm dlq" failed))
   void (run (HL.ackJob done))
-  dlqId <- lookupDlqId schema table withConn (primaryKey failed)
+  dlqId <- lookupDlqId schema table withConn (jobKey failed)
   held <- newEmptyMVar
   release <- newEmptyMVar
   let holder = withConn $ \conn -> do
@@ -438,8 +440,8 @@ retryDLQDeleteLockOrder run schema table withConn reset = do
         putMVar held ()
         takeMVar release
         PG.commit conn
-      deleter = tryAny (run (void (Admin.deleteDLQJob @SMPayload dlqId)))
-      retrier = tryAny (run (void (Admin.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload)))))
+      deleter = tryAny (run (void (Admin.deleteDLQJob @SMPayload (DLQId dlqId))))
+      retrier = tryAny (run (void (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload)))))
   withAsync holder $ \holding -> do
     link holding
     takeMVar held
@@ -470,7 +472,7 @@ retryDLQCancelLockOrder run schema table withConn reset = do
   [failed, live] <-
     sortOn (isJust . smConcSlot . Job.payload) <$> (run (HL.claimNextVisibleJobs 2 60) :: IO [JobRead SMPayload])
   void (run (HL.moveToDLQ "sm dlq" failed))
-  dlqId <- lookupDlqId schema table withConn (primaryKey failed)
+  dlqId <- lookupDlqId schema table withConn (jobKey failed)
   held <- newEmptyMVar
   release <- newEmptyMVar
   let holder = withConn $ \conn -> do
@@ -480,7 +482,7 @@ retryDLQCancelLockOrder run schema table withConn reset = do
         takeMVar release
         PG.commit conn
       canceller = tryAny (run (void (HL.cancelJobCascade @SMPayload (primaryKey live))))
-      retrier = tryAny (run (void (Admin.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload)))))
+      retrier = tryAny (run (void (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload)))))
   withAsync holder $ \holding -> do
     link holding
     takeMVar held
@@ -517,7 +519,7 @@ spawnDeadlockGuard run schema table withConn reset = do
       actorB =
         replicateM_ rounds
           $ watch
-          $ run (claimToDLQ @sm >> onRandomRollupParent @sm schema table withConn (void . HL.cancelJobCascade @SMPayload))
+          $ run (claimToDLQ @sm >> onRandomRollupParent @sm schema table withConn (void . HL.cancelJobCascade @SMPayload . JobId))
   mapConcurrently_ id [actorA, actorB]
   -- A saturated run commits a few hundred spawns. Refuse a run that raced itself idle.
   readIORef spawns >>= (`shouldSatisfy` (>= rounds `div` 2))

@@ -15,7 +15,8 @@ processCharge job = do
 
 -- transactionalWorkerConfig: throw, with throwRetryable, throwRetryableAfter or throwPermanent
 processExport conn job = do
-  -- Upstream not ready: try again in a minute without spending an attempt
+  -- Upstream not ready: try again in a minute without spending an attempt.
+  -- For a grouped job, throwRetryableAfter keeps the group's order.
   ready <- liftIO $ upstreamReady (Arb.payload job)
   unless ready (Arb.throwNackAfter 60)
   runExport conn job

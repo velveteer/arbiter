@@ -37,7 +37,7 @@ import UnliftIO (tryAny)
 import Arbiter.Core.Codec (jobRowCodec)
 import Arbiter.Core.Concurrency.Spec (HasConcurrency, concurrencyFor)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobPayload, JobRead, Stored, groupKey, mapPayload)
+import Arbiter.Core.Job.Types (JobPayload, JobRead, StoredJob, groupKey)
 import Arbiter.Core.Job.Types qualified as JT
 import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
@@ -51,16 +51,16 @@ import Arbiter.Core.Sql.Claim qualified as Claim
 import Arbiter.Core.Sql.Query qualified as Q
 
 -- | A claimed row its payload type rejected, with the decode error.
-type RejectedRow payload = (JobRead (Stored payload), Text)
+type RejectedRow payload = (StoredJob payload, Text)
 
 -- | Split the rows a claim holds into decoded jobs and rejected rows. The caller
 -- dead-letters the rejected rows with 'deadLetterRejected'.
 decodeClaimed
   :: forall payload
    . (JobPayload payload)
-  => [JobRead (Stored Value)]
+  => [StoredJob Value]
   -> ([JobRead payload], [RejectedRow payload])
-decodeClaimed = swap . partitionEithers . map (decodeOne . mapPayload coerce)
+decodeClaimed = swap . partitionEithers . map (decodeOne . coerce)
   where
     decodeOne row = first (row,) (decodeRow row)
 
@@ -173,7 +173,7 @@ chunksOfNE size = unfoldr (fmap split . NE.nonEmpty) . toList
 data JobStatements = JobStatements
   { claimBatchSize :: Int
   -- ^ Jobs per claim batch.
-  , claimFor :: Int -> Q.Query (JobRead (Stored Value))
+  , claimFor :: Int -> Q.Query (StoredJob Value)
   -- ^ The claim at a capacity, with this pool's claimant bound.
   , claimableWork :: Q.Query Bool
   -- ^ Whether the queue holds work a claim could take.

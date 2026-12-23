@@ -83,11 +83,12 @@ import Arbiter.Core.CronSchedule (CronScheduleRow (..), overlapPolicyFromText)
 import Arbiter.Core.Job.Dedup (dedupFromParts)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
-  , JobRead
+  , JobId (..)
   , JobWrite
   , PayloadColumns (..)
   , PayloadKeys (..)
   , Stored
+  , StoredJob
   , TraceContext (..)
   , dedupParts
   , defaultMaxAttempts
@@ -286,14 +287,14 @@ data JobWriteSource payload = JobWriteSource
 type JobCodec a = Codec (JobWriteSource Value) a
 
 -- | Main-table codec over a 'JobWriteSource'.
-jobCodec :: Text -> Codec (JobWriteSource payload) (JobRead (Stored stored))
+jobCodec :: Text -> Codec (JobWriteSource payload) (StoredJob stored)
 jobCodec = jobCodecWith "id"
 
 -- | 'jobCodec' with an explicit primary-key column.
-jobCodecWith :: Text -> Text -> Codec (JobWriteSource payload) (JobRead (Stored stored))
+jobCodecWith :: Text -> Text -> Codec (JobWriteSource payload) (StoredJob stored)
 jobCodecWith idColumn queueName =
   Job
-    <$> ro (col idColumn CInt8)
+    <$> (JobId <$> ro (col idColumn CInt8))
     <*> ro (col "payload" CStored)
     <*> pure queueName
     <*> lmap (JT.groupKey . sourceJob) (rwN "group_key" CText)
@@ -306,7 +307,7 @@ jobCodecWith idColumn queueName =
     <*> lmap (JT.notVisibleUntil . sourceJob) (rwN "not_visible_until" CTimestamptz)
     <*> dedupCodec
     <*> lmap (Just . max minMaxAttempts . fromMaybe defaultMaxAttempts . JT.maxAttempts . sourceJob) (rwN "max_attempts" CInt4)
-    <*> lmap sourceParentId (rwN "parent_id" CInt8)
+    <*> (fmap JobId <$> lmap sourceParentId (rwN "parent_id" CInt8))
     <*> lmap sourceParentState (rwN "parent_state" CJsonb)
     <*> traceCodec
     <*> lmap sourceSuspended (rw "suspended" CBool)
@@ -317,8 +318,8 @@ jobCodecWith idColumn queueName =
     <*> lmap (\source -> (sourceEncoded source, sourceColumns source)) payloadWriteCodec
 
 -- | Decoder for a main-table job row.
-jobRowCodec :: forall payload. Text -> RowCodec (JobRead (Stored payload))
-jobRowCodec queueName = cDecode (jobCodec queueName :: JobCodec (JobRead (Stored payload)))
+jobRowCodec :: forall payload. Text -> RowCodec (StoredJob payload)
+jobRowCodec queueName = cDecode (jobCodec queueName :: JobCodec (StoredJob payload))
 
 traceCodec :: Codec (JobWriteSource payload) (Maybe TraceContext)
 traceCodec =
@@ -362,22 +363,22 @@ prefixedKeyCodec keyCol prefixCol ctor keyOf prefixOf =
 
 -- | Writable job column names, in insert order.
 writeColumnNames :: [Text]
-writeColumnNames = map fst (cColumns (jobCodec "" :: JobCodec (JobRead (Stored Value))))
+writeColumnNames = map fst (cColumns (jobCodec "" :: JobCodec (StoredJob Value)))
 
 -- | Envelope codec for the DLQ/archive tables: @id@, a timestamp column, and the job snapshot (@job_id@ for @id@).
-jobEnvelopeCodec :: forall payload. Text -> Text -> RowCodec (Int64, UTCTime, JobRead (Stored payload))
+jobEnvelopeCodec :: forall payload. Text -> Text -> RowCodec (Int64, UTCTime, StoredJob payload)
 jobEnvelopeCodec tsColumn queueName =
   (,,)
     <$> col "id" CInt8
     <*> col tsColumn CTimestamptz
-    <*> cDecode (jobCodecWith "job_id" queueName :: JobCodec (JobRead (Stored payload)))
+    <*> cDecode (jobCodecWith "job_id" queueName :: JobCodec (StoredJob payload))
 
 -- | DLQ envelope. The shared job snapshot plus its DLQ id and failure time.
-dlqRowCodec :: Text -> RowCodec (Int64, UTCTime, JobRead (Stored payload))
+dlqRowCodec :: Text -> RowCodec (Int64, UTCTime, StoredJob payload)
 dlqRowCodec = jobEnvelopeCodec "failed_at"
 
 -- | Archive envelope. The shared job snapshot plus the @result@ a completed root job stored.
-archiveRowCodec :: Text -> RowCodec (Int64, UTCTime, JobRead (Stored payload), Maybe Value)
+archiveRowCodec :: Text -> RowCodec (Int64, UTCTime, StoredJob payload, Maybe Value)
 archiveRowCodec queueName =
   (\(envelopeId, completed, job) result -> (envelopeId, completed, job, result))
     <$> jobEnvelopeCodec "completed_at" queueName

@@ -2,13 +2,16 @@
 
 ```haskell
 import Arbiter.Core.Admin qualified as Admin
+import Arbiter.Core.Job.Archive qualified as Archive
 
 -- An acked job is deleted. Keep invoices a week to audit or re-send.
 invoice = Arb.defaultJob (SendInvoice orderId)
   & Arb.setArchiveFor (Just (Arb.dayRetention * 7))  -- seconds
 
--- re-send one from the archive as a fresh job
-resent <- Admin.reEnqueueFromArchive @InvoicePayload archiveId
+-- Re-send archived invoices as fresh jobs
+entries <- Admin.listArchiveJobs @InvoicePayload 50 0  -- limit, offset
+for_ entries $ \entry ->
+  Admin.reEnqueueFromArchive (Archive.archivePrimaryKey entry)
 ```
 
 - A root's entry holds the handler's [result](results.md). The reaper deletes it when `archiveFor` runs out.

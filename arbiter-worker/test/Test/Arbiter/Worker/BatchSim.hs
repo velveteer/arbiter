@@ -16,7 +16,6 @@ import Arbiter.Core.Exceptions
   , TreeCancelException (..)
   )
 import Arbiter.Core.HighLevel (SetVisibilityResult (..))
-import Arbiter.Core.Job.Types (JobId)
 import Arbiter.Core.Operations (cancelTokenBump)
 import Control.Concurrent.Class.MonadSTM (TVar, atomically, newTVarIO, readTVarIO, stateTVar)
 import Control.Monad (unless, when)
@@ -27,6 +26,7 @@ import Control.Monad.Class.MonadTime.SI (DiffTime, Time (..), addTime, getCurren
 import Control.Monad.Class.MonadTimer.SI (threadDelay)
 import Control.Monad.IOSim (IOSim)
 import Data.Foldable (for_, toList)
+import Data.Int (Int64)
 import Data.List (mapAccumL, partition)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Map.Strict (Map)
@@ -88,14 +88,14 @@ data Row = Row
 
 -- | A claimed job as this worker sees it: the row id and the claim token it holds.
 data Job = Job
-  { jobId :: JobId
+  { jobId :: Int64
   , jobSeq :: Int
   , jobAttempt :: Int
   -- ^ The attempt count this worker read at claim time.
   }
   deriving stock (Eq, Show)
 
-type Rows s = TVar (IOSim s) (Map JobId Row)
+type Rows s = TVar (IOSim s) (Map Int64 Row)
 
 -- | A row write: this worker's, or the reaper's sweep.
 data Op = Acked | Retried | Dlqed | Released | Deleted | Flagged | Swept | Spawned
@@ -104,9 +104,9 @@ data Op = Acked | Retried | Dlqed | Released | Deleted | Flagged | Swept | Spawn
 -- | An outside actor's move.
 data Move
   = -- | A force-cancel: flag a live claim and bump its token, delete the rest, notify the holder.
-    Flag JobId
+    Flag Int64
   | -- | Another worker claims the row after its lease lapsed.
-    Steal JobId
+    Steal Int64
   | -- | The reaper deletes flagged rows whose lease lapsed.
     Sweep
   deriving stock (Eq, Show)
@@ -124,13 +124,13 @@ data Ending = Returned | Threw String | Escaped String
   deriving stock (Eq, Show)
 
 data Event
-  = Reported JobId Kind Time
-  | ClaimReported JobId Time
-  | Landed JobId Op Time
+  = Reported Int64 Kind Time
+  | ClaimReported Int64 Time
+  | Landed Int64 Op Time
   | Acted Move Time
   | Ended Ending Time
-  | Issued [JobId] Time
-  | Logged [JobId] Text Time
+  | Issued [Int64] Time
+  | Logged [Int64] Text Time
   deriving stock (Eq, Show)
 
 -- | The retry delay the model writes. The lifecycle only reports it.
@@ -173,7 +173,7 @@ horizon :: DiffTime
 horizon = 30
 
 -- | A statement over the rows, at a time.
-type Statement a = Time -> Map JobId Row -> (a, Map JobId Row)
+type Statement a = Time -> Map Int64 Row -> (a, Map Int64 Row)
 
 -- | Run a statement over the rows. The write lands after the latency, at once.
 statement :: Rows s -> Statement a -> IOSim s a
@@ -253,7 +253,7 @@ deleteCancelledRow job _ rows = case Map.lookup (jobId job) rows of
   _ -> (False, rows)
 
 -- | The heartbeat's reading of a row.
-extendRow :: Job -> Statement SetVisibilityResult
+extendRow :: Job -> Statement (SetVisibilityResult Int64)
 extendRow job now rows = case Map.lookup (jobId job) rows of
   Nothing -> (JobGone (jobId job), rows)
   Just row
@@ -264,14 +264,14 @@ extendRow job now rows = case Map.lookup (jobId job) rows of
         (VisibilityExtended (jobId job), Map.insert (jobId job) row {rowLease = Just (addTime leaseTimeout now)} rows)
 
 -- | The heartbeat's one statement over a batch.
-extendRows :: [Job] -> Statement [SetVisibilityResult]
+extendRows :: [Job] -> Statement [SetVisibilityResult Int64]
 extendRows jobs now table =
   let step acc job = let (result, acc') = extendRow job now acc in (acc', result)
       (table', results) = mapAccumL step table jobs
    in (results, table')
 
 -- | A force-cancel over one row. The holder to notify, and the op that landed.
-flagRow :: JobId -> Statement (Maybe Holder, Maybe Op)
+flagRow :: Int64 -> Statement (Maybe Holder, Maybe Op)
 flagRow job now rows = case Map.lookup job rows of
   Just row
     | isJust (rowHolder row)
@@ -284,11 +284,11 @@ flagRow job now rows = case Map.lookup job rows of
 
 -- | A tree or branch cancel. The batch is one tree, and the cancel deletes every row in
 -- it, held or not.
-cancelTreeRows :: Statement [JobId]
+cancelTreeRows :: Statement [Int64]
 cancelTreeRows _ rows = (Map.keys rows, Map.empty)
 
 -- | One job's failure write: the outcome it reports and the ops that landed.
-failWrite :: Failure -> Job -> Statement (Either Text FailureOutcome, [(JobId, Op)])
+failWrite :: Failure -> Job -> Statement (Either Text FailureOutcome, [(Int64, Op)])
 failWrite (_, kind) job now rows
   | cancelsTree kind =
       let (deleted, rows') = cancelTreeRows now rows
@@ -302,7 +302,7 @@ failWrite (_, kind) job now rows
        in ((if landed then Right outcome else Left reason, [(jobId job, op) | landed]), rows')
 
 -- | The whole failure write, as the one transaction the pool runs for it.
-failWrites :: Failure -> [Job] -> [Job] -> Statement ([(Job, Either Text FailureOutcome)], [(JobId, Op)])
+failWrites :: Failure -> [Job] -> [Job] -> Statement ([(Job, Either Text FailureOutcome)], [(Int64, Op)])
 failWrites failure unhandled unowned now rows =
   let (rows', failed) = mapAccumL onFail rows unhandled
       (rows'', cancelled) = mapAccumL onCancel rows' unowned
@@ -316,13 +316,13 @@ failWrites failure unhandled unowned now rows =
    in ((map fst failed, landings), rows'')
 
 -- | The reaper's pass: delete every flagged row whose lease lapsed.
-sweepRows :: Statement [JobId]
+sweepRows :: Statement [Int64]
 sweepRows now rows = (Map.keys swept, rows `Map.difference` swept)
   where
     swept = Map.filter (\row -> rowFlagged row && not (rowSuspended row) && maybe True (<= now) (rowLease row)) rows
 
 -- | Another worker's claim, once the lease lapsed.
-stealRow :: JobId -> Statement Bool
+stealRow :: Int64 -> Statement Bool
 stealRow job now rows = case Map.lookup job rows of
   Just row
     | not (rowFlagged row)
@@ -351,7 +351,7 @@ landing rows recorder op run job = do
   done <$ when done (recorder (Landed (jobId job) op))
 
 -- | 'landing' over jobs, as the one statement the pool issues for them.
-landedIds :: Rows s -> Recorder s Event -> Op -> (Job -> Statement Bool) -> [Job] -> IOSim s (Set.Set JobId)
+landedIds :: Rows s -> Recorder s Event -> Op -> (Job -> Statement Bool) -> [Job] -> IOSim s (Set.Set Int64)
 landedIds rows recorder op run jobs = do
   landed <- statement rows bulk
   for_ landed $ \job -> recorder (Landed (jobId job) op)
@@ -562,7 +562,7 @@ thrownException jobs = \case
 
 -- | Run a plan: claim the rows, run the batch as the pool does, let the actors
 -- move, and wait past everything.
-runPlan :: Plan -> IOSim s (Plan, [Event], Map JobId Row)
+runPlan :: Plan -> IOSim s (Plan, [Event], Map Int64 Row)
 runPlan plan = do
   exploreRaces
   (recorder, readEvents) <- newRecorder
@@ -652,28 +652,28 @@ modeFor rows recorder jobs plan = case planSingle plan of
 -- ---------------------------------------------------------------------------
 
 -- | A plan, the events its run logged, and the rows it left.
-type Result = (Plan, [Event], Map JobId Row)
+type Result = (Plan, [Event], Map Int64 Row)
 
-jobsOf :: Plan -> [JobId]
+jobsOf :: Plan -> [Int64]
 jobsOf plan = [fromIntegral index | index <- [1 .. planJobs plan]]
 
 batchThrew :: [Event] -> Bool
 batchThrew events = not (null [() | Ended (Threw _) _ <- events])
 
 -- | The terminal hooks fired for a job, with their log indexes.
-reportedKinds :: [Event] -> JobId -> [(Int, Kind)]
+reportedKinds :: [Event] -> Int64 -> [(Int, Kind)]
 reportedKinds events job = [(index, kind) | (index, Reported j kind _) <- zip [0 :: Int ..] events, j == job]
 
-landedOp :: [Event] -> JobId -> Op -> Bool
+landedOp :: [Event] -> Int64 -> Op -> Bool
 landedOp events job op = not (null [() | Landed j o _ <- events, j == job, o == op])
 
 -- | The lifecycle logged @message@ against the job.
-loggedFor :: [Event] -> JobId -> Text -> Bool
+loggedFor :: [Event] -> Int64 -> Text -> Bool
 loggedFor events job message = not (null [() | Logged ids m _ <- events, job `elem` ids, m == message])
 
 -- | The handler returned and left the job unsettled. The lifecycle keeps the
 -- claim and lets the lease lapse.
-unfinalized :: [Event] -> JobId -> Bool
+unfinalized :: [Event] -> Int64 -> Bool
 unfinalized events job = not (batchThrew events) && null (reportedKinds events job) && not (landedOp events job Released)
 
 judgePlan :: Result -> Property
@@ -929,7 +929,7 @@ spec = describe "Batch simulation" $ do
       (runPlan <$> genPlan)
 
 -- | A job's claim hook as 'Nothing', its terminal report as its kind.
-hookOf :: Event -> Maybe (JobId, Maybe Kind)
+hookOf :: Event -> Maybe (Int64, Maybe Kind)
 hookOf = \case
   ClaimReported j _ -> Just (j, Nothing)
   Reported j kind _ -> Just (j, Just kind)

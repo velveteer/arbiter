@@ -38,7 +38,6 @@ import Arbiter.Core.Exceptions
   , displayEx
   , namedJobIds
   )
-import Arbiter.Core.Job.Types (JobId)
 import Control.Applicative ((<|>))
 import Control.Concurrent.Class.MonadSTM
   ( MonadSTM
@@ -54,6 +53,7 @@ import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (Exception (..), MonadCatch (..), MonadMask (..), MonadThrow (..), SomeException)
 import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime, MonadTime (..), UTCTime)
 import Data.Foldable (toList, traverse_)
+import Data.Int (Int64)
 import Data.List (partition, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
@@ -108,7 +108,7 @@ data FailureOutcome
   | -- | Moved to the DLQ.
     DeadLettered
   | -- | Deleted by a tree or branch cancel.
-    TreeCancelled [JobId]
+    TreeCancelled [Int64]
   deriving stock (Eq, Show)
 
 -- | Batch statements and hooks. Callbacks use the handler's context and join
@@ -128,9 +128,9 @@ data Effects n ctx job kids stored = Effects
   , effectFailAll :: ctx -> Failure -> [job] -> [job] -> n [(job, Either Text FailureOutcome)]
   -- ^ Write the failures of the jobs left unfinalized, and cancel the jobs held
   -- elsewhere when the failure cancels a tree, in one transaction.
-  , effectDeleteCancelled :: ctx -> [job] -> n (Set JobId)
+  , effectDeleteCancelled :: ctx -> [job] -> n (Set Int64)
   -- ^ Delete the jobs a force-cancel flagged. The ids deleted.
-  , effectRelease :: ctx -> Maybe NominalDiffTime -> [job] -> n (Set JobId)
+  , effectRelease :: ctx -> Maybe NominalDiffTime -> [job] -> n (Set Int64)
   -- ^ Hand back the attempt the claim consumed, parking the jobs for the delay when
   -- there is one. The ids released.
   , effectSpawn :: ctx -> job -> kids -> n ()
@@ -172,15 +172,15 @@ data Callbacks n ctx job kids stored = Callbacks
 
 -- | Batch settlement progress.
 data Progress n = Progress
-  { progressHandled :: !(Set JobId)
+  { progressHandled :: !(Set Int64)
   -- ^ Jobs whose outcome has been recorded.
-  , progressUnowned :: !(Set JobId)
+  , progressUnowned :: !(Set Int64)
   -- ^ Jobs a batch ack found under another claim.
-  , progressCancelled :: !(Set JobId)
+  , progressCancelled :: !(Set Int64)
   -- ^ Jobs a force-cancel accounted for.
-  , progressClaimed :: !(Set JobId)
+  , progressClaimed :: !(Set Int64)
   -- ^ Jobs whose claim report fired.
-  , progressReported :: !(Set JobId)
+  , progressReported :: !(Set Int64)
   -- ^ Jobs whose terminal report fired.
   , progressDeferred :: !(Maybe (n ()))
   -- ^ The hooks of a settle a signal can interrupt.
@@ -189,7 +189,7 @@ data Progress n = Progress
 -- | Finalization state shared by the handler and the force-cancel finalizer, with
 -- the batch's job key and start time.
 data Handoff n job = Handoff
-  { handoffKey :: job -> JobId
+  { handoffKey :: job -> Int64
   , handoffStart :: UTCTime
   , handoffVar :: TVar n (Progress n)
   }
@@ -241,7 +241,7 @@ record :: (MonadSTM n) => Handoff n job -> Settled job -> n ()
 record handoff = alterProgress handoff . recorded handoff
 
 -- | Whether a set of job ids names this job.
-hasIdIn :: Handoff n job -> Set JobId -> job -> Bool
+hasIdIn :: Handoff n job -> Set Int64 -> job -> Bool
 hasIdIn handoff ids job = Set.member (handoffKey handoff job) ids
 
 -- | Sort jobs by descending id for consistent row-lock ordering.
@@ -249,7 +249,7 @@ byIdDesc :: Handoff n job -> (job -> Bool) -> NonEmpty job -> [job]
 byIdDesc handoff keep = sortOn (Down . handoffKey handoff) . filter keep . toList
 
 -- | Jobs in the batch by membership in one of the recorded sets.
-jobsBy :: (MonadSTM n) => Handoff n job -> (Progress n -> Set JobId) -> (Bool -> Bool) -> NonEmpty job -> n [job]
+jobsBy :: (MonadSTM n) => Handoff n job -> (Progress n -> Set Int64) -> (Bool -> Bool) -> NonEmpty job -> n [job]
 jobsBy handoff recordedSet member jobs = do
   progress <- readProgress handoff
   pure (byIdDesc handoff (member . hasIdIn handoff (recordedSet progress)) jobs)
@@ -263,7 +263,7 @@ unownedJobs :: (MonadSTM n) => Handoff n job -> NonEmpty job -> n [job]
 unownedJobs handoff = jobsBy handoff progressUnowned id
 
 -- | Record force-cancelled jobs and return all recorded ids.
-recordCancelled :: (MonadSTM n) => Handoff n job -> Set JobId -> n (Set JobId)
+recordCancelled :: (MonadSTM n) => Handoff n job -> Set Int64 -> n (Set Int64)
 recordCancelled handoff ids =
   onProgress handoff $ \progress ->
     let cancelled = progressCancelled progress <> ids
@@ -399,7 +399,7 @@ settleTransaction run startTime job transaction =
 -- | Mark a job in one of the progress sets. Whether it was unmarked.
 markOnce
   :: (MonadSTM n)
-  => Handoff n job -> (Progress n -> Set JobId) -> (Set JobId -> Progress n -> Progress n) -> job -> n Bool
+  => Handoff n job -> (Progress n -> Set Int64) -> (Set Int64 -> Progress n -> Progress n) -> job -> n Bool
 markOnce handoff get put job = onProgress handoff $ \progress ->
   (not (Set.member key (get progress)), put (Set.insert key (get progress)) progress)
   where
@@ -542,9 +542,9 @@ finalizeForceCancelled
   :: (MonadMask n, MonadSTM n)
   => Run n ctx job kids stored
   -> NonEmpty job
-  -> [JobId]
+  -> [Int64]
   -- ^ The jobs the cancel named.
-  -> [JobId]
+  -> [Int64]
   -- ^ Jobs the same signal found unavailable. Reported without a nack.
   -> n ()
 finalizeForceCancelled run jobs cancelledIds goneIds = do
@@ -587,7 +587,7 @@ warnOn run jobs label fallback act =
 
 -- | Delete whichever of @jobs@ a force-cancel flagged, returning the ids deleted. A
 -- failure is logged as a warning.
-deleteCancelled :: (MonadCatch n) => Run n ctx job kids stored -> [job] -> n (Set JobId)
+deleteCancelled :: (MonadCatch n) => Run n ctx job kids stored -> [job] -> n (Set Int64)
 deleteCancelled run jobs =
   warnOn run jobs "Deleting force-cancelled jobs failed" mempty (effect effectDeleteCancelled run jobs)
 
@@ -604,7 +604,7 @@ settleUnwritten run pairs =
 
 -- | Delete whichever of @jobs@ a force-cancel flagged and report them all, as one
 -- settle. Returns the ids deleted.
-settleGoneJobs :: (MonadMask n, MonadSTM n) => Run n ctx job kids stored -> Text -> [job] -> n (Set JobId)
+settleGoneJobs :: (MonadMask n, MonadSTM n) => Run n ctx job kids stored -> Text -> [job] -> n (Set Int64)
 settleGoneJobs _ _ [] = pure mempty
 settleGoneJobs run reason jobs =
   settleWith run (\_ -> deleteCancelled run jobs) (const (finalized jobs)) $ \at cancelled -> do

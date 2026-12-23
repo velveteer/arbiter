@@ -34,9 +34,9 @@ import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (Value)
 import Data.Foldable (traverse_)
+import Data.Int (Int64)
 import Data.List (partition)
 import Data.List.NonEmpty (NonEmpty (..))
-import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (UTCTime)
@@ -85,7 +85,7 @@ poolEffects config statements consumeSpan = do
               runIn $ withDbTransaction $ do
                 let jobsToAck = map fst pairs
                 acked <- Set.fromList <$> Ops.ackJobsBatchWith (Ops.statementsAck statements) jobsToAck
-                let ackedJob = (`Set.member` acked) . Job.primaryKey
+                let ackedJob = (`Set.member` acked) . jobKey
                 storeEncodedResults (filter (ackedJob . fst) pairs)
                 pure (partition ackedJob jobsToAck)
           , effectFail = \(UnliftIO runIn) failure job ->
@@ -97,7 +97,7 @@ poolEffects config statements consumeSpan = do
                 $ Ops.deleteCancelledJobs schemaName queue
                 $ Ops.HeldBy (workerId config) gone
           , effectRelease = \(UnliftIO runIn) delay released ->
-              runIn (Set.fromList <$> maybe Arb.nackJobsBatch Arb.nackJobsBatchAfter delay released)
+              runIn (Set.fromList . map Job.unJobId <$> maybe Arb.nackJobsBatch Arb.nackJobsBatchAfter delay released)
           , effectSpawn = \(UnliftIO runIn) job kids ->
               runIn $ withDbTransaction $ do
                 void $ Arb.spawnChildren job kids
@@ -212,7 +212,7 @@ ackOrGone :: (MonadArbiter m) => Ops.JobStatements -> Job.JobRead payload -> m (
 ackOrGone statements job = do
   rowsAffected <- Ops.ackJobWith (Ops.statementsAck statements) job
   when (rowsAffected == 0) $
-    throwJobGoneIds reclaimedReason [Job.primaryKey job]
+    throwJobGoneIds reclaimedReason [jobKey job]
 
 -- | What the consumer span over this batch covers. A batch of one narrows it to
 -- that job.
@@ -267,41 +267,45 @@ failAllLocked schemaName queue failure@(_, kind) unhandled unowned = do
     if cancelsTree kind
       then lockCancelTargets schemaName queue (map (cancelTarget kind) (unhandled <> unowned))
       else do
-        Ops.lockJobsAndParents schemaName queue [(Job.primaryKey job, Job.parentId job) | job <- unhandled]
-        Ops.lockJobTrees schemaName queue (map Job.primaryKey unhandled)
+        Ops.lockJobsAndParents schemaName queue [(jobKey job, Job.unJobId <$> Job.parentId job) | job <- unhandled]
+        Ops.lockJobTrees schemaName queue (map jobKey unhandled)
   outcomes <- traverse (\job -> (job,) <$> handleJobFailure (Ops.LocksHeld held) failure job) unhandled
   traverse_ (void . cancelJobFor kind) (filter (Ops.treeLocked held . cancelTarget kind) unowned)
   pure outcomes
 
 -- | Take the advisory locks of the cancel targets and every ancestor above them, then
 -- lock their complete trees.
-lockCancelTargets :: (MonadArbiter m) => SchemaName -> TableName -> [Job.JobId] -> m Ops.TreesLocked
+lockCancelTargets :: (MonadArbiter m) => SchemaName -> TableName -> [Int64] -> m Ops.TreesLocked
 lockCancelTargets schemaName queue targets = do
   Ops.lockJobAncestors schemaName queue targets
   Ops.lockJobTreesFromRoot schemaName queue targets
 
+-- | The job's id as the statements take it.
+jobKey :: Job.JobRead payload -> Int64
+jobKey = Job.unJobId . Job.primaryKey
+
 -- | The job's parent, or the job when it has none.
-branchRoot :: Job.JobRead payload -> Job.JobId
-branchRoot job = fromMaybe (Job.primaryKey job) (Job.parentId job)
+branchRoot :: Job.JobRead payload -> Int64
+branchRoot job = maybe (jobKey job) Job.unJobId (Job.parentId job)
 
 -- | The job a tree or branch cancel deletes from.
-cancelTarget :: FailureKind -> Job.JobRead payload -> Job.JobId
+cancelTarget :: FailureKind -> Job.JobRead payload -> Int64
 cancelTarget = \case
   BranchCancelFailure -> branchRoot
-  _ -> Job.primaryKey
+  _ -> jobKey
 
 -- | Delete what a tree or branch cancel names, returning the ids deleted.
 cancelJobFor
   :: (MonadArbiter m)
   => FailureKind
   -> Job.JobRead payload
-  -> m [Job.JobId]
+  -> m [Int64]
 cancelJobFor kind job = do
   schemaName <- getSchema
   case kind of
     BranchCancelFailure ->
       Ops.cancelJobCascade schemaName (Job.queueName job) (branchRoot job)
-    _ -> Ops.cancelJobTree schemaName (Job.queueName job) (Job.primaryKey job)
+    _ -> Ops.cancelJobTree schemaName (Job.queueName job) (jobKey job)
 
 -- | Write a single job's failure (retry or move to DLQ), for the caller to report
 -- once it commits. 'Left' why the write found no row.
@@ -337,7 +341,7 @@ handleJobFailure locks (errorMsg, failureKind) job
     target = cancelTarget failureKind job
     whenHeld :: forall a. a -> m a -> m a
     whenHeld none act = case locks of
-      Ops.LocksHeld held | not (Ops.treeLocked held (Job.primaryKey job)) -> pure none
+      Ops.LocksHeld held | not (Ops.treeLocked held (jobKey job)) -> pure none
       _ -> act
     -- Nothing written means the job went elsewhere.
     wrote reason outcome rowsAffected

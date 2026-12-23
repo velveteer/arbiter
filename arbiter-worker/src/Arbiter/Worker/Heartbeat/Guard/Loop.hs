@@ -16,7 +16,6 @@ module Arbiter.Worker.Heartbeat.Guard.Loop
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (JobDeadlineExceeded (..), JobForceCancelled (..), JobGoneException (..), displayEx)
 import Arbiter.Core.HighLevel (SetVisibilityResult (..))
-import Arbiter.Core.Job.Types (JobId)
 import Control.Concurrent.Class.MonadSTM
   ( MonadSTM
   , STM
@@ -43,6 +42,7 @@ import Control.Monad.Class.MonadTime.SI
   )
 import Control.Monad.Class.MonadTimer.SI (MonadTimer (..))
 import Data.Foldable (for_, toList, traverse_)
+import Data.Int (Int64)
 import Data.List.NonEmpty (nonEmpty)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -277,7 +277,7 @@ settle
   => HeartbeatGuard n job
   -> Time
   -> UTCTime
-  -> Map JobId SetVisibilityResult
+  -> Map Int64 (SetVisibilityResult Int64)
   -> (Guarded n job, [job])
   -> n ()
 settle guard issued currentTime byJob (entry, live) = do
@@ -326,11 +326,11 @@ settle guard issued currentTime byJob (entry, live) = do
     batch = guardedBatch entry
 
 -- | Only a successful extend renews the lease.
-renewed :: SetVisibilityResult -> Bool
+renewed :: SetVisibilityResult jobId -> Bool
 renewed VisibilityExtended {} = True
 renewed _ = False
 
-resultId :: SetVisibilityResult -> JobId
+resultId :: SetVisibilityResult jobId -> jobId
 resultId result = case result of
   VisibilityExtended jobId -> jobId
   VisibilityUnchanged jobId -> jobId

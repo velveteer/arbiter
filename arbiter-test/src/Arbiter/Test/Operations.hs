@@ -18,6 +18,7 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive (archivePrimaryKey)
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
+import Arbiter.Core.Job.Id (DLQId (..))
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..), insertedJob)
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.Job.Types
@@ -57,6 +58,7 @@ import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (throwIO)
 
 import Arbiter.Test.Concurrency (findDuplicates)
+import Arbiter.Test.Ids (jobKey, storedPayload)
 import Arbiter.Test.Poll (waitUntil)
 import Arbiter.Test.Setup (execQuery, execStatement, truncateToMicros)
 
@@ -102,8 +104,8 @@ operationsSpec mkMessage mkResult runM = do
       assertGone env jobId = do
         fetched <- getJob env jobId
         fetched `shouldBe` Nothing
-      dlqAll env = runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
-      dlqNamed name = find ((== mkMessage name) . payload . DLQ.jobSnapshot)
+      dlqAll env = runM env (Admin.listDLQJobs 10 0) :: IO [DLQ.DLQJob payload]
+      dlqNamed name = find ((== mkMessage name) . storedPayload . DLQ.jobSnapshot)
       claimedFor job = find ((== primaryKey job) . primaryKey)
       deleteCancelledAs env owner jobs =
         runM env $ do
@@ -265,7 +267,7 @@ operationsSpec mkMessage mkResult runM = do
       void $ runM env (HL.moveToDLQ "boom" (head claimed))
       Just kind <- pure (kindOf (mkMessage "dead" :: payload))
       dead <-
-        runM env (Admin.listDLQFiltered [Ops.FilterKind kind] 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+        runM env (Admin.listDLQFiltered [Ops.FilterKind kind] 10 0) :: IO [DLQ.DLQJob payload]
       map (jobKind . payloadKeys . DLQ.jobSnapshot) dead `shouldBe` [Just kind]
 
   describe "JobFilter across tables" $ do
@@ -300,7 +302,7 @@ operationsSpec mkMessage mkResult runM = do
       void $ runM env (HL.moveToDLQ "boom" (head claimed))
       now <- getCurrentTime
       byStatus <-
-        runM env (Admin.listDLQFiltered [Ops.FilterStatus Ready] 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+        runM env (Admin.listDLQFiltered [Ops.FilterStatus Ready] 10 0) :: IO [DLQ.DLQJob payload]
       byStatus `shouldBe` []
       byCompletion <- runM env (Admin.countDLQFiltered @payload [Ops.FilterCompletedBefore (addUTCTime 60 now)])
       byCompletion `shouldBe` 0
@@ -330,7 +332,7 @@ operationsSpec mkMessage mkResult runM = do
       runM env $ do
         schemaName <- getSchema
         let tbl = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
-        void $ execStatement ("UPDATE " <> tbl <> " SET attempts = 1 WHERE id = ?") [pval CInt8 (primaryKey retrying)]
+        void $ execStatement ("UPDATE " <> tbl <> " SET attempts = 1 WHERE id = ?") [pval CInt8 (jobKey retrying)]
       map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey ungrouped]
       map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey retrying]
 
@@ -340,29 +342,29 @@ operationsSpec mkMessage mkResult runM = do
     it "gives a one-job claim the next group" $ \env -> do
       Inserted locked <- runM env (HL.insertJob (grouped "head-held" "held" (-5)))
       Inserted free <- runM env (HL.insertJob (grouped "head-free" "free" 0))
-      whileRowLocked env (primaryKey locked) (map primaryKey <$> HL.claimNextVisibleJobs @payload 1 60)
+      whileRowLocked env (jobKey locked) (map primaryKey <$> HL.claimNextVisibleJobs @payload 1 60)
         `shouldReturn` Just [primaryKey free]
     it "gives a one-job claim an ungrouped job" $ \env -> do
       Inserted locked <- runM env (HL.insertJob (grouped "head-held" "held" (-5)))
       Inserted free <- runM env (HL.insertJob (setPriority 0 (defaultJob (mkMessage "ungrouped"))))
-      whileRowLocked env (primaryKey locked) (map primaryKey <$> HL.claimNextVisibleJobs @payload 1 60)
+      whileRowLocked env (jobKey locked) (map primaryKey <$> HL.claimNextVisibleJobs @payload 1 60)
         `shouldReturn` Just [primaryKey free]
     it "gives a batched claim the next group" $ \env -> do
       Inserted locked <- runM env (HL.insertJob (grouped "head-held" "held" (-5)))
       Inserted free <- runM env (HL.insertJob (grouped "head-free" "free" 0))
-      whileRowLocked env (primaryKey locked) (batchedIds (HL.claimNextVisibleJobsBatched @payload 2 1 60))
+      whileRowLocked env (jobKey locked) (batchedIds (HL.claimNextVisibleJobsBatched @payload 2 1 60))
         `shouldReturn` Just [primaryKey free]
     it "takes no later job of that group" $ \env -> do
       Inserted locked <- runM env (HL.insertJob (grouped "head-held" "first" (-5)))
       Inserted _later <- runM env (HL.insertJob (grouped "head-held" "second" (-5)))
-      whileRowLocked env (primaryKey locked) (batchedIds (HL.claimNextVisibleJobsBatched @payload 2 1 60))
+      whileRowLocked env (jobKey locked) (batchedIds (HL.claimNextVisibleJobsBatched @payload 2 1 60))
         `shouldReturn` Just []
       map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey locked]
     it "stops a group's batch at a later job another transaction holds" $ \env -> do
       Inserted first <- runM env (HL.insertJob (grouped "batch-held" "first" 0))
       Inserted second <- runM env (HL.insertJob (grouped "batch-held" "second" 0))
       Inserted _third <- runM env (HL.insertJob (grouped "batch-held" "third" 0))
-      whileRowLocked env (primaryKey second) (batchedIds (HL.claimNextVisibleJobsBatched @payload 3 1 60))
+      whileRowLocked env (jobKey second) (batchedIds (HL.claimNextVisibleJobsBatched @payload 3 1 60))
         `shouldReturn` Just [primaryKey first]
     it "still runs a group's ready job ahead of its scheduled first job" $ \env -> do
       now <- getCurrentTime
@@ -572,7 +574,7 @@ operationsSpec mkMessage mkResult runM = do
       deleteCancelledAs env other claimed >>= (`shouldBe` [])
       getJob env jobId >>= (`shouldSatisfy` isJust)
 
-      deleteCancelledAs env owner claimed >>= (`shouldBe` [jobId])
+      deleteCancelledAs env owner claimed >>= (`shouldBe` [unJobId jobId])
       assertGone env jobId
 
     -- Both claims stamp the same worker. Only the later one holds the lease.
@@ -593,7 +595,7 @@ operationsSpec mkMessage mkResult runM = do
       deleteCancelledAs env owner stale >>= (`shouldBe` [])
       getJob env jobId >>= (`shouldSatisfy` isJust)
 
-      deleteCancelledAs env owner current >>= (`shouldBe` [jobId])
+      deleteCancelledAs env owner current >>= (`shouldBe` [unJobId jobId])
       assertGone env jobId
 
     it "leaves a lapsed force-cancel-flagged job to its holder when an earlier claim deletes" $ \env -> do
@@ -605,7 +607,7 @@ operationsSpec mkMessage mkResult runM = do
       deleteCancelledAs env owner stale >>= (`shouldBe` [])
       getJob env jobId >>= (`shouldSatisfy` isJust)
 
-      deleteCancelledAs env owner current >>= (`shouldBe` [jobId])
+      deleteCancelledAs env owner current >>= (`shouldBe` [unJobId jobId])
       assertGone env jobId
 
   describe "nackJob" $ do
@@ -634,6 +636,18 @@ operationsSpec mkMessage mkResult runM = do
       stats <- runM env (Admin.getQueueStats @payload)
       Admin.inFlightJobs stats `shouldBe` 0
       Admin.backoffJobs stats `shouldBe` 1
+
+    it "lets a group continue past a released first attempt, but not past a retry" $ \env -> do
+      let grouped key name = defaultGroupedJob key (mkMessage name)
+          claimOne = runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+      void $ runM env (HL.insertJobsBatch [grouped "released" "first", grouped "released" "second"])
+      [released] <- claimOne
+      runM env (HL.nackJobAfter 3600 released) `shouldReturn` 1
+      map payload <$> claimOne `shouldReturn` [mkMessage "second"]
+      void $ runM env (HL.insertJobsBatch [grouped "retried" "third", grouped "retried" "fourth"])
+      [retried] <- claimOne
+      runM env (HL.updateJobForRetry 3600 "busy" retried) `shouldReturn` 1
+      map payload <$> claimOne `shouldReturn` []
 
     it "nacks a batch in one statement, leaving a reclaimed job alone" $ \env -> do
       Inserted jobA <- runM env (HL.insertJob (defaultJob (mkMessage "nack-batch-a")))
@@ -730,7 +744,7 @@ operationsSpec mkMessage mkResult runM = do
               Ops.passResume <$> Ops.refreshGroupsForQueue schemaName (HL.queueTable @payload @m) 1 cursor
           emptyOut key = do
             Inserted job <- runM env (HL.insertJob (defaultGroupedJob key (mkMessage key)))
-            deleteRowDirectly env (primaryKey job)
+            deleteRowDirectly env (jobKey job)
       runM env $ for_ live $ \key -> void (HL.insertJob (defaultGroupedJob key (mkMessage key)))
       emptyOut low
       emptyOut high
@@ -830,7 +844,7 @@ operationsSpec mkMessage mkResult runM = do
         void $
           execStatement
             ("UPDATE " <> jobs <> " SET not_visible_until = NOW() - interval '1 minute' WHERE id = ?")
-            [pval CInt8 (primaryKey due)]
+            [pval CInt8 (jobKey due)]
         void $
           execStatement
             ( "UPDATE "
@@ -854,7 +868,7 @@ operationsSpec mkMessage mkResult runM = do
             liftIO (putMVar extended () >> takeMVar finish)
       withAsync handler $ \handling -> do
         whileInserting env key (liftIO (putMVar summaryHeld () >> takeMVar extended)) `shouldReturn` Just ()
-        outrank env key (primaryKey holder)
+        outrank env key (jobKey holder)
         others <- for ["past-single", "past-batched"] $ \name -> do
           Inserted other <- runM env (HL.insertJob (defaultJob (mkMessage name)))
           pure (primaryKey other)
@@ -1061,7 +1075,7 @@ operationsSpec mkMessage mkResult runM = do
       insertInto env key "first"
       stale <- runM env (HL.claimNextVisibleJobs 1 1) :: IO [JobRead payload]
       insertInto env key "sibling"
-      traverse_ (outrank env key . primaryKey) stale
+      traverse_ (outrank env key . jobKey) stale
       threadDelay 1_200_000
       next <- claimJobs env 1
       length next `shouldBe` 1
@@ -1084,7 +1098,7 @@ operationsSpec mkMessage mkResult runM = do
       insertInto env key "first"
       stale <- claimJobs env 1
       insertInto env key "sibling"
-      traverse_ (outrank env key . primaryKey) stale
+      traverse_ (outrank env key . jobKey) stale
       traverse_ (runM env . HL.setVisibilityTimeout 0) stale
       next <- claimJobs env 1
       length next `shouldBe` 1
@@ -1302,7 +1316,7 @@ operationsSpec mkMessage mkResult runM = do
           [final] <- claimJobs env 1
           primaryKey final `shouldBe` primaryKey parent
           schemaName <- runM env getSchema
-          seen <- runM env (Ops.readChildResultsRaw schemaName (HL.queueTable @payload @m) (primaryKey final))
+          seen <- runM env (Ops.readChildResultsRaw schemaName (HL.queueTable @payload @m) (jobKey final))
           Ops.mergeRawChildResults seen `shouldBe` Map.empty
     leavesNoError "moveToDLQ" (HL.moveToDLQ "late")
     leavesNoError "moveToDLQBatch" (\job -> HL.moveToDLQBatch [(job, "late")])
@@ -1315,7 +1329,7 @@ operationsSpec mkMessage mkResult runM = do
         (HL.queueTable @payload @m)
         "late"
         Ops.DLQMoveTarget
-          { Ops.moveJobId = primaryKey job
+          { Ops.moveJobId = jobKey job
           , Ops.moveClaimSeq = claimSeq job + 1
           , Ops.moveParentId = Nothing
           }
@@ -1843,12 +1857,12 @@ operationsSpec mkMessage mkResult runM = do
       length claimed `shouldBe` 1
       runM env (HL.forceCancelJob @payload jobId) `shouldReturn` 1
 
-      sweepCancelled env [jobId] >>= (`shouldBe` [])
+      sweepCancelled env [unJobId jobId] >>= (`shouldBe` [])
 
       -- The flag bumped the token. The lapse is written against the row's.
       Just flaggedRow <- getJob env jobId
       void $ runM env (HL.setVisibilityTimeout 0 flaggedRow)
-      sweepCancelled env [jobId] >>= (`shouldBe` [jobId])
+      sweepCancelled env [unJobId jobId] >>= (`shouldBe` [unJobId jobId])
       assertGone env jobId
 
   describe "Guard pins" $ do
@@ -1875,7 +1889,7 @@ operationsSpec mkMessage mkResult runM = do
       runM env (HL.forceCancelJob @payload (primaryKey flagged)) `shouldReturn` 1
 
       deleteCancelledAs env UUID.nil claimed
-        >>= (`shouldBe` [primaryKey flagged])
+        >>= (`shouldBe` [jobKey flagged])
       isJust <$> getJob env (primaryKey sibling) `shouldReturn` True
 
     it "a replace-dedup over a lapsed lease leaves the old holder no token to ack with" $ \env -> do
@@ -2025,7 +2039,7 @@ operationsSpec mkMessage mkResult runM = do
       Inserted inserted <- runM env (HL.insertJob (defaultJob (mkMessage "pin-sweep-unflagged")))
       [held] <- claimJobsAs env 1 UUID.nil
       void $ runM env (HL.setVisibilityTimeout 0 held)
-      sweepCancelled env [primaryKey inserted] `shouldReturn` []
+      sweepCancelled env [jobKey inserted] `shouldReturn` []
       isJust <$> getJob env (primaryKey inserted) `shouldReturn` True
 
     it "a stale nack leaves the claim that replaced it" $ \env -> do
@@ -2072,9 +2086,9 @@ operationsSpec mkMessage mkResult runM = do
             (defaultJob (mkMessage "orphan-root"))
             (JT.rollup (defaultJob (mkMessage "orphan-mid")) (JT.leaf (defaultJob (mkMessage "orphan-leaf")) :| []) :| [])
 
-      lockedFromRoot env [primaryKey leaf] `shouldReturn` 3
-      deleteRowDirectly env (primaryKey root)
-      lockedFromRoot env [primaryKey mid] `shouldReturn` 2
+      lockedFromRoot env [jobKey leaf] `shouldReturn` 3
+      deleteRowDirectly env (jobKey root)
+      lockedFromRoot env [jobKey mid] `shouldReturn` 2
 
   describe "Job Deduplication" $ do
     it "No dedup key allows multiple jobs with same payload" $ \env -> do
@@ -2233,7 +2247,7 @@ operationsSpec mkMessage mkResult runM = do
       payload untouched `shouldBe` mkMessage "Original"
       claimJobs env 1 >>= (`shouldBe` [])
 
-      deleteCancelledAs env UUID.nil claimed >>= (`shouldBe` [jobId])
+      deleteCancelledAs env UUID.nil claimed >>= (`shouldBe` [unJobId jobId])
       Inserted fresh <- runM env (HL.insertJob job2)
       payload fresh `shouldBe` mkMessage "Replacement"
 
@@ -2687,7 +2701,7 @@ operationsSpec mkMessage mkResult runM = do
       dlqJobs <- dlqAll env
       length dlqJobs `shouldBe` 1
       let dlqJobSnapshot = DLQ.jobSnapshot (head dlqJobs)
-      payload dlqJobSnapshot `shouldBe` mkMessage "Failed"
+      storedPayload dlqJobSnapshot `shouldBe` mkMessage "Failed"
       lastError dlqJobSnapshot `shouldBe` Just "Final failure"
       attempts dlqJobSnapshot `shouldBe` 2
 
@@ -2766,7 +2780,7 @@ operationsSpec mkMessage mkResult runM = do
           (HL.queueTable @payload @m)
           "max attempts exceeded (reaper sweep)"
           Ops.DLQMoveTarget
-            { Ops.moveJobId = primaryKey inserted
+            { Ops.moveJobId = jobKey inserted
             , Ops.moveClaimSeq = claimSeq (head claimed)
             , Ops.moveParentId = Nothing
             }
@@ -2780,7 +2794,7 @@ operationsSpec mkMessage mkResult runM = do
       Inserted _inserted <- runM env (HL.insertJob job)
       claimed <- claimJobs env 1
       void $ runM env (HL.moveToDLQ "err" (head claimed))
-      dlqJobs <- runM env (Admin.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+      dlqJobs <- runM env (Admin.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
       -- Delete it first, then retry the stale reference
       _ <- runM env (Admin.deleteDLQJob @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
       result <- runM env (Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
@@ -2791,7 +2805,7 @@ operationsSpec mkMessage mkResult runM = do
       Inserted _inserted <- runM env (HL.insertJob job)
       claimed <- claimJobs env 1
       void $ runM env (HL.moveToDLQ "err" (head claimed))
-      dlqJobs <- runM env (Admin.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+      dlqJobs <- runM env (Admin.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
       _ <- runM env (Admin.deleteDLQJob @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
       -- A second delete returns 0
       deletedAgain <- runM env (Admin.deleteDLQJob @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
@@ -2836,15 +2850,15 @@ operationsSpec mkMessage mkResult runM = do
         void $ runM env (HL.moveToDLQ "Failed" claimedJob)
 
       -- List first 2
-      dlqJobs1 <- runM env (Admin.listDLQJobs 2 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+      dlqJobs1 <- runM env (Admin.listDLQJobs 2 0) :: IO [DLQ.DLQJob payload]
       length dlqJobs1 `shouldBe` 2
 
       -- List next 2
-      dlqJobs2 <- runM env (Admin.listDLQJobs 2 2 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+      dlqJobs2 <- runM env (Admin.listDLQJobs 2 2) :: IO [DLQ.DLQJob payload]
       length dlqJobs2 `shouldBe` 2
 
       -- List last 1
-      dlqJobs3 <- runM env (Admin.listDLQJobs 2 4 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+      dlqJobs3 <- runM env (Admin.listDLQJobs 2 4) :: IO [DLQ.DLQJob payload]
       length dlqJobs3 `shouldBe` 1
 
       -- All pages contain distinct jobs
@@ -3220,7 +3234,7 @@ operationsSpec mkMessage mkResult runM = do
       Inserted job2 <- runM env (HL.insertJob (defaultJob (mkMessage "Keep2")))
 
       -- Try to cancel with mix of valid and invalid IDs
-      let idsToCancel = [primaryKey job1, absentJobId, primaryKey job2, succ absentJobId]
+      let idsToCancel = [primaryKey job1, JobId absentJobId, primaryKey job2, JobId (absentJobId + 1)]
       deleted <- runM env (HL.cancelJobsBatch @payload idsToCancel)
       deleted `shouldBe` 2
 
@@ -3348,7 +3362,7 @@ operationsSpec mkMessage mkResult runM = do
       found `shouldBe` Just inserted
 
     it "getJobById returns Nothing when job doesn't exist" $ \env -> do
-      found <- getJob env absentJobId
+      found <- getJob env (JobId absentJobId)
       found `shouldBe` Nothing
 
     it "listJobsByGroup returns jobs filtered by group key" $ \env -> do
@@ -3420,7 +3434,7 @@ operationsSpec mkMessage mkResult runM = do
                 <> tbl
                 <> " SET inserted_at = NOW() - interval '1 day', not_visible_until = NOW() - interval '1 second' WHERE id = ?"
             )
-            [pval CInt8 (primaryKey inserted)]
+            [pval CInt8 (jobKey inserted)]
       stats <- runM env (Admin.getQueueStats @payload)
       Admin.readyJobs stats `shouldBe` 1
       Admin.oldestReadyAgeSeconds stats `shouldSatisfy` maybe False (< 60)
@@ -3436,7 +3450,7 @@ operationsSpec mkMessage mkResult runM = do
                 <> tbl
                 <> " SET inserted_at = NOW() - interval '1 day', not_visible_until = NOW() + interval '1 hour' WHERE id = ?"
             )
-            [pval CInt8 (primaryKey inserted)]
+            [pval CInt8 (jobKey inserted)]
       runM env (HL.promoteJob @payload (primaryKey inserted)) `shouldReturn` 1
       stats <- runM env (Admin.getQueueStats @payload)
       Admin.readyJobs stats `shouldBe` 1
@@ -3451,7 +3465,7 @@ operationsSpec mkMessage mkResult runM = do
         void $
           execStatement
             ("UPDATE " <> tbl <> " SET inserted_at = NOW() - interval '1 day' WHERE id = ?")
-            [pval CInt8 (primaryKey inserted)]
+            [pval CInt8 (jobKey inserted)]
       runM env (HL.resumeJob @payload (primaryKey inserted)) `shouldReturn` 1
       stats <- runM env (Admin.getQueueStats @payload)
       Admin.readyJobs stats `shouldBe` 1
@@ -3465,7 +3479,7 @@ operationsSpec mkMessage mkResult runM = do
         void $
           execStatement
             ("UPDATE " <> tbl <> " SET attempts = max_attempts WHERE id = ?")
-            [pval CInt8 (primaryKey inserted)]
+            [pval CInt8 (jobKey inserted)]
       claimed <- claimJobs env 10
       length claimed `shouldBe` 0
       stats <- runM env (Admin.getQueueStats @payload)
@@ -3488,7 +3502,7 @@ operationsSpec mkMessage mkResult runM = do
         schemaName <- getSchema
         let dlqTbl = Schema.jobQueueDLQTable schemaName (HL.queueTable @payload @m)
         void $
-          execStatement ("UPDATE " <> dlqTbl <> " SET max_attempts = 0 WHERE job_id = ?") [pval CInt8 (primaryKey inserted)]
+          execStatement ("UPDATE " <> dlqTbl <> " SET max_attempts = 0 WHERE job_id = ?") [pval CInt8 (jobKey inserted)]
       dlqJobs <- dlqAll env
       Just retried <- runM env (Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
       maxAttempts retried `shouldBe` Just minMaxAttempts
@@ -3528,7 +3542,7 @@ operationsSpec mkMessage mkResult runM = do
             schemaName <- getSchema
             let tbl = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
             for_ inserted $ \job ->
-              void $ execStatement ("UPDATE " <> tbl <> " SET backoff = " <> value <> " WHERE id = ?") [pval CInt8 (primaryKey job)]
+              void $ execStatement ("UPDATE " <> tbl <> " SET backoff = " <> value <> " WHERE id = ?") [pval CInt8 (jobKey job)]
       stored "'{\"strategy\": \"later\"}'"
       stored "NULL"
       claimed <- claimJobs env 2
@@ -3543,7 +3557,7 @@ operationsSpec mkMessage mkResult runM = do
         schemaName <- getSchema
         let archiveTbl = Schema.jobQueueArchiveTable schemaName (HL.queueTable @payload @m)
         void $
-          execStatement ("UPDATE " <> archiveTbl <> " SET max_attempts = 0 WHERE job_id = ?") [pval CInt8 (primaryKey inserted)]
+          execStatement ("UPDATE " <> archiveTbl <> " SET max_attempts = 0 WHERE job_id = ?") [pval CInt8 (jobKey inserted)]
       Just archived <- runM env (Admin.getArchiveJobById @payload (primaryKey inserted))
       Just again <- runM env (Admin.reEnqueueFromArchive @payload (archivePrimaryKey archived))
       maxAttempts again `shouldBe` Just minMaxAttempts
@@ -3556,7 +3570,7 @@ operationsSpec mkMessage mkResult runM = do
         schemaName <- getSchema
         let dlqTbl = Schema.jobQueueDLQTable schemaName (HL.queueTable @payload @m)
         void $
-          execStatement ("UPDATE " <> dlqTbl <> " SET max_attempts = NULL WHERE job_id = ?") [pval CInt8 (primaryKey inserted)]
+          execStatement ("UPDATE " <> dlqTbl <> " SET max_attempts = NULL WHERE job_id = ?") [pval CInt8 (jobKey inserted)]
       dlqJobs <- dlqAll env
       Just retried <- runM env (Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
       maxAttempts retried `shouldBe` Just defaultMaxAttempts
@@ -3584,7 +3598,7 @@ operationsSpec mkMessage mkResult runM = do
         void $
           execStatement
             ("UPDATE " <> archiveTbl <> " SET max_attempts = NULL WHERE job_id = ?")
-            [pval CInt8 (primaryKey inserted)]
+            [pval CInt8 (jobKey inserted)]
       Just archived <- runM env (Admin.getArchiveJobById @payload (primaryKey inserted))
       Just again <- runM env (Admin.reEnqueueFromArchive @payload (archivePrimaryKey archived))
       maxAttempts again `shouldBe` Just defaultMaxAttempts
@@ -3601,7 +3615,7 @@ operationsSpec mkMessage mkResult runM = do
         void $
           execStatement
             ("UPDATE " <> dlqTbl <> " SET payload = '{\"bogus\": 1}' WHERE job_id = ?")
-            [pval CInt8 (primaryKey inserted)]
+            [pval CInt8 (jobKey inserted)]
       runM env (Admin.retryFromDLQ @payload dlqId) `shouldThrow` \ParsingException {} -> True
       runM env (Admin.dlqJobExists @payload dlqId) `shouldReturn` True
       stats <- runM env (Admin.getQueueStats @payload)
@@ -3619,7 +3633,7 @@ operationsSpec mkMessage mkResult runM = do
         void $
           execStatement
             ("UPDATE " <> archiveTbl <> " SET payload = '{\"bogus\": 1}' WHERE job_id = ?")
-            [pval CInt8 (primaryKey inserted)]
+            [pval CInt8 (jobKey inserted)]
       runM env (Admin.reEnqueueFromArchive @payload (archivePrimaryKey archived)) `shouldThrow` \ParsingException {} -> True
       stats <- runM env (Admin.getQueueStats @payload)
       Admin.readyJobs stats `shouldBe` 0
@@ -3799,8 +3813,8 @@ operationsSpec mkMessage mkResult runM = do
       -- The parent is resumed
       Just parentResumed <- getJob env (primaryKey parent)
       suspended parentResumed `shouldBe` False
-      raw <- runM env (onPayloadQueue @payload (\s t -> Ops.readChildResultsRaw s t (primaryKey parent)))
-      Map.keys (Ops.rawChildErrors raw) `shouldBe` [primaryKey (head claimedChild)]
+      raw <- runM env (onPayloadQueue @payload (\s t -> Ops.readChildResultsRaw s t (jobKey parent)))
+      Map.keys (Ops.rawChildErrors raw) `shouldBe` [jobKey (head claimedChild)]
 
     it "moveToDLQ snapshots the rollup's own child results before the cascade" $ \env -> do
       Right (parent :| _) <-
@@ -3819,9 +3833,9 @@ operationsSpec mkMessage mkResult runM = do
 
       [dlq] <- dlqAll env
       Just requeued <- runM env (Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey dlq))
-      raw <- runM env (onPayloadQueue @payload (\s t -> Ops.readChildResultsRaw s t (primaryKey requeued)))
+      raw <- runM env (onPayloadQueue @payload (\s t -> Ops.readChildResultsRaw s t (jobKey requeued)))
       Map.keys (Ops.rawResults raw) `shouldBe` []
-      Map.keys (Ops.mergeRawChildResults raw) `shouldBe` [primaryKey child]
+      Map.keys (Ops.mergeRawChildResults raw) `shouldBe` [jobKey child]
 
     it "multi-level: grandparent wakes when all descendants complete" $ \env -> do
       -- Build: Grandparent → Parent → [Child1, Child2] using nested finalizers
@@ -4075,7 +4089,7 @@ operationsSpec mkMessage mkResult runM = do
       void $ runM env (HL.moveToDLQ "Child failed" (head claimedChild))
 
       -- Retry from DLQ
-      dlqJobs <- runM env (Admin.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+      dlqJobs <- runM env (Admin.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
       length dlqJobs `shouldBe` 1
       Just retried <- runM env (Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
 
@@ -4083,7 +4097,7 @@ operationsSpec mkMessage mkResult runM = do
       parentId retried `shouldBe` Just (primaryKey parent)
 
       -- The DLQ is empty
-      dlqAfter <- runM env (Admin.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+      dlqAfter <- runM env (Admin.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
       length dlqAfter `shouldBe` 0
 
     it "cancelJobCascade on suspended parent with paused children" $ \env -> do
@@ -4274,12 +4288,12 @@ operationsSpec mkMessage mkResult runM = do
       Inserted _job <- runM env (HL.insertJob (defaultJob (mkMessage "DLQExistsJob")))
       claimed <- claimJobs env 1
       void $ runM env (HL.moveToDLQ "test error" (head claimed))
-      dlqJobs <- runM env (Admin.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+      dlqJobs <- runM env (Admin.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
       exists <- runM env (Admin.dlqJobExists @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
       exists `shouldBe` True
 
     it "dlqJobExists returns False for non-existent DLQ job" $ \env -> do
-      exists <- runM env (Admin.dlqJobExists @payload absentJobId)
+      exists <- runM env (Admin.dlqJobExists @payload (DLQId absentJobId))
       exists `shouldBe` False
 
     it "retryFromDLQ refuses when parent no longer exists" $ \env -> do
@@ -4298,7 +4312,7 @@ operationsSpec mkMessage mkResult runM = do
       void $ runM env (HL.cancelJobCascade @payload (primaryKey parent))
 
       -- Retry returns Nothing.
-      dlqJobs <- runM env (Admin.listDLQJobs 1 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob payload]
+      dlqJobs <- runM env (Admin.listDLQJobs 1 0) :: IO [DLQ.DLQJob payload]
       length dlqJobs `shouldBe` 1
       result <- runM env (Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey (head dlqJobs)))
       result `shouldBe` Nothing
@@ -5025,9 +5039,9 @@ operationsSpec mkMessage mkResult runM = do
       -- First DLQ round-trip: snapshot results, move to DLQ, retry
       resultMap <- runM env $ HL.getResultsByParent @payload (primaryKey parent)
       Map.size resultMap `shouldBe` 2
-      let merged = Map.map Right resultMap :: Map.Map Int64 (Either Text Aeson.Value)
+      let merged = Map.map Right resultMap :: Map.Map (JobId payload) (Either Text Aeson.Value)
       void . runM env . onPayloadQueue @payload $ \s t ->
-        Ops.persistParentState s t (primaryKey parent) (Aeson.toJSON merged)
+        Ops.persistParentState s t (jobKey parent) (Aeson.toJSON merged)
       void $ runM env $ HL.moveToDLQ "round-1" parentJob
       dlqJobs1 <- dlqAll env
       Just dlq1 <- pure (dlqNamed "DblDLQParent" dlqJobs1)
@@ -5035,7 +5049,7 @@ operationsSpec mkMessage mkResult runM = do
 
       -- The snapshot content survived the first round-trip
       isRollup retried1 `shouldBe` True
-      snap1 <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (primaryKey retried1))
+      snap1 <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (jobKey retried1))
       snap1 `shouldBe` Just (Aeson.toJSON merged)
 
       -- Second DLQ round-trip. The results table is empty and the worker skips
@@ -5045,7 +5059,7 @@ operationsSpec mkMessage mkResult runM = do
       resultMap2 <- runM env $ HL.getResultsByParent @payload (primaryKey parentJob2)
       Map.size resultMap2 `shouldBe` 0
       -- parent_state is already populated from retryFromDLQ
-      snap2a <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (primaryKey parentJob2))
+      snap2a <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (jobKey parentJob2))
       snap2a `shouldBe` Just (Aeson.toJSON merged)
       void $ runM env $ HL.moveToDLQ "round-2" parentJob2
       dlqJobs2 <- dlqAll env
@@ -5054,7 +5068,7 @@ operationsSpec mkMessage mkResult runM = do
 
       -- The snapshot content survived the second round-trip
       isRollup retried2 `shouldBe` True
-      snap2b <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (primaryKey retried2))
+      snap2b <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (jobKey retried2))
       snap2b `shouldBe` Just (Aeson.toJSON merged)
 
   describe "Nested rollup with <~~ operator" $ do
@@ -5381,9 +5395,9 @@ operationsSpec mkMessage mkResult runM = do
       -- Simulate a worker. Persist the results snapshot, then move to the DLQ.
       resultMap <- runM env $ HL.getResultsByParent @payload (primaryKey parent)
       Map.size resultMap `shouldBe` 2
-      let mergedSnap = Map.map Right resultMap :: Map.Map Int64 (Either Text Aeson.Value)
+      let mergedSnap = Map.map Right resultMap :: Map.Map (JobId payload) (Either Text Aeson.Value)
       void . runM env . onPayloadQueue @payload $ \s t ->
-        Ops.persistParentState s t (primaryKey parent) (Aeson.toJSON mergedSnap)
+        Ops.persistParentState s t (jobKey parent) (Aeson.toJSON mergedSnap)
       void $ runM env $ HL.moveToDLQ "test-failure" parentJob
 
       -- The results table rows are gone
@@ -5414,9 +5428,9 @@ operationsSpec mkMessage mkResult runM = do
 
       -- Persist results and move to DLQ
       resultMap <- runM env $ HL.getResultsByParent @payload (primaryKey parent)
-      let mergedSnap = Map.map Right resultMap :: Map.Map Int64 (Either Text Aeson.Value)
+      let mergedSnap = Map.map Right resultMap :: Map.Map (JobId payload) (Either Text Aeson.Value)
       void . runM env . onPayloadQueue @payload $ \s t ->
-        Ops.persistParentState s t (primaryKey parent) (Aeson.toJSON mergedSnap)
+        Ops.persistParentState s t (jobKey parent) (Aeson.toJSON mergedSnap)
       void $ runM env $ HL.moveToDLQ "test-err" parentJob
 
       -- Retry from the DLQ. The snapshot is preserved in the parent_state column.
@@ -5424,7 +5438,7 @@ operationsSpec mkMessage mkResult runM = do
       Just dlqJob <- pure (dlqNamed "DLQRetryParent" dlqJobs)
       Just retried <- runM env $ Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey dlqJob)
       isRollup retried `shouldBe` True
-      snap <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (primaryKey retried))
+      snap <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (jobKey retried))
       snap `shouldBe` Just (Aeson.toJSON mergedSnap)
 
   describe "Cascade DLQ for rollup trees" $ do
@@ -5449,12 +5463,12 @@ operationsSpec mkMessage mkResult runM = do
       length dlqJobs `shouldBe` 3
 
       -- Parent in DLQ with original error
-      let parentDLQ = filter (\candidate -> payload (DLQ.jobSnapshot candidate) == mkMessage "CascDLQParent") dlqJobs
+      let parentDLQ = filter (\candidate -> storedPayload (DLQ.jobSnapshot candidate) == mkMessage "CascDLQParent") dlqJobs
       length parentDLQ `shouldBe` 1
       lastError (DLQ.jobSnapshot (head parentDLQ)) `shouldBe` Just "Admin DLQ"
 
       -- Children in DLQ with cascade error
-      let childDLQs = filter (\candidate -> payload (DLQ.jobSnapshot candidate) /= mkMessage "CascDLQParent") dlqJobs
+      let childDLQs = filter (\candidate -> storedPayload (DLQ.jobSnapshot candidate) /= mkMessage "CascDLQParent") dlqJobs
       length childDLQs `shouldBe` 2
       for_ childDLQs $ \candidate ->
         lastError (DLQ.jobSnapshot candidate) `shouldBe` Just "Parent moved to DLQ"
@@ -5550,7 +5564,7 @@ operationsSpec mkMessage mkResult runM = do
       -- Only that child is in the DLQ
       dlqJobs <- dlqAll env
       length dlqJobs `shouldBe` 1
-      payload (DLQ.jobSnapshot (head dlqJobs)) `shouldBe` payload child1
+      storedPayload (DLQ.jobSnapshot (head dlqJobs)) `shouldBe` payload child1
 
       -- Parent still in main queue (suspended), sibling still in main queue
       assertSuspended env (primaryKey parent)
@@ -5583,8 +5597,8 @@ operationsSpec mkMessage mkResult runM = do
       runM env (HL.moveToDLQBatch [(root, "root err"), (mid, "mid err")]) `shouldReturn` 2
 
       dlqJobs <- dlqAll env
-      Just midDlq <- pure (find ((== mkMessage "BatchSnapMid") . payload . DLQ.jobSnapshot) dlqJobs)
-      let expected = Map.map Right resultMap :: Map.Map Int64 (Either Text Aeson.Value)
+      Just midDlq <- pure (find ((== mkMessage "BatchSnapMid") . storedPayload . DLQ.jobSnapshot) dlqJobs)
+      let expected = Map.map Right resultMap :: Map.Map (JobId payload) (Either Text Aeson.Value)
       parentState (DLQ.jobSnapshot midDlq) `shouldBe` Just (Aeson.toJSON expected)
 
     it "moveToDLQBatch on rollup parent cascades children to DLQ" $ \env -> do
@@ -5605,7 +5619,7 @@ operationsSpec mkMessage mkResult runM = do
       length dlqJobs `shouldBe` 3
 
       -- The children carry the cascade error message
-      let childDLQs = filter (\candidate -> payload (DLQ.jobSnapshot candidate) /= mkMessage "BatchCascParent") dlqJobs
+      let childDLQs = filter (\candidate -> storedPayload (DLQ.jobSnapshot candidate) /= mkMessage "BatchCascParent") dlqJobs
       length childDLQs `shouldBe` 2
       for_ childDLQs $ \candidate ->
         lastError (DLQ.jobSnapshot candidate) `shouldBe` Just "Parent moved to DLQ"
@@ -5662,7 +5676,7 @@ operationsSpec mkMessage mkResult runM = do
       assertSuspended env (primaryKey retriedGP)
 
       -- The mid-parent keeps its snapshot with child1's result
-      snap <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (primaryKey midParent))
+      snap <- runM env $ onPayloadQueue @payload (\s t -> Ops.getParentStateSnapshot s t (jobKey midParent))
       let expectedSnap = Aeson.toJSON (Map.singleton (primaryKey child1) (Right (Aeson.String "child1-result") :: Either Text Aeson.Value))
       snap `shouldBe` Just expectedSnap
 
@@ -5860,12 +5874,12 @@ operationsSpec mkMessage mkResult runM = do
       Inserted _new <- runM env (HL.insertJob (defaultJob (mkMessage "dlq-purge-new")))
       claimed <- claimJobs env 2
       void $ runM env (HL.moveToDLQBatch [(job, "boom") | job <- claimed])
-      backdateDLQ env (primaryKey old)
+      backdateDLQ env (jobKey old)
 
       purge env (Just 3600) `shouldReturn` (1, [])
 
       remaining <- dlqAll env
-      map (payload . DLQ.jobSnapshot) remaining `shouldBe` [mkMessage "dlq-purge-new"]
+      map (storedPayload . DLQ.jobSnapshot) remaining `shouldBe` [mkMessage "dlq-purge-new"]
 
     it "deletes every row of an expired DLQ tree" $ \env -> do
       Right (parent :| children) <-
@@ -5875,7 +5889,7 @@ operationsSpec mkMessage mkResult runM = do
             (defaultJob (mkMessage "dlq-purge-parent"))
             (JT.leaf (defaultJob (mkMessage "dlq-purge-child1")) :| [JT.leaf (defaultJob (mkMessage "dlq-purge-child2"))])
       void $ runM env (HL.moveToDLQ "parent failed" parent)
-      traverse_ (backdateDLQ env . primaryKey) (parent : children)
+      traverse_ (backdateDLQ env . jobKey) (parent : children)
 
       purge env (Just 3600) `shouldReturn` (3, [])
       dlqAll env `shouldReturn` []
@@ -5884,7 +5898,7 @@ operationsSpec mkMessage mkResult runM = do
       Inserted old <- runM env (HL.insertJob (defaultJob (mkMessage "dlq-purge-kept")))
       [claimed] <- claimJobs env 1
       void $ runM env (HL.moveToDLQ "boom" claimed)
-      backdateDLQ env (primaryKey old)
+      backdateDLQ env (jobKey old)
 
       purge env Nothing `shouldReturn` (0, [])
       length <$> dlqAll env `shouldReturn` 1
@@ -5921,7 +5935,7 @@ operationsSpec mkMessage mkResult runM = do
         void $
           execStatement
             ("UPDATE " <> tbl <> " SET archive_expires_at = NOW() - interval '1 hour' WHERE job_id = ?")
-            [pval CInt8 (primaryKey old)]
+            [pval CInt8 (jobKey old)]
 
       runM env (getSchema >>= \schemaName -> Ops.purgeArchives schemaName [HL.queueTable @payload @m])
         `shouldReturn` (1, [])
@@ -5942,7 +5956,7 @@ operationsSpec mkMessage mkResult runM = do
       void $ runM env (HL.moveToDLQBatch [(job, "boom") | job <- claimed])
       dlqIds <- map DLQ.dlqPrimaryKey <$> dlqAll env
 
-      runM env (Admin.retryFromDLQBatch @payload (absentJobId : dlqIds)) `shouldReturn` 3
+      runM env (Admin.retryFromDLQBatch @payload (DLQId absentJobId : dlqIds)) `shouldReturn` 3
 
       dlqAll env `shouldReturn` []
       length <$> claimJobs env 3 `shouldReturn` 3
@@ -5976,7 +5990,7 @@ operationsSpec mkMessage mkResult runM = do
       runM env (Admin.retryDLQFiltered @payload [Ops.FilterErrorText "TIMEOUT"]) `shouldReturn` 2
 
       remaining <- dlqAll env
-      map (payload . DLQ.jobSnapshot) remaining `shouldBe` [mkMessage "dlq-filter-c"]
+      map (storedPayload . DLQ.jobSnapshot) remaining `shouldBe` [mkMessage "dlq-filter-c"]
       requeued <- map payload <$> claimJobs env 3
       length requeued `shouldBe` 2
       requeued `shouldSatisfy` all (`elem` [mkMessage "dlq-filter-a", mkMessage "dlq-filter-b"])
@@ -6014,14 +6028,14 @@ operationsSpec mkMessage mkResult runM = do
       length dlqJobs `shouldBe` 4
 
       -- Standalone has its own error
-      let standaloneDLQ = filter (\candidate -> payload (DLQ.jobSnapshot candidate) == mkMessage "MixBatchStandalone") dlqJobs
+      let standaloneDLQ = filter (\candidate -> storedPayload (DLQ.jobSnapshot candidate) == mkMessage "MixBatchStandalone") dlqJobs
       length standaloneDLQ `shouldBe` 1
       lastError (DLQ.jobSnapshot (head standaloneDLQ)) `shouldBe` Just "standalone error"
 
       -- Children have cascade error
       let childDLQs =
             filter
-              (\candidate -> payload (DLQ.jobSnapshot candidate) `elem` [mkMessage "MixBatchChild1", mkMessage "MixBatchChild2"])
+              (\candidate -> storedPayload (DLQ.jobSnapshot candidate) `elem` [mkMessage "MixBatchChild1", mkMessage "MixBatchChild2"])
               dlqJobs
       length childDLQs `shouldBe` 2
       for_ childDLQs $ \candidate ->

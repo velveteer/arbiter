@@ -96,7 +96,7 @@ textParams :: [SomeParam] -> [Text]
 textParams params = [term | SomeParam (PScalar CText) term <- params]
 
 -- | One of every filter, in the order 'buildWhereClause' renders them.
-allFilters :: [JobFilter]
+allFilters :: [JobFilter payload]
 allFilters =
   [ FilterClaimedBy UUID.nil
   , FilterKind "SendWelcome"

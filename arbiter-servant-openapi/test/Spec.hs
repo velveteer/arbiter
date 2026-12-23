@@ -4,10 +4,10 @@
 
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
 import Arbiter.Core.CronSchedule (CronScheduleUpdate (..), OverlapPolicy (SkipOverlap))
-import Arbiter.Core.Job.Archive (ArchiveJob (..))
-import Arbiter.Core.Job.DLQ (DLQJob (..))
+import Arbiter.Core.Job.Archive (ArchiveId (..), ArchiveJob (..))
+import Arbiter.Core.Job.DLQ (DLQId (..), DLQJob (..))
 import Arbiter.Core.Job.Status (JobStatus (InFlight))
-import Arbiter.Core.Job.Types (DedupKey (..), JobRead, PayloadKeys (..), defaultJob)
+import Arbiter.Core.Job.Types (DedupKey (..), JobId (..), JobRead, PayloadKeys (..), StoredJob, defaultJob, toStored)
 import Arbiter.Core.Job.Types.Internal (JobRecord (..))
 import Arbiter.Core.Operations (QueueStats (..))
 import Arbiter.Core.QueueRegistry (Queue)
@@ -98,12 +98,12 @@ main =
           responseContent "post /api/queues/a/jobs/{id}/ack" "409" twoQueues @?= []
       , testGroup
           "handwritten schemas name the keys the encoding sends"
-          [ testCase "JobWithStatus" $ keyDrift ApiJobWithStatus {ajwsJob = job, ajwsStatus = InFlight} @?= ([], [])
+          [ testCase "JobWithStatus" $ keyDrift ApiJobWithStatus {ajwsJob = storedJob, ajwsStatus = InFlight} @?= ([], [])
           , testCase "GroupsResponse" $ keyDrift @GroupsResponse emptyPage @?= ([], [])
           , testCase "DLQResponse" $ keyDrift @(DLQResponse Int) emptyPage @?= ([], [])
           , testCase "ArchiveResponse" $ keyDrift @(ArchiveResponse Int) emptyPage @?= ([], [])
           , testCase "DLQEntry" $
-              keyDrift DLQJob {dlqPrimaryKey = 1, failedAt = epoch, jobSnapshot = job} @?= ([], [])
+              keyDrift DLQJob {dlqPrimaryKey = DLQId 1, failedAt = epoch, jobSnapshot = storedJob} @?= ([], [])
           , testCase "ArchiveEntry" $ keyDrift archived @?= ([], [])
           , testCase "JobsResponse" $
               keyDrift @(JobsResponse Int)
@@ -268,7 +268,7 @@ emptyPage = Page {pageItems = [], pageTotal = 0, pageOffset = 0, pageLimit = 0}
 
 -- | An archived job without a stored result.
 archived :: ArchiveJob Value
-archived = ArchiveJob {archivePrimaryKey = 1, completedAt = epoch, jobSnapshot = job, archivedResult = Nothing}
+archived = ArchiveJob {archivePrimaryKey = ArchiveId 1, completedAt = epoch, jobSnapshot = job, archivedResult = Nothing}
 
 epoch :: UTCTime
 epoch = UTCTime (fromGregorian 2026 1 1) 0
@@ -276,8 +276,13 @@ epoch = UTCTime (fromGregorian 2026 1 1) 0
 job :: JobRead Value
 job =
   (defaultJob (String "x"))
-    { primaryKey = 1
+    { primaryKey = JobId 1
+    , parentId = Nothing
     , queueName = "q"
     , insertedAt = epoch
     , payloadKeys = PayloadKeys {jobKind = Nothing, jobRateLimitKey = Nothing, jobConcurrencyKey = Nothing}
     }
+
+-- | 'job' with its payload as stored.
+storedJob :: StoredJob Value
+storedJob = job {payload = toStored (String "x")}

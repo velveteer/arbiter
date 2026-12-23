@@ -52,7 +52,6 @@ import Arbiter.Core.Job.Types
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
-import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Arbiter.Core.Selector (runSelector)
@@ -75,6 +74,7 @@ import System.Timeout (timeout)
 import Test.Hspec
 import UnliftIO.Async (async, mapConcurrently, wait)
 
+import Arbiter.Test.Ids (jobKey)
 import Arbiter.Test.Setup (drainWith, execQuery, execStatement, seedConcurrencyPolicySQL)
 
 -- | A payload that selects a concurrency policy by its text. @mx@, @my@ and @mz@
@@ -511,7 +511,7 @@ concurrencyLimitSpec runM = do
     enqueue env [job "dlq" "a"]
     claimed <- claimAs env
     runM env (traverse_ (void . HL.moveToDLQ "boom") claimed)
-    dlqs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob CLPayload]
+    dlqs <- runM env (Admin.listDLQJobs 10 0) :: IO [DLQ.DLQJob CLPayload]
     runM
       env
       (traverse_ (\dlqJob -> void (Admin.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob) :: m (Maybe (JobRead CLPayload)))) dlqs)
@@ -527,7 +527,7 @@ concurrencyLimitSpec runM = do
     parents <- claimAs env
     length parents `shouldBe` 1
     timeOut env 120
-    dlqs <- runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow) :: IO [DLQ.DLQJob CLPayload]
+    dlqs <- runM env (Admin.listDLQJobs 10 0) :: IO [DLQ.DLQJob CLPayload]
     runM
       env
       (traverse_ (\dlqJob -> void (Admin.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob) :: m (Maybe (JobRead CLPayload)))) dlqs)
@@ -848,7 +848,7 @@ concurrencyLimitSpec runM = do
       void $
         execStatement
           ("UPDATE " <> jobQueueTable schema concurrencyTable <> " SET attempts = 1 WHERE id = ?")
-          [pval CInt8 (primaryKey retrying)]
+          [pval CInt8 (jobKey retrying)]
     claimed <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
     map primaryKey (concatMap NE.toList claimed) `shouldBe` [primaryKey retrying]
 

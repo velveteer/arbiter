@@ -33,7 +33,7 @@ import NeatInterpolation (text)
 
 import Arbiter.Core.Codec (codecColumns, dlqRowCodec, jobRowCodec, joinColumns)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueDLQTable, jobQueueGroupsTable, jobQueueTable)
-import Arbiter.Core.Job.Types (JobRead, Stored)
+import Arbiter.Core.Job.Types (StoredJob)
 import Arbiter.Core.Sql.Insert (RowEdit (..), editJoin)
 import Arbiter.Core.Sql.Jobs (countWhereSQL, dlqCarriedCols, jobReadColumns, requeuedCols, requeuedValsEditing)
 import Arbiter.Core.Sql.QQ (sql)
@@ -125,7 +125,7 @@ selectExhaustedJobsSQL schemaName tableName limit =
 -- root whose parent is absent from the main queue or flagged for cancellation. Remove the
 -- deduplication key during the retry. An @edit@ replaces its columns on the target row
 -- only. Returns the target's restored row.
-retryFromDLQSQL :: SchemaName -> TableName -> Int64 -> Maybe RowEdit -> Query (JobRead (Stored payload))
+retryFromDLQSQL :: SchemaName -> TableName -> Int64 -> Maybe RowEdit -> Query (StoredJob payload)
 retryFromDLQSQL schemaName tableName dlqId edit =
   let dlqTbl = jobQueueDLQTable schemaName tableName
       tbl = jobQueueTable schemaName tableName
@@ -379,7 +379,7 @@ countDLQChildrenBatchSQL schemaName tableName jobIds =
 
 -- | List DLQ jobs under a dynamic WHERE and an @orderBy@ from 'Arbiter.Core.Sql.Jobs.buildDLQOrderBy'.
 listDLQFilteredSQL
-  :: SchemaName -> TableName -> Query () -> Text -> Int64 -> Int64 -> Query (Int64, UTCTime, JobRead (Stored payload))
+  :: SchemaName -> TableName -> Query () -> Text -> Int64 -> Int64 -> Query (Int64, UTCTime, StoredJob payload)
 listDLQFilteredSQL schemaName tableName whereFrag orderBy limit offset =
   let dlqTbl = jobQueueDLQTable schemaName tableName
    in rows

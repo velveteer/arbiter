@@ -9,7 +9,8 @@ module Arbiter.Worker.Results
   , storeEncodedResults
   ) where
 
-import Arbiter.Core.Job.Types (JobRead, parentId, primaryKey, queueName)
+import Arbiter.Core.Job.DLQ (DLQId (..))
+import Arbiter.Core.Job.Types (JobId (..), JobRead, parentId, primaryKey, queueName)
 import Arbiter.Core.JobResult (EncodeJobResult, decodeJobResult, encodeJobResult)
 import Arbiter.Core.MonadArbiter (MonadArbiter, ResultOf, getSchema)
 import Arbiter.Core.Operations qualified as Ops
@@ -32,11 +33,14 @@ import Data.Text (Text)
 childResults
   :: (FromJSON (ResultOf m payload), MonadArbiter m)
   => JobRead payload
-  -> m (Map Int64 (Either Text (ResultOf m payload)), Map Int64 Text)
+  -> m (Map (JobId payload) (Either Text (ResultOf m payload)), Map (DLQId payload) Text)
 childResults job = do
   schema <- getSchema
-  raw <- Ops.readChildResultsRaw schema (queueName job) (primaryKey job)
-  pure (Map.map (>>= decodeJobResult) (Ops.mergeRawChildResults raw), Ops.rawDLQErrors raw)
+  raw <- Ops.readChildResultsRaw schema (queueName job) (unJobId (primaryKey job))
+  pure
+    ( Map.mapKeysMonotonic JobId (Map.map (>>= decodeJobResult) (Ops.mergeRawChildResults raw))
+    , Map.mapKeysMonotonic DLQId (Ops.rawDLQErrors raw)
+    )
 
 -- | 'childResults' with successfully decoded values combined through 'Monoid'.
 mergedChildResults
@@ -45,13 +49,13 @@ mergedChildResults
      , Monoid (ResultOf m payload)
      )
   => JobRead payload
-  -> m (ResultOf m payload, Map Int64 Text)
+  -> m (ResultOf m payload, Map (DLQId payload) Text)
 mergedChildResults job = do
   (results, dlqFailures) <- childResults job
   pure (mergeChildResults results, dlqFailures)
 
 -- | Combine successful child results. A 'Left' counts as 'mempty'.
-mergeChildResults :: (Monoid a) => Map Int64 (Either Text a) -> a
+mergeChildResults :: (Monoid a) => Map key (Either Text a) -> a
 mergeChildResults = foldMap' fold
 
 -- | Encode a result and evaluate it fully. An error inside it throws here, even when
@@ -102,7 +106,7 @@ resultRow :: (JobRead payload, Maybe Value) -> Maybe (Either (Int64, Int64, Valu
 resultRow (job, mVal) = do
   val <- mVal
   case parentId job of
-    Just pid -> Just (Left (pid, primaryKey job, val))
+    Just pid -> Just (Left (unJobId pid, unJobId (primaryKey job), val))
     Nothing
-      | Ops.archivesOnAck job -> Just (Right (primaryKey job, val))
+      | Ops.archivesOnAck job -> Just (Right (unJobId (primaryKey job), val))
       | otherwise -> Nothing

@@ -110,7 +110,7 @@ drainQueue poolConfig = do
       defaultObservabilityHooks
         { onJobSuccess = \job _ -> do
             -- A job that waits for its children is still in the queue.
-            waiting <- Arb.jobExists @payload (primaryKey job)
+            waiting <- Arb.jobExists (primaryKey job)
             record ref job (if waiting then Spawned else Completed)
         , onJobRetry = \job RetryEvent {retryDelay = delay} -> record ref job (Retrying delay)
         , onJobFailedAndMovedToDLQ = \job DeadLetterEvent {errorMessage = msg} -> record ref job (DeadLettered msg)

@@ -315,7 +315,7 @@ messagingAttrs queue operation =
 
 -- | Textual, per the messaging semantic conventions.
 messageId :: JobRead payload -> Attribute
-messageId = toAttribute . toStrict . toLazyText . decimal . JT.primaryKey
+messageId = toAttribute . toStrict . toLazyText . decimal . JT.unJobId . JT.primaryKey
 
 jobAttrs :: JobRead payload -> AttributeMap
 jobAttrs job =

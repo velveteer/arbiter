@@ -123,7 +123,7 @@ import Arbiter.Core.Enum (enumFromText)
 import Arbiter.Core.Health (PgDbHealth (..))
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
-import Arbiter.Core.Job.Types (JobRead, JobStatus, JobWrite, Stored, jobReadPairs, jobReadSeries)
+import Arbiter.Core.Job.Types (JobId, JobRead, JobStatus, JobWrite, Stored, StoredJob, jobReadPairs, jobReadSeries)
 import Arbiter.Core.Job.Types qualified as Arb
 import Arbiter.Core.Operations (GroupSummary (..), QueueOverview (..), QueueStats (..))
 import Arbiter.Core.Queues (QueueRow (..))
@@ -167,7 +167,7 @@ import Arbiter.Servant.Types.Internal
 
 -- | A job row plus its SQL-derived status, for the list and detail endpoints.
 data ApiJobWithStatus payload = ApiJobWithStatus
-  { ajwsJob :: JobRead payload
+  { ajwsJob :: StoredJob payload
   -- ^ The job. Its fields are flattened into the object.
   , ajwsStatus :: JobStatus
   }
@@ -180,11 +180,11 @@ newtype ApiJobWrite payload = ApiJobWrite
   }
   deriving newtype (Eq, Show)
 
-instance (ToJSON payload) => ToJSON (ApiJobWithStatus payload) where
+instance ToJSON (ApiJobWithStatus payload) where
   toJSON (ApiJobWithStatus job status) = object (jobReadPairs job <> ["status" .= status])
   toEncoding (ApiJobWithStatus job status) = pairs (jobReadSeries job <> "status" .= status)
 
-instance (FromJSON payload) => FromJSON (ApiJobWithStatus payload) where
+instance FromJSON (ApiJobWithStatus payload) where
   parseJSON value = ApiJobWithStatus <$> parseJSON value <*> withObject "JobWithStatus" (.: "status") value
 
 instance (ToJSON payload) => ToJSON (ApiJobWrite payload) where
@@ -302,13 +302,13 @@ newtype JobResponse a = JobResponse
 
 -- | A page of jobs with their tree counts.
 data JobsResponse payload = JobsResponse
-  { jobsPage :: Page (ApiJobWithStatus (Stored payload))
+  { jobsPage :: Page (ApiJobWithStatus payload)
   -- ^ The page. Its fields are flattened into the object.
-  , childCounts :: Map Int64 Int64
+  , childCounts :: Map (JobId payload) Int64
   -- ^ Child count, keyed by the id of each parent on the page.
-  , pausedParents :: [Int64]
+  , pausedParents :: [JobId payload]
   -- ^ Ids of the parents on the page whose children are all paused.
-  , dlqChildCounts :: Map Int64 Int64
+  , dlqChildCounts :: Map (JobId payload) Int64
   -- ^ DLQ child count, keyed by the id of each parent on the page.
   }
   deriving stock (Eq, Show)
@@ -484,7 +484,7 @@ newtype PruneResponse = PruneResponse
 type GroupsResponse = Page GroupSummary
 
 -- | A page of DLQ jobs.
-type DLQResponse payload = Page (DLQ.DLQJob (Stored payload))
+type DLQResponse payload = Page (DLQ.DLQJob payload)
 
 -- | Queue statistics response.
 data StatsResponse = StatsResponse

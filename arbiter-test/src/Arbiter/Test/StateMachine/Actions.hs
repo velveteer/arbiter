@@ -61,6 +61,7 @@ import Arbiter.Core.Concurrency.Spec
 import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Id (DLQId (..), JobId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueDLQTable, jobQueueTable)
@@ -119,6 +120,7 @@ import System.Timeout (timeout)
 import Test.Hspec (expectationFailure)
 import UnliftIO (MonadUnliftIO, tryAny)
 
+import Arbiter.Test.Ids (jobKey)
 import Arbiter.Test.Setup (execute_, seedConcurrencyPolicySQL, toQuery)
 import Arbiter.Test.StateMachine.Oracle (WithConn)
 
@@ -260,13 +262,13 @@ interpret env act = case act of
   AOnJobs op picks -> picked liveSql picks >>= onJobs @sm env op
   AOnParent op pick -> picked parentSql [pick] >>= maybe noCheck (onParent @sm env op) . listToMaybe
   AOnDlq op pick -> picked dlqSql [pick] >>= maybe noCheck (onDlq @sm env op) . listToMaybe
-  ADeleteDLQBatch picks -> picked dlqSql picks >>= unchecked . Admin.deleteDLQJobsBatch @SMPayload
+  ADeleteDLQBatch picks -> picked dlqSql picks >>= unchecked . Admin.deleteDLQJobsBatch @SMPayload . map DLQId
   AReaper -> unchecked (runReaper @sm (envSchema env) (envTable env))
   ACrash -> unchecked (liftIO (lapseLeases (envSchema env) (envTable env) (envWithConn env)))
   ASuspendLapsed -> do
     ids <- mkClaim @sm
     liftIO (lapseLeases (envSchema env) (envTable env) (envWithConn env))
-    unchecked (traverse_ (void . HL.suspendJob @SMPayload) ids)
+    unchecked (traverse_ (void . HL.suspendJob @SMPayload . JobId) ids)
   where
     picked sql picks = liftIO (pickRows env sql picks)
     tbl = jobQueueTable (envSchema env) (envTable env)
@@ -370,10 +372,10 @@ onJob env op jid = do
   where
     runJobOp = case op of
       OpAck -> fetched HL.ackJob
-      OpCancel -> HL.cancelJob @SMPayload jid
-      OpSuspend -> HL.suspendJob @SMPayload jid
-      OpResume -> HL.resumeJob @SMPayload jid
-      OpPromote -> HL.promoteJob @SMPayload jid
+      OpCancel -> HL.cancelJob @SMPayload (JobId jid)
+      OpSuspend -> HL.suspendJob @SMPayload (JobId jid)
+      OpResume -> HL.resumeJob @SMPayload (JobId jid)
+      OpPromote -> HL.promoteJob @SMPayload (JobId jid)
       OpRetry backoff -> leased (HL.updateJobForRetry backoff "sm retry")
       OpExtend -> leased (HL.setVisibilityTimeout 90)
       OpRelease -> leased (HL.setVisibilityTimeout 0)
@@ -402,7 +404,7 @@ onJob env op jid = do
 onJobs :: forall sm. (ArbiterC sm) => Env -> BatchOp -> [Int64] -> sm Check
 onJobs env op ids = case op of
   BatchCancel -> do
-    reported <- HL.cancelJobsBatch @SMPayload ids
+    reported <- HL.cancelJobsBatch @SMPayload (map JobId ids)
     pure $ do
       gone <- filterM (fmap isNothing . readRow env) ids
       pure [violation op ids reported ids gone | fromIntegral (length gone) /= reported]
@@ -417,27 +419,27 @@ onJobs env op ids = case op of
 onParent :: forall sm. (ArbiterC sm) => Env -> ParentOp -> Int64 -> sm Check
 onParent env op parentId = case op of
   ParentCancelCascade -> do
-    reported <- HL.cancelJobCascade @SMPayload parentId
+    reported <- HL.cancelJobCascade @SMPayload (JobId parentId)
     pure $ do
       after <- readRow env parentId
       pure [violation op [parentId] reported () after | reported > 0, maybe False (not . rowFlagged) after]
-  ParentPauseChildren -> unchecked (HL.pauseChildren @SMPayload parentId)
-  ParentResumeChildren -> unchecked (HL.resumeChildren @SMPayload parentId)
+  ParentPauseChildren -> unchecked (HL.pauseChildren @SMPayload (JobId parentId))
+  ParentResumeChildren -> unchecked (HL.resumeChildren @SMPayload (JobId parentId))
 
 -- | Run an operation on a DLQ row. A restore or delete reported done removes the
 -- DLQ row. A restored job is live.
 onDlq :: forall sm. (ArbiterC sm) => Env -> DlqOp -> Int64 -> sm Check
 onDlq env op dlqId = case op of
   DlqRetry -> do
-    restored <- Admin.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload))
+    restored <- Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload))
     pure $ case restored of
       Nothing -> pure []
       Just job -> do
-        live <- readRow env (primaryKey job)
+        live <- readRow env (jobKey job)
         still <- dlqRowExists env dlqId
-        pure [violation op [dlqId] (primaryKey job) still live | still || isNothing live]
+        pure [violation op [dlqId] (jobKey job) still live | still || isNothing live]
   DlqDelete -> do
-    reported <- Admin.deleteDLQJob @SMPayload dlqId
+    reported <- Admin.deleteDLQJob @SMPayload (DLQId dlqId)
     pure $ do
       still <- dlqRowExists env dlqId
       pure [violation op [dlqId] reported () still | reported > 0, still]
@@ -569,7 +571,7 @@ mkInsert deco group delay prio maxAtts = do
           $ setNotVisibleUntil nvu
           $ maybe (defaultJob payload) (`defaultGroupedJob` payload) group
   inserted <- HL.insertJob (deco job)
-  maybe (liftIO (throwIO (userError "insert returned no row"))) (pure . primaryKey) (insertedJob inserted)
+  maybe (liftIO (throwIO (userError "insert returned no row"))) (pure . jobKey) (insertedJob inserted)
   where
     payload = smPayload "sm"
 
@@ -587,7 +589,7 @@ claimBatchSize = 3
 mkClaim :: forall sm. (ArbiterC sm) => sm [Int64]
 mkClaim = do
   jobs <- HL.claimNextVisibleJobsAs claimBatchSize 60 smWorker :: sm [JobRead SMPayload]
-  pure (map primaryKey jobs)
+  pure (map jobKey jobs)
 
 -- | True if the id names a live row that is currently in flight.
 isLiveInFlight :: Text -> Text -> WithConn -> Int64 -> IO Bool
@@ -623,7 +625,7 @@ leaseState schema table withConn jid = withConn $ \conn -> do
 
 -- | Read a job by id at this test's payload type.
 fetchJob :: forall sm. (ArbiterC sm) => Int64 -> sm (Maybe (JobRead SMPayload))
-fetchJob = HL.getJobById
+fetchJob = HL.getJobById . JobId
 
 -- | The id of the DLQ row holding the given original job id.
 lookupDlqId :: Text -> Text -> WithConn -> Int64 -> IO Int64

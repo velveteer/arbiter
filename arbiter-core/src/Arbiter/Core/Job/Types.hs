@@ -18,7 +18,8 @@ module Arbiter.Core.Job.Types
   , toStored
   , decodeStored
   , JobWrite
-  , JobId
+  , StoredJob
+  , JobId (..)
   , ClaimSeq
   , primaryKey
   , payload
@@ -139,6 +140,7 @@ import Arbiter.Core.Backoff qualified as Backoff
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey, HasConcurrency, RegistryConcurrencyPolicies)
 import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Job.Dedup (DedupKey (..), dedupParts)
+import Arbiter.Core.Job.Id (JobId (..))
 import Arbiter.Core.Job.Kind (HasKind (..), constructorKind, constructorKinds)
 import Arbiter.Core.Job.Status (JobStatus (..), jobStatusFromText, jobStatusToText)
 import Arbiter.Core.Job.TraceContext (TraceContext (..), toTraceContext)
@@ -223,11 +225,14 @@ dayRetention = 86400
 
 -- | A rollup finalizer is any job whose 'parentState' snapshot is present
 -- (an empty object from its insert or spawn, the merged child results before a DLQ move).
-isRollup :: Job p Int64 q t adm -> Bool
+isRollup :: Job p (JobId queue) q t adm -> Bool
 isRollup = isJust . parentState
 
 -- | A job read from the database.
-type JobRead payload = Job payload Int64 Text UTCTime PayloadKeys
+type JobRead payload = Job payload (JobId payload) Text UTCTime PayloadKeys
+
+-- | A 'JobRead' whose payload is still as stored. Its ids are the ids of the decoded job.
+type StoredJob payload = Job (Stored payload) (JobId payload) Text UTCTime PayloadKeys
 
 -- | A job ready to enqueue. Arbiter owns claim, retry, parent, rollup, and
 -- suspension state. Use the exported setters to configure enqueue fields.
@@ -242,7 +247,7 @@ decodeStored :: (FromJSON payload) => Stored payload -> Either Text payload
 decodeStored = Bi.first (("Failed to decode job payload: " <>) . T.pack) . eitherDecodeStrict . storedBytes
 
 -- | Decode the complete persisted representation of a job.
-instance (FromJSON payload) => FromJSON (JobRead payload) where
+instance (FromJSON payload) => FromJSON (Job payload (JobId queue) Text UTCTime PayloadKeys) where
   parseJSON = withObject "Job" $ \obj ->
     Job
       <$> obj .: "primaryKey"
@@ -268,19 +273,19 @@ instance (FromJSON payload) => FromJSON (JobRead payload) where
       <*> obj .:? "backoff"
       <*> (PayloadKeys <$> obj .:? "kind" <*> obj .:? "rateLimit" <*> obj .:? "concurrency")
 
-instance (ToJSON payload) => ToJSON (JobRead payload) where
+instance (ToJSON payload) => ToJSON (Job payload (JobId queue) Text UTCTime PayloadKeys) where
   toJSON = object . jobReadFields
   toEncoding = pairs . mconcat . jobReadFields
 
 -- | A job's JSON fields as key-value pairs.
-jobReadPairs :: (ToJSON payload) => JobRead payload -> [Pair]
+jobReadPairs :: (ToJSON payload) => Job payload (JobId queue) Text UTCTime PayloadKeys -> [Pair]
 jobReadPairs = jobReadFields
 
 -- | A job's JSON fields as an encoding series.
-jobReadSeries :: (ToJSON payload) => JobRead payload -> Series
+jobReadSeries :: (ToJSON payload) => Job payload (JobId queue) Text UTCTime PayloadKeys -> Series
 jobReadSeries = mconcat . jobReadFields
 
-jobReadFields :: (KeyValue e kv, ToJSON payload) => JobRead payload -> [kv]
+jobReadFields :: (KeyValue e kv, ToJSON payload) => Job payload (JobId queue) Text UTCTime PayloadKeys -> [kv]
 jobReadFields job =
   [ "primaryKey" .= primaryKey job
   , "payload" .= payload job
@@ -396,9 +401,6 @@ type JobPayload payload =
 -- | The constraint that lets the migration collect a registry's declared policies of both kinds.
 type RegistryAdmissionPolicies registry =
   (RegistryConcurrencyPolicies registry, RegistryRateLimitPolicies registry)
-
--- | A job's primary key.
-type JobId = Int64
 
 -- | The token identifying one claim of a job.
 type ClaimSeq = Int64

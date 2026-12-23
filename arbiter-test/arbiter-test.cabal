@@ -50,6 +50,7 @@ library
     Arbiter.Test.ConcurrencyModel
     Arbiter.Test.Config
     Arbiter.Test.Fixtures
+    Arbiter.Test.Ids
     Arbiter.Test.Operations
     Arbiter.Test.Poll
     Arbiter.Test.RateLimit

@@ -34,12 +34,7 @@ import UnliftIO.Exception qualified as UE
 import Arbiter.Core.Exceptions (throwInternal)
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types
-  ( JobPayload
-  , JobRead
-  , JobWrite
-  , primaryKey
-  )
+import Arbiter.Core.Job.Types (JobId (..), JobPayload, JobRead, JobWrite, primaryKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Trace (markSpanError, withPublishSpan)
@@ -49,7 +44,7 @@ import Arbiter.Core.Trace (markSpanError, withPublishSpan)
 -- which rolled back with it.
 data TreeConflict payload = TreeConflict
   { conflictJob :: JobWrite payload
-  , conflictReason :: SkipReason
+  , conflictReason :: SkipReason payload
   }
   deriving stock (Eq, Show)
 
@@ -159,7 +154,8 @@ insertJobTree schemaName tableName tree =
       inserted <-
         Ops.insertJobTreeNodeStamped schemaName tableName stamp mParentId (Just emptyState) susp jobW
           >>= orConflict conflict jobW
-      descendants <- concat <$> traverse (insertRun (primaryKey inserted)) (NE.groupBy ((==) `on` isLeaf) children)
+      let runs = NE.groupBy ((==) `on` isLeaf) children
+      descendants <- concat <$> traverse (insertRun (unJobId (primaryKey inserted))) runs
       pure (inserted :| descendants)
       where
         -- Batch adjacent leaves. Nested trees keep their position.

@@ -63,7 +63,7 @@ import Arbiter.Core.Job.Schema
   , jobQueueDLQTable
   , jobQueueTable
   )
-import Arbiter.Core.Job.Types (JobRead, JobStatus, Stored, jobStatusToText)
+import Arbiter.Core.Job.Types (JobId (..), JobStatus, StoredJob, jobStatusToText)
 import Arbiter.Core.Sql.Groups (settleGroupLocksCte)
 import Arbiter.Core.Sql.Insert (BatchSource (..), OnHeldKey (..))
 import Arbiter.Core.Sql.QQ (sql)
@@ -72,11 +72,11 @@ import Arbiter.Core.Sql.Tree (wakeParentCte)
 import Arbiter.Core.SqlLiterals (attemptsLeftSQL, attemptsSpentSQL, defaultMaxAttemptsSQL, minMaxAttemptsSQL)
 
 -- | A narrowing predicate on a job listing. Filters combine with AND.
-data JobFilter
+data JobFilter payload
   = -- | Jobs in this group.
     FilterGroupKey Text
   | -- | Children of this parent.
-    FilterParentId Int64
+    FilterParentId (JobId payload)
   | -- | Jobs with no parent.
     FilterRootsOnly
   | -- | Jobs with this derived status. Matches nothing on the DLQ or archive.
@@ -84,7 +84,7 @@ data JobFilter
   | -- | The row with this primary key.
     FilterId Int64
   | -- | The row with this original job id. On the main table, the row with this id.
-    FilterJobId Int64
+    FilterJobId (JobId payload)
   | -- | Jobs claimed by this worker.
     FilterClaimedBy UUID
   | -- | Jobs with this kind label.
@@ -274,7 +274,7 @@ jobsWithStatusSubquery schemaName tableName =
    in [text|(SELECT ${jobReadColumns}, ${jobStatusCaseSQL} AS status FROM ${tbl}) job|]
 
 -- | List filtered jobs without the derived status.
-listJobsFilteredSQL :: SchemaName -> TableName -> Query () -> Text -> Int64 -> Int64 -> Query (JobRead (Stored payload))
+listJobsFilteredSQL :: SchemaName -> TableName -> Query () -> Text -> Int64 -> Int64 -> Query (StoredJob payload)
 listJobsFilteredSQL schemaName tableName whereFrag orderBy limit offset =
   let tbl = jobQueueTable schemaName tableName
    in rows
@@ -386,21 +386,21 @@ buildArchiveOrderBy :: Maybe ArchiveSortColumn -> Maybe SortDir -> Text
 buildArchiveOrderBy = buildOrderBy archiveSortColumnName archiveColumnNulls ArchiveCompletedAt ArchiveId
 
 -- | The @WHERE@ clause a set of filters narrows a listing of one table by. Empty for no filters.
-buildWhereClause :: FilterTable -> [JobFilter] -> Query ()
+buildWhereClause :: FilterTable -> [JobFilter payload] -> Query ()
 buildWhereClause _ [] = mempty
 buildWhereClause table filters = raw "WHERE " <> sepBy " AND " (map (filterToClause table) filters)
 
-filterToClause :: FilterTable -> JobFilter -> Query ()
+filterToClause :: FilterTable -> JobFilter payload -> Query ()
 filterToClause _ (FilterGroupKey key) = [sql|group_key = #{key :: CText}|]
-filterToClause _ (FilterParentId pid) = [sql|parent_id = #{pid :: CInt8}|]
+filterToClause _ (FilterParentId (JobId pid)) = [sql|parent_id = #{pid :: CInt8}|]
 filterToClause _ FilterRootsOnly = raw "parent_id IS NULL"
 filterToClause MainTable (FilterStatus status) = [sql|status = #{statusText :: CText}|]
   where
     statusText = jobStatusToText status
 filterToClause _ (FilterStatus _) = matchNothing
 filterToClause _ (FilterId jobId) = [sql|id = #{jobId :: CInt8}|]
-filterToClause MainTable (FilterJobId jobId) = [sql|id = #{jobId :: CInt8}|]
-filterToClause _ (FilterJobId jobId) = [sql|job_id = #{jobId :: CInt8}|]
+filterToClause MainTable (FilterJobId (JobId jobId)) = [sql|id = #{jobId :: CInt8}|]
+filterToClause _ (FilterJobId (JobId jobId)) = [sql|job_id = #{jobId :: CInt8}|]
 filterToClause _ (FilterClaimedBy workerId) = [sql|claimed_by = #{workerId :: CUuid}|]
 filterToClause _ (FilterKind kind) = [sql|kind = #{kind :: CText}|]
 filterToClause _ (FilterRateLimitPrefix prefix) = [sql|rate_limit_prefix = #{prefix :: CText}|]
@@ -546,7 +546,7 @@ replaceableGuard tbl dlqTbl =
   |]
 
 -- | Insert a job. The write fragment carries the column list and parameters.
-insertJobSQL :: SchemaName -> TableName -> Query () -> Query (JobRead (Stored payload))
+insertJobSQL :: SchemaName -> TableName -> Query () -> Query (StoredJob payload)
 insertJobSQL schemaName tableName valuesFrag =
   let tbl = jobQueueTable schemaName tableName
    in rows
@@ -560,7 +560,7 @@ insertJobSQL schemaName tableName valuesFrag =
 -- | Insert under the replace dedup strategy. Replaces an existing job that is idle
 -- and childless in the main queue and the DLQ. @ON CONFLICT DO UPDATE@ fires the
 -- groups UPDATE trigger, which maintains a cross-group move.
-insertJobReplaceSQL :: SchemaName -> TableName -> Query () -> Query (JobRead (Stored payload))
+insertJobReplaceSQL :: SchemaName -> TableName -> Query () -> Query (StoredJob payload)
 insertJobReplaceSQL schemaName tableName valuesFrag =
   let tbl = jobQueueTable schemaName tableName
       dlqTbl = jobQueueDLQTable schemaName tableName
@@ -579,7 +579,7 @@ insertJobReplaceSQL schemaName tableName valuesFrag =
 -- | Batch insert over @unnest@ed parallel arrays. An ignore-dedup job is skipped on
 -- conflict. A replace-dedup job updates an idle existing row. A row whose parent
 -- is absent is skipped.
-insertJobsBatchSQL :: SchemaName -> TableName -> BatchSource -> Query (JobRead (Stored payload))
+insertJobsBatchSQL :: SchemaName -> TableName -> BatchSource -> Query (StoredJob payload)
 insertJobsBatchSQL schemaName tableName batchSrc =
   rows (jobRowCodec tableName) (insertJobsBatchBase schemaName tableName batchSrc [text|RETURNING ${jobReadColumns}|])
 
@@ -636,7 +636,7 @@ groupJobIdsSQL schemaName tableName key =
    in [sql|SELECT @{id :: CInt8} FROM ${tbl} WHERE group_key = #{key :: CText} ORDER BY id|]
 
 -- | Fetch a job by id.
-getJobByIdSQL :: SchemaName -> TableName -> Int64 -> Query (JobRead (Stored payload))
+getJobByIdSQL :: SchemaName -> TableName -> Int64 -> Query (StoredJob payload)
 getJobByIdSQL schemaName tableName jobId =
   let tbl = jobQueueTable schemaName tableName
    in rows
@@ -648,7 +648,7 @@ getJobByIdSQL schemaName tableName jobId =
         |]
 
 -- | Fetch a job by its dedup key. The partial unique index guarantees at most one row.
-getJobByDedupKeySQL :: SchemaName -> TableName -> Text -> Query (JobRead (Stored payload))
+getJobByDedupKeySQL :: SchemaName -> TableName -> Text -> Query (StoredJob payload)
 getJobByDedupKeySQL schemaName tableName key =
   let tbl = jobQueueTable schemaName tableName
    in rows

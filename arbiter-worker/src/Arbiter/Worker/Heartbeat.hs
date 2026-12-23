@@ -17,13 +17,14 @@ import Arbiter.Core.HighLevel (JobOperation)
 import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.Job.Types
   ( HeartbeatEvent (..)
-  , JobId
+  , JobId (..)
   , JobRead
   , ObservabilityHooks (..)
   , notVisibleUntil
   , primaryKey
   )
 import Control.Monad.IO.Class (MonadIO, liftIO)
+import Data.Int (Int64)
 import Data.Void (Void)
 import UnliftIO (UnliftIO (..), askUnliftIO)
 import UnliftIO.STM (atomically)
@@ -45,9 +46,9 @@ newHeartbeatGuard config = do
       { configInterval = toDiffTime (jobHeartbeatInterval config)
       , configTimeout = toDiffTime (visibilityTimeout config)
       , configMaxDuration = toDiffTime <$> maxJobDuration config
-      , configKey = primaryKey
+      , configKey = unJobId . primaryKey
       , configLease = notVisibleUntil
-      , configExtend = run . Arb.setVisibilityTimeoutBatch (visibilityTimeout config)
+      , configExtend = fmap (map (fmap unJobId)) . run . Arb.setVisibilityTimeoutBatch (visibilityTimeout config)
       , configExtended = atomically (pulseHeartbeat config)
       , configLog = poolLog (logConfig config)
       , configHeartbeat = \job now start ->
@@ -65,5 +66,5 @@ runHeartbeatGuard :: (MonadIO m) => PoolGuard payload -> m Void
 runHeartbeatGuard = liftIO . Guard.runHeartbeatGuard
 
 -- | Extend the batch that holds the job now.
-recheckJob :: (MonadIO m) => PoolGuard payload -> JobId -> m ()
+recheckJob :: (MonadIO m) => PoolGuard payload -> Int64 -> m ()
 recheckJob guard = liftIO . Guard.recheck guard

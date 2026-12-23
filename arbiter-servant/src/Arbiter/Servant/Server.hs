@@ -83,6 +83,7 @@ import Data.Aeson (encode)
 import Data.ByteString (ByteString)
 import Data.ByteString.Builder qualified as Builder
 import Data.ByteString.Lazy qualified as LBS
+import Data.Coerce (coerce)
 import Data.Either (fromRight)
 import Data.Foldable (traverse_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -246,7 +247,7 @@ mutateJob
   -> ArbiterServerConfig m
   -> Int64
   -> (Text -> m Int64)
-  -> (Job.JobRead (Job.Stored payload) -> JobStatus -> LBS.ByteString)
+  -> (Job.StoredJob payload -> JobStatus -> LBS.ByteString)
   -> Handler NoContent
 mutateJob tableName config jobId mutate refuse =
   mutateOr config mutate $ \schemaName ->
@@ -365,7 +366,7 @@ listJobsHandler tableName config mLimit mOffset mGroupKey mParentId mJobId roots
     page <- Ops.listJobsWithStatus schemaName tableName filters mSortBy mSortDir limit offset
     matching <- Ops.countJobsFiltered schemaName tableName filters
     -- Every parent is a rollup finalizer. A page without one skips the count queries.
-    let jobIds = map (Job.primaryKey . fst) page
+    let jobIds = map (Job.unJobId . Job.primaryKey . fst) page
         hasParents = any (isRollup . fst) page
     if hasParents
       then do
@@ -374,16 +375,20 @@ listJobsHandler tableName config mLimit mOffset mGroupKey mParentId mJobId roots
         pure (page, matching, children, dlqChildren)
       else pure (page, matching, Map.empty, Map.empty)
 
-  let childCounts = fmap fst combined
-      pausedParents = Map.keys $ Map.filter (\(childTotal, childPaused) -> childPaused == childTotal) combined
+  let childCounts = byJobId (fmap fst combined)
+      allPaused (childTotal, childPaused) = childPaused == childTotal
+      pausedParents = map Job.JobId $ Map.keys $ Map.filter allPaused combined
       apiJobs = map (\(found, jobStatus) -> ApiJobWithStatus {ajwsJob = found, ajwsStatus = jobStatus}) jobs
   pure $
     JobsResponse
       { jobsPage = toPage (limit, offset) total apiJobs
       , childCounts = childCounts
       , pausedParents = pausedParents
-      , dlqChildCounts = dlqCounts
+      , dlqChildCounts = byJobId dlqCounts
       }
+  where
+    byJobId :: Map.Map Int64 a -> Map.Map (Job.JobId payload) a
+    byJobId = Map.mapKeysMonotonic Job.JobId
 
 -- | Insert a new job into the queue.
 insertJobHandler
@@ -404,7 +409,7 @@ insertJobHandler tableName config (ApiJobWrite jobWrite) = do
         | isReplaceDuplicate (Job.dedupKey jobWrite) -> pure (Left blocked)
         | otherwise ->
             maybe (Left vanished) Right
-              <$> (Ops.getJobById schemaName tableName holder >>= traverse Ops.typedRow)
+              <$> (Ops.getJobById schemaName tableName (Job.unJobId holder) >>= traverse Ops.typedRow)
       Skipped (HeldByWindow _) -> pure (Left windowOpen)
       Skipped HolderGone -> pure (Left vanished)
   either throwError (\fresh -> pure JobResponse {job = fresh}) found
@@ -441,7 +446,7 @@ getJobHandler
   => Text
   -> ArbiterServerConfig m
   -> Int64
-  -> Handler (JobResponse (ApiJobWithStatus (Job.Stored payload)))
+  -> Handler (JobResponse (ApiJobWithStatus payload))
 getJobHandler tableName config jobId =
   (\(found, jobStatus) -> JobResponse {job = ApiJobWithStatus {ajwsJob = found, ajwsStatus = jobStatus}})
     <$> orNotFound config jobNotFound (Ops.getJobByIdWithStatus (serverSchema config) tableName jobId)
@@ -483,7 +488,7 @@ promoteJobHandler tableName config jobId =
     refuse job status = fromMaybe "Job is already visible" (heldReason job status)
 
 -- | Why a job cannot be moved in time: it is suspended, in flight, or flagged for cancel.
-heldReason :: Job.JobRead p -> JobStatus -> Maybe LBS.ByteString
+heldReason :: Job.StoredJob payload -> JobStatus -> Maybe LBS.ByteString
 heldReason job status
   | Job.suspended job = Just "Job is suspended - use resume endpoint"
   | status == Job.InFlight = Just "Job is in flight - wait for its lease to lapse"
@@ -624,16 +629,16 @@ listDLQHandler tableName config mLimit mOffset mParentId mJobId mGroupKey mKind 
     filters = dlqFilters mParentId mJobId mGroupKey mKind mPayload mError
 
 -- | The DLQ filters from their query parameters.
-dlqFilters :: Maybe Int64 -> Maybe Int64 -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> [JobFilter]
+dlqFilters :: Maybe Int64 -> Maybe Int64 -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> [JobFilter payload]
 dlqFilters mParentId mJobId mGroupKey mKind mPayload mError =
   catMaybes $
     listingFilters mParentId mGroupKey mKind mPayload
-      <> [FilterJobId <$> mJobId, FilterErrorText <$> nonBlank mError]
+      <> [FilterJobId . Job.JobId <$> mJobId, FilterErrorText <$> nonBlank mError]
 
 -- | Retry the DLQ jobs the filters match, or every one. 400 unless the request asks for
 -- exactly one of the two.
 retryDLQMatchingHandler
-  :: (MonadArbiter m) => Text -> ArbiterServerConfig m -> [JobFilter] -> Bool -> Handler BatchRetryResponse
+  :: (MonadArbiter m) => Text -> ArbiterServerConfig m -> [JobFilter payload] -> Bool -> Handler BatchRetryResponse
 retryDLQMatchingHandler table config filters wholeDLQ = do
   when (null filters /= wholeDLQ) $ throwError (badRequest "Send at least one filter, or all=true with no filter")
   retriedResponse config $ \schemaName -> Ops.retryDLQFiltered schemaName table filters
@@ -727,7 +732,7 @@ listArchiveHandler tableName config mLimit mOffset mParentId mJobId mGroupKey mK
     filters =
       catMaybes $
         listingFilters mParentId mGroupKey mKind mPayload
-          <> [ FilterJobId <$> mJobId
+          <> [ FilterJobId . Job.JobId <$> mJobId
              , FilterCompletedAfter <$> mCompletedAfter
              , FilterCompletedBefore <$> mCompletedBefore
              ]
@@ -946,9 +951,9 @@ failClaimedJobHandler tableName config jobId req =
               tableName
               (frError req)
               Ops.DLQMoveTarget
-                { Ops.moveJobId = Job.primaryKey job
+                { Ops.moveJobId = Job.unJobId (Job.primaryKey job)
                 , Ops.moveClaimSeq = Job.claimSeq job
-                , Ops.moveParentId = Job.parentId job
+                , Ops.moveParentId = Job.unJobId <$> Job.parentId job
                 }
       | otherwise = do
           delay <- case frRetryAfter req of
@@ -1004,7 +1009,7 @@ withHeldJob tableName config jobId lease finalize =
           pooled <- Ops.workerRegistered schemaName (jlClaimedBy lease)
           if pooled
             then pure (refuse "Job is held by a registered worker")
-            else decide job <$> finalize schemaName job
+            else decide job <$> finalize schemaName (coerce job)
     decide job = maybe (Left (lost job)) Right
     lost job
       | Job.suspended job = conflict "Job is suspended"
@@ -1648,9 +1653,9 @@ runArbiterAPI port config = do
   runSettings settings (arbiterApp config)
 
 -- | The filters every listing takes: parent, group, kind and payload search.
-listingFilters :: Maybe Int64 -> Maybe Text -> Maybe Text -> Maybe Text -> [Maybe JobFilter]
+listingFilters :: Maybe Int64 -> Maybe Text -> Maybe Text -> Maybe Text -> [Maybe (JobFilter payload)]
 listingFilters mParentId mGroupKey mKind mPayload =
-  [ FilterParentId <$> mParentId
+  [ FilterParentId . Job.JobId <$> mParentId
   , FilterGroupKey <$> mGroupKey
   , FilterKind <$> nonBlank mKind
   , FilterPayloadText <$> nonBlank mPayload

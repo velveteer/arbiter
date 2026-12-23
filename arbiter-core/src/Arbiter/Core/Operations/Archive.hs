@@ -18,6 +18,7 @@ module Arbiter.Core.Operations.Archive
   ) where
 
 import Data.Aeson (Value)
+import Data.Coerce (coerce)
 import Data.Int (Int64)
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
@@ -25,7 +26,7 @@ import Data.Time (UTCTime)
 
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobPayload, JobRead, Stored)
+import Arbiter.Core.Job.Types (JobId (..), JobPayload, Stored, StoredJob)
 import Arbiter.Core.MonadArbiter (MonadArbiter, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Rows (payloadEdit, queryOne)
@@ -41,7 +42,7 @@ listArchiveFilteredOrdered
    . (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -> Maybe Tmpl.ArchiveSortColumn
   -> Maybe Tmpl.SortDir
   -> Int
@@ -67,7 +68,7 @@ listArchiveFiltered
    . (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -- ^ Composable filters
   -> Int
   -- ^ Limit
@@ -98,7 +99,7 @@ getArchiveJobById
   -> m (Maybe (Archive.ArchiveJob (Stored payload)))
 getArchiveJobById schemaName tableName jobId =
   listToMaybe
-    <$> listArchiveFiltered schemaName tableName [Tmpl.FilterJobId jobId] 1 0
+    <$> listArchiveFiltered schemaName tableName [Tmpl.FilterJobId (JobId jobId)] 1 0
 
 -- | Delete one archived job by its archive primary key. Returns rows deleted.
 deleteArchiveJob :: (MonadArbiter m) => SchemaName -> TableName -> Int64 -> m Int64
@@ -115,7 +116,7 @@ deleteArchiveJobsBatch schemaName tableName archiveIds =
 reEnqueueFromArchive
   :: forall m payload
    . (MonadArbiter m)
-  => SchemaName -> TableName -> Int64 -> m (Maybe (JobRead (Stored payload)))
+  => SchemaName -> TableName -> Int64 -> m (Maybe (StoredJob payload))
 reEnqueueFromArchive schemaName tableName archiveId = reEnqueueFromArchiveEditing schemaName tableName archiveId Nothing
 
 -- | 'reEnqueueFromArchive' with an optional replacement payload. The columns the
@@ -124,13 +125,13 @@ reEnqueueFromArchive schemaName tableName archiveId = reEnqueueFromArchiveEditin
 reEnqueueFromArchiveWithPayload
   :: forall m payload
    . (JobPayload payload, MonadArbiter m)
-  => SchemaName -> TableName -> Int64 -> Maybe payload -> m (Maybe (JobRead (Stored payload)))
+  => SchemaName -> TableName -> Int64 -> Maybe payload -> m (Maybe (StoredJob payload))
 reEnqueueFromArchiveWithPayload schemaName tableName archiveId =
   reEnqueueFromArchiveEditing schemaName tableName archiveId . fmap payloadEdit
 
 reEnqueueFromArchiveEditing
   :: (MonadArbiter m)
-  => SchemaName -> TableName -> Int64 -> Maybe RowEdit -> m (Maybe (JobRead (Stored payload)))
+  => SchemaName -> TableName -> Int64 -> Maybe RowEdit -> m (Maybe (StoredJob payload))
 reEnqueueFromArchiveEditing schemaName tableName archiveId edit =
   withDbTransaction $ MA.queryMaybe (Tmpl.reEnqueueFromArchiveSQL schemaName tableName archiveId edit)
 
@@ -168,19 +169,19 @@ countArchiveFiltered
   :: (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -> m Int64
 countArchiveFiltered schemaName tableName filters =
   queryOne
     "countArchiveFiltered"
     (Tmpl.countArchiveFilteredSQL schemaName tableName (Tmpl.buildWhereClause Tmpl.ArchiveTable filters))
 
-toArchiveRow :: (Int64, UTCTime, JobRead (Stored payload), Maybe Value) -> Archive.ArchiveJob (Stored payload)
+toArchiveRow :: (Int64, UTCTime, StoredJob payload, Maybe Value) -> Archive.ArchiveJob (Stored payload)
 toArchiveRow (aId, aCompletedAt, snapshot, aResult) =
   Archive.ArchiveJob
-    { Archive.archivePrimaryKey = aId
+    { Archive.archivePrimaryKey = Archive.ArchiveId aId
     , Archive.completedAt = aCompletedAt
-    , Archive.jobSnapshot = snapshot
+    , Archive.jobSnapshot = coerce snapshot
     , Archive.archivedResult = aResult
     }
 

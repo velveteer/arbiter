@@ -76,5 +76,9 @@ Worker.ReleaseAfter 60           -- run again in 60 seconds, attempt not spent
 ```
 
 > [!IMPORTANT]
+> `ReleaseAfter` can let later jobs in the [group](../architecture.md#group-ordering) run
+> first. Return `RetryAfter` to keep the order.
+
+> [!IMPORTANT]
 > The handler's own transactions commit before the ack. For writes that must commit
 > with it, return `Commit`.

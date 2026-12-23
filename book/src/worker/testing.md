@@ -27,7 +27,7 @@ it "sends one welcome email" $ do
 [(job, Testing.Cancelled "upstream gone")]
 
 -- A scheduled job and a job in backoff stay in the queue. Make one visible, then drain again.
-_ <- Arb.promoteJob @EmailPayload (Arb.primaryKey job)
+_ <- Arb.promoteJob (Arb.primaryKey job)
 settled <- Testing.drainQueue config
 ```
 

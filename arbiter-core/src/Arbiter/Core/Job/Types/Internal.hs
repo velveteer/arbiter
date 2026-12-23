@@ -47,6 +47,7 @@ import Data.UUID.Types (UUID)
 
 import Arbiter.Core.Backoff (RetryBackoff)
 import Arbiter.Core.Job.Dedup (DedupKey)
+import Arbiter.Core.Job.Id (JobId)
 import Arbiter.Core.Job.TraceContext (TraceContext)
 
 -- | A payload as the JSON bytes the database holds. The type it decodes to is a phantom.
@@ -80,7 +81,7 @@ data JobRecord payload key q insertedAt adm = Job
   , notVisibleUntil :: Maybe UTCTime
   , dedupKey :: Maybe DedupKey
   , maxAttempts :: Maybe Int32
-  , parentId :: Maybe Int64
+  , parentId :: Maybe key
   , parentState :: Maybe Value
   , traceContext :: Maybe TraceContext
   , suspended :: Bool
@@ -118,15 +119,15 @@ insertedAt :: Job payload key q insertedAt adm -> insertedAt
 insertedAt Job {insertedAt = value} = value
 
 -- | Time at which the job was last updated.
-updatedAt :: Job payload Int64 q insertedAt adm -> Maybe UTCTime
+updatedAt :: Job payload (JobId queue) q insertedAt adm -> Maybe UTCTime
 updatedAt Job {updatedAt = value} = value
 
 -- | Number of attempts made so far.
-attempts :: Job payload Int64 q insertedAt adm -> Int32
+attempts :: Job payload (JobId queue) q insertedAt adm -> Int32
 attempts Job {attempts = value} = value
 
 -- | Error message from the last failed attempt.
-lastError :: Job payload Int64 q insertedAt adm -> Maybe Text
+lastError :: Job payload (JobId queue) q insertedAt adm -> Maybe Text
 lastError Job {lastError = value} = value
 
 -- | Claim priority. Lower numbers have higher priority. In a group, a retried job goes first.
@@ -134,7 +135,7 @@ priority :: Job payload key q insertedAt adm -> Int32
 priority Job {priority = value} = value
 
 -- | Time at which a worker last claimed the job.
-lastAttemptedAt :: Job payload Int64 q insertedAt adm -> Maybe UTCTime
+lastAttemptedAt :: Job payload (JobId queue) q insertedAt adm -> Maybe UTCTime
 lastAttemptedAt Job {lastAttemptedAt = value} = value
 
 -- | Earliest time at which the job can be claimed.
@@ -150,11 +151,11 @@ maxAttempts :: Job payload key q insertedAt adm -> Maybe Int32
 maxAttempts Job {maxAttempts = value} = value
 
 -- | Identifier of this job's parent in a job tree.
-parentId :: Job payload Int64 q insertedAt adm -> Maybe Int64
+parentId :: Job payload key q insertedAt adm -> Maybe key
 parentId Job {parentId = value} = value
 
 -- | Snapshot of accumulated child results for a rollup finalizer.
-parentState :: Job payload Int64 q insertedAt adm -> Maybe Value
+parentState :: Job payload (JobId queue) q insertedAt adm -> Maybe Value
 parentState Job {parentState = value} = value
 
 -- | W3C trace context captured at enqueue.
@@ -162,15 +163,15 @@ traceContext :: Job payload key q insertedAt adm -> Maybe TraceContext
 traceContext Job {traceContext = value} = value
 
 -- | Whether the job is suspended. It stays unclaimable until resumed.
-suspended :: Job payload Int64 q insertedAt adm -> Bool
+suspended :: Job payload (JobId queue) q insertedAt adm -> Bool
 suspended Job {suspended = value} = value
 
 -- | Holder of the outstanding claim. 'Nothing' when no claim is outstanding.
-claimedBy :: Job payload Int64 q insertedAt adm -> Maybe UUID
+claimedBy :: Job payload (JobId queue) q insertedAt adm -> Maybe UUID
 claimedBy Job {claimedBy = value} = value
 
 -- | The claim token.
-claimSeq :: Job payload Int64 q insertedAt adm -> Int64
+claimSeq :: Job payload (JobId queue) q insertedAt adm -> Int64
 claimSeq Job {claimSeq = value} = value
 
 -- | Completed-job archive retention in seconds.

@@ -34,6 +34,7 @@ module Arbiter.Core
 
     -- * Archived jobs
   , ArchiveJob (..)
+  , ArchiveId (..)
 
     -- * Schema names
   , SchemaName
@@ -91,7 +92,7 @@ import Arbiter.Core.Exceptions hiding
   , throwScopedFailure
   )
 import Arbiter.Core.HighLevel
-import Arbiter.Core.Job.Archive (ArchiveJob (..))
+import Arbiter.Core.Job.Archive (ArchiveId (..), ArchiveJob (..))
 import Arbiter.Core.Job.DLQ
 import Arbiter.Core.Job.Insert
 import Arbiter.Core.Job.Schema (SchemaName, TableName)

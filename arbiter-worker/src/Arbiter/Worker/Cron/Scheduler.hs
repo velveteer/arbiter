@@ -265,7 +265,7 @@ insertCronJob schemaName cron effectiveOv kind tick = do
   void $ Ops.touchCronChecked schemaName [name cron] tick
   pure fired
 
-data RunNowOutcome = Fired | RunSkipped SkipReason | NotRequested
+data RunNowOutcome payload = Fired | RunSkipped (SkipReason payload) | NotRequested
 
 -- | Claim and fire every schedule with a pending run request. A 'SkipOverlap'
 -- schedule reuses its constant dedup key, so its manual run is skipped while one
@@ -305,7 +305,7 @@ processRunRequests cronLog schemaName jobs now = do
           pure Fired
 
 -- | What held a skipped run's dedup key.
-skipText :: SkipReason -> Text
+skipText :: SkipReason payload -> Text
 skipText reason = case reason of
   HeldByJob jobId -> "job " <> showText jobId <> " holds its dedup key"
   HeldByWindow openUntil -> "its dedup window is open until " <> formatMinute openUntil

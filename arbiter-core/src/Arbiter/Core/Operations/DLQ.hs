@@ -36,7 +36,7 @@ import Data.Time (UTCTime)
 
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobPayload, JobRead, Stored, claimSeq, parentId, primaryKey)
+import Arbiter.Core.Job.Types (Job, JobId (..), JobPayload, JobRead, StoredJob, claimSeq, parentId, primaryKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter, countOr0, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Results (mergeRawChildResults, persistParentState, readChildResultsRaw)
@@ -64,14 +64,13 @@ import Arbiter.Core.Sql.Tree qualified as Tmpl
 -- the parent of a child. A held job is moved too. Returns 0 when the job's claim token changed
 -- or the job was deleted after the read.
 moveToDLQ
-  :: forall m payload
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => TreeLocks
   -> SchemaName
   -> TableName
   -> Text
   -- ^ Error message (the final error that caused the DLQ move)
-  -> JobRead payload
+  -> Job payload (JobId queue) queueName insertedAt keys
   -> m Int64
 moveToDLQ locks schemaName tableName errorMsg job =
   moveToDLQFields
@@ -80,7 +79,11 @@ moveToDLQ locks schemaName tableName errorMsg job =
     schemaName
     tableName
     errorMsg
-    DLQMoveTarget {moveJobId = primaryKey job, moveClaimSeq = claimSeq job, moveParentId = parentId job}
+    DLQMoveTarget
+      { moveJobId = unJobId (primaryKey job)
+      , moveClaimSeq = claimSeq job
+      , moveParentId = unJobId <$> parentId job
+      }
 
 -- | The rollup finalizers among these rows that the move will take. The caller holds the rows.
 movableRollups :: (MonadArbiter m) => SchemaName -> TableName -> Tmpl.DLQMove -> [(Int64, Int64)] -> m [Int64]
@@ -199,21 +202,25 @@ moveToDLQBatch
 moveToDLQBatch _ _ [] = pure 0
 moveToDLQBatch schemaName tableName jobsWithErrors = withDbTransaction $ do
   -- Every row the move will lock, plus the trees, in one descending pass.
-  held <- lockJobsParentsAndTrees schemaName tableName [(primaryKey job, parentId job) | (job, _) <- jobsWithErrors]
-  let lockedJobs = filter (treeLocked held . primaryKey . fst) jobsWithErrors
+  held <-
+    lockJobsParentsAndTrees
+      schemaName
+      tableName
+      [(unJobId (primaryKey job), unJobId <$> parentId job) | (job, _) <- jobsWithErrors]
+  let lockedJobs = filter (treeLocked held . unJobId . primaryKey . fst) jobsWithErrors
       (jobs, msgs) = unzip lockedJobs
-      ids = map primaryKey jobs
+      ids = map (unJobId . primaryKey) jobs
       cseqs = map claimSeq jobs
   rollupIds <- Set.fromList <$> movableRollups schemaName tableName Tmpl.MoveNow (zip ids cseqs)
   -- Before the move, which takes a named rollup's results with it.
   for_ (Set.toAscList rollupIds) $ snapshotTreeRollups schemaName tableName
   moved <- Set.fromList <$> MA.executeQuery (Tmpl.moveToDLQBatchSQL schemaName tableName ids cseqs msgs)
-  let movedJobs = filter (flip Set.member moved . primaryKey . fst) lockedJobs
+  let movedJobs = filter (flip Set.member moved . unJobId . primaryKey . fst) lockedJobs
   for_ movedJobs $ \(job, _) ->
-    when (Set.member (primaryKey job) rollupIds)
+    when (Set.member (unJobId (primaryKey job)) rollupIds)
       $ void
-      $ cascadeChildrenToDLQ schemaName tableName (primaryKey job) parentMovedToDLQ
-  resumeJobParents held schemaName tableName (map (parentId . fst) movedJobs)
+      $ cascadeChildrenToDLQ schemaName tableName (unJobId (primaryKey job)) parentMovedToDLQ
+  resumeJobParents held schemaName tableName (map (fmap unJobId . parentId . fst) movedJobs)
   pure (fromIntegral (Set.size moved))
 
 -- | Retry the whole DLQ tree that holds a DLQ row, with a fresh attempt count. The dedup
@@ -226,7 +233,7 @@ retryFromDLQ
   -> TableName
   -> Int64
   -- ^ DLQ primary key ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
-  -> m (Maybe (JobRead (Stored payload)))
+  -> m (Maybe (StoredJob payload))
 retryFromDLQ schemaName tableName dlqId = retryFromDLQEditing schemaName tableName dlqId Nothing
 
 -- | 'retryFromDLQ' with an optional replacement payload. The columns the payload
@@ -239,7 +246,7 @@ retryFromDLQWithPayload
   -> Int64
   -- ^ DLQ primary key ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
   -> Maybe payload
-  -> m (Maybe (JobRead (Stored payload)))
+  -> m (Maybe (StoredJob payload))
 retryFromDLQWithPayload schemaName tableName dlqId =
   retryFromDLQEditing schemaName tableName dlqId . fmap payloadEdit
 
@@ -249,7 +256,7 @@ retryFromDLQEditing
   -> TableName
   -> Int64
   -> Maybe RowEdit
-  -> m (Maybe (JobRead (Stored payload)))
+  -> m (Maybe (StoredJob payload))
 retryFromDLQEditing schemaName tableName dlqId edit = withDbTransaction $ do
   lockGrowthAncestors schemaName tableName =<< MA.executeQuery (Tmpl.dlqRetryParentSQL schemaName tableName dlqId)
   void (MA.executeQuery (Tmpl.lockDLQRetryParentSQL schemaName tableName dlqId))
@@ -275,7 +282,7 @@ retryDLQFiltered
   :: (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -> m Int64
 retryDLQFiltered schemaName tableName filters =
   MA.executeQuery (Tmpl.dlqIdsFilteredSQL schemaName tableName (Tmpl.buildWhereClause Tmpl.DLQTable filters))
@@ -301,7 +308,7 @@ listDLQJobs
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [DLQ.DLQJob (Stored payload)]
+  -> m [DLQ.DLQJob payload]
 listDLQJobs schemaName tableName = listDLQFiltered schemaName tableName []
 
 -- | Delete a DLQ job, resuming its parent when no child of it is left in the main queue.
@@ -360,7 +367,7 @@ listDLQFilteredOrdered
    . (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -- ^ Composable filters
   -> Maybe Tmpl.DLQSortColumn
   -- ^ Sort column (defaults to 'Arbiter.Core.Sql.Jobs.DlqFailedAt')
@@ -370,7 +377,7 @@ listDLQFilteredOrdered
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [DLQ.DLQJob (Stored payload)]
+  -> m [DLQ.DLQJob payload]
 listDLQFilteredOrdered schemaName tableName filters mSortBy mSortDir limit offset =
   map toDLQRow
     <$> MA.executeQuery
@@ -389,13 +396,13 @@ listDLQFiltered
    . (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -- ^ Composable filters
   -> Int
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [DLQ.DLQJob (Stored payload)]
+  -> m [DLQ.DLQJob payload]
 listDLQFiltered schemaName tableName filters =
   listDLQFilteredOrdered schemaName tableName filters Nothing Nothing
 
@@ -404,7 +411,7 @@ countDLQFiltered
   :: (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -- ^ Composable filters
   -> m Int64
 countDLQFiltered schemaName tableName filters =
@@ -412,10 +419,10 @@ countDLQFiltered schemaName tableName filters =
     "countDLQFiltered"
     (Tmpl.countDLQFilteredSQL schemaName tableName (Tmpl.buildWhereClause Tmpl.DLQTable filters))
 
-toDLQRow :: (Int64, UTCTime, JobRead (Stored payload)) -> DLQ.DLQJob (Stored payload)
+toDLQRow :: (Int64, UTCTime, StoredJob payload) -> DLQ.DLQJob payload
 toDLQRow (dlqId, dlqFailedAt, jobSnapshot) =
   DLQ.DLQJob
-    { DLQ.dlqPrimaryKey = dlqId
+    { DLQ.dlqPrimaryKey = DLQ.DLQId dlqId
     , DLQ.failedAt = dlqFailedAt
     , DLQ.jobSnapshot = jobSnapshot
     }

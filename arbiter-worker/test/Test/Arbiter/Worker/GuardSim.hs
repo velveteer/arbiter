@@ -7,7 +7,6 @@ module Test.Arbiter.Worker.GuardSim (spec) where
 
 import Arbiter.Core.Exceptions (JobDeadlineExceeded (..), JobForceCancelled (..), JobGoneException (..))
 import Arbiter.Core.HighLevel (SetVisibilityResult (..))
-import Arbiter.Core.Job.Types (JobId)
 import Control.Concurrent.Class.MonadSTM
   ( TVar
   , atomically
@@ -36,6 +35,7 @@ import Control.Monad.Class.MonadTime.SI
 import Control.Monad.Class.MonadTimer.SI (threadDelay)
 import Control.Monad.IOSim (IOSim)
 import Data.Foldable (for_)
+import Data.Int (Int64)
 import Data.List (unfoldr)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
@@ -81,11 +81,11 @@ data Verdict = Extend | Unchanged | Reclaim | Cancel | Vanish | Suspend
 -- | What the scripted database answers an extend with.
 data Reply
   = -- | Each listed job's verdict after a delay. Unlisted jobs are extended.
-    Answer DiffTime [(JobId, Verdict)]
+    Answer DiffTime [(Int64, Verdict)]
   | -- | The statement omits every requested job from its response.
     Omit
   | -- | A partial response reports only the listed jobs.
-    Partial DiffTime [(JobId, Verdict)]
+    Partial DiffTime [(Int64, Verdict)]
   | -- | An exception, after a delay.
     Refuse DiffTime
   | -- | Never returns. The timeout interrupts it.
@@ -93,7 +93,7 @@ data Reply
   | -- | Never returns and cannot be interrupted, as a blocking driver call.
     HangHard
   | -- | Each listed job's verdict after a delay the timeout cannot interrupt.
-    HardDelay DiffTime [(JobId, Verdict)]
+    HardDelay DiffTime [(Int64, Verdict)]
   deriving stock (Show)
 
 -- | How a handler ended.
@@ -108,17 +108,17 @@ data Outcome
 
 -- | What happened, at what monotonic time. The log is in order of recording.
 data Event
-  = Registered JobId Time
-  | Ended JobId Outcome Time
-  | Caught JobId Time
-  | Heartbeat JobId Time
+  = Registered Int64 Time
+  | Ended Int64 Outcome Time
+  | Caught Int64 Time
+  | Heartbeat Int64 Time
   | -- | A statement issued, by its attempt number.
-    Issued Int [JobId] Time
-  | Finished Int [(JobId, Verdict)] Time
+    Issued Int [Int64] Time
+  | Finished Int [(Int64, Verdict)] Time
   | -- | The extend call returned or threw.
     Exited Int Time
-  | Logged LogLevel [JobId] Time
-  | CancelledIds [JobId] [JobId] Time
+  | Logged LogLevel [Int64] Time
+  | CancelledIds [Int64] [Int64] Time
   deriving stock (Eq, Show)
 
 data Setup = Setup
@@ -127,7 +127,7 @@ data Setup = Setup
   , maxDuration :: Maybe DiffTime
   , replies :: [Reply]
   -- ^ Consumed in order. The last one repeats.
-  , rowLeases :: [(JobId, DiffTime)]
+  , rowLeases :: [(Int64, DiffTime)]
   -- ^ Each row's @not_visible_until@, from the start of the simulation.
   , settleLags :: [DiffTime]
   -- ^ How long each returned statement takes to reach the timers, in landing order.
@@ -152,7 +152,7 @@ plainSetup every timeout duration answers =
 
 -- | The guard under test and the scenario's event recorder.
 data World s = World
-  { worldGuard :: HeartbeatGuard (IOSim s) JobId
+  { worldGuard :: HeartbeatGuard (IOSim s) Int64
   , record :: Recorder s Event
   }
 
@@ -185,7 +185,7 @@ guardConfig
   -> TVar (IOSim s) [Reply]
   -> TVar (IOSim s) Int
   -> TVar (IOSim s) [DiffTime]
-  -> GuardConfig (IOSim s) JobId
+  -> GuardConfig (IOSim s) Int64
 guardConfig setup epoch recorder script attempts lags =
   GuardConfig
     { configInterval = interval setup
@@ -219,7 +219,7 @@ guardConfig setup epoch recorder script attempts lags =
       recorder (Finished attempt resolved)
       pure (map (uncurry verdictResult) resolved)
 
-verdictResult :: JobId -> Verdict -> SetVisibilityResult
+verdictResult :: Int64 -> Verdict -> SetVisibilityResult Int64
 verdictResult job verdict = case verdict of
   Extend -> VisibilityExtended job
   Unchanged -> VisibilityUnchanged job
@@ -230,15 +230,15 @@ verdictResult job verdict = case verdict of
 
 -- | Run @body@ under the guard on a thread of its own, recording how it ends.
 -- @elapsed@ is how long ago the batch started.
-handler :: World s -> JobId -> DiffTime -> IOSim s () -> IOSim s ()
+handler :: World s -> Int64 -> DiffTime -> IOSim s () -> IOSim s ()
 handler = handlerUnder id
 
 -- | 'handler' with the guarded call wrapped in @under@.
-handlerUnder :: (IOSim s () -> IOSim s ()) -> World s -> JobId -> DiffTime -> IOSim s () -> IOSim s ()
+handlerUnder :: (IOSim s () -> IOSim s ()) -> World s -> Int64 -> DiffTime -> IOSim s () -> IOSim s ()
 handlerUnder under w job elapsed = void . forkIO . guarded w under job elapsed (pure [job])
 
 -- | Run @body@ under the guard on the calling thread. @pending@ is the batch's pending set.
-guarded :: World s -> (IOSim s () -> IOSim s ()) -> JobId -> DiffTime -> IOSim s [JobId] -> IOSim s () -> IOSim s ()
+guarded :: World s -> (IOSim s () -> IOSim s ()) -> Int64 -> DiffTime -> IOSim s [Int64] -> IOSim s () -> IOSim s ()
 guarded w under job elapsed pending body = do
   start <- addUTCTime (negate (realToFrac elapsed)) <$> getCurrentTime
   record w (Registered job)
@@ -254,7 +254,7 @@ guarded w under job elapsed pending body = do
   record w (Ended job (classify outcome))
 
 -- | Register a multi-job batch and record the complete force-cancel payload.
-guardedBatch :: World s -> NonEmpty JobId -> IOSim s [JobId] -> IOSim s () -> IOSim s ()
+guardedBatch :: World s -> NonEmpty Int64 -> IOSim s [Int64] -> IOSim s () -> IOSim s ()
 guardedBatch w jobs@(first :| _) pending body = do
   start <- getCurrentTime
   outcome <-
@@ -277,7 +277,7 @@ classify (Left exc)
   | otherwise = Other (show exc)
 
 -- | A handler body that swallows every signal and keeps running.
-swallowing :: World s -> JobId -> DiffTime -> IOSim s ()
+swallowing :: World s -> Int64 -> DiffTime -> IOSim s ()
 swallowing w job remaining = do
   from <- getMonotonicTime
   threadDelay remaining `catch` \(_ :: SomeException) -> do
@@ -285,7 +285,7 @@ swallowing w job remaining = do
     now <- getMonotonicTime
     swallowing w job (remaining - (now `diffTime` from))
 
-endings :: [Event] -> [(JobId, Outcome, Time)]
+endings :: [Event] -> [(Int64, Outcome, Time)]
 endings events = [(job, outcome, at) | Ended job outcome at <- events]
 
 within :: Time -> Time -> Time -> Bool
@@ -315,7 +315,7 @@ overlaps = catMaybes . snd . mapAccumL step Set.empty
 
 -- | One handler in a generated plan.
 data BatchPlan = BatchPlan
-  { planJob :: JobId
+  { planJob :: Int64
   , startsAt :: DiffTime
   -- ^ When the handler is forked.
   , elapsed :: DiffTime
@@ -358,7 +358,7 @@ genPlan = do
 rowLeaseAt :: Setup -> BatchPlan -> DiffTime
 rowLeaseAt setup batch = startsAt batch - elapsed batch - claimGap batch + leaseTimeout setup
 
-genBatch :: JobId -> Gen BatchPlan
+genBatch :: Int64 -> Gen BatchPlan
 genBatch job = do
   runFor <- elements [0.002, 1, 2.5, 4, 8]
   ack <- frequency [(3, pure Nothing), (1, Just <$> elements [0.3, 1.2])]
@@ -410,8 +410,8 @@ runPlan plan = do
 -- | A statement the plan issued: when, for which jobs, and what came back.
 data Statement = Statement
   { issuedAt :: Time
-  , carried :: [JobId]
-  , finished :: Maybe (Int, [(JobId, Verdict)])
+  , carried :: [Int64]
+  , finished :: Maybe (Int, [(Int64, Verdict)])
   -- ^ The log index of the reply and the verdicts. Nothing for a reply after the
   -- next statement issued.
   }

@@ -10,6 +10,7 @@ import Arbiter.Core.Exceptions (JobForceCancelled (..))
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ (DLQJob (..))
+import Arbiter.Core.Job.Id (JobId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Types
   ( JobRead
@@ -25,7 +26,6 @@ import Arbiter.Core.Job.Types
   , setMaxAttempts
   )
 import Arbiter.Core.MonadArbiter (JobHandler, ResultOf)
-import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Trace (capturingContextIO)
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
@@ -59,6 +59,7 @@ import Test.Hspec (Spec, before, describe, it, shouldBe, shouldReturn, shouldSat
 import UnliftIO (MonadUnliftIO, finally, mask_, tryAny, withRunInIO)
 import UnliftIO.Async (async, poll, waitCatch, withAsync)
 
+import Arbiter.Test.Ids (jobKey)
 import Arbiter.Test.Poll (bumpRef, waitUntil)
 import Arbiter.Test.Worker.Backend (TestBackend (..))
 import Arbiter.Test.Worker.Rows (flagCancelled, holdRowLock, reclaimJob, releaseRow, rowCount, takeClaimHolder)
@@ -202,16 +203,16 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         beatsRef <- newIORef ([] :: [(Int64, Double)])
         let handler :: JobHandler m payload ()
             handler = mkHandler $ \job -> liftIO $ do
-              atomicModifyIORef' startedRef (\started -> (primaryKey job : started, ()))
+              atomicModifyIORef' startedRef (\started -> (jobKey job : started, ()))
               threadDelay siblingRunMicros
-              atomicModifyIORef' finishedRef (\finished -> (primaryKey job : finished, ()))
+              atomicModifyIORef' finishedRef (\finished -> (jobKey job : finished, ()))
             hooks :: ObservabilityHooks m payload
             hooks =
               defaultObservabilityHooks
                 { onJobHeartbeat = \job _ ->
                     liftIO (stamp beatsRef job)
                 , onJobUnavailable = \job event ->
-                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> ((primaryKey job, event.errorMessage) : seen, ()))
+                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> ((jobKey job, event.errorMessage) : seen, ()))
                 }
         stolenId <- insertedId env
         keptId <- insertedId env
@@ -246,7 +247,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         handedId <- insertedPlainId env
         _ <- insertedPlainId env
         batch <- runM env (HL.claimNextVisibleJobsAs @payload 2 20 (workerId config))
-        (handed, kept) <- case partition ((== handedId) . primaryKey) batch of
+        (handed, kept) <- case partition ((== handedId) . jobKey) batch of
           ([job], [sibling]) -> pure (job, sibling)
           _ -> fail "expected two claimed jobs"
         releaseRow connStr schema table handedId
@@ -272,7 +273,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         beatsRef <- newIORef ([] :: [(Int64, Double)])
         let handler :: JobHandler m payload ()
             handler = mkHandler $ \job -> liftIO $ do
-              atomicModifyIORef' startedRef (\started -> (primaryKey job : started, ()))
+              atomicModifyIORef' startedRef (\started -> (jobKey job : started, ()))
               threadDelay handlerSleepMicros
             hooks :: ObservabilityHooks m payload
             hooks = defaultObservabilityHooks {onJobHeartbeat = \job _ -> liftIO (stamp beatsRef job)}
@@ -316,7 +317,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
                 }
         withAsync (runM env $ runWorkerPool workerConfig) $ \_ -> do
           waitUntil waitMillis $ (== 1) <$> readIORef finishedRef
-          waitUntil waitMillis $ (== 0) <$> rowCount connStr schema table (primaryKey parent)
+          waitUntil waitMillis $ (== 0) <$> rowCount connStr schema table (jobKey parent)
           logged <- readIORef loggedRef
           filter (T.isInfixOf "deadlock" . T.toLower) logged `shouldBe` []
           dlq <- listDLQ env
@@ -356,14 +357,14 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let handler :: JobHandler m payload ()
             handler = mkHandler $ \job -> liftIO $ do
               now <- getMonotonicTime
-              atomicModifyIORef' startedRef (\started -> ((primaryKey job, now) : started, ()))
+              atomicModifyIORef' startedRef (\started -> ((jobKey job, now) : started, ()))
               threadDelay handlerSleepMicros
         slowId <- insertedId env
         let hooks :: ObservabilityHooks m payload
             hooks =
               defaultObservabilityHooks
                 { onJobHeartbeat = \job _ ->
-                    when (primaryKey job == slowId) (liftIO (threadDelay slowHookMicros))
+                    when (primaryKey job == JobId slowId) (liftIO (threadDelay slowHookMicros))
                 }
 
         config <- transactionalWorkerConfig 2 handler
@@ -382,7 +383,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
           threadDelay beforeFencedInsertMicros
           fencedId <- insertedId env
           waitUntil waitMillis $ (== 2) . length <$> readIORef startedRef
-          waitUntil slowWaitMillis $ any ((== fencedId) . primaryKey . jobSnapshot) <$> listDLQ env
+          waitUntil slowWaitMillis $ any ((== fencedId) . jobKey . jobSnapshot) <$> listDLQ env
           fencedAt <- getMonotonicTime
           started <- readIORef startedRef
           let startedAt = fromMaybe 0 (lookup fencedId started)
@@ -569,13 +570,13 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
     inserted :: env -> JobWrite payload -> IO (JobRead payload)
     inserted env job = runM env (HL.insertJob job) >>= maybe (fail "insert returned no job") pure . insertedJob
     insertedPlainId :: env -> IO Int64
-    insertedPlainId env = primaryKey <$> inserted env (defaultJob (mkSimple "slow"))
+    insertedPlainId env = jobKey <$> inserted env (defaultJob (mkSimple "slow"))
     insertedId :: env -> IO Int64
-    insertedId env = primaryKey <$> inserted env (setMaxAttempts (Just 1) (defaultJob (mkSimple "slow")))
+    insertedId env = jobKey <$> inserted env (setMaxAttempts (Just 1) (defaultJob (mkSimple "slow")))
     idleHandler :: JobHandler m payload ()
     idleHandler = mkHandler (\_job -> pure ())
     listDLQ :: env -> IO [DLQJob payload]
-    listDLQ env = runM env (Admin.listDLQJobs 10 0 >>= traverse Ops.typedDLQRow)
+    listDLQ env = runM env (Admin.listDLQJobs 10 0)
 
 maskedSeconds :: Double
 maskedSeconds = fromIntegral maskedMicros / 1_000_000
@@ -591,4 +592,4 @@ isForceCancelled :: SomeException -> Bool
 isForceCancelled exc = isJust (fromException exc :: Maybe JobForceCancelled)
 
 stamp :: IORef [(Int64, Double)] -> JobRead payload -> IO ()
-stamp ref job = getMonotonicTime >>= \now -> atomicModifyIORef' ref (\seen -> ((primaryKey job, now) : seen, ()))
+stamp ref job = getMonotonicTime >>= \now -> atomicModifyIORef' ref (\seen -> ((jobKey job, now) : seen, ()))

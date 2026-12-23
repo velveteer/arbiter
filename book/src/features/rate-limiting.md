@@ -44,6 +44,7 @@ processEmail job = do
     TooManyRequests retryAfter -> do
       -- Empty this key's bucket. Tokens stop at zero.
       traverse_ (\key -> addRateLimitTokens key (-1000)) (Arb.jobRateLimitKey (Arb.payloadKeys job))
+      -- For a grouped job, RetryAfter keeps the group's order
       pure (Worker.ReleaseAfter retryAfter)
     Sent -> pure Worker.done
 

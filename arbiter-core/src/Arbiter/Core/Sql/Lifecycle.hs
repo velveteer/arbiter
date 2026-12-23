@@ -24,7 +24,7 @@ import NeatInterpolation (text)
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueGroupsTable, jobQueueTable)
 import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
-import Arbiter.Core.Job.Types (JobRead, claimSeq, claimedBy, primaryKey)
+import Arbiter.Core.Job.Types (JobId (..), JobRead, claimSeq, claimedBy, primaryKey)
 import Arbiter.Core.Sql.Archive (archiveAckCte)
 import Arbiter.Core.Sql.Groups (settleGroupLocksCte)
 import Arbiter.Core.Sql.QQ (sql, stmt)
@@ -193,10 +193,10 @@ setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
   let tbl = jobQueueTable schemaName tableName
       groupsTbl = jobQueueGroupsTable schemaName tableName
       leaseUntil = leaseDeadline secs
-      ids = map primaryKey jobs
+      ids = map (unJobId . primaryKey) jobs
       valuesFrag = sepBy "," (map inputRow jobs)
       inputRow job =
-        let jid = primaryKey job
+        let jid = unJobId (primaryKey job)
             cseq = claimSeq job
             holder = claimedBy job
          in [sql|(#{jid :: CInt8}, #{cseq :: CInt8}, #{holder :: Maybe CUuid})|]

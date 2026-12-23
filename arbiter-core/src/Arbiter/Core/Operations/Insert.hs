@@ -40,9 +40,11 @@ import Arbiter.Core.Job.Dedup (dedupKeyText, isReplaceDuplicate)
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueTable)
 import Arbiter.Core.Job.Types
-  ( JobPayload
+  ( JobId (..)
+  , JobPayload
   , JobRead
   , JobWrite
+  , StoredJob
   , claimSeq
   , claimedBy
   , dedupParts
@@ -194,7 +196,7 @@ insertBatchRows schemaName tableName stamp parent jobs =
 
 -- | Each job with the row it wrote, if any, in the order of the jobs. The rows with no key
 -- are already in order.
-matchRows :: [JobWrite payload] -> [JobRead stored] -> [(JobWrite payload, Maybe (JobRead stored))]
+matchRows :: [JobWrite payload] -> [StoredJob payload] -> [(JobWrite payload, Maybe (StoredJob payload))]
 matchRows jobs inserted = snd (mapAccumL place (filter (isNothing . JT.dedupKey) inserted) indexed)
   where
     indexed = zip [0 :: Int ..] jobs
@@ -209,7 +211,7 @@ matchRows jobs inserted = snd (mapAccumL place (filter (isNothing . JT.dedupKey)
 -- | The index of the job that wrote a key's row, among the jobs with the key. The last
 -- replace wins, as in 'dedupBatch'. With no replace it is the first job of the row's
 -- strategy, because an open window can refuse the jobs before it.
-writerOf :: JobRead stored -> NonEmpty (Int, JobWrite payload) -> Int
+writerOf :: StoredJob payload -> NonEmpty (Int, JobWrite payload) -> Int
 writerOf row run = case NE.nonEmpty (NE.filter (isReplaceDuplicate . JT.dedupKey . snd) run) of
   Just replaces -> fst (NE.last replaces)
   Nothing -> maybe (fst (NE.head run)) fst (find sameStrategy run)
@@ -235,7 +237,7 @@ insertResults schemaName tableName matched = do
       (Tmpl.openDedupWindowsSQL schemaName tableName)
       (filter (`Map.notMember` holders) (map fst (mapMaybe windowOf refused)))
   let reasonFor job key
-        | Just jobId <- Map.lookup key holders = HeldByJob jobId
+        | Just jobId <- Map.lookup key holders = HeldByJob (JobId jobId)
         | isJust (windowOf job), Just openUntil <- Map.lookup key windows = HeldByWindow openUntil
         | otherwise = HolderGone
       result (_, Just row) = pure (written row)
@@ -261,10 +263,10 @@ isNewRow :: Int64 -> Bool
 isNewRow = (== 0)
 
 -- | What a dedup window needs from an inserted job.
-insertedRow :: JobRead payload -> InsertedRow
+insertedRow :: StoredJob payload -> InsertedRow
 insertedRow job =
   InsertedRow
-    { rowId = primaryKey job
+    { rowId = unJobId (primaryKey job)
     , rowKey = keyOf job
     , rowIsNew = isNewRow (claimSeq job)
     }
@@ -307,7 +309,7 @@ spawnChildren schemaName tableName job children = withDbTransaction $ do
           <> showText jobId
           <> " hit a dedup conflict"
   where
-    jobId = primaryKey job
+    jobId = unJobId (primaryKey job)
     groups = Set.fromList (catMaybes (groupKey job : map JT.groupKey (toList children)))
 
     scopedRetry :: forall a. Text -> m a

@@ -27,7 +27,7 @@ import Data.Text (Text)
 import Arbiter.Core.Codec (Col (..), RowCodec, col, jobRowCodec)
 import Arbiter.Core.Exceptions (orThrowParsing)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobRead, JobStatus (..), Stored, jobStatusFromText)
+import Arbiter.Core.Job.Types (JobId (..), JobStatus (..), StoredJob, jobStatusFromText)
 import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Rows (queryOne)
@@ -50,7 +50,7 @@ listJobsFilteredOrdered
    . (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -- ^ Composable filters
   -> Maybe Tmpl.JobSortColumn
   -- ^ Sort column (defaults to 'Arbiter.Core.Sql.Jobs.JsId')
@@ -60,7 +60,7 @@ listJobsFilteredOrdered
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [JobRead (Stored payload)]
+  -> m [StoredJob payload]
 listJobsFilteredOrdered schemaName tableName filters mSortBy mSortDir limit offset
   | any isStatusFilter filters =
       map fst <$> listJobsWithStatus schemaName tableName filters mSortBy mSortDir limit offset
@@ -74,13 +74,13 @@ listJobsFilteredOrdered schemaName tableName filters mSortBy mSortDir limit offs
           (fromIntegral limit)
           (fromIntegral offset)
 
-isStatusFilter :: Tmpl.JobFilter -> Bool
+isStatusFilter :: Tmpl.JobFilter payload -> Bool
 isStatusFilter (Tmpl.FilterStatus _) = True
 isStatusFilter _ = False
 
 -- | Decode a job row and its derived @status@ column. Validate the status after
 -- the backend codec runs. An unknown SQL value causes a parsing failure.
-jobRowWithStatusCodec :: TableName -> RowCodec (JobRead (Stored payload), Text)
+jobRowWithStatusCodec :: TableName -> RowCodec (StoredJob payload, Text)
 jobRowWithStatusCodec tableName =
   (,) <$> jobRowCodec tableName <*> col "status" CText
 
@@ -90,12 +90,12 @@ listJobsWithStatus
    . (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -> Maybe Tmpl.JobSortColumn
   -> Maybe Tmpl.SortDir
   -> Int
   -> Int
-  -> m [(JobRead (Stored payload), JobStatus)]
+  -> m [(StoredJob payload, JobStatus)]
 listJobsWithStatus schemaName tableName filters mSortBy mSortDir limit offset = do
   let orderBy = Tmpl.buildJobsOrderBy mSortBy mSortDir
       query =
@@ -112,8 +112,8 @@ listJobsWithStatus schemaName tableName filters mSortBy mSortDir limit offset = 
 -- | Strictly validate the SQL-derived status.
 decodeJobStatusRow
   :: (MonadArbiter m)
-  => (JobRead (Stored payload), Text)
-  -> m (JobRead (Stored payload), JobStatus)
+  => (StoredJob payload, Text)
+  -> m (StoredJob payload, JobStatus)
 decodeJobStatusRow (job, rawStatus) = (,) job <$> orThrowParsing (jobStatusFromText rawStatus)
 
 -- | List filtered jobs, newest first.
@@ -122,13 +122,13 @@ listJobsFiltered
    . (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -- ^ Composable filters
   -> Int
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [JobRead (Stored payload)]
+  -> m [StoredJob payload]
 listJobsFiltered schemaName tableName filters =
   listJobsFilteredOrdered schemaName tableName filters Nothing Nothing
 
@@ -137,7 +137,7 @@ countJobsFiltered
   :: (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> [Tmpl.JobFilter]
+  -> [Tmpl.JobFilter payload]
   -- ^ Composable filters
   -> m Int64
 countJobsFiltered schemaName tableName filters =
@@ -155,7 +155,7 @@ listJobs
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [JobRead (Stored payload)]
+  -> m [StoredJob payload]
 listJobs schemaName tableName = listJobsFiltered schemaName tableName []
 
 -- | Fetch a job by id.
@@ -166,7 +166,7 @@ getJobById
   -> TableName
   -> Int64
   -- ^ Job id
-  -> m (Maybe (JobRead (Stored payload)))
+  -> m (Maybe (StoredJob payload))
 getJobById schemaName tableName jobId =
   MA.queryMaybe (Tmpl.getJobByIdSQL schemaName tableName jobId)
 
@@ -177,7 +177,7 @@ getJobByIdWithStatus
   => SchemaName
   -> TableName
   -> Int64
-  -> m (Maybe (JobRead (Stored payload), JobStatus))
+  -> m (Maybe (StoredJob payload, JobStatus))
 getJobByIdWithStatus schemaName tableName jobId = do
   row <-
     MA.queryMaybe (Q.rows (jobRowWithStatusCodec tableName) (Tmpl.getJobByIdWithStatusSQL schemaName tableName jobId))
@@ -190,7 +190,7 @@ getJobByDedupKey
   => SchemaName
   -> TableName
   -> Text
-  -> m (Maybe (JobRead (Stored payload)))
+  -> m (Maybe (StoredJob payload))
 getJobByDedupKey schemaName tableName key =
   MA.queryMaybe (Tmpl.getJobByDedupKeySQL schemaName tableName key)
 
@@ -206,7 +206,7 @@ listJobsByGroup
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [JobRead (Stored payload)]
+  -> m [StoredJob payload]
 listJobsByGroup schemaName tableName key =
   listJobsFiltered schemaName tableName [Tmpl.FilterGroupKey key]
 
@@ -240,16 +240,16 @@ listJobsByParent
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [JobRead (Stored payload)]
+  -> m [StoredJob payload]
 listJobsByParent schemaName tableName pid =
-  listJobsFiltered schemaName tableName [Tmpl.FilterParentId pid]
+  listJobsFiltered schemaName tableName [Tmpl.FilterParentId (JobId pid)]
 
 -- | Count jobs matching a @parent_id@.
 countJobsByParent
   :: (MonadArbiter m)
   => SchemaName -> TableName -> Int64 -> m Int64
 countJobsByParent schemaName tableName pid =
-  countJobsFiltered schemaName tableName [Tmpl.FilterParentId pid]
+  countJobsFiltered schemaName tableName [Tmpl.FilterParentId (JobId pid)]
 
 -- | Child counts as @(total, suspended)@ per parent id, over a batch. Parents with none
 -- are absent.

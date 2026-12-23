@@ -11,6 +11,7 @@ import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Job.Archive (ArchiveJob (..))
 import Arbiter.Core.Job.DLQ (DLQJob (dlqPrimaryKey))
+import Arbiter.Core.Job.Id (DLQId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Types
@@ -25,7 +26,6 @@ import Arbiter.Core.Job.Types
   , defaultJob
   , defaultObservabilityHooks
   , payload
-  , primaryKey
   , setArchiveFor
   , setTraceContext
   , traceContext
@@ -51,6 +51,7 @@ import Arbiter.Migrations (MigrationResult (..), defaultMigrationConfig, runMigr
 import Arbiter.RateLimit (HasRateLimit (..), RateLimitPolicy, limitBy, tokenBucket)
 import Arbiter.Simple (SimpleDb, createSimpleEnv, runSimpleDb)
 import Arbiter.Test.Config (getTestConnectionString)
+import Arbiter.Test.Ids (jobKey)
 import Arbiter.Test.Poll (waitUntil)
 import Arbiter.Test.Setup (execute_, withConn)
 import Arbiter.Worker
@@ -305,7 +306,7 @@ spec = do
       let job = setArchiveFor (Just 3600) $ defaultJob (Greeting "archived")
       stored <- withAttachedSpan sampleTraceparent $ insertRaw plainEnv job
       void $ runSimpleDb plainEnv (Ops.ackJob schema queue stored)
-      archived <- runSimpleDb plainEnv (Ops.getArchiveJobById @_ @Greeting schema queue (primaryKey stored))
+      archived <- runSimpleDb plainEnv (Ops.getArchiveJobById @_ @Greeting schema queue (jobKey stored))
       fmap (traceContext . jobSnapshot) archived `shouldBe` Just (traceContext stored)
 
     it "survives the DLQ round trip" $ do
@@ -313,7 +314,7 @@ spec = do
       entry <- runSimpleDb plainEnv $ do
         void $ Ops.moveToDLQ Ops.TakeLocks schema queue "boom" stored
         listToMaybe <$> Ops.listDLQJobs @_ @Greeting schema queue 1 0
-      retried <- traverse (runSimpleDb plainEnv . Ops.retryFromDLQ @_ @Greeting schema queue . dlqPrimaryKey) entry
+      retried <- traverse (runSimpleDb plainEnv . Ops.retryFromDLQ @_ @Greeting schema queue . unDLQId . dlqPrimaryKey) entry
       fmap (fmap traceContext) retried `shouldBe` Just (Just (traceContext stored))
 
   describe "telemetry" $

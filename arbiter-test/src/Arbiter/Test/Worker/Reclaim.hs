@@ -7,6 +7,7 @@ module Arbiter.Test.Worker.Reclaim (reclaimSpec) where
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Id (JobId (..))
 import Arbiter.Core.Job.Insert (InsertResult (..))
 import Arbiter.Core.Job.Types
   ( ObservabilityHooks (..)
@@ -74,7 +75,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
         let jobId = primaryKey inserted
 
         let jobHandler _job = liftIO $ do
-              reclaimJob connStr schema table jobId
+              reclaimJob connStr schema table (unJobId jobId)
               atomicWriteIORef handlerCompleted True
 
         config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler jobHandler)
@@ -148,7 +149,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
         let jobId = primaryKey inserted
 
         let jobHandler _job = liftIO $ do
-              reclaimJob connStr schema table jobId
+              reclaimJob connStr schema table (unJobId jobId)
               threadDelay afterReclaimMicros
               atomicWriteIORef handlerCompleted True
 

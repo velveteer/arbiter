@@ -25,7 +25,7 @@ import Data.Time (UTCTime)
 import Data.UUID.Types (UUID)
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobRead, claimSeq, primaryKey)
+import Arbiter.Core.Job.Types (JobId (..), JobRead, claimSeq, primaryKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter, countOr0, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Tree
@@ -229,13 +229,13 @@ deleteCancelledJobs schemaName tableName scope
     (jobIds, deleteSql) = case scope of
       LapsedOnly ids -> (ids, \locked -> Tmpl.deleteLapsedCancelledJobsSQL schemaName tableName (filter locked ids))
       HeldBy owner jobs ->
-        ( map primaryKey jobs
+        ( map (unJobId . primaryKey) jobs
         , \locked ->
             Tmpl.deleteHeldCancelledJobsSQL
               schemaName
               tableName
               owner
-              [(primaryKey job, claimSeq job) | job <- jobs, locked (primaryKey job)]
+              [(unJobId (primaryKey job), claimSeq job) | job <- jobs, locked (unJobId (primaryKey job))]
         )
 
 -- | Suspend a job, making it unclaimable, and void a lapsed claim. Refuses an in-flight job.

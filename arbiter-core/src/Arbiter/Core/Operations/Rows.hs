@@ -4,7 +4,6 @@
 module Arbiter.Core.Operations.Rows
   ( decodeRow
   , typedRow
-  , typedDLQRow
   , typedArchiveRow
   , queryOne
   , payloadWrite
@@ -12,15 +11,15 @@ module Arbiter.Core.Operations.Rows
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), Value)
+import Data.Coerce (coerce)
 import Data.Text (Text)
 
 import Arbiter.Core.Codec (payloadWriteCodec)
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (..), HasConcurrency, concurrencyFor, concurrencyKeyText)
 import Arbiter.Core.Exceptions (orThrowParsing, throwParsing)
 import Arbiter.Core.Job.Archive qualified as Archive
-import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Kind (HasKind, kindOf)
-import Arbiter.Core.Job.Types (JobPayload, JobRead, PayloadColumns (..), Stored, decodeStored, payload)
+import Arbiter.Core.Job.Types (JobPayload, JobRead, PayloadColumns (..), Stored, StoredJob, decodeStored, payload)
 import Arbiter.Core.Job.Types.Internal (JobRecord (..))
 import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
@@ -30,21 +29,19 @@ import Arbiter.Core.Sql.Insert (RowEdit, rowEdit)
 import Arbiter.Core.Sql.Query qualified as Q
 
 -- | Decode a row's stored payload, or the reason the type rejects it.
-decodeRow :: (FromJSON payload) => JobRead (Stored payload) -> Either Text (JobRead payload)
+decodeRow :: (FromJSON payload) => StoredJob payload -> Either Text (JobRead payload)
 decodeRow row = (\typed -> row {payload = typed}) <$> decodeStored (payload row)
 
 -- | 'decodeRow', throwing 'Arbiter.Core.Exceptions.ParsingException' for a payload the type rejects.
-typedRow :: (FromJSON payload, MonadArbiter m) => JobRead (Stored payload) -> m (JobRead payload)
+typedRow :: (FromJSON payload, MonadArbiter m) => StoredJob payload -> m (JobRead payload)
 typedRow = orThrowParsing . decodeRow
-
--- | 'typedRow' over a DLQ entry's job snapshot.
-typedDLQRow :: (FromJSON payload, MonadArbiter m) => DLQ.DLQJob (Stored payload) -> m (DLQ.DLQJob payload)
-typedDLQRow entry = (\snapshot -> entry {DLQ.jobSnapshot = snapshot}) <$> typedRow (DLQ.jobSnapshot entry)
 
 -- | 'typedRow' over an archive entry's job snapshot.
 typedArchiveRow
   :: (FromJSON payload, MonadArbiter m) => Archive.ArchiveJob (Stored payload) -> m (Archive.ArchiveJob payload)
-typedArchiveRow entry = (\snapshot -> entry {Archive.jobSnapshot = snapshot}) <$> typedRow (Archive.jobSnapshot entry)
+typedArchiveRow entry = do
+  snapshot <- typedRow (coerce (Archive.jobSnapshot entry))
+  pure entry {Archive.archivePrimaryKey = coerce (Archive.archivePrimaryKey entry), Archive.jobSnapshot = snapshot}
 
 -- | Run a single-row @Query@, throwing a parse error on any other result.
 queryOne :: (MonadArbiter m) => Text -> Q.Query a -> m a

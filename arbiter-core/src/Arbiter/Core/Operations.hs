@@ -41,7 +41,6 @@ module Arbiter.Core.Operations
 
     -- * Row decoding
   , typedRow
-  , typedDLQRow
   , typedArchiveRow
 
     -- * Rate-limit operations

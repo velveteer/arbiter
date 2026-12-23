@@ -18,7 +18,7 @@ import GHC.Generics (Generic)
 
 import Arbiter.Core.Codec (Col (..), RowCodec, col, ncol)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (ClaimSeq, JobId, JobRead, attempts, claimSeq, primaryKey)
+import Arbiter.Core.Job.Types (ClaimSeq, JobId (..), JobRead, attempts, claimSeq, primaryKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter, countOr0)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Sql.Lifecycle qualified as Tmpl
@@ -49,11 +49,11 @@ setVisibilityTimeout
   -- lease beside another claim's live one.
 setVisibilityTimeout schemaName tableName timeout job =
   countOr0
-    (Tmpl.setVisibilityTimeoutSQL schemaName tableName (realToFrac timeout) (primaryKey job) (claimSeq job))
+    (Tmpl.setVisibilityTimeoutSQL schemaName tableName (realToFrac timeout) (unJobId (primaryKey job)) (claimSeq job))
 
 -- | What a batch visibility update found for one job.
 data VisibilityUpdateInfo = VisibilityUpdateInfo
-  { vuiJobId :: JobId
+  { vuiJobId :: Int64
   -- ^ The job this row is for.
   , vuiWasHeartbeated :: Bool
   -- ^ Whether the update extended this row.
@@ -102,7 +102,14 @@ updateJobForRetry
   -> m Int64
 updateJobForRetry schemaName tableName backoff errorMsg job =
   MA.executeStatement
-    (Tmpl.updateJobForRetrySQL schemaName tableName (ceiling backoff) errorMsg (primaryKey job) (claimSeq job))
+    ( Tmpl.updateJobForRetrySQL
+        schemaName
+        tableName
+        (ceiling backoff)
+        errorMsg
+        (unJobId (primaryKey job))
+        (claimSeq job)
+    )
 
 -- | Soft-nack a job. Hands back the attempt the claim consumed and records no failure.
 -- A delay parks the job for that long, rounded up to whole seconds. Without one, it
@@ -119,7 +126,7 @@ nackJob
   -> m Int64
 nackJob schemaName tableName delay job =
   MA.executeStatement
-    (Tmpl.nackJobSQL schemaName tableName (ceiling <$> delay) (primaryKey job) (claimSeq job) (attempts job))
+    (Tmpl.nackJobSQL schemaName tableName (ceiling <$> delay) (unJobId (primaryKey job)) (claimSeq job) (attempts job))
 
 -- | 'nackJob' over a batch in one statement, returning the ids nacked. Jobs another
 -- worker holds, suspended jobs and released claims are absent.
@@ -139,7 +146,7 @@ nackJobsBatch schemaName tableName delay jobs =
         schemaName
         tableName
         (ceiling <$> delay)
-        (map primaryKey jobs)
+        (map (unJobId . primaryKey) jobs)
         (map claimSeq jobs)
         (map attempts jobs)
     )

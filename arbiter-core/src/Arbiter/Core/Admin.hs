@@ -6,6 +6,9 @@
 -- handler does. The row records share field names with each other and with
 -- 'Arbiter.Core.Job.Types.Job', so import this module qualified.
 --
+-- A list of queued or archived jobs throws 'Arbiter.Core.Exceptions.ParsingException' when
+-- one payload in the page does not decode. A DLQ list leaves payloads as stored.
+--
 -- @
 -- import Arbiter.Core.Admin qualified as Admin
 --
@@ -130,7 +133,8 @@ import Arbiter.Core.CronSchedule
   )
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
-import Arbiter.Core.Job.Types (JobRead, Stored, kindsFor)
+import Arbiter.Core.Job.Id (ArchiveId (..), DLQId (..), JobId (..))
+import Arbiter.Core.Job.Types (JobRead, kindsFor)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (RegistryTables (..))
@@ -290,7 +294,7 @@ reconcileAndPruneConcurrency = onRegistry Ops.reconcileAndPruneConcurrency
 listJobsFiltered
   :: forall payload m
    . (QueueOperation m payload)
-  => [Ops.JobFilter]
+  => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> Int
   -- ^ Limit
@@ -305,7 +309,7 @@ listJobsFiltered filters limit offset =
 countJobsFiltered
   :: forall payload m
    . (QueueOperation m payload)
-  => [Ops.JobFilter]
+  => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> m Int64
 countJobsFiltered filters =
@@ -317,13 +321,13 @@ countJobsFiltered filters =
 listDLQFiltered
   :: forall payload m
    . (QueueOperation m payload)
-  => [Ops.JobFilter]
+  => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> Int
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [DLQ.DLQJob (Stored payload)]
+  -> m [DLQ.DLQJob payload]
 listDLQFiltered filters limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listDLQFiltered schemaName tableName filters limit offset
@@ -332,7 +336,7 @@ listDLQFiltered filters limit offset =
 countDLQFiltered
   :: forall payload m
    . (QueueOperation m payload)
-  => [Ops.JobFilter]
+  => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> m Int64
 countDLQFiltered filters = onQueue @payload $ \schemaName tableName -> Ops.countDLQFiltered schemaName tableName filters
@@ -341,7 +345,7 @@ countDLQFiltered filters = onQueue @payload $ \schemaName tableName -> Ops.count
 listArchiveFiltered
   :: forall payload m
    . (QueueOperation m payload)
-  => [Ops.JobFilter]
+  => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> Int
   -- ^ Limit
@@ -355,7 +359,7 @@ listArchiveFiltered filters limit offset = onQueue @payload $ \schemaName tableN
 countArchiveFiltered
   :: forall payload m
    . (QueueOperation m payload)
-  => [Ops.JobFilter]
+  => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> m Int64
 countArchiveFiltered filters =
@@ -371,53 +375,55 @@ listDLQJobs
   -- ^ Limit
   -> Int
   -- ^ Offset
-  -> m [DLQ.DLQJob (Stored payload)]
+  -> m [DLQ.DLQJob payload]
 listDLQJobs limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listDLQJobs schemaName tableName limit offset
 
 -- | Retry the whole DLQ tree that holds a DLQ row, with a fresh attempt count. The dedup
 -- key is left behind. Returns the restored job for that row. 'Nothing' when the row is
--- gone or the root's parent no longer exists or is flagged for cancellation.
+-- gone or the root's parent no longer exists or is flagged for cancellation. A payload that
+-- does not decode throws 'Arbiter.Core.Exceptions.ParsingException' and stays in the DLQ.
+-- Replace it with 'retryFromDLQWithPayload'.
 retryFromDLQ
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ DLQ primary key ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
+  => DLQId payload
   -> m (Maybe (JobRead payload))
 retryFromDLQ dlqId = onQueue @payload $ \schemaName tableName ->
-  withDbTransaction (Ops.retryFromDLQ schemaName tableName dlqId >>= traverse Ops.typedRow)
+  withDbTransaction (Ops.retryFromDLQ schemaName tableName (unDLQId dlqId) >>= traverse Ops.typedRow)
 
 -- | 'retryFromDLQ' with a replacement payload. The columns the payload derives are
 -- derived again from it.
 retryFromDLQWithPayload
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ DLQ primary key ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
+  => DLQId payload
   -> payload
   -> m (Maybe (JobRead payload))
 retryFromDLQWithPayload dlqId replacement = onQueue @payload $ \schemaName tableName ->
   withDbTransaction
-    (Ops.retryFromDLQWithPayload schemaName tableName dlqId (Just replacement) >>= traverse Ops.typedRow)
+    (Ops.retryFromDLQWithPayload schemaName tableName (unDLQId dlqId) (Just replacement) >>= traverse Ops.typedRow)
 
 -- | 'retryFromDLQ' over several DLQ rows, each tree in its own transaction. A row
 -- restored with an earlier row's tree is skipped. Returns the number of rows whose
--- retry restored a tree.
+-- retry restored a tree. Payloads are not decoded. One that does not decode returns to
+-- the DLQ at its next claim.
 retryFromDLQBatch
   :: forall payload m
    . (QueueOperation m payload)
-  => [Int64]
-  -- ^ DLQ primary keys ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
+  => [DLQId payload]
   -> m Int64
-retryFromDLQBatch dlqIds = onQueue @payload $ \schemaName tableName -> Ops.retryFromDLQBatch schemaName tableName dlqIds
+retryFromDLQBatch dlqIds =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.retryFromDLQBatch schemaName tableName (map unDLQId dlqIds)
 
 -- | 'retryFromDLQBatch' over every DLQ row the filters match when it starts, oldest
 -- first. No filters retries the whole DLQ.
 retryDLQFiltered
   :: forall payload m
    . (QueueOperation m payload)
-  => [Ops.JobFilter]
+  => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> m Int64
 retryDLQFiltered filters = onQueue @payload $ \schemaName tableName -> Ops.retryDLQFiltered schemaName tableName filters
@@ -426,30 +432,27 @@ retryDLQFiltered filters = onQueue @payload $ \schemaName tableName -> Ops.retry
 dlqJobExists
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ DLQ primary key ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
+  => DLQId payload
   -> m Bool
-dlqJobExists dlqId = onQueue @payload $ \schemaName tableName -> Ops.dlqJobExists schemaName tableName dlqId
+dlqJobExists dlqId = onQueue @payload $ \schemaName tableName -> Ops.dlqJobExists schemaName tableName (unDLQId dlqId)
 
 -- | Delete a DLQ job. Returns 0 when the row is already gone.
 deleteDLQJob
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ DLQ primary key ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
+  => DLQId payload
   -> m Int64
-deleteDLQJob dlqId = onQueue @payload $ \schemaName tableName -> Ops.deleteDLQJob schemaName tableName dlqId
+deleteDLQJob dlqId = onQueue @payload $ \schemaName tableName -> Ops.deleteDLQJob schemaName tableName (unDLQId dlqId)
 
 -- | Delete DLQ jobs by DLQ primary key. Returns the number deleted.
 deleteDLQJobsBatch
   :: forall payload m
    . (QueueOperation m payload)
-  => [Int64]
-  -- ^ DLQ primary keys ('Arbiter.Core.Job.DLQ.dlqPrimaryKey')
+  => [DLQId payload]
   -> m Int64
 deleteDLQJobsBatch dlqIds =
   onQueue @payload $ \schemaName tableName ->
-    Ops.deleteDLQJobsBatch schemaName tableName dlqIds
+    Ops.deleteDLQJobsBatch schemaName tableName (map unDLQId dlqIds)
 
 -- | List archived jobs, most recently completed first.
 listArchiveJobs
@@ -468,12 +471,12 @@ listArchiveJobs limit offset =
 getArchiveJobById
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Original job id
   -> m (Maybe (Archive.ArchiveJob payload))
 getArchiveJobById jobId =
   onQueue @payload $ \schemaName tableName ->
-    Ops.getArchiveJobById schemaName tableName jobId >>= traverse Ops.typedArchiveRow
+    Ops.getArchiveJobById schemaName tableName (unJobId jobId) >>= traverse Ops.typedArchiveRow
 
 -- | List archived jobs in a group, most recently completed first, with pagination.
 listArchiveJobsByGroup
@@ -494,47 +497,45 @@ listArchiveJobsByGroup groupKey limit offset =
 deleteArchiveJob
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ Archive primary key
+  => ArchiveId payload
   -> m Int64
 deleteArchiveJob archiveId =
   onQueue @payload $ \schemaName tableName ->
-    Ops.deleteArchiveJob schemaName tableName archiveId
+    Ops.deleteArchiveJob schemaName tableName (unArchiveId archiveId)
 
 -- | Delete archived jobs by archive primary key. Returns rows deleted.
 deleteArchiveJobsBatch
   :: forall payload m
    . (QueueOperation m payload)
-  => [Int64]
-  -- ^ Archive primary keys
+  => [ArchiveId payload]
   -> m Int64
 deleteArchiveJobsBatch archiveIds =
   onQueue @payload $ \schemaName tableName ->
-    Ops.deleteArchiveJobsBatch schemaName tableName archiveIds
+    Ops.deleteArchiveJobsBatch schemaName tableName (map unArchiveId archiveIds)
 
 -- | Re-enqueue an archived job as a fresh standalone job, keeping the archive
 -- row. Returns the new job, or @Nothing@ if the archive row no longer exists.
 reEnqueueFromArchive
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ Archive primary key
+  => ArchiveId payload
   -> m (Maybe (JobRead payload))
 reEnqueueFromArchive archiveId = onQueue @payload $ \schemaName tableName ->
-  withDbTransaction (Ops.reEnqueueFromArchive schemaName tableName archiveId >>= traverse Ops.typedRow)
+  withDbTransaction (Ops.reEnqueueFromArchive schemaName tableName (unArchiveId archiveId) >>= traverse Ops.typedRow)
 
 -- | 'reEnqueueFromArchive' with a replacement payload. The columns the payload
 -- derives are derived again from it.
 reEnqueueFromArchiveWithPayload
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ Archive primary key
+  => ArchiveId payload
   -> payload
   -> m (Maybe (JobRead payload))
 reEnqueueFromArchiveWithPayload archiveId replacement = onQueue @payload $ \schemaName tableName ->
   withDbTransaction
-    (Ops.reEnqueueFromArchiveWithPayload schemaName tableName archiveId (Just replacement) >>= traverse Ops.typedRow)
+    ( Ops.reEnqueueFromArchiveWithPayload schemaName tableName (unArchiveId archiveId) (Just replacement)
+        >>= traverse Ops.typedRow
+    )
 
 -- | List jobs, newest first.
 listJobs
@@ -568,7 +569,7 @@ listJobsByGroup groupKey limit offset =
 listJobsByParent
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Parent id
   -> Int
   -- ^ Limit
@@ -577,7 +578,7 @@ listJobsByParent
   -> m [JobRead payload]
 listJobsByParent pid limit offset =
   onQueue @payload $ \schemaName tableName ->
-    Ops.listJobsByParent schemaName tableName pid limit offset >>= traverse Ops.typedRow
+    Ops.listJobsByParent schemaName tableName (unJobId pid) limit offset >>= traverse Ops.typedRow
 
 -- | A queue's per-status counts and backlog ages.
 getQueueStats
@@ -608,10 +609,12 @@ countJobsByGroup groupKey =
 countJobsByParent
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Parent id
   -> m Int64
-countJobsByParent pid = onQueue @payload $ \schemaName tableName -> Ops.countJobsByParent schemaName tableName pid
+countJobsByParent pid =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.countJobsByParent schemaName tableName (unJobId pid)
 
 -- | Count the queue's DLQ jobs.
 countDLQJobs
@@ -625,16 +628,18 @@ countDLQJobs = onQueue @payload Ops.countDLQJobs
 countChildrenBatch
   :: forall payload m
    . (QueueOperation m payload)
-  => [Int64]
+  => [JobId payload]
   -- ^ Parent job ids
-  -> m (Map Int64 (Int64, Int64))
-countChildrenBatch ids = onQueue @payload $ \schemaName tableName -> Ops.countChildrenBatch schemaName tableName ids
+  -> m (Map (JobId payload) (Int64, Int64))
+countChildrenBatch ids =
+  onQueue @payload $ \schemaName tableName ->
+    Map.mapKeysMonotonic JobId <$> Ops.countChildrenBatch schemaName tableName (map unJobId ids)
 
 -- | Count a parent's children in the DLQ.
 countDLQChildren
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Parent job id
   -> m Int64
 countDLQChildren parentJobId =
@@ -644,12 +649,12 @@ countDLQChildren parentJobId =
 countDLQChildrenBatch
   :: forall payload m
    . (QueueOperation m payload)
-  => [Int64]
+  => [JobId payload]
   -- ^ Parent job ids
-  -> m (Map Int64 Int64)
+  -> m (Map (JobId payload) Int64)
 countDLQChildrenBatch ids =
   onQueue @payload $ \schemaName tableName ->
-    Ops.countDLQChildrenBatch schemaName tableName ids
+    Map.mapKeysMonotonic JobId <$> Ops.countDLQChildrenBatch schemaName tableName (map unJobId ids)
 
 -- | Refresh every registered queue's groups table to the end. Returns the rows rewritten
 -- and the queues that failed, with their errors.

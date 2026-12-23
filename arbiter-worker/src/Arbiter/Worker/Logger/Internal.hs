@@ -25,7 +25,7 @@ import UnliftIO (MonadUnliftIO, SomeException, tryAny)
 import Arbiter.Worker.Logger (LogConfig (..), LogDestination (..), LogLevel (..), tryLog, warnEx)
 
 -- | Add the jobs' fields to every message a 'LogConfig' emits.
-withJobContext :: LogConfig -> NonEmpty (Job.JobRead payload) -> LogConfig
+withJobContext :: LogConfig -> NonEmpty (Job.Job payload (Job.JobId queue) Text insertedAt keys) -> LogConfig
 withJobContext config jobs
   | loggingActive config = config {additionalContext = (buildJobContext jobs <>) <$> additionalContext config}
   | otherwise = config
@@ -41,10 +41,10 @@ destinationActive = \case
   _ -> True
 
 -- | Build structured context for a batch of jobs.
-buildJobContext :: NonEmpty (Job.JobRead payload) -> [Pair]
+buildJobContext :: NonEmpty (Job.Job payload (Job.JobId queue) Text insertedAt keys) -> [Pair]
 buildJobContext jobs = ["jobs" .= map (object . mkContext) (toList jobs)]
   where
-    mkContext :: Job.JobRead payload -> [Pair]
+    mkContext :: Job.Job payload (Job.JobId queue) Text insertedAt keys -> [Pair]
     mkContext job =
       [ "job_id" .= Job.primaryKey job
       , "job_attempts" .= Job.attempts job

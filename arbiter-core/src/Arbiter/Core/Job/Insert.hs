@@ -5,10 +5,9 @@ module Arbiter.Core.Job.Insert
   , insertedJob
   ) where
 
-import Data.Int (Int64)
 import Data.Time (UTCTime)
 
-import Arbiter.Core.Job.Types (JobRead)
+import Arbiter.Core.Job.Types (JobId, JobRead)
 
 -- | What an insert did with one job.
 data InsertResult payload
@@ -18,14 +17,14 @@ data InsertResult payload
     -- 'Arbiter.Core.Job.Dedup.ReplaceDuplicate' key, and keeps that job's id.
     Replaced (JobRead payload)
   | -- | The dedup key refused the job, and nothing was written for it.
-    Skipped SkipReason
+    Skipped (SkipReason payload)
   deriving stock (Eq, Show)
 
 -- | Why a dedup key refused a job.
-data SkipReason
+data SkipReason payload
   = -- | The job with this id has the key. A 'Arbiter.Core.Job.Dedup.ReplaceDuplicate' key
     -- is refused only when that job cannot be replaced.
-    HeldByJob Int64
+    HeldByJob (JobId payload)
   | -- | No queued job has the key, and its 'Arbiter.Core.Job.Dedup.IgnoreWithin' window is
     -- open until this time.
     HeldByWindow UTCTime

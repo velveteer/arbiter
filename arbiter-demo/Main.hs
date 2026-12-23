@@ -502,7 +502,7 @@ seedQueues = do
   paused <-
     need . Arb.insertedJob
       =<< Arb.insertJob (Arb.setGroupKey (Just "maintenance") $ Arb.defaultJob (TestMessage "paused-migration"))
-  void $ Arb.suspendJob @DemoPayload (Arb.primaryKey paused)
+  void $ Arb.suspendJob (Arb.primaryKey paused)
 
   -- email_queue: a few ready, one scheduled, one bounced to the DLQ
   void $ Arb.insertJob (Arb.setMaxAttempts (Just 2) $ Arb.defaultJob (SendEmail "nobody@invalid.test"))

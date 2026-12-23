@@ -41,7 +41,7 @@ module Arbiter.Servant.API
   ) where
 
 import Arbiter.Core.Enum (enumFromTextCI)
-import Arbiter.Core.Job.Types (JobRead, JobStatus, Stored, jobStatusToText)
+import Arbiter.Core.Job.Types (JobRead, JobStatus, jobStatusToText)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry, SpecName, SpecPayload, SpecResult)
 import Arbiter.Core.Sql.Jobs
   ( ArchiveSortColumn (..)
@@ -178,7 +178,7 @@ data JobsAPI payload result mode = JobsAPI
         :- Summary "Show a job"
           :> Description "The response includes the derived status."
           :> Capture "id" Int64
-          :> Get '[JSON] (JobResponse (ApiJobWithStatus (Stored payload)))
+          :> Get '[JSON] (JobResponse (ApiJobWithStatus payload))
   -- ^ @GET \/queues\/:queue\/jobs\/:id@
   , cancelJob
       :: mode

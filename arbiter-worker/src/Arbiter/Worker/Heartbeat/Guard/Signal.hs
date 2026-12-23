@@ -12,7 +12,6 @@ module Arbiter.Worker.Heartbeat.Guard.Signal
   ) where
 
 import Arbiter.Core.Exceptions (JobGoneException (..))
-import Arbiter.Core.Job.Types (JobId)
 import Control.Concurrent.Class.MonadSTM (MonadSTM, atomically, modifyTVar', newTVarIO, readTVar, stateTVar)
 import Control.Exception (asyncExceptionFromException, asyncExceptionToException)
 import Control.Monad (unless, void, when)
@@ -20,6 +19,7 @@ import Control.Monad.Class.MonadFork (MonadFork (..), MonadThread (..))
 import Control.Monad.Class.MonadThrow (Exception (..), MonadCatch (..), MonadMask (..), MonadThrow (..), SomeException)
 import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime (..), MonadTime (..), Time, addTime, diffTime, diffUTCTime)
 import Data.Foldable (fold, toList, traverse_)
+import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (maybeToList)
 import Data.Set qualified as Set
@@ -104,7 +104,7 @@ guardBatch guard batch action =
       unless (null carrying) $ interruptible (pure ()) `catch` \GuardSignal {} -> pure ()
 
 -- | Extend the batch that holds the job now. The extend's verdict signals its handler.
-recheck :: (MonadMonotonicTime n, MonadSTM n) => HeartbeatGuard n job -> JobId -> n ()
+recheck :: (MonadMonotonicTime n, MonadSTM n) => HeartbeatGuard n job -> Int64 -> n ()
 recheck guard jobId = do
   now <- getMonotonicTime
   atomically $ do

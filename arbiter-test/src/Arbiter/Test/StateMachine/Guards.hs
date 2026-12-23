@@ -9,6 +9,7 @@ module Arbiter.Test.StateMachine.Guards
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Gates (arbiterGatesTable)
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.Id (DLQId (..), JobId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Schema (jobQueueDLQTable, jobQueueTable)
 import Arbiter.Core.Job.Types
@@ -41,6 +42,7 @@ import Hedgehog.Gen qualified as Gen
 import Test.Hspec
 import UnliftIO.Async (mapConcurrently, mapConcurrently_)
 
+import Arbiter.Test.Ids (jobKey)
 import Arbiter.Test.Setup (execute_, toQuery)
 import Arbiter.Test.StateMachine.Actions
 import Arbiter.Test.StateMachine.Oracle
@@ -358,23 +360,23 @@ promoteLeaseGuard run schema table withConn reset = do
   _ <- run (HL.claimNextVisibleJobsAs 1 60 smWorker :: sm [JobRead SMPayload])
   run (mkRetry @sm jid 0)
   attempt2 <- run (HL.claimNextVisibleJobsAs 1 60 smWorker :: sm [JobRead SMPayload])
-  map primaryKey attempt2 `shouldBe` [jid]
-  run (HL.promoteJob @SMPayload jid) >>= (`shouldBe` 0)
+  map primaryKey attempt2 `shouldBe` [JobId jid]
+  run (HL.promoteJob @SMPayload (JobId jid)) >>= (`shouldBe` 0)
   isLiveInFlight schema table withConn jid >>= (`shouldBe` True)
   -- Released with a zero visibility timeout. Still claimed, no window left.
   reset
   rid <- run (mkInsert @sm id Nothing Nothing 0 Nothing)
   released <- run (HL.claimNextVisibleJobsAs 1 60 smWorker :: sm [JobRead SMPayload])
-  map primaryKey released `shouldBe` [rid]
+  map primaryKey released `shouldBe` [JobId rid]
   run (traverse (HL.setVisibilityTimeout 0) released) >>= (`shouldBe` [1])
   leaseState schema table withConn rid >>= (`shouldBe` (False, False, Nothing))
-  run (HL.promoteJob @SMPayload rid) >>= (`shouldBe` 0)
+  run (HL.promoteJob @SMPayload (JobId rid)) >>= (`shouldBe` 0)
   -- Suspended with a schedule its resume restores.
   reset
   sid <- run (mkInsert @sm id Nothing (Just 30) 0 Nothing)
-  run (HL.suspendJob @SMPayload sid) >>= (`shouldBe` 1)
+  run (HL.suspendJob @SMPayload (JobId sid)) >>= (`shouldBe` 1)
   (_, _, nvu) <- leaseState schema table withConn sid
-  run (HL.promoteJob @SMPayload sid) >>= (`shouldBe` 0)
+  run (HL.promoteJob @SMPayload (JobId sid)) >>= (`shouldBe` 0)
   (_, _, nvu') <- leaseState schema table withConn sid
   nvu' `shouldBe` nvu
 
@@ -596,9 +598,9 @@ treeRetryFromDLQGuard run schema table withConn reset = do
       PG.query
         conn
         (toQuery ("SELECT id FROM " <> jobQueueDLQTable schema table <> " WHERE job_id = ?"))
-        (Only (primaryKey parent))
+        (Only (jobKey parent))
     pure (rowId :: Int64)
-  void (run (Admin.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload))))
+  void (run (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload))))
   mainCount >>= (`shouldBe` 3)
   dlqCount >>= (`shouldBe` 0)
   drainToEmpty @sm run 10
@@ -660,8 +662,8 @@ flaggedParentRetryGuard run schema table withConn reset = do
   run (traverse_ (void . HL.moveToDLQ "fp dlq") claimedChild)
   parents <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
   run (traverse_ (void . HL.forceCancelJob @SMPayload . primaryKey) parents)
-  dlqId <- lookupDlqId schema table withConn (primaryKey child)
-  restored <- run (Admin.retryFromDLQ dlqId :: sm (Maybe (JobRead SMPayload)))
+  dlqId <- lookupDlqId schema table withConn (jobKey child)
+  restored <- run (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload)))
   map primaryKey (toList restored) `shouldBe` []
   lapseLeases schema table withConn
   run (runReaper @sm schema table)

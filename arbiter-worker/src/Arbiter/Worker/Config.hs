@@ -275,7 +275,8 @@ data BatchCallbacks m payload result = BatchCallbacks
   -- ^ Reprocess after the lease expires. Records no failure and consumes no attempt.
   -- Fires no hook unless the job is no longer this worker's.
   , releaseAfter :: JobRead payload -> NominalDiffTime -> m ()
-  -- ^ 'releaseAfterLease' with a delay in seconds in place of the lease's end.
+  -- ^ 'releaseAfterLease' with a delay in seconds in place of the lease's end. With no
+  -- failed attempt, the job does not hold its group while it waits. 'retryAfter' holds the group.
   , spawn :: JobRead payload -> NonEmpty (JobWrite payload) -> m ()
   -- ^ Insert children under this job and suspend it, in one transaction. Fires
   -- 'Arbiter.Core.Job.Types.onJobSuccess'. The children are claimable once it
@@ -446,7 +447,8 @@ data Outcome m payload result
     -- delete the job with its descendants.
     CancelBranch Text
   | -- | Give the job back without using its attempt. It runs again after this delay in
-    -- seconds.
+    -- seconds. With no failed attempt, the job does not hold its group while it waits.
+    -- 'RetryAfter' holds the group.
     ReleaseAfter NominalDiffTime
   deriving stock (Functor)
 

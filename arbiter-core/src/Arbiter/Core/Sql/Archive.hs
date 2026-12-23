@@ -24,7 +24,7 @@ import NeatInterpolation (text)
 
 import Arbiter.Core.Codec (archiveRowCodec, codecColumns, jobRowCodec, joinColumns)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueArchiveTable, jobQueueTable)
-import Arbiter.Core.Job.Types (JobRead, Stored)
+import Arbiter.Core.Job.Types (StoredJob)
 import Arbiter.Core.Sql.Insert (RowEdit (..), editJoin)
 import Arbiter.Core.Sql.Jobs
   ( countWhereSQL
@@ -99,7 +99,7 @@ listArchiveFilteredSQL
   -> Text
   -> Int64
   -> Int64
-  -> Query (Int64, UTCTime, JobRead (Stored payload), Maybe Value)
+  -> Query (Int64, UTCTime, StoredJob payload, Maybe Value)
 listArchiveFilteredSQL schemaName tableName whereFrag orderBy limit offset =
   let archiveTbl = jobQueueArchiveTable schemaName tableName
    in rows
@@ -127,7 +127,7 @@ deleteArchiveJobsBatchSQL schemaName tableName archiveIds =
 -- | Re-enqueue an archived job as a fresh standalone job, keeping the archive
 -- row. Carries 'enqueuedAgainCols' and resets the other columns to their defaults.
 -- An @edit@ replaces its columns.
-reEnqueueFromArchiveSQL :: SchemaName -> TableName -> Int64 -> Maybe RowEdit -> Query (JobRead (Stored payload))
+reEnqueueFromArchiveSQL :: SchemaName -> TableName -> Int64 -> Maybe RowEdit -> Query (StoredJob payload)
 reEnqueueFromArchiveSQL schemaName tableName archiveId edit =
   let archiveTbl = jobQueueArchiveTable schemaName tableName
       tbl = jobQueueTable schemaName tableName

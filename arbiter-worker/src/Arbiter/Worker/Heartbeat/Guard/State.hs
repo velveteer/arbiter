@@ -28,12 +28,12 @@ module Arbiter.Worker.Heartbeat.Guard.State
   ) where
 
 import Arbiter.Core.HighLevel (SetVisibilityResult (..))
-import Arbiter.Core.Job.Types (JobId)
 import Control.Concurrent.Class.MonadSTM (MonadSTM, STM, TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Control.Monad (when)
 import Control.Monad.Class.MonadFork (MonadThread (..))
 import Control.Monad.Class.MonadTime.SI (DiffTime, Time, UTCTime)
 import Data.Fixed (Fixed (..))
+import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -88,11 +88,11 @@ data GuardConfig n job = GuardConfig
   -- ^ Lease length that each extend sets.
   , configMaxDuration :: Maybe DiffTime
   -- ^ Interrupt a batch that runs longer than this. 'Nothing' sets no bound.
-  , configKey :: job -> JobId
+  , configKey :: job -> Int64
   -- ^ The job's primary key.
   , configLease :: job -> Maybe UTCTime
   -- ^ The row's lease deadline, as the claim read it back.
-  , configExtend :: [job] -> n [SetVisibilityResult]
+  , configExtend :: [job] -> n [SetVisibilityResult Int64]
   -- ^ Extend the jobs' leases by 'configTimeout', reporting each.
   , configExtended :: n ()
   -- ^ Runs after each extend that lands before the guard abandons it.
@@ -138,7 +138,7 @@ data Status n = Status
   -- ^ The deadline signal went out. The fence writes it.
   , signalledAt :: !(Maybe Time)
   -- ^ When the last signal went out. Signal writes it.
-  , goneSeen :: !(Set JobId)
+  , goneSeen :: !(Set Int64)
   -- ^ Pending jobs the last settled extend found gone. Settle writes it.
   , couriers :: !(Maybe [ThreadId n])
   -- ^ Threads carrying a signal to the handler. Nothing once unregistered. Couriers and unregister write it.
@@ -187,7 +187,7 @@ newHeartbeatGuard config =
     <*> (Wake <$> newTVarIO 0 <*> newTVarIO Nothing)
 
 -- | The key the guard tracks jobs by.
-guardKey :: HeartbeatGuard n job -> job -> JobId
+guardKey :: HeartbeatGuard n job -> job -> Int64
 guardKey = configKey . guardConfig
 
 -- | Every registered batch with its status.

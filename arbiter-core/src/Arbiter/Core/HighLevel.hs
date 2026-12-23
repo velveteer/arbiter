@@ -101,7 +101,7 @@ import Arbiter.Core.Job.Insert (InsertResult)
 import Arbiter.Core.Job.Types
   ( ClaimSeq
   , HasKind
-  , JobId
+  , JobId (..)
   , JobRead
   , JobWrite
   , RegistryAdmissionPolicies
@@ -229,8 +229,10 @@ ackJobsBatch
   :: forall payload m
    . (MonadArbiter m)
   => [JobRead payload]
-  -> m [Int64]
-ackJobsBatch jobs = onJobs id [] jobs $ \schemaName tableName -> Ops.ackJobsBatch schemaName tableName jobs
+  -> m [JobId payload]
+ackJobsBatch jobs =
+  onJobs id [] jobs $ \schemaName tableName ->
+    map JobId <$> Ops.ackJobsBatch schemaName tableName jobs
 
 -- | Park a failed job for its retry backoff. Returns 0 for a job another worker holds or
 -- a suspended job.
@@ -272,8 +274,10 @@ nackJobsBatch
   :: forall payload m
    . (MonadArbiter m)
   => [JobRead payload]
-  -> m [Int64]
-nackJobsBatch jobs = onJobs id [] jobs $ \schemaName tableName -> Ops.nackJobsBatch schemaName tableName Nothing jobs
+  -> m [JobId payload]
+nackJobsBatch jobs =
+  onJobs id [] jobs $ \schemaName tableName ->
+    map JobId <$> Ops.nackJobsBatch schemaName tableName Nothing jobs
 
 -- | 'nackJobsBatch' that reprocesses the jobs after a delay instead of at the lease's end.
 nackJobsBatchAfter
@@ -282,9 +286,9 @@ nackJobsBatchAfter
   => NominalDiffTime
   -- ^ The delay before the jobs are visible again, rounded up to whole seconds.
   -> [JobRead payload]
-  -> m [Int64]
+  -> m [JobId payload]
 nackJobsBatchAfter delay jobs =
-  onJobs id [] jobs $ \schemaName tableName -> Ops.nackJobsBatch schemaName tableName (Just delay) jobs
+  onJobs id [] jobs $ \schemaName tableName -> map JobId <$> Ops.nackJobsBatch schemaName tableName (Just delay) jobs
 
 -- | Extend a job's visibility timeout by hand, for a long-running job. Matches the claim
 -- token only. A timeout shorter than the time left shortens the lease, and one at or below
@@ -317,7 +321,7 @@ setVisibilityTimeoutBatch
   -- ^ The new visibility timeout (in seconds) from the current time.
   -> [JobRead payload]
   -- ^ Jobs to heartbeat (all must be from the same queue)
-  -> m [SetVisibilityResult]
+  -> m [SetVisibilityResult (JobId payload)]
 setVisibilityTimeoutBatch timeout jobs =
   onJobs id [] jobs $ \schemaName tableName ->
     map toResult <$> Ops.setVisibilityTimeoutBatch schemaName tableName timeout jobs
@@ -325,14 +329,15 @@ setVisibilityTimeoutBatch timeout jobs =
     jobMap = Map.fromList [(primaryKey job, job) | job <- jobs]
     toResult
       Ops.VisibilityUpdateInfo
-        { Ops.vuiJobId = jobId
+        { Ops.vuiJobId = rowId
         , Ops.vuiWasHeartbeated = heartbeated
         , Ops.vuiCurrentDbClaimSeq = mActual
         , Ops.vuiCancelRequested = cancelled
         , Ops.vuiSuspended = suspended
         , Ops.vuiClaimedBy = holder
         } =
-        let mJob = Map.lookup jobId jobMap
+        let jobId = JobId rowId
+            mJob = Map.lookup jobId jobMap
             expected = maybe 0 claimSeq mJob
             heldHere = any ((== holder) . claimedBy) mJob
          in case mActual of
@@ -345,27 +350,27 @@ setVisibilityTimeoutBatch timeout jobs =
                 | otherwise -> VisibilityUnchanged jobId
 
 -- | Result of setting visibility timeout for a single job in a batch.
-data SetVisibilityResult
+data SetVisibilityResult jobId
   = -- | Visibility timeout was successfully extended.
-    VisibilityExtended JobId
+    VisibilityExtended jobId
   | -- | Job no longer exists (was deleted/acked).
-    JobGone JobId
+    JobGone jobId
   | -- | The job's claim is no longer this one. Another worker claimed it, or its lease
     -- lapsed and it was suspended and resumed, rescheduled, replaced through its dedup key,
     -- deferred by a rate limit, or left behind by a later claim in its group. Also reported
     -- for a parent its ack suspended and its children woke. Carries this claim's token, then
     -- the row's current token.
-    JobReclaimed JobId ClaimSeq ClaimSeq
+    JobReclaimed jobId ClaimSeq ClaimSeq
   | -- | Job was force-cancel-flagged.
-    JobCancelled JobId
+    JobCancelled jobId
   | -- | Job is suspended. It holds no lease.
-    JobSuspended JobId
+    JobSuspended jobId
   | -- | Nothing was changed. The claim was released or its lease cleared, the row was
     -- locked, its group summary was locked during a clear, the row changed mid-statement,
     -- its lease lapsed while another claim in its group runs, or another claimant holds it
     -- at the same claim token.
-    VisibilityUnchanged JobId
-  deriving stock (Eq, Show)
+    VisibilityUnchanged jobId
+  deriving stock (Eq, Functor, Show)
 
 -- | Add tokens to a key's bucket, clamped to @[0, max]@, and wake any of its throttled
 -- jobs. A key without a bucket gets a full bucket and the amount has no effect. Without a
@@ -452,40 +457,39 @@ moveToDLQBatch jobsWithErrors =
 getJobById
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ Job id
+  => JobId payload
   -> m (Maybe (JobRead payload))
 getJobById jobId =
   onQueue @payload $ \schemaName tableName ->
-    Ops.getJobById schemaName tableName jobId >>= traverse Ops.typedRow
+    Ops.getJobById schemaName tableName (unJobId jobId) >>= traverse Ops.typedRow
 
 -- | Whether a job with the given id exists in this payload's queue table.
 jobExists
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ Job id
+  => JobId payload
   -> m Bool
-jobExists jobId = onQueue @payload $ \schemaName tableName -> Ops.jobExists schemaName tableName jobId
+jobExists jobId = onQueue @payload $ \schemaName tableName -> Ops.jobExists schemaName tableName (unJobId jobId)
 
 -- | Delete a job by id. Returns 0 for a job with children. 'cancelJobCascade' deletes
--- those.
+-- those. A worker stops the handler of a deleted job after its next lease renewal, and the
+-- job's ack returns 0. 'forceCancelJob' stops the handler at once.
 cancelJob
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ Job id
+  => JobId payload
   -> m Int64
-cancelJob jobId = onQueue @payload $ \schemaName tableName -> Ops.cancelJob schemaName tableName jobId
+cancelJob jobId = onQueue @payload $ \schemaName tableName -> Ops.cancelJob schemaName tableName (unJobId jobId)
 
 -- | Delete jobs by id. A job with children is skipped. Returns the number deleted.
 cancelJobsBatch
   :: forall payload m
    . (QueueOperation m payload)
-  => [Int64]
-  -- ^ Job ids
+  => [JobId payload]
   -> m Int64
-cancelJobsBatch jobIds = onQueue @payload $ \schemaName tableName -> Ops.cancelJobsBatch schemaName tableName jobIds
+cancelJobsBatch jobIds =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.cancelJobsBatch schemaName tableName (map unJobId jobIds)
 
 -- | Cascade-cancel a job subtree. Flags still-live claimed jobs, deletes the rest,
 -- and NOTIFYs the queue's cancel channel for every claimed job affected. Returns the
@@ -493,10 +497,12 @@ cancelJobsBatch jobIds = onQueue @payload $ \schemaName tableName -> Ops.cancelJ
 forceCancelJob
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Root job id
   -> m Int64
-forceCancelJob jobId = onQueue @payload $ \schemaName tableName -> Ops.forceCancelJob schemaName tableName jobId
+forceCancelJob jobId =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.forceCancelJob schemaName tableName (unJobId jobId)
 
 -- | 'forceCancelJob' on each job in a group when it starts, each tree in its own
 -- transaction. Returns the number flagged or deleted.
@@ -506,30 +512,30 @@ forceCancelGroup
   => Text
   -- ^ Group key
   -> m Int64
-forceCancelGroup groupKey = onQueue @payload $ \schemaName tableName -> Ops.forceCancelGroup schemaName tableName groupKey
+forceCancelGroup groupKey =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.forceCancelGroup schemaName tableName groupKey
 
 -- | Make a delayed or retrying job immediately visible. Refuses an in-flight or suspended job.
 promoteJob
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ Job id
+  => JobId payload
   -> m Int64
-promoteJob jobId = onQueue @payload $ \schemaName tableName -> Ops.promoteJob schemaName tableName jobId
+promoteJob jobId = onQueue @payload $ \schemaName tableName -> Ops.promoteJob schemaName tableName (unJobId jobId)
 
 -- | Set when a job next becomes visible. Refuses an in-flight, suspended,
 -- force-cancel-flagged or exhausted job.
 rescheduleJob
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ Job id
+  => JobId payload
   -> UTCTime
   -- ^ When the job becomes visible
   -> m Int64
 rescheduleJob jobId runAt =
   onQueue @payload $ \schemaName tableName ->
-    Ops.rescheduleJob schemaName tableName jobId runAt
+    Ops.rescheduleJob schemaName tableName (unJobId jobId) runAt
 
 -- | Suspend every unsuspended visible job in a parent's subtree, voiding lapsed claims.
 -- Jobs with a future visibility (delayed, backoff, throttled, leased) are skipped.
@@ -537,53 +543,51 @@ rescheduleJob jobId runAt =
 pauseChildren
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Parent job id
   -> m Int64
 pauseChildren parentJobId =
   onQueue @payload $ \schemaName tableName ->
-    Ops.pauseChildren schemaName tableName parentJobId
+    Ops.pauseChildren schemaName tableName (unJobId parentJobId)
 
 -- | Resume the suspended jobs in a parent's subtree. A finalizer with children still in
 -- the queue stays suspended. Returns the number resumed.
 resumeChildren
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Parent job id
   -> m Int64
 resumeChildren parentJobId =
   onQueue @payload $ \schemaName tableName ->
-    Ops.resumeChildren schemaName tableName parentJobId
+    Ops.resumeChildren schemaName tableName (unJobId parentJobId)
 
 -- | Delete a job and every descendant under it. Returns the number deleted.
 cancelJobCascade
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Root job id
   -> m Int64
 cancelJobCascade jobId =
   onQueue @payload $ \schemaName tableName ->
-    genericLength <$> Ops.cancelJobCascade schemaName tableName jobId
+    genericLength <$> Ops.cancelJobCascade schemaName tableName (unJobId jobId)
 
 -- | Suspend a job, making it unclaimable, and void a lapsed claim. Refuses an in-flight job.
 suspendJob
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ Job id
+  => JobId payload
   -> m Int64
-suspendJob jobId = onQueue @payload $ \schemaName tableName -> Ops.suspendJob schemaName tableName jobId
+suspendJob jobId = onQueue @payload $ \schemaName tableName -> Ops.suspendJob schemaName tableName (unJobId jobId)
 
 -- | Resume a suspended job. Refuses a finalizer with children still in the main queue.
 resumeJob
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
-  -- ^ Job id
+  => JobId payload
   -> m Int64
-resumeJob jobId = onQueue @payload $ \schemaName tableName -> Ops.resumeJob schemaName tableName jobId
+resumeJob jobId = onQueue @payload $ \schemaName tableName -> Ops.resumeJob schemaName tableName (unJobId jobId)
 
 -- | Upsert a child's result, encoded as the queue's declared result type and keyed by
 -- @(parent_id, child_id)@. A second write replaces the first. Its foreign key cascades.
@@ -592,9 +596,9 @@ resumeJob jobId = onQueue @payload $ \schemaName tableName -> Ops.resumeJob sche
 insertResult
   :: forall payload m
    . (EncodeJobResult (ResultOf m payload), QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Parent job id
-  -> Int64
+  -> JobId payload
   -- ^ Child job id
   -> ResultOf m payload
   -- ^ Result value
@@ -608,39 +612,39 @@ insertResult parentJobId childId result =
 insertResultUnsafe
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Parent job id
-  -> Int64
+  -> JobId payload
   -- ^ Child job id
   -> Value
   -- ^ Encoded result value
   -> m Int64
 insertResultUnsafe parentJobId childId result =
   onQueue @payload $ \schemaName tableName ->
-    Ops.insertResult schemaName tableName parentJobId childId result
+    Ops.insertResult schemaName tableName (unJobId parentJobId) (unJobId childId) result
 
 -- | A parent's child results, keyed by child id.
 getResultsByParent
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Parent job id
-  -> m (Map Int64 Value)
+  -> m (Map (JobId payload) Value)
 getResultsByParent parentJobId =
   onQueue @payload $ \schemaName tableName ->
-    Ops.getResultsByParent schemaName tableName parentJobId
+    Map.mapKeysMonotonic JobId <$> Ops.getResultsByParent schemaName tableName (unJobId parentJobId)
 
 -- | The last errors of a parent's children in the DLQ, keyed by child id. Children with
 -- no recorded error are left out.
 getDLQChildErrorsByParent
   :: forall payload m
    . (QueueOperation m payload)
-  => Int64
+  => JobId payload
   -- ^ Parent job id
-  -> m (Map Int64 Text)
+  -> m (Map (JobId payload) Text)
 getDLQChildErrorsByParent parentJobId =
   onQueue @payload $ \schemaName tableName ->
-    Ops.getDLQChildErrorsByParent schemaName tableName parentJobId
+    Map.mapKeysMonotonic JobId <$> Ops.getDLQChildErrorsByParent schemaName tableName (unJobId parentJobId)
 
 -- | Run @work@ at most once per @interval@ across every worker pool sharing
 -- the same schema. 'Nothing' when the gate ran too recently or another pool holds the task.

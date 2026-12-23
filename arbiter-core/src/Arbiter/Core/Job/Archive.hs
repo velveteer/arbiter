@@ -5,22 +5,23 @@
 -- 'Arbiter.Core.Admin.reEnqueueFromArchive'.
 module Arbiter.Core.Job.Archive
   ( ArchiveJob (..)
+  , ArchiveId (..)
   ) where
 
 import Data.Aeson (FromJSON (..), KeyValue (..), ToJSON (..), Value, object, pairs, withObject, (.:), (.:?))
-import Data.Int (Int64)
 import Data.Time (UTCTime)
 import GHC.Generics (Generic)
 
-import Arbiter.Core.Job.DLQ (JobSnapshot)
+import Arbiter.Core.Job.Id (ArchiveId (..))
+import Arbiter.Core.Job.Types (JobRead)
 
 -- | A completed job in the archive.
 data ArchiveJob payload = ArchiveJob
-  { archivePrimaryKey :: Int64
+  { archivePrimaryKey :: ArchiveId payload
   -- ^ Archive table primary key. The snapshot keeps its own job id.
   , completedAt :: UTCTime
   -- ^ When the job was acked and archived.
-  , jobSnapshot :: JobSnapshot payload
+  , jobSnapshot :: JobRead payload
   -- ^ Full job state at completion.
   , archivedResult :: Maybe Value
   -- ^ Handler result stored for a completed root job (one with no parent).

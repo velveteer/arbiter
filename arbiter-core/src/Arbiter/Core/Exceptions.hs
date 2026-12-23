@@ -204,7 +204,8 @@ throwNack :: (MonadIO m) => m a
 throwNack = UE.throwIO (JobNackException Nothing)
 
 -- | Return the job to the queue without consuming an attempt, visible again after a
--- delay in seconds.
+-- delay in seconds. With no failed attempt, the job does not hold its group while it waits.
+-- 'throwRetryableAfter' holds the group.
 throwNackAfter :: (MonadIO m) => NominalDiffTime -> m a
 throwNackAfter delay = UE.throwIO (JobNackException (Just delay))
 
