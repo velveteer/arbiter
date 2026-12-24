@@ -40,17 +40,17 @@ import Arbiter.Worker
   )
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (mapConcurrently_, race, race_)
+import Control.Concurrent.Async (mapConcurrently_, race, race_, replicateConcurrently_)
 import Control.Concurrent.MVar (modifyMVar, newMVar)
 import Control.Exception (bracket, finally)
-import Control.Monad (replicateM, void, when)
+import Control.Monad (forever, replicateM, void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Trans.Reader (ReaderT, runReaderT)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (toList, traverse_)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int32, Int64)
 import Data.List (find, partition)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -120,9 +120,18 @@ steadyStateWarmupUs = 2_000_000
 steadyProducers :: Int
 steadyProducers = 10
 
--- | Microseconds between a steady-state producer's batches.
-steadyProducerDelayUs :: Int
-steadyProducerDelayUs = 50_000
+-- | Jobs per producer insert.
+steadyProducerBatch :: Int
+steadyProducerBatch = 100
+
+-- | The jobs that producers keep waiting in a steady-state trial. They insert only below this
+-- number, so they neither limit the workers nor flood the database.
+steadyBacklog :: Int
+steadyBacklog = 50_000
+
+-- | How long a producer waits before it looks at a full backlog again.
+steadyBacklogPollUs :: Int
+steadyBacklogPollUs = 1_000
 
 data BenchPayload
   = BenchMessage Int
@@ -640,36 +649,52 @@ runWorkerTrial runM statsConn configs totalJobs durationUs =
         elapsed = realToFrac (diffUTCTime end start) :: Double
     pure (fromIntegral processed / elapsed, processed)
 
--- | Shared measurement window: run workers and producers, warm up, then
--- measure one snapshot-bounded interval and report throughput.
+-- | Shared measurement window: fill the backlog, run workers and producers, warm up, then
+-- measure one snapshot-bounded interval and report throughput. @insertBatch@ inserts
+-- 'steadyProducerBatch' jobs after an index.
 runMeasuredWindow
   :: (Connection -> IO snap)
   -> TriggerPredicate
   -> [Text]
   -> Connection
   -> IORef Int
+  -> (Int -> IO ())
   -> [IO ()]
   -> Int
   -> IO (Double, Int, snap, snap, [TriggerStats])
-runMeasuredWindow captureSnap triggers analyzeTables statsConn processedCounter threads durationUs =
-  race (mapConcurrently_ id threads) window
+runMeasuredWindow captureSnap triggers analyzeTables statsConn processedCounter insertBatch workers durationUs = do
+  insertedCounter <- newIORef (0 :: Int)
+  let waiting = (-) <$> readIORef insertedCounter <*> readIORef processedCounter
+      topUp = do
+        depth <- waiting
+        when (depth < steadyBacklog) $ do
+          insertBatch =<< atomicModifyIORef' insertedCounter (\count -> (count + steadyProducerBatch, count))
+          topUp
+      producer = forever (topUp >> threadDelay steadyBacklogPollUs)
+  replicateConcurrently_ steadyProducers topUp
+  race (mapConcurrently_ id (workers <> replicate steadyProducers producer)) (window waiting)
     >>= either (const (die "bench threads exited before the window closed")) pure
   where
-    window = do
+    window waiting = do
       threadDelay steadyStateWarmupUs
-      writeIORef processedCounter 0
       -- Window start. Reset trigger stats and ANALYZE the tables. The WAL/churn
       -- snapshot follows the ANALYZE.
       resetTriggerStatsWhere triggers statsConn
       traverse_ (\table -> execute_ statsConn ("ANALYZE " <> benchSchema <> "." <> table)) analyzeTables
       snap0 <- captureSnap statsConn
+      processedBefore <- readIORef processedCounter
       start <- getCurrentTime
       threadDelay durationUs
       end <- getCurrentTime
+      processedAfter <- readIORef processedCounter
+      depth <- waiting
       snap1 <- captureSnap statsConn
       trg <- readTriggerStatsWhere triggers statsConn
-      processed <- readIORef processedCounter
+      when (depth < steadyBacklog `div` 2)
+        $ putStrLn
+        $ "WARNING: the producers fell behind, with " <> show depth <> " jobs waiting"
       let elapsed = realToFrac (diffUTCTime end start) :: Double
+          processed = processedAfter - processedBefore
       pure (fromIntegral processed / elapsed, processed, snap0, snap1, trg)
 
 -- | Steady-state trial. Producers insert continuously while workers consume.
@@ -685,28 +710,14 @@ runSteadyStateTrial
   -> [WorkerConfig m BenchPayload]
   -> IORef Int
   -- ^ Counter that handlers increment per job processed
-  -> Int
-  -- ^ Batch size for producer inserts
-  -> Int
-  -- ^ Number of concurrent producer threads
-  -> Int
-  -- ^ Delay between producer batches (microseconds), 0 for no delay
   -> QueueFlavor
   -> Int
   -- ^ Trial duration (microseconds)
   -> IO SteadyResult
-runSteadyStateTrial runM producerRunM statsConn configs processedCounter producerBatchSize numProducers producerDelayUs flavor durationUs = do
-  batchCounter <- newIORef (0 :: Int)
-  let mkProducer producerId = do
-        when (producerDelayUs > 0) $
-          threadDelay (producerId * (producerDelayUs `div` numProducers))
-        let go = do
-              offset <- atomicModifyIORef' batchCounter (\count -> (count + producerBatchSize, count))
-              now <- getCurrentTime
-              producerRunM $ void $ HL.insertJobsBatch_ (map (flavorJob flavor now . (offset +)) [1 .. producerBatchSize])
-              when (producerDelayUs > 0) $ threadDelay producerDelayUs
-              go
-         in go
+runSteadyStateTrial runM producerRunM statsConn configs processedCounter flavor durationUs = do
+  let insertBatch offset = do
+        now <- getCurrentTime
+        producerRunM $ void $ HL.insertJobsBatch_ (map (flavorJob flavor now . (offset +)) [1 .. steadyProducerBatch])
   (throughput, processed, snap0, snap1, trg) <-
     runMeasuredWindow
       captureDbSnapshot
@@ -714,9 +725,8 @@ runSteadyStateTrial runM producerRunM statsConn configs processedCounter produce
       ["bench_queue", "bench_queue_groups"]
       statsConn
       processedCounter
-      ( map (\config -> runM $ runWorkerPool config) configs
-          <> [mkProducer producerIndex | producerIndex <- [0 .. numProducers - 1]]
-      )
+      insertBatch
+      (map (runM . runWorkerPool) configs)
       durationUs
   pure (mkSteadyResult throughput processed snap0 snap1 trg)
 
@@ -735,13 +745,11 @@ steadyStateTrial
   -- ^ Pools
   -> Int
   -- ^ Workers per pool
-  -> Int
-  -- ^ Producer batch size
   -> BenchMode
   -> QueueFlavor
   -> Instrumentation
   -> IO SteadyResult
-steadyStateTrial telemetry runM producerRunM statsConn mkSingle durationUs numPools workersPerPool producerBatchSize modeConfig flavor otel = do
+steadyStateTrial telemetry runM producerRunM statsConn mkSingle durationUs numPools workersPerPool modeConfig flavor otel = do
   processedCounter <- newIORef (0 :: Int)
   configs <- benchConfigs runM numPools $ case modeConfig of
     BenchSingleJobMode -> mkSingle workersPerPool processedCounter
@@ -755,9 +763,6 @@ steadyStateTrial telemetry runM producerRunM statsConn mkSingle durationUs numPo
       statsConn
       instrumented
       processedCounter
-      producerBatchSize
-      steadyProducers
-      steadyProducerDelayUs
       flavor
       durationUs
 
@@ -905,11 +910,8 @@ runGatedSteadyTrial
   -> Int
   -> IO GatedResult
 runGatedSteadyTrial runM producerRunM statsConn cfgs processedCounter table mkJob durationUs = do
-  batchCounter <- newIORef (0 :: Int)
-  let producer = do
-        offset <- atomicModifyIORef' batchCounter (\count -> (count + gatedProducerBatch, count))
-        producerRunM $ void $ HL.insertJobsBatch_ [mkJob (offset + index) | index <- [1 .. gatedProducerBatch]]
-        producer
+  let insertBatch offset =
+        producerRunM $ void $ HL.insertJobsBatch_ [mkJob (offset + index) | index <- [1 .. steadyProducerBatch]]
   (throughput, processed, snap0, snap1, trg) <-
     runMeasuredWindow
       captureGatedSnap
@@ -917,7 +919,8 @@ runGatedSteadyTrial runM producerRunM statsConn cfgs processedCounter table mkJo
       [table, table <> "_groups"]
       statsConn
       processedCounter
-      (map (runM . runWorkerPool) cfgs <> replicate gatedProducers producer)
+      insertBatch
+      (map (runM . runWorkerPool) cfgs)
       durationUs
   pure (mkGatedResult throughput processed snap0 snap1 trg)
 
@@ -960,14 +963,6 @@ gatedPools = 1
 -- | Handler threads per gated pool.
 gatedWorkers :: Int
 gatedWorkers = 10
-
--- | Concurrent producer threads in a gated trial.
-gatedProducers :: Int
-gatedProducers = 10
-
--- | Jobs per gated producer insert.
-gatedProducerBatch :: Int
-gatedProducerBatch = 100
 
 -- | Pools for the wide single-mode cell, so several dispatchers claim at once.
 gatedPoolsWide :: Int
@@ -1135,7 +1130,7 @@ main = do
 groupShapeBenches :: Connection -> SimpleEnv BenchRegistry -> RunM HasqlM -> [Benchmark]
 groupShapeBenches statsConn simpleEnv runM = map profile shapes
   where
-    totalJobs = 300000
+    totalJobs = 1000000
     shapeTrials = 3
     shapeDurationUs = 5_000_000
     trial = hasqlWorkerTrial runM statsConn
@@ -1193,37 +1188,43 @@ mkWorkerFlavorBenches
   -> [(String, QueueFlavor)]
   -> [Benchmark]
 mkWorkerFlavorBenches simpleEnv trial pools workers flavors =
-  let numJobs = 1000000
-   in flip map flavors $ \(label, flavor) ->
-        let mkBench name mode =
-              singleTest name
-                $ ThroughputBench
-                $ multiTrialWith
-                  formatSteady
-                  trialCount
-                  (setupQueue simpleEnv numJobs flavor)
-                  (trial numJobs trialDurationUs pools workers mode)
-         in bgroup
-              label
-              [ mkBench "single job mode" BenchSingleJobMode
-              , mkBench "batched mode (size 10)" (BenchBatchedJobsMode 10)
-              ]
+  flip map flavors $ \(label, flavor) ->
+    let numJobs = preloadedJobs flavor
+        mkBench name mode =
+          singleTest name
+            $ ThroughputBench
+            $ multiTrialWith
+              formatSteady
+              trialCount
+              (setupQueue simpleEnv numJobs flavor)
+              (trial numJobs trialDurationUs pools workers mode)
+     in bgroup
+          label
+          [ mkBench "single job mode" BenchSingleJobMode
+          , mkBench "batched mode (size 10)" (BenchBatchedJobsMode 10)
+          ]
+
+-- | The size of a pre-loaded queue, with 1M jobs that are not parked for 30 days.
+preloadedJobs :: QueueFlavor -> Int
+preloadedJobs flavor = case flavor of
+  GroupedDormant _ -> 2_000_000
+  UngroupedDormant -> 2_000_000
+  _ -> 1_000_000
 
 steadyStateBenches
-  :: (Int -> Int -> Int -> Int -> BenchMode -> QueueFlavor -> Instrumentation -> IO SteadyResult)
+  :: (Int -> Int -> Int -> BenchMode -> QueueFlavor -> Instrumentation -> IO SteadyResult)
   -> [Benchmark]
 steadyStateBenches trial =
   [ bgroup "4 pools x 10 workers" $
       flip map steadyStateFlavors $ \(label, flavor) ->
-        let producerBatch = 100
-            mkBench name mode otel =
+        let mkBench name mode otel =
               singleTest name
                 $ ThroughputBench
                 $ multiTrialWith
                   formatSteady
                   trialCount
                   cleanupFresh
-                  (trial trialDurationUs 4 10 producerBatch mode flavor otel)
+                  (trial trialDurationUs 4 10 mode flavor otel)
          in bgroup label $
               [ mkBench "single job mode" BenchSingleJobMode Plain
               , mkBench "batched mode (size 10)" (BenchBatchedJobsMode 10) Plain
