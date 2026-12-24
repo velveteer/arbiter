@@ -1,7 +1,7 @@
--- | The worker side of cron. A payload's 'HasCron' instance declares its queue's schedules.
+-- | The worker side of cron. A payload's 'cronSchedules' are its queue's schedules.
 module Arbiter.Worker.Cron
   ( -- * Builders
-    HasCron (..)
+    QueuePayload (..)
   , OverlapPolicy (..)
   , TickKind (..)
 
@@ -37,7 +37,7 @@ module Arbiter.Worker.Cron
   , initCronSchedules
   ) where
 
-import Arbiter.Core.Cron (HasCron (..))
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 
 import Arbiter.Worker.Cron.Scheduler
   ( CronLog

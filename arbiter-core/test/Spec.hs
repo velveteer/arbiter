@@ -6,8 +6,9 @@ module Main (main) where
 
 import Control.Exception (SomeException, someExceptionContext, try)
 import Control.Exception.Context (displayExceptionContext)
-import Data.Aeson (ToJSON (..), Value (String), decode, encode)
+import Data.Aeson (FromJSON, ToJSON (..), Value (String), decode, encode)
 import Data.Foldable (for_)
+import Data.Functor.Contravariant (contramap)
 import Data.Int (Int32, Int64)
 import Data.List (isInfixOf)
 import Data.Text (Text)
@@ -29,13 +30,14 @@ import Arbiter.Core.Codec
   , workerRowWithHealthCodec
   , writeColumnNames
   )
-import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Exceptions (displayEx, throwInternal, throwNack)
 import Arbiter.Core.Job.Dedup (DedupKey (..), dedupFromParts, dedupParts)
-import Arbiter.Core.Job.Kind (HasKind (..), constructorKind, constructorKinds)
+import Arbiter.Core.Job.Kind (Kinds (..), constructorKinds)
 import Arbiter.Core.Job.Status (JobStatus (Ready), jobStatusFromText)
 import Arbiter.Core.Job.Types (PayloadColumns (..), defaultJob)
 import Arbiter.Core.Operations (FilterTable (..), buildWhereClause, statsRowCodec)
+import Arbiter.Core.QueuePayload (QueuePayload (..), kindOf, kindsFor)
+import Arbiter.Core.Selector (collectPolicies, runSelector)
 import Arbiter.Core.Sql.Claim (ClaimAdmission (..), claimJobsBatchedSQL)
 import Arbiter.Core.Sql.Jobs (JobFilter (..))
 import Arbiter.Core.Sql.QQ (sql)
@@ -112,47 +114,44 @@ allFilters =
   where
     epoch = UTCTime (fromGregorian 2026 8 30) 0
 
--- | A tagged sum labelled through 'Generically'.
+-- | A tagged sum labelled by constructor name.
 data KindPayload
   = SendWelcome Text
   | SendReceipt Int32
   deriving stock (Eq, Generic, Show)
-  deriving (HasKind) via (Generically KindPayload)
+  deriving (FromJSON, ToJSON) via (Generically KindPayload)
 
-instance ToJSON KindPayload
+instance QueuePayload KindPayload where
+  jobKinds = constructorKinds
 
--- | A payload labelled through 'Defaults', which leaves it unlabelled.
+-- | A payload that takes every default.
 newtype PlainPayload = PlainPayload Text
   deriving stock (Eq, Show)
-  deriving (HasKind) via (Defaults PlainPayload)
+  deriving newtype (FromJSON, ToJSON)
 
-instance ToJSON PlainPayload where
-  toJSON (PlainPayload text) = toJSON text
+instance QueuePayload PlainPayload
 
 -- | A payload labelling its constructors by something other than their names.
 data RenamedPayload
   = RenamedA
   | RenamedB
   deriving stock (Bounded, Enum, Eq, Generic, Show)
+  deriving (FromJSON, ToJSON) via (Generically RenamedPayload)
 
 renamedTag :: RenamedPayload -> Text
 renamedTag RenamedA = "a_lower"
 renamedTag RenamedB = "b_lower"
 
-instance HasKind RenamedPayload where
-  kindOf = Just . renamedTag
-  kindsFor = map renamedTag [minBound .. maxBound]
+instance QueuePayload RenamedPayload where
+  jobKinds = Kinds {kindLabels = map renamedTag [minBound .. maxBound], kindLabel = Just . renamedTag}
 
 -- | An envelope labelled from the sum it wraps.
-newtype Envelope = Envelope KindPayload
+newtype Envelope = Envelope {envelopeBody :: KindPayload}
   deriving stock (Eq, Show)
+  deriving newtype (FromJSON, ToJSON)
 
-lowerFirst :: Text -> Text
-lowerFirst text = maybe text (\(first, rest) -> T.toLower (T.singleton first) <> rest) (T.uncons text)
-
-instance HasKind Envelope where
-  kindOf (Envelope body) = Just (lowerFirst (constructorKind body))
-  kindsFor = map lowerFirst (constructorKinds @KindPayload)
+instance QueuePayload Envelope where
+  jobKinds = contramap envelopeBody constructorKinds
 
 -- | The per-queue stats query over a declared label set.
 statsSQL :: [Text] -> Query ()
@@ -242,16 +241,22 @@ main = hspec $ do
     it "collects every constructor, in declaration order" $
       kindsFor @KindPayload `shouldBe` ["SendWelcome", "SendReceipt"]
 
-    it "leaves a payload derived through Defaults unlabelled" $ do
+    it "gives an empty instance no labels, limits or schedules" $ do
       kindOf (PlainPayload "x") `shouldBe` Nothing
       kindsFor @PlainPayload `shouldBe` []
+      runSelector (PlainPayload "x") (rateLimitFor @PlainPayload) `shouldBe` Nothing
+      collectPolicies (rateLimitFor @PlainPayload) `shouldBe` mempty
+      rateLimitCost (PlainPayload "x") `shouldBe` 1
+      runSelector (PlainPayload "x") (concurrencyFor @PlainPayload) `shouldBe` Nothing
+      collectPolicies (concurrencyFor @PlainPayload) `shouldBe` mempty
+      length (cronSchedules @PlainPayload) `shouldBe` 0
 
     it "takes both the label and the set from a hand-written instance" $ do
       kindOf RenamedA `shouldBe` Just "a_lower"
       map Just (kindsFor @RenamedPayload) `shouldBe` map kindOf [minBound .. maxBound :: RenamedPayload]
 
     it "labels an envelope by the constructor of the body it wraps" $ do
-      kindOf (Envelope (SendWelcome "alice")) `shouldBe` Just "sendWelcome"
+      kindOf (Envelope (SendWelcome "alice")) `shouldBe` Just "SendWelcome"
       map Just (kindsFor @Envelope) `shouldBe` map (kindOf . Envelope) [SendWelcome "a", SendReceipt 1]
 
     it "writes the payload column from the encoding the caller built" $

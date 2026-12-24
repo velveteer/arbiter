@@ -4,12 +4,12 @@
 --
 -- This is the user-facing concurrency module. The @Arbiter.Core.Concurrency.*@ modules are internal.
 --
--- Declare which policy (if any) caps each job with a 'HasConcurrency' instance. Every
--- registry payload has one. Derive an unbounded one through 'Arbiter.Core.Defaults.Defaults'.
+-- Declare which policy (if any) caps each job with 'concurrencyFor' in the payload's
+-- 'QueuePayload' instance.
 -- The migration seeds every policy a selector can reach. The policy holds the limit.
 module Arbiter.Concurrency
   ( -- * Declaring a payload's policy
-    HasConcurrency (..)
+    QueuePayload (..)
   , ConcurrencyFor
   , Selector
   , noConcurrency
@@ -17,7 +17,6 @@ module Arbiter.Concurrency
   , globalConcurrency
   , chooseWhen
   , concurrencyByCase
-  , RegistryConcurrencyPolicies
 
     -- * Policies
   , ConcurrencyPolicy (..)
@@ -63,8 +62,6 @@ import Arbiter.Core.Concurrency.Spec
   ( ConcurrencyFor
   , ConcurrencyKey (..)
   , ConcurrencyPolicy (..)
-  , HasConcurrency (..)
-  , RegistryConcurrencyPolicies
   , chooseWhen
   , concurrencyBy
   , concurrencyByCase
@@ -79,4 +76,5 @@ import Arbiter.Core.Concurrency.Stats
   , unchangedConcurrencyPolicy
   )
 import Arbiter.Core.HighLevel (clearConcurrencyLimit, setConcurrencyLimit)
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.Selector (Selector)

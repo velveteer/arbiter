@@ -71,9 +71,7 @@ import Text.Read (readMaybe)
 data DemoPayload
   = TestMessage Text
   deriving stock (Eq, Generic, Show)
-  deriving (Conc.HasConcurrency, RL.HasRateLimit) via (Arb.Defaults DemoPayload)
   deriving (FromJSON, ToJSON) via (Generically DemoPayload)
-  deriving (Arb.HasKind) via (Generically DemoPayload)
 
 instance ToSchema DemoPayload
 
@@ -81,25 +79,23 @@ data EmailPayload
   = SendEmail Text
   deriving stock (Eq, Generic, Show)
   deriving (FromJSON, ToJSON) via (Generically EmailPayload)
-  deriving (Arb.HasKind) via (Generically EmailPayload)
 
 instance ToSchema EmailPayload
 
 data NotificationPayload
   = PushNotification Text
   deriving stock (Eq, Generic, Show)
-  deriving (Conc.HasConcurrency) via (Arb.Defaults NotificationPayload)
   deriving (FromJSON, ToJSON) via (Generically NotificationPayload)
-  deriving (Arb.HasKind) via (Generically NotificationPayload)
 
 instance ToSchema NotificationPayload
 
 -- | Cheap throwaway work the burst generator floods its queue with.
 newtype BulkPayload = BulkTask Text
   deriving stock (Eq, Generic, Show)
-  deriving (Arb.HasCron, Conc.HasConcurrency, RL.HasRateLimit) via (Arb.Defaults BulkPayload)
   deriving (FromJSON, ToJSON) via (Generically BulkPayload)
-  deriving (Arb.HasKind) via (Generically BulkPayload)
+
+instance Arb.QueuePayload BulkPayload where
+  jobKinds = Arb.constructorKinds
 
 instance ToSchema BulkPayload
 
@@ -111,9 +107,10 @@ data PipelinePayload
   = ProcessChunk Text
   | AggregateResults Text
   deriving stock (Eq, Generic, Show)
-  deriving (Arb.HasCron, Conc.HasConcurrency, RL.HasRateLimit) via (Arb.Defaults PipelinePayload)
   deriving (FromJSON, ToJSON) via (Generically PipelinePayload)
-  deriving (Arb.HasKind) via (Generically PipelinePayload)
+
+instance Arb.QueuePayload PipelinePayload where
+  jobKinds = Arb.constructorKinds
 
 instance ToSchema PipelinePayload
 
@@ -158,22 +155,36 @@ emailTier mail = case emailDomain mail of
   Just _ -> External
   Nothing -> System
 
--- | Rate-limit selection for the demo. Emails are limited per recipient tier via an
--- N-way 'limitByCase', each tier its own bucket. Notifications share one global
--- bucket. Other queues stay unlimited. The migration seeds every branch's policy.
-instance RL.HasRateLimit EmailPayload where
+instance Arb.QueuePayload DemoPayload where
+  jobKinds = Arb.constructorKinds
+  cronSchedules =
+    [ Arb.schedule "demo-ticker" "* * * * *" (\_ tickTime -> Arb.defaultJob (TestMessage $ "tick:" <> Enum.showText tickTime))
+        & Arb.setOverlap Arb.AllowOverlap
+    ]
+
+-- | Emails are limited per recipient tier via an N-way 'limitByCase', each tier its own
+-- bucket. At most 2 per recipient domain are in flight at once, from the seeded
+-- "email-domain" policy.
+instance Arb.QueuePayload EmailPayload where
+  jobKinds = Arb.constructorKinds
   rateLimitFor = RL.limitByCase emailTier $ \case
     Internal -> RL.limitBy (RL.tokenBucket "email-internal" internalEmailTokens emailRefillPeriod) emailKeySuffix
     External -> RL.limitBy (RL.tokenBucket "email-external" externalEmailTokens emailRefillPeriod) emailKeySuffix
     System -> RL.globalLimit (RL.tokenBucket "email-system" systemEmailTokens emailRefillPeriod) "digests"
-
-instance RL.HasRateLimit NotificationPayload where
-  rateLimitFor = RL.globalLimit (RL.tokenBucket "notify" notifyTokens notifyRefillPeriod) "all"
-
--- | At most 2 emails per recipient domain in flight at once, from the seeded
--- "email-domain" policy. Orthogonal to the rate limit on the same payload.
-instance Conc.HasConcurrency EmailPayload where
   concurrencyFor = Conc.concurrencyBy (Conc.concurrencyPolicy "email-domain" emailDomainInFlight) emailKeySuffix
+  cronSchedules = [Arb.schedule "email-digest" "*/2 * * * *" (\_ _ -> Arb.defaultJob (SendEmail "scheduled-digest"))]
+
+-- | Notifications share one global bucket.
+instance Arb.QueuePayload NotificationPayload where
+  jobKinds = Arb.constructorKinds
+  rateLimitFor = RL.globalLimit (RL.tokenBucket "notify" notifyTokens notifyRefillPeriod) "all"
+  cronSchedules =
+    [ Arb.schedule
+        "notif-broadcast"
+        "*/3 * * * *"
+        (\_ tickTime -> Arb.defaultJob (PushNotification $ "broadcast:" <> Enum.showText tickTime))
+        & Arb.setOverlap Arb.AllowOverlap
+    ]
 
 -- | The recipient address of an email job.
 emailAddress :: EmailPayload -> Text
@@ -339,24 +350,6 @@ simpleWorker tuning = do
 -- | Poll at @interval@ seconds with no liveness file.
 polling :: NominalDiffTime -> Worker.WorkerConfig m payload -> Worker.WorkerConfig m payload
 polling interval cfg = cfg {Worker.pollInterval = interval, Worker.livenessFile = Nothing}
-
-instance Arb.HasCron DemoPayload where
-  cronSchedules =
-    [ Arb.schedule "demo-ticker" "* * * * *" (\_ tickTime -> Arb.defaultJob (TestMessage $ "tick:" <> Enum.showText tickTime))
-        & Arb.setOverlap Arb.AllowOverlap
-    ]
-
-instance Arb.HasCron EmailPayload where
-  cronSchedules = [Arb.schedule "email-digest" "*/2 * * * *" (\_ _ -> Arb.defaultJob (SendEmail "scheduled-digest"))]
-
-instance Arb.HasCron NotificationPayload where
-  cronSchedules =
-    [ Arb.schedule
-        "notif-broadcast"
-        "*/3 * * * *"
-        (\_ tickTime -> Arb.defaultJob (PushNotification $ "broadcast:" <> Enum.showText tickTime))
-        & Arb.setOverlap Arb.AllowOverlap
-    ]
 
 -- | Drains the burst queue. Many workers claim large batches with a near-zero
 -- handler. Sized by BURST_WORKERS and BURST_BATCH.

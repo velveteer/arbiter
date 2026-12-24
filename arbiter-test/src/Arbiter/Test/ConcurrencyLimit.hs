@@ -1,9 +1,8 @@
 {-# LANGUAGE DeriveAnyClass #-}
-{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Backend-parameterized integration tests for per-job concurrency limits over the shared
--- 'CLReg' registry. Each job's key comes from the 'HasConcurrency' instance for 'CLPayload'.
+-- 'CLReg' registry. Each job's key comes from the 'QueuePayload' instance for 'CLPayload'.
 module Arbiter.Test.ConcurrencyLimit
   ( CLPayload (..)
   , CLReg
@@ -18,22 +17,17 @@ import Arbiter.Core.Concurrency.Spec
   ( ConcurrencyFor
   , ConcurrencyKey (..)
   , ConcurrencyPolicy (..)
-  , HasConcurrency (..)
   , chooseWhen
   , collectPolicies
   , concurrencyBy
   , concurrencyByCase
   , concurrencyPolicy
   , globalConcurrency
-  , registryConcurrencyPolicies
   )
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
-import Arbiter.Core.Cron (HasCron)
-import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Insert (InsertResult (..), insertedJob)
-import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
@@ -52,8 +46,9 @@ import Arbiter.Core.Job.Types
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (Queue)
-import Arbiter.Core.RateLimit.Spec (HasRateLimit)
+import Arbiter.Core.QueueRegistry.Seeds (registryConcurrencyPolicies)
 import Arbiter.Core.Selector (runSelector)
 import Arbiter.Core.Sql.Concurrency qualified as Tmpl
 import Control.Concurrent (threadDelay)
@@ -84,14 +79,13 @@ import Arbiter.Test.Setup (drainWith, execQuery, execStatement, seedConcurrencyP
 newtype CLPayload = CLPayload Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasCron, HasKind, HasRateLimit) via (Defaults CLPayload)
 
 -- | A finite tag per payload. "mx", "my", and "mz" select those policies. Text starting
 -- "global:" selects "gpolicy". Any other text selects "declpolicy", keyed by the payload text.
 data CLTag = CLDecl | CLMx | CLMy | CLMz | CLGlobal
   deriving stock (Bounded, Enum, Eq)
 
-instance HasConcurrency CLPayload where
+instance QueuePayload CLPayload where
   concurrencyFor = concurrencyByCase tagOf sel
     where
       tagOf (CLPayload text)
@@ -113,9 +107,8 @@ type CLReg = '[Queue "arbiter_concurrency_test" CLPayload]
 newtype CLPayload2 = CLPayload2 Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasCron, HasKind, HasRateLimit) via (Defaults CLPayload2)
 
-instance HasConcurrency CLPayload2 where
+instance QueuePayload CLPayload2 where
   concurrencyFor = concurrencyBy (concurrencyPolicy "declpolicy2" 5) (\(CLPayload2 text) -> text)
 
 type CLReg2 = '[Queue "clq1" CLPayload, Queue "clq2" CLPayload2]
@@ -253,7 +246,7 @@ concurrencyLimitSpec runM = do
     claimed <- claimAs env
     length claimed `shouldBe` 20
 
-  it "caps by a HasConcurrency instance's declared policy (no manual key)" $ \env -> do
+  it "caps by a payload's declared policy (no manual key)" $ \env -> do
     seed env 2
     enqueue env (replicate 5 (job "declpolicy" "tx"))
     first <- claimAs env

@@ -41,9 +41,9 @@ import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueTable)
 import Arbiter.Core.Job.Types
   ( JobId (..)
-  , JobPayload
   , JobRead
   , JobWrite
+  , QueuePayload
   , StoredJob
   , claimSeq
   , claimedBy
@@ -74,7 +74,7 @@ traceStamp :: (MonadIO m) => m (TraceStamp payload)
 traceStamp = stampTraceContext <$> liftIO currentTraceContext
 
 internalStampedRow
-  :: (JobPayload payload)
+  :: (QueuePayload payload)
   => TraceStamp payload
   -> Maybe Int64
   -> Maybe Value
@@ -96,7 +96,7 @@ internalStampedRow stamp parent state suspended job =
 -- | Internal tree insertion path for engine-owned parent and suspension state.
 insertJobTreeNodeStamped
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> TraceStamp payload
@@ -131,7 +131,7 @@ insertJobSource schemaName tableName source = do
 -- | Batch-insert direct tree leaves under one parent.
 insertJobTreeLeavesStamped
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> TraceStamp payload
@@ -145,7 +145,7 @@ insertJobTreeLeavesStamped schemaName tableName stamp parent jobs =
 -- | The source of a batch, dedup-collapsed and stamped, under one parent. Ids follow the
 -- input order.
 batchSource
-  :: (JobPayload payload)
+  :: (QueuePayload payload)
   => SchemaName
   -> TableName
   -> TraceStamp payload
@@ -166,7 +166,7 @@ batchSource schemaName tableName stamp parent jobs
 -- | Insert a batch under one parent, returning one result per job in input order.
 insertBatch
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> TraceStamp payload
@@ -180,7 +180,7 @@ insertBatch schemaName tableName stamp parent jobs =
 -- | 'insertBatch' returning each job with the row it wrote. Run it in a transaction.
 insertBatchRows
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> TraceStamp payload
@@ -276,7 +276,7 @@ insertedRow job =
 -- batched handler acks it through its callbacks, and any other caller acks it with 'ackJob'.
 spawnChildren
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> JobRead payload
@@ -328,7 +328,7 @@ spawnChildren schemaName tableName job children = withDbTransaction $ do
 -- refused it. Parent and rollup state come from 'Arbiter.Core.JobTree.insertJobTree'.
 insertJob
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> JobWrite payload
@@ -341,7 +341,7 @@ insertJob schemaName tableName job =
 -- sharing a dedup key within the batch collapse into one. The others are 'HeldByJob' it.
 insertJobsBatch
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> [JobWrite payload]
@@ -354,7 +354,7 @@ insertJobsBatch schemaName tableName jobs =
 -- | 'insertJobsBatch' discarding the rows, returning the rows affected, dedup replacements included.
 insertJobsBatch_
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> [JobWrite payload]

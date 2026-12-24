@@ -2,10 +2,14 @@
 
 ## Payload and Result Types
 
-Derive the classes that a payload does not use through `Defaults`. Each has a page: [kinds](features/kinds.md), [rate limits](features/rate-limiting.md), [concurrency](features/concurrency-limiting.md) and [cron](features/cron.md).
+Each payload has a `QueuePayload` instance. Every method is optional, and each feature has a page: [kinds](features/kinds.md), [rate limits](features/rate-limiting.md), [concurrency](features/concurrency-limiting.md) and [cron](features/cron.md).
 
 ```haskell
-import Arbiter.Core (Defaults (..), HasConcurrency, HasCron, HasKind, HasRateLimit)
+{-# LANGUAGE DataKinds, DerivingVia #-}
+
+import Arbiter.Core (QueuePayload (..))
+import Data.Aeson (FromJSON, ToJSON)
+import Data.Text (Text)
 import GHC.Generics (Generic, Generically (..))
 
 data EmailPayload
@@ -13,14 +17,16 @@ data EmailPayload
   | SendReceipt Text Int
   deriving stock (Eq, Show, Generic)
   deriving (ToJSON, FromJSON) via (Generically EmailPayload)
-  deriving (HasKind, HasRateLimit, HasConcurrency, HasCron) via (Defaults EmailPayload)
+
+instance QueuePayload EmailPayload
 
 data ImagePayload
   = ResizeImage Text Int Int
   | GenerateThumbnail Text
   deriving stock (Eq, Show, Generic)
   deriving (ToJSON, FromJSON) via (Generically ImagePayload)
-  deriving (HasKind, HasRateLimit, HasConcurrency, HasCron) via (Defaults ImagePayload)
+
+instance QueuePayload ImagePayload
 
 -- A handler result, stored for a parent rollup or the archive
 data Score = Score
@@ -31,7 +37,7 @@ data Score = Score
   deriving (ToJSON, FromJSON) via (Generically Score)
 ```
 
-See [Job Results](features/results.md).
+See [Job Results](features/results.md). Every payload method: [`QueuePayload` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-QueuePayload.html).
 
 ## Type-Level Registry
 
@@ -69,7 +75,7 @@ CREATE SCHEMA IF NOT EXISTS arbiter;
 GRANT USAGE, CREATE ON SCHEMA arbiter TO your_app_user;
 ```
 
-- Rerun after changing `enableNotifications`, `enableEventStreaming` or `rateLimitDurability`.
+- Rerun after changing the registry, a rate limit or concurrency policy, a cron schedule, `enableNotifications`, `enableEventStreaming` or `rateLimitDurability`.
 - Never edit the migration history.
 - Replicas can migrate at the same time, except through a transaction-mode pooler. `migrationLockTimeout` bounds the wait.
 

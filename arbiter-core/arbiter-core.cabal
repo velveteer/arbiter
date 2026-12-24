@@ -57,7 +57,6 @@ library
     Arbiter.Core.Concurrency.Stats
     Arbiter.Core.Cron
     Arbiter.Core.Cron.Spec
-    Arbiter.Core.Defaults
     Arbiter.Core.CronSchedule
     Arbiter.Core.Enum
     Arbiter.Core.Exceptions
@@ -86,7 +85,9 @@ library
     Arbiter.Core.MonadArbiter
     Arbiter.Core.Operations
     Arbiter.Core.PoolConfig
+    Arbiter.Core.QueuePayload
     Arbiter.Core.QueueRegistry
+    Arbiter.Core.QueueRegistry.Seeds
     Arbiter.Core.Queues
     Arbiter.Core.RateLimit.Schema
     Arbiter.Core.RateLimit.Spec

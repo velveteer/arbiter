@@ -27,6 +27,7 @@ module Arbiter.Core.QueueRegistry
 
     -- * Runtime utilities
   , RegistryTables (..)
+  , registryQueueKinds
   ) where
 
 import Data.Kind (Constraint, Type)
@@ -35,7 +36,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.TypeLits (ErrorMessage (..), KnownSymbol, Symbol, TypeError, symbolVal)
 
-import Arbiter.Core.Job.Kind (HasKind (..))
+import Arbiter.Core.QueuePayload (QueuePayload, kindsFor)
 
 -- | A queue's table name, payload type, and handler result type. A @type data@
 -- constructor. It takes no promotion tick.
@@ -178,29 +179,39 @@ type family NotInPayloads (payload :: Type) (registry :: JobPayloadRegistry) :: 
   NotInPayloads payload (QueueWithResult _ payload _ ': _) = TypeError (DuplicatePayloadMsg payload)
   NotInPayloads payload (_ ': rest) = NotInPayloads payload rest
 
--- | A type-level registry's queue names and labels, read at runtime.
+-- | A type-level registry's queue names and payload types, read at runtime.
 class (AllQueuesUnique registry) => RegistryTables (registry :: JobPayloadRegistry) where
   -- | Every queue's table name, in registry order.
   registryTableNames :: Proxy registry -> [Text]
 
-  -- | Each queue with the labels its payload declares.
-  registryQueueKinds :: Proxy registry -> [(Text, [Text])]
+  -- | Each queue with a value read from its payload type, in registry order.
+  registryPayloads
+    :: Proxy registry
+    -> (forall payload. (QueuePayload payload) => Proxy payload -> a)
+    -> [(Text, a)]
 
 instance RegistryTables '[] where
   registryTableNames _ = []
-  registryQueueKinds _ = []
+  registryPayloads _ _ = []
 
 instance
-  ( HasKind (SpecPayload spec)
-  , KnownSymbol (SpecName spec)
+  ( KnownSymbol (SpecName spec)
   , NotInPayloads (SpecPayload spec) rest
   , NotInTables (SpecName spec) rest
+  , QueuePayload (SpecPayload spec)
   , RegistryTables rest
   )
   => RegistryTables (spec ': rest)
   where
   registryTableNames _ =
     T.pack (symbolVal (Proxy @(SpecName spec))) : registryTableNames (Proxy @rest)
-  registryQueueKinds _ =
-    (T.pack (symbolVal (Proxy @(SpecName spec))), kindsFor @(SpecPayload spec))
-      : registryQueueKinds (Proxy @rest)
+  registryPayloads _ readPayload =
+    (T.pack (symbolVal (Proxy @(SpecName spec))), readPayload (Proxy @(SpecPayload spec)))
+      : registryPayloads (Proxy @rest) readPayload
+
+-- | Each queue with the labels its payload declares.
+registryQueueKinds :: (RegistryTables registry) => Proxy registry -> [(Text, [Text])]
+registryQueueKinds registry = registryPayloads registry payloadKinds
+
+payloadKinds :: forall payload. (QueuePayload payload) => Proxy payload -> [Text]
+payloadKinds _ = kindsFor @payload

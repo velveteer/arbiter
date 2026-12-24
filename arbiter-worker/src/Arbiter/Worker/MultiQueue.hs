@@ -22,7 +22,6 @@ module Arbiter.Worker.MultiQueue
   , poolConfigForWorkers
   ) where
 
-import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as Arb
@@ -67,7 +66,7 @@ import Arbiter.Worker.Retry (spawnRetried)
 import Arbiter.Worker.WorkerState (WorkerState (ShuttingDown))
 
 -- | What a pool's payload needs to run.
-type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), HasCron payload, QueueOperation m payload)
+type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), QueueOperation m payload)
 
 -- | One config, a tuple of them, or a record of them, at most one per queue:
 --

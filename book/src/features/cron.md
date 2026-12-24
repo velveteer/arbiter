@@ -8,9 +8,10 @@ data ReportPayload
   | GenerateReport UTCTime
   | OpeningBell UTCTime
   | Audit UTCTime
-  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasConcurrency) via (Arb.Defaults ReportPayload)
+  deriving stock (Generic)
+  deriving (FromJSON, ToJSON) via (Generically ReportPayload)
 
-instance Arb.HasCron ReportPayload where
+instance Arb.QueuePayload ReportPayload where
   cronSchedules =
     [ Arb.schedule "health-check" "*/5 * * * *" (\_kind tick -> Arb.defaultJob (RunHealthCheck tick))
     , Arb.schedule "nightly-report" "0 3 * * *" nightlyReport
@@ -41,8 +42,6 @@ instance Arb.HasCron ReportPayload where
 - `SkipOverlap` replaces the [dedup key](deduplication.md) of the job with its own. `AllowOverlap` keeps a key that the builder sets.
 - DST: a skipped local time does not run. A repeated one runs once, or twice with `*` in the minute or hour.
 - The [REST API and admin UI](../rest-api.md) override a schedule at run time.
-
-A payload with no schedules derives `HasCron` through `Defaults`.
 
 ## A Worker That Fires No Schedules
 

@@ -15,15 +15,15 @@ import Data.Coerce (coerce)
 import Data.Text (Text)
 
 import Arbiter.Core.Codec (payloadWriteCodec)
-import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (..), HasConcurrency, concurrencyFor, concurrencyKeyText)
+import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (..), concurrencyKeyText)
 import Arbiter.Core.Exceptions (orThrowParsing, throwParsing)
 import Arbiter.Core.Job.Archive qualified as Archive
-import Arbiter.Core.Job.Kind (HasKind, kindOf)
-import Arbiter.Core.Job.Types (JobPayload, JobRead, PayloadColumns (..), Stored, StoredJob, decodeStored, payload)
+import Arbiter.Core.Job.Types (JobRead, PayloadColumns (..), Stored, StoredJob, decodeStored, payload)
 import Arbiter.Core.Job.Types.Internal (JobRecord (..))
 import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
-import Arbiter.Core.RateLimit.Spec (HasRateLimit, RateLimitKey (..), rateLimitCost, rateLimitFor, rateLimitKeyText)
+import Arbiter.Core.QueuePayload (QueuePayload (..), kindOf)
+import Arbiter.Core.RateLimit.Spec (RateLimitKey (..), rateLimitKeyText)
 import Arbiter.Core.Selector (runSelector)
 import Arbiter.Core.Sql.Insert (RowEdit, rowEdit)
 import Arbiter.Core.Sql.Query qualified as Q
@@ -54,7 +54,7 @@ queryOne label query = do
 -- | The columns a job derives from its payload.
 payloadColumns
   :: forall payload
-   . (HasConcurrency payload, HasKind payload, HasRateLimit payload)
+   . (QueuePayload payload)
   => payload
   -> PayloadColumns
 payloadColumns payloadValue =
@@ -71,9 +71,9 @@ payloadColumns payloadValue =
 
 -- | A payload's stored encoding and the columns derived from it, as every job write
 -- stores them.
-payloadWrite :: (JobPayload payload) => payload -> (Value, PayloadColumns)
+payloadWrite :: (QueuePayload payload) => payload -> (Value, PayloadColumns)
 payloadWrite value = (toJSON value, payloadColumns value)
 
 -- | The edit that writes a payload and every column derived from it, as an insert does.
-payloadEdit :: (JobPayload payload) => payload -> RowEdit
+payloadEdit :: (QueuePayload payload) => payload -> RowEdit
 payloadEdit = rowEdit payloadWriteCodec . payloadWrite

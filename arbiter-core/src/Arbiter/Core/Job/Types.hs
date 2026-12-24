@@ -5,10 +5,6 @@
 module Arbiter.Core.Job.Types
   ( -- * Core job type
     Job
-  , HasKind (..)
-  , Defaults (..)
-  , constructorKind
-  , constructorKinds
   , PayloadKeys (..)
   , JobRead
   , jobReadPairs
@@ -67,9 +63,13 @@ module Arbiter.Core.Job.Types
   , jobStatusToText
   , jobStatusFromText
 
-    -- * Type constraints
-  , JobPayload
-  , RegistryAdmissionPolicies
+    -- * Payload types
+  , QueuePayload (..)
+  , Kinds (..)
+  , noKinds
+  , constructorKinds
+  , kindOf
+  , kindsFor
 
     -- * Deduplication
   , DedupKey (..)
@@ -137,16 +137,16 @@ import UnliftIO (MonadUnliftIO, withRunInIO)
 
 import Arbiter.Core.Backoff (RetryBackoff, defaultBackoff)
 import Arbiter.Core.Backoff qualified as Backoff
-import Arbiter.Core.Concurrency.Spec (ConcurrencyKey, HasConcurrency, RegistryConcurrencyPolicies)
-import Arbiter.Core.Defaults (Defaults (..))
+import Arbiter.Core.Concurrency.Spec (ConcurrencyKey)
 import Arbiter.Core.Job.Dedup (DedupKey (..), dedupParts)
 import Arbiter.Core.Job.Id (JobId (..))
-import Arbiter.Core.Job.Kind (HasKind (..), constructorKind, constructorKinds)
+import Arbiter.Core.Job.Kind (Kinds (..), constructorKinds, noKinds)
 import Arbiter.Core.Job.Status (JobStatus (..), jobStatusFromText, jobStatusToText)
 import Arbiter.Core.Job.TraceContext (TraceContext (..), toTraceContext)
 import Arbiter.Core.Job.Types.Internal
   ( Job
   , JobRecord (..)
+  , JobWrite
   , Stored (..)
   , archiveFor
   , attempts
@@ -172,16 +172,17 @@ import Arbiter.Core.Job.Types.Internal
   , traceContext
   , updatedAt
   )
-import Arbiter.Core.RateLimit.Spec (HasRateLimit, RateLimitKey, RegistryRateLimitPolicies)
+import Arbiter.Core.QueuePayload (QueuePayload (..), kindOf, kindsFor)
+import Arbiter.Core.RateLimit.Spec (RateLimitKey)
 
 -- | The labels and keys a stored job carries from its payload, one field each.
 data PayloadKeys = PayloadKeys
   { jobKind :: Maybe Text
-  -- ^ From the payload's t'Arbiter.Core.Job.Kind.HasKind' instance.
+  -- ^ From the payload's 'jobKinds'.
   , jobRateLimitKey :: Maybe RateLimitKey
-  -- ^ From the payload's t'Arbiter.RateLimit.HasRateLimit' instance.
+  -- ^ From the payload's 'rateLimitFor'.
   , jobConcurrencyKey :: Maybe ConcurrencyKey
-  -- ^ From the payload's t'Arbiter.Concurrency.HasConcurrency' instance.
+  -- ^ From the payload's 'concurrencyFor'.
   }
   deriving stock (Eq, Generic, Show)
 
@@ -233,10 +234,6 @@ type JobRead payload = Job payload (JobId payload) Text UTCTime PayloadKeys
 
 -- | A 'JobRead' whose payload is still as stored. Its ids are the ids of the decoded job.
 type StoredJob payload = Job (Stored payload) (JobId payload) Text UTCTime PayloadKeys
-
--- | A job ready to enqueue. Arbiter owns claim, retry, parent, rollup, and
--- suspension state. Use the exported setters to configure enqueue fields.
-type JobWrite payload = Job payload () () () ()
 
 -- | A payload's stored form.
 toStored :: (ToJSON payload) => payload -> Stored payload
@@ -392,16 +389,6 @@ mapPayload
   -> Job payload' key q insertedAt adm
 mapPayload transform job = job {payload = transform (payload job)}
 
--- | The payload contract for job reads and writes. JSON round-trip for JSONB storage plus
--- the kind, rate-limit and concurrency declarations. Worker pools and migrations also
--- need 'Arbiter.Core.Cron.HasCron'. Derive any of the four through 'Defaults' to declare none.
-type JobPayload payload =
-  (FromJSON payload, ToJSON payload, HasKind payload, HasRateLimit payload, HasConcurrency payload)
-
--- | The constraint that lets the migration collect a registry's declared policies of both kinds.
-type RegistryAdmissionPolicies registry =
-  (RegistryConcurrencyPolicies registry, RegistryRateLimitPolicies registry)
-
 -- | The token identifying one claim of a job.
 type ClaimSeq = Int64
 
@@ -469,53 +456,53 @@ data HeartbeatEvent = HeartbeatEvent
 -- The worker catches an exception thrown inside one and logs it at Warning.
 data ObservabilityHooks m payload = ObservabilityHooks
   { onJobClaimed
-      :: (JobPayload payload)
+      :: (QueuePayload payload)
       => JobRead payload
       -> ClaimEvent
       -> m ()
   -- ^ Called when a worker thread starts a claimed job.
   , onJobSuccess
-      :: (JobPayload payload)
+      :: (QueuePayload payload)
       => JobRead payload
       -> SuccessEvent
       -> m ()
   -- ^ Called when the job's ack or spawn commits. In batched mode this can occur while the
   -- handler runs.
   , onJobFailure
-      :: (JobPayload payload)
+      :: (QueuePayload payload)
       => JobRead payload
       -> FailureEvent
       -> m ()
   -- ^ Called after a job handler fails and the job was retried or dead-lettered.
   -- A deliberate cancel reports through 'onJobCancelled'.
   , onJobRetry
-      :: (JobPayload payload)
+      :: (QueuePayload payload)
       => JobRead payload
       -> RetryEvent
       -> m ()
   -- ^ Called when a failed job is successfully scheduled for retry.
   , onJobFailedAndMovedToDLQ
-      :: (JobPayload payload)
+      :: (QueuePayload payload)
       => JobRead payload
       -> DeadLetterEvent
       -> m ()
   -- ^ Called when a worker moves a job to the dead-letter queue after a handler failure.
   -- A reaper sweep or an undecodable row fires no hook.
   , onJobCancelled
-      :: (JobPayload payload)
+      :: (QueuePayload payload)
       => JobRead payload
       -> CancelEvent
       -> m ()
   -- ^ Called when a handler or an operator force-cancel cancelled the job. It also fires
   -- when no rows were deleted.
   , onJobUnavailable
-      :: (JobPayload payload)
+      :: (QueuePayload payload)
       => JobRead payload
       -> UnavailableEvent
       -> m ()
   -- ^ Called when a claimed job went away mid-flight and will not be retried here.
   , onJobHeartbeat
-      :: (JobPayload payload)
+      :: (QueuePayload payload)
       => JobRead payload
       -> HeartbeatEvent
       -> m ()

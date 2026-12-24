@@ -84,7 +84,7 @@ operationsSpec
      , Show payload
      )
   => (Text -> payload)
-  -- ^ Constructor for a test payload. Its 'HasKind' instance must give a label.
+  -- ^ Constructor for a test payload. Its 'Arbiter.Core.QueuePayload.jobKinds' must give a label.
   -> (Text -> ResultOf m payload)
   -- ^ Constructor for the queue's declared handler result
   -> (forall a. env -> m a -> IO a)

@@ -7,7 +7,6 @@ module Arbiter.Core.HighLevel
   ( -- * Constraint aliases
     QueueOperation
   , JobOperation
-  , RegistryAdmissionPolicies
 
     -- * Job operations
   , insertJob
@@ -104,11 +103,10 @@ import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
 import Arbiter.Core.Job.Insert (InsertResult)
 import Arbiter.Core.Job.Types
   ( ClaimSeq
-  , HasKind
   , JobId (..)
   , JobRead
   , JobWrite
-  , RegistryAdmissionPolicies
+  , QueuePayload
   , claimSeq
   , claimedBy
   , primaryKey
@@ -126,7 +124,7 @@ import Arbiter.Core.Trace (withPublishSpan)
 
 publishSpan
   :: forall payload m a
-   . (HasKind payload, KnownSymbol (TableForPayload payload (RegistryOf m)), MonadUnliftIO m)
+   . (KnownSymbol (TableForPayload payload (RegistryOf m)), MonadUnliftIO m, QueuePayload payload)
   => [JobWrite payload]
   -> m a
   -> m a

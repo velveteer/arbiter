@@ -7,6 +7,7 @@
 module Arbiter.Core.Job.Types.Internal
   ( JobRecord (..)
   , Job
+  , JobWrite
   , Stored (..)
   , storedBytes
   , primaryKey
@@ -97,6 +98,10 @@ data JobRecord payload key q insertedAt adm = Job
 -- timestamp, and the columns derived from the payload. The constructor is internal.
 type Job payload key q insertedAt adm =
   JobRecord payload key q insertedAt adm
+
+-- | A job ready to enqueue. Arbiter owns claim, retry, parent, rollup, and
+-- suspension state. Use the exported setters to configure enqueue fields.
+type JobWrite payload = Job payload () () () ()
 
 -- | Database-assigned identifier for a stored job.
 primaryKey :: Job payload key q insertedAt adm -> key

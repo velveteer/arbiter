@@ -36,7 +36,7 @@ import Data.Time (UTCTime)
 
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (Job, JobId (..), JobPayload, JobRead, StoredJob, claimSeq, parentId, primaryKey)
+import Arbiter.Core.Job.Types (Job, JobId (..), JobRead, QueuePayload, StoredJob, claimSeq, parentId, primaryKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter, countOr0, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Results (mergeRawChildResults, persistParentState, readChildResultsRaw)
@@ -240,7 +240,7 @@ retryFromDLQ schemaName tableName dlqId = retryFromDLQEditing schemaName tableNa
 -- derives are derived again from it. 'Nothing' retries the stored payload.
 retryFromDLQWithPayload
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> Int64

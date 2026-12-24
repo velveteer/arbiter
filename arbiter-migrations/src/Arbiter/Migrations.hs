@@ -18,7 +18,6 @@ module Arbiter.Migrations
   , defaultMigrationConfig
 
     -- * Tracked migrations
-  , MigratableRegistry
   , runMigrationsForRegistry
   , runMigrationsForRegistryOrThrow
   , MigrationFailed (..)
@@ -62,8 +61,8 @@ import Arbiter.Core.Concurrency.Schema
   , createConcurrencyTriggersSQL
   , upsertConcurrencyPolicyRowSQL
   )
-import Arbiter.Core.Concurrency.Spec (ConcurrencyPolicy (..), registryConcurrencyPolicies, registryConcurrencyTables)
-import Arbiter.Core.Cron (CronDeclaration (..), RegistryCronSchedules (..))
+import Arbiter.Core.Concurrency.Spec (ConcurrencyPolicy (..))
+import Arbiter.Core.Cron (CronDeclaration (..))
 import Arbiter.Core.CronSchedule
   ( addLastManualRunColumnSQL
   , addQueueNameColumnSQL
@@ -141,8 +140,14 @@ import Arbiter.Core.Job.Schema.Groups
   , groupsTriggerBase
   , migrateGroupsReadyRankingSQL
   )
-import Arbiter.Core.Job.Types (RegistryAdmissionPolicies)
 import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..), RegistryTables (..))
+import Arbiter.Core.QueueRegistry.Seeds
+  ( registryConcurrencyPolicies
+  , registryConcurrencyTables
+  , registryCronSchedules
+  , registryRateLimitPolicies
+  , registryRateLimitTables
+  )
 import Arbiter.Core.Queues (addDLQRetentionColumnSQL, arbiterQueuesTable, createQueuesTableSQL, registerQueuesSQL)
 import Arbiter.Core.RateLimit.Schema
   ( addRateLimitColumnsSQL
@@ -160,8 +165,6 @@ import Arbiter.Core.RateLimit.Schema
 import Arbiter.Core.RateLimit.Spec
   ( Durability (..)
   , RateLimitPolicy (..)
-  , registryRateLimitPolicies
-  , registryRateLimitTables
   )
 import Arbiter.Core.SchemaTables (sharedArbiterTables)
 import Arbiter.Core.Sql.Workers (workerStaleSQL)
@@ -224,9 +227,9 @@ data MigrationConfig = MigrationConfig
   -- (default) runs every script in one transaction and leaves the session's
   -- @lock_timeout@ as it is.
   , pruneCron :: Bool
-  -- ^ Delete the cron schedule rows that no payload's 'Arbiter.Core.Cron.HasCron'
-  -- instance declares, with their overrides and enabled state. Off, a removed
-  -- schedule keeps its row and no worker fires it. Default: 'False'.
+  -- ^ Delete the cron schedule rows that no payload's
+  -- 'Arbiter.Core.QueuePayload.cronSchedules' declare, with their overrides and enabled
+  -- state. Off, a removed schedule keeps its row and no worker fires it. Default: 'False'.
   , retiredQueues :: [TableName]
   -- ^ Queues removed from the registry. Each run drops them as 'dropQueue' does. A
   -- queue the drop refuses stays until a later run. A name also in the registry
@@ -247,10 +250,6 @@ defaultMigrationConfig =
     , pruneCron = False
     , retiredQueues = []
     }
-
--- | What a registry needs to migrate: its tables, admission policies and cron schedules.
-type MigratableRegistry registry =
-  (RegistryAdmissionPolicies registry, RegistryCronSchedules registry, RegistryTables registry)
 
 -- | Migrate every queue in a registry into one schema. The schema itself is created
 -- first, outside migration tracking. Names that fail 'validateRegistryNames' return
@@ -273,7 +272,7 @@ type MigratableRegistry registry =
 -- @
 runMigrationsForRegistry
   :: forall registry
-   . (MigratableRegistry registry)
+   . (RegistryTables registry)
   => Proxy registry
   -- ^ Proxy for the job payload registry
   -> ByteString
@@ -304,7 +303,7 @@ runMigrationsForRegistry proxy connStr schemaName config = do
 -- | 'runMigrationsForRegistry' that throws 'MigrationFailed' when a migration fails.
 runMigrationsForRegistryOrThrow
   :: forall registry
-   . (MigratableRegistry registry)
+   . (RegistryTables registry)
   => Proxy registry
   -- ^ Proxy for the job payload registry
   -> ByteString

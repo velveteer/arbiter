@@ -1,17 +1,13 @@
 {-# LANGUAGE DeriveAnyClass #-}
-{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 
 module Test.Arbiter.Worker.MultiQueue (spec) where
 
-import Arbiter.Core.Concurrency.Spec (HasConcurrency)
-import Arbiter.Core.Cron (HasCron)
-import Arbiter.Core.Defaults (Defaults (..))
-import Arbiter.Core.Job.Kind (HasKind)
+import Arbiter.Core.Job.Kind (constructorKinds)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (Queue)
-import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Control.Concurrent (threadDelay)
 import Control.Exception (Exception, bracket_)
 import Control.Monad (filterM)
@@ -22,7 +18,7 @@ import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf)
 import Data.Text (Text)
 import GHC.Conc.Sync (ThreadStatus (..), listThreads, threadLabel, threadStatus)
-import GHC.Generics (Generic, Generically (..))
+import GHC.Generics (Generic)
 import System.Environment (setEnv, unsetEnv)
 import Test.Hspec (Spec, describe, it, shouldBe, shouldReturn, shouldSatisfy, shouldThrow)
 import UnliftIO (MonadUnliftIO, throwIO)
@@ -60,8 +56,9 @@ data PoolFailure = PoolFailure
 newtype PeerPayload = PeerTask Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasCron, HasRateLimit) via (Defaults PeerPayload)
-  deriving (HasKind) via (Generically PeerPayload)
+
+instance QueuePayload PeerPayload where
+  jobKinds = constructorKinds
 
 type FailingRegistry = '[Queue "failing_queue" TaskPayload, Queue "peer_queue" PeerPayload]
 

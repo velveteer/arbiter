@@ -17,11 +17,12 @@ module Arbiter.Otel.Metrics
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (..))
 import Arbiter.Core.Job.Types
   ( FailureEvent (..)
-  , HasKind (..)
   , ObservabilityHooks (..)
   , PayloadKeys (..)
+  , QueuePayload
   , SuccessEvent (..)
   , defaultObservabilityHooks
+  , kindsFor
   , payloadKeys
   )
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..))
@@ -99,7 +100,12 @@ durationBuckets =
     }
 
 -- | Observability hooks recording one queue's jobs to the instruments.
-otelHooks :: forall m payload. (HasKind payload, MonadIO m) => ArbiterMeters -> Text -> ObservabilityHooks m payload
+otelHooks
+  :: forall m payload
+   . (MonadIO m, QueuePayload payload)
+  => ArbiterMeters
+  -> Text
+  -> ObservabilityHooks m payload
 otelHooks meterSet queue =
   defaultObservabilityHooks
     { onJobClaimed = \job _ -> liftIO $ do
