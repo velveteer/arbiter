@@ -1887,11 +1887,13 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         updateJob connStr schema table "payload = '{\"bogus\": 1}'" (jobKey poison)
 
         withAsync (runM env $ runWorkerPool config {workerCount = 2, pollInterval = 0.1, visibilityTimeout = 60}) $ \_ -> do
+          let readDLQ =
+                withConn connStr $ \conn ->
+                  PG.query_ conn (toQuery $ "SELECT job_id, last_error FROM " <> Schema.jobQueueDLQTable schema table)
+                    :: IO [(Int64, Text)]
           waitUntil 5_000 $ (== [mkSimple "sibling"]) <$> readIORef completedRef
-          dlq <-
-            withConn connStr $ \conn ->
-              PG.query_ conn (toQuery $ "SELECT job_id, last_error FROM " <> Schema.jobQueueDLQTable schema table)
-                :: IO [(Int64, Text)]
+          waitUntil 5_000 $ not . null <$> readDLQ
+          dlq <- readDLQ
           map fst dlq `shouldBe` [jobKey poison]
           map snd dlq `shouldSatisfy` all (T.isPrefixOf "Failed to decode job payload")
 
