@@ -13,12 +13,12 @@
 -- +==================+====================================================+=====================+
 -- | 'groupCtes'      | Find the groups with work and the head of each.    | @group_candidates@  |
 -- +------------------+----------------------------------------------------+---------------------+
--- | 'ungroupedCtes'  | Read the ungrouped jobs and number them in batches.| @ungrouped_@        |
+-- | 'ungroupedCtes'  | Reserve ungrouped jobs and number them in batches. | @ungrouped_@        |
 -- |                  |                                                    | @candidates@        |
 -- +------------------+----------------------------------------------------+---------------------+
 -- | 'slotCtes'       | Share the batch budget by priority.                | @allocated_slots@   |
 -- +------------------+----------------------------------------------------+---------------------+
--- | 'rowCtes'        | Resolve the slots to rows and reserve them.        | @grouped_rows@,     |
+-- | 'rowCtes'        | Resolve the slots to rows.                         | @grouped_rows@,     |
 -- |                  |                                                    | @ungrouped_rows@    |
 -- +------------------+----------------------------------------------------+---------------------+
 -- | 'lockCtes'       | Lock the job rows, then their groups.              | @locked@,           |

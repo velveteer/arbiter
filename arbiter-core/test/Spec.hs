@@ -324,8 +324,8 @@ main = hspec $ do
       let reserving maxBatches key =
             T.isInfixOf ("pg_try_advisory_xact_lock(hashtext('arbiter_claim:\"arbiter\".\"" <> key) . squished $
               claimJobsBatchedSQL "arbiter" "jobs" bothGates 10 maxBatches claimTimeoutSeconds UUID.nil
-      map (`reserving` "jobs_groups\"") [100, 101] `shouldBe` [True, True]
-      map (`reserving` "jobs\"") [100, 101] `shouldBe` [True, False]
+      map (`reserving` "jobs_groups\"") [50, 51] `shouldBe` [True, True]
+      map (`reserving` "jobs\"") [50, 51] `shouldBe` [True, False]
 
     it "reads a group head as two ordered runs" $ do
       let rendered = squished (claimSQL concurrencyOnly)

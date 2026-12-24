@@ -193,21 +193,21 @@ lapsedLeasePred alias =
 
 -- * Stage two: ungrouped jobs
 
--- | Read the ungrouped ready and due pools and number their rows into batches. Takes no
--- locks. Emits @ungrouped_candidates@ and @ungrouped_batch_info@.
+-- | Read the ungrouped ready and due pools and number their rows into batches. Reserves the
+-- jobs but takes no row locks. Emits @ungrouped_candidates@ and @ungrouped_batch_info@.
 ungroupedCtes :: ClaimShape -> [Cte]
-ungroupedCtes shape@ClaimShape {jobs, batchRows, rowBudget} =
+ungroupedCtes shape@ClaimShape {batchRows, rowBudget} =
   [ cte
       "ungrouped_pool"
       [text|
-        (SELECT ready_scan.*, TRUE AS ready FROM (${ready}) ready_scan)
+        (${ready})
         UNION ALL
-        (SELECT due_scan.*, FALSE AS ready FROM (${due}) due_scan)
+        (${due})
       |]
   , cte
       "ungrouped_candidates"
       [text|
-        SELECT id, priority, ready, seen_xmax,
+        SELECT id, priority,
           ((ROW_NUMBER() OVER (ORDER BY priority ASC, id ASC) - 1)
             / ${batchRows}) + 1 AS batch_num
         FROM ungrouped_pool
@@ -225,8 +225,27 @@ ungroupedCtes shape@ClaimShape {jobs, batchRows, rowBudget} =
       |]
   ]
   where
-    ready = readyScan jobs (freeJobFilter shape) rowBudget
-    due = dueScan jobs (freeJobFilter shape) rowBudget
+    ready = reservedJobs shape readyScan
+    due = reservedJobs shape dueScan
+
+-- | The jobs of one ungrouped pool that this claim reserved. The filters sit below the limit,
+-- so a skipped job takes none of it, and the limit stops the scan early. A claim past
+-- 'maxClaimLocks' takes the free jobs as they are.
+reservedJobs :: ClaimShape -> (Text -> Text -> Text -> Text) -> Text
+reservedJobs shape@ClaimShape {jobs, rowBudget, reservesJobs} scan =
+  [text|
+    SELECT free_job.id, free_job.priority
+    FROM (
+      ${free}
+    ) free_job
+    WHERE ${reserved}
+    LIMIT ${rowBudget}
+  |]
+  where
+    free = scan jobs (freeJobFilter shape) "ALL"
+    reserved
+      | reservesJobs = reservePred jobs "id" "hashint8" "free_job"
+      | otherwise = "TRUE"
 
 -- | An @AND@ that keeps the jobs that no other transaction holds, under 'jobRoomFilter'.
 freeJobFilter :: ClaimShape -> Text
@@ -289,10 +308,23 @@ slotCtes ClaimShape {slotBudget} =
 
 -- * Stage four: rows
 
--- | Resolve the slots to rows, and reserve the ungrouped ones. The groups are reserved
--- already. Emits @grouped_rows@ and @ungrouped_rows@.
+-- | Resolve the slots to rows. The scans reserved them already. Emits @grouped_rows@ and
+-- @ungrouped_rows@.
 rowCtes :: ClaimShape -> [Cte]
-rowCtes shape = cte "grouped_rows" (groupedRows shape) : ungroupedReserveCtes shape
+rowCtes shape =
+  [ cte "grouped_rows" (groupedRows shape)
+  , cte
+      "ungrouped_rows"
+      [text|
+        SELECT id
+        FROM ungrouped_candidates
+        WHERE batch_num IN (
+          SELECT ungrouped_batch
+          FROM allocated_slots
+          WHERE ungrouped_batch IS NOT NULL
+        )
+      |]
+  ]
 
 -- | The rows each allocated group offers. A batch of one is the head, which stage one
 -- found. A larger batch is read in claim order, with each row's place in @pos@.
@@ -318,68 +350,6 @@ groupedRows ClaimShape {jobs, batchSize, batchRows}
                 ${groupBatch}
               ) head_batch
             ) batch
-          |]
-
--- | Reserve the rows of the allocated ungrouped batches. When another claim reserved some of
--- them, reserve the same number of other rows from the same pool in their place.
--- Emits @ungrouped_rows@. A claim past 'maxReservedJobs' takes the allocated rows as
--- they are.
-ungroupedReserveCtes :: ClaimShape -> [Cte]
-ungroupedReserveCtes shape@ClaimShape {jobs, reservesJobs} =
-  [ cte
-      "allocated_jobs"
-      [text|
-        SELECT id, ready, seen_xmax
-        FROM ungrouped_candidates
-        WHERE batch_num IN (
-          SELECT ungrouped_batch
-          FROM allocated_slots
-          WHERE ungrouped_batch IS NOT NULL
-        )
-      |]
-  , materialized
-      "ungrouped_reserved"
-      [text|
-        SELECT allocated.id
-        FROM allocated_jobs allocated
-        WHERE ${reserved}
-      |]
-  , -- How many allocated rows each pool lost to other claims.
-    cte
-      "ungrouped_shortfall"
-      [text|
-        SELECT COUNT(*) FILTER (WHERE allocated.ready) AS ready_rows,
-               COUNT(*) FILTER (WHERE NOT allocated.ready) AS due_rows
-        FROM allocated_jobs allocated
-        WHERE allocated.id NOT IN (SELECT id FROM ungrouped_reserved)
-      |]
-  , materialized "spare_ready_reserved" (replacements readyScan "ready_rows")
-  , materialized "spare_due_reserved" (replacements dueScan "due_rows")
-  , cte
-      "ungrouped_rows"
-      [text|
-        SELECT id FROM ungrouped_reserved
-        UNION ALL
-        SELECT id FROM spare_ready_reserved
-        UNION ALL
-        SELECT id FROM spare_due_reserved
-      |]
-  ]
-  where
-    reserved = reserveJob "allocated"
-    reservedOther = reserveJob "other"
-    reserveJob alias
-      | reservesJobs = reservePred jobs "id" "hashint8" alias
-      | otherwise = "TRUE"
-    unreserved = freeJobFilter shape <> " AND job.id NOT IN (SELECT id FROM ungrouped_reserved)"
-    -- The limit sits outside the scan, so that only a reserved row counts toward it.
-    replacements scan lost =
-      let others = scan jobs unreserved "ALL"
-       in [text|
-            SELECT other.id
-            FROM (${others}) other
-            WHERE ${reservedOther}
-            LIMIT (SELECT ${lost} FROM ungrouped_shortfall)
           |]
 
 -- * Stage five: locks
