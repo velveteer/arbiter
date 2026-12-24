@@ -37,7 +37,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (traverse_)
 import Data.Function ((&))
 import Data.Int (Int64)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, sort)
 import Data.Maybe (listToMaybe)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
@@ -554,6 +554,27 @@ migrationLockTests connStr =
           [PG.Only jobsTable] <-
             PG.query conn "SELECT to_regclass(?)::text" (PG.Only (lockSchema <> ".lock_probe_jobs"))
           jobsTable @?= (Nothing :: Maybe Text)
+    , testCase "moves the gate triggers of an older schema behind the group triggers" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          traverse_
+            ( \(current, older) ->
+                PG.execute_ conn . sql $
+                  "ALTER TRIGGER " <> current <> " ON " <> lockSchema <> ".lock_probe_jobs RENAME TO " <> older
+            )
+            olderGateTriggers
+          void . PG.execute_ conn . sql $
+            "DELETE FROM " <> lockSchema <> ".schema_migrations WHERE filename LIKE '%-triggers-v2'"
+          migrate defaultMigrationConfig >>= shouldMigrate
+          names <-
+            PG.query
+              conn
+              "SELECT tgname::text FROM pg_trigger \
+              \WHERE tgrelid = ?::regclass AND tgname ~ '^(maintain|ensure)_' ORDER BY tgname"
+              (PG.Only (lockSchema <> ".lock_probe_jobs"))
+          map PG.fromOnly names
+            @?= ["maintain_lock_probe_jobs_groups_" <> event | event <- ["delete", "insert", "update"]]
+            <> sort (map fst olderGateTriggers)
     , testCase "replaces an older trigger function on the next run" $
         withFreshSchema connStr lockSchema $ \conn -> do
           migrate defaultMigrationConfig >>= shouldMigrate
@@ -573,6 +594,14 @@ migrationLockTests connStr =
       runMigrationsTrackedForTables connStr schema [("lock_probe_jobs", allTableAdmission)] config noRegistrySeeds
     mixedCaseSchema = "Arbiter_MixedCase_Test"
     ddlBounded = defaultMigrationConfig {ddlLockTimeout = Just 0.25}
+    olderGateTriggers =
+      [ ("maintain_lock_probe_jobs_in_flight_" <> event, "maintain_lock_probe_jobs_concurrency_" <> event)
+      | event <- ["insert", "delete", "update"]
+      ]
+        <> [ ("maintain_lock_probe_jobs_tokens_" <> event, "ensure_lock_probe_jobs_rate_limit_buckets_" <> event)
+           | event <- ["insert", "update"]
+           ]
+        :: [(Text, Text)]
     groupsInsertFunction = "maintain_lock_probe_jobs_groups_insert" :: Text
     qualifiedGroupsInsert = lockSchema <> "." <> groupsInsertFunction
     stubGroupsInsert conn marker =

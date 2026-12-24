@@ -38,6 +38,7 @@ import Arbiter.Core.Job.Schema
   ( SchemaName
   , TableName
   , createMaintenanceTriggersSQL
+  , dropTriggerSQL
   , indexSQL
   , jobQueueDLQTable
   , jobQueueTable
@@ -278,13 +279,16 @@ concurrencyUpdateFunction funcName concTbl =
     ${dollarQuote} LANGUAGE plpgsql;
   |]
 
--- | The three statement-level AFTER triggers on a queue's job table.
+-- | The three statement-level AFTER triggers on a queue's job table. Drops the triggers of
+-- earlier versions, which had the functions' names and fired before the group triggers.
 createConcurrencyTriggersSQL :: SchemaName -> TableName -> Text
 createConcurrencyTriggersSQL schemaName tableName =
-  createMaintenanceTriggersSQL
-    schemaName
-    (jobQueueTable schemaName tableName)
-    (concurrencyTriggerBase tableName)
+  T.unlines [dropTriggerSQL tbl (functionBase <> suffix) | suffix <- ["_insert", "_delete", "_update"]]
+    <> "\n"
+    <> createMaintenanceTriggersSQL schemaName tbl ("maintain_" <> tableName <> "_in_flight") functionBase
+  where
+    tbl = jobQueueTable schemaName tableName
+    functionBase = concurrencyTriggerBase tableName
 
 -- | Upsert a policy's @default_limit@. Any operator @override_limit@ is left untouched.
 upsertConcurrencyPolicyRowSQL :: SchemaName -> ConcurrencyPolicy -> Text
@@ -294,6 +298,6 @@ upsertConcurrencyPolicyRowSQL schemaName policy =
     (textLiteral (cpPrefix policy))
     [("default_limit", intLiteral (cpLimit policy))]
 
--- | Base name of a queue's concurrency trigger functions and triggers.
+-- | Base name of a queue's concurrency trigger functions.
 concurrencyTriggerBase :: TableName -> Text
 concurrencyTriggerBase tableName = "maintain_" <> tableName <> "_concurrency"

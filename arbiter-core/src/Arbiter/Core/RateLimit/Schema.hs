@@ -36,6 +36,7 @@ import Arbiter.Core.Admission (effectivePolicyCol, policyUpsertSQL)
 import Arbiter.Core.Job.Schema
   ( SchemaName
   , TableName
+  , dropTriggerSQL
   , indexSQL
   , jobQueueDLQTable
   , jobQueueTable
@@ -216,15 +217,18 @@ bucketUpdateFunction funcName buckets policies =
   |]
 
 -- | The statement-level AFTER INSERT and AFTER UPDATE triggers backing
--- 'createRateLimitBucketTriggerFunctionsSQL'. There is no delete trigger.
+-- 'createRateLimitBucketTriggerFunctionsSQL'. There is no delete trigger. Drops the triggers
+-- of earlier versions, which had the functions' names and fired before the group triggers.
 createRateLimitBucketTriggersSQL :: SchemaName -> TableName -> Text
 createRateLimitBucketTriggersSQL schemaName tableName =
   let tbl = jobQueueTable schemaName tableName
-      baseName = bucketTriggerBase tableName
+      functionBase = bucketTriggerBase tableName
+      trigger = statementTriggerSQL schemaName tbl ("maintain_" <> tableName <> "_tokens") functionBase
    in T.intercalate
         "\n\n"
-        [ statementTriggerSQL schemaName tbl baseName "_insert" "INSERT" "NEW TABLE AS new_table"
-        , statementTriggerSQL schemaName tbl baseName "_update" "UPDATE" "OLD TABLE AS old_table NEW TABLE AS new_table"
+        [ T.intercalate "\n" [dropTriggerSQL tbl (functionBase <> suffix) | suffix <- ["_insert", "_update"]]
+        , trigger "_insert" "INSERT" "NEW TABLE AS new_table"
+        , trigger "_update" "UPDATE" "OLD TABLE AS old_table NEW TABLE AS new_table"
         ]
         <> "\n"
 
@@ -238,6 +242,6 @@ createThrottledIndexSQL schemaName tableName =
     "rate_limit_prefix, rate_limit_key"
     (Just "throttled_until IS NOT NULL")
 
--- | Base name of a queue's bucket-seeding trigger functions and triggers.
+-- | Base name of a queue's bucket-seeding trigger functions.
 bucketTriggerBase :: TableName -> Text
 bucketTriggerBase tableName = "ensure_" <> tableName <> "_rate_limit_buckets"

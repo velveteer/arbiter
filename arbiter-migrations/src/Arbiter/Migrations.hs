@@ -1186,13 +1186,13 @@ jobQueueMigrationsForTable schemaName tableName admission =
     concurrencyTriggers
       | tableConcurrency admission =
           [ script "create-concurrency-trigger-functions" createConcurrencyTriggerFunctionsSQL
-          , script "create-concurrency-triggers" createConcurrencyTriggersSQL
+          , script "create-concurrency-triggers-v2" createConcurrencyTriggersSQL
           ]
       | otherwise = []
     rateLimitTriggers
       | tableRateLimit admission =
           [ script "create-rate-limit-bucket-trigger-functions" createRateLimitBucketTriggerFunctionsSQL
-          , script "create-rate-limit-bucket-triggers" createRateLimitBucketTriggersSQL
+          , script "create-rate-limit-bucket-triggers-v2" createRateLimitBucketTriggersSQL
           ]
       | otherwise = []
 
