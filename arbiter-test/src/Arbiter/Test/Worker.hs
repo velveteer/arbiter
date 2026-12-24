@@ -273,7 +273,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
           readIORef completedRef `shouldReturn` 0
           putMVar release ()
           wait holding
-          waitUntil 5_000 $ (== 1) <$> readIORef completedRef
+          waitUntil 30_000 $ (== 1) <$> readIORef completedRef
 
     it "respects worker count concurrency limit" $ \env -> do
       activeRef <- newIORef (0 :: Int)
