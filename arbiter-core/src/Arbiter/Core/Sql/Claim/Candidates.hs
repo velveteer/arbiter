@@ -128,10 +128,6 @@ freeGroups ClaimShape {admission, jobs, keyCounts, concPolicies} ordered =
 
 -- | The group summaries that match @found@, in @order@, with no other checks. So a plan that
 -- sorts does not first run the other filters for each group.
---
--- The limit is NULL, which is no limit. The planner cannot see its value, and then expects to
--- read only the first rows. That favors an index in order over a sort of every group, also with
--- old statistics.
 orderedGroups :: Text -> Text -> Text -> Text
 orderedGroups groups found order =
   [text|
@@ -140,8 +136,14 @@ orderedGroups groups found order =
     FROM ${groups} ordered
     WHERE ${found} AND ordered.job_count > 0
     ORDER BY ${order}
-    LIMIT (SELECT NULL::bigint)
+    ${indexOrder}
   |]
+
+-- | A limit of NULL, which is no limit. The planner cannot see its value, and then expects to
+-- read only the first rows. That favors an index in order over a sort of every row, also with
+-- old statistics.
+indexOrder :: Text
+indexOrder = "LIMIT (SELECT NULL::bigint)"
 
 -- | A group's claimable rows in claim order: the two index-served head runs,
 -- merged with retried rows first. Projects @extras@, @attempts@, @priority@ and @id@ over alias @job@.
@@ -239,20 +241,26 @@ readyScan tbl extra = ungroupedScan tbl extra "job.not_visible_until IS NULL" "j
 dueScan :: Text -> Text -> Text -> Text
 dueScan tbl extra = ungroupedScan tbl extra "job.not_visible_until <= NOW()" "job.not_visible_until ASC"
 
--- | One ungrouped pool in its index order, over alias @job@.
+-- | One ungrouped pool in its index order, over alias @job@. The inner scan has only the
+-- filters of the index, so that the planner does not expect too few rows from it.
 ungroupedScan :: Text -> Text -> Text -> Text -> Text -> Text
 ungroupedScan tbl extra visible order limit =
   let attemptsLeft = attemptsLeftSQL "job."
    in [text|
     SELECT job.id, job.priority, job.xmax AS seen_xmax
-    FROM ${tbl} job
-    WHERE job.group_key IS NULL
-      AND NOT job.suspended
-      AND job.cancel_requested_at IS NULL
-      AND ${visible}
+    FROM (
+      SELECT job.id, job.priority, job.xmin, job.xmax, job.cancel_requested_at,
+             job.attempts, job.max_attempts, job.concurrency_key, job.claimed_by
+      FROM ${tbl} job
+      WHERE job.group_key IS NULL
+        AND NOT job.suspended
+        AND ${visible}
+      ORDER BY ${order}
+      ${indexOrder}
+    ) job
+    WHERE job.cancel_requested_at IS NULL
       AND ${attemptsLeft}
       ${extra}
-    ORDER BY ${order}
     LIMIT ${limit}
   |]
 

@@ -346,7 +346,7 @@ main = hspec $ do
 
     it "range-scans the ungrouped due branch without a redundant null test" $ do
       let rendered = squished (claimSQL noGates)
-      rendered `shouldSatisfy` T.isInfixOf "AND job.cancel_requested_at IS NULL AND job.not_visible_until <= NOW()"
+      rendered `shouldSatisfy` T.isInfixOf "AND NOT job.suspended AND job.not_visible_until <= NOW()"
       rendered `shouldSatisfy` (not . T.isInfixOf "AND job.not_visible_until IS NOT NULL AND job.not_visible_until <= NOW()")
 
     it "probes the count table per candidate, never hashing it per claim" $ do

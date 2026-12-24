@@ -39,6 +39,7 @@ import Data.Maybe (isJust, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time.Clock (addUTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.UUID.Types qualified as UUID
 import Database.PostgreSQL.Simple (Only (..))
 import Database.PostgreSQL.Simple qualified as PG
@@ -143,6 +144,9 @@ lockOrderSpec run schema table withConn reset = do
       withinSecs 30 (claimAfterWrite @sm groupOf run schema table withConn reset)
   it "a claim looks at only the groups that it needs" $
     withinSecs 30 (claimReadsFewGroups @sm run schema table reset)
+  for_ [("ready", id), ("due", setNotVisibleUntil (Just (posixSecondsToUTCTime 0)))] $ \(kind, prepare) ->
+    it ("a claim looks at only the " <> kind <> " ungrouped jobs that it needs") $
+      withinSecs 30 (claimReadsFewJobs @sm prepare run schema table withConn reset)
   it "a batch clear that waits on each of its locks does not deadlock with a holder of its job" $
     withinSecs 30 (clearLockOrder @sm run schema table withConn reset)
   it "a claim's throttle deferral does not deadlock with an ordered concurrency scan" $
@@ -780,15 +784,50 @@ claimReadsFewGroups run schema table reset = do
   groupReads `shouldSatisfy` (< fromIntegral groupCount)
   where
     groupCount = 10_000 :: Int
-    jobScanCount = statistic "idx_scan" (jobQueueTable schema table)
-    groupReadCount = statistic "seq_tup_read + idx_tup_fetch" (jobQueueGroupsTable schema table)
-    statistic :: Text -> Text -> sm Int64
-    statistic counter tbl =
-      fmap sum . MA.executeQuery . rows (col "counted" CInt8) $
-        mkQuery
-          [Lit ("SELECT " <> counter <> " AS counted FROM pg_stat_xact_user_tables WHERE relid = '" <> tbl <> "'::regclass")]
-          []
-          (pure ())
+    jobScanCount = tableStatistic "idx_scan" (jobQueueTable schema table)
+    groupReadCount = tableStatistic "seq_tup_read + idx_tup_fetch" (jobQueueGroupsTable schema table)
+
+-- | A claim over many more ungrouped jobs than it asks for. It reads a few of them, also when
+-- the planner's statistics are from a time when the queue was almost empty.
+claimReadsFewJobs
+  :: forall sm
+   . (ArbiterC sm)
+  => (Job.JobWrite SMPayload -> Job.JobWrite SMPayload)
+  -> (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+claimReadsFewJobs prepare run schema table withConn reset = do
+  reset
+  fill
+  withConn $ \conn -> do
+    void
+      (PG.execute_ conn (toQuery ("DELETE FROM " <> jobs <> " WHERE id NOT IN (SELECT id FROM " <> jobs <> " LIMIT 20)")))
+    void (PG.execute_ conn (toQuery ("ANALYZE " <> jobs)))
+  fill
+  (claimed, jobReads) <- run . withDbTransaction $ do
+    readsBefore <- readCount
+    taken <- HL.claimNextVisibleJobs sideClaimSize 60 :: sm [JobRead SMPayload]
+    readsAfter <- readCount
+    pure (length taken, readsAfter - readsBefore)
+  claimed `shouldBe` sideClaimSize
+  jobReads `shouldSatisfy` (< fromIntegral jobCount)
+  where
+    jobCount = 10_000 :: Int
+    jobs = jobQueueTable schema table
+    fill = void (run (HL.insertJobsBatch_ (replicate jobCount (prepare (smJob Nothing "sm many jobs")))))
+    readCount = tableStatistic "seq_tup_read + idx_tup_fetch" jobs
+
+-- | A counter of the current transaction for one table.
+tableStatistic :: (MA.MonadArbiter m) => Text -> Text -> m Int64
+tableStatistic counter tbl =
+  fmap sum . MA.executeQuery . rows (col "counted" CInt8) $
+    mkQuery
+      [Lit ("SELECT " <> counter <> " AS counted FROM pg_stat_xact_user_tables WHERE relid = '" <> tbl <> "'::regclass")]
+      []
+      (pure ())
 
 -- | A claim in a transaction that already wrote, while another transaction holds the first
 -- jobs. The claim fills up from the jobs behind them and takes the job that it wrote.
