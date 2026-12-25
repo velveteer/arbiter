@@ -18,41 +18,41 @@ Single-job mode / batched mode (batch size 10). One pool is 10 workers and one d
 
 | Queue | Single | Batched |
 |-------|--------|---------|
-| ungrouped | 16,129 | 63,372 |
-| ungrouped, dormant | 16,150 | 49,888 (ready jobs ran out before the trial ended) |
-| 50k groups | 10,169 | 48,108 |
-| 50k groups, scheduled + backoff | 1,673 | 22,524 |
-| 50k groups, dormant | 10,428 | 47,216 |
+| ungrouped | 24,905 | 85,743 |
+| ungrouped, dormant | 24,715 | 84,609 |
+| 50k groups | 14,609 | 66,664 |
+| 50k groups, scheduled + backoff | 2,854 | 34,097 |
+| 50k groups, dormant | 14,736 | 64,562 |
 
-*scheduled + backoff*: a fifth of jobs scheduled seconds out, a fifth failing once into backoff. *dormant*: half the backlog parked 30 days out.
+*scheduled + backoff*: a fifth of jobs scheduled seconds out, a fifth failing once into backoff. *dormant*: 1M more jobs parked 30 days out.
 
-**Steady state** (10 producers inserting continuously, 4 pools):
+**Steady state** (10 producers keep 50k jobs waiting, 4 pools):
 
 | Queue | Single | Batched |
 |-------|--------|---------|
-| ungrouped | 14,429 | 17,658 |
-| ungrouped, OpenTelemetry on | 14,382 | |
-| 5k groups | 7,261 | 18,759 |
-| 5k groups, scheduled + backoff | 3,607 | 14,004 |
+| ungrouped | 23,426 | 75,083 |
+| ungrouped, OpenTelemetry on | 22,163 | |
+| 5k groups | 12,061 | 56,259 |
+| 5k groups, scheduled + backoff | 8,225 | 18,994 |
 
-**Group size and skew** (300k jobs, 4 pools):
+**Group size and skew** (1M jobs, 4 pools):
 
 | Groups | Single | Batched | Group triggers, µs/job |
 |--------|--------|---------|------------------------|
-| 1 job/group | 10,859 | 8,286 | 226 / 226 |
-| 10 jobs/group | 12,342 | 56,478 | 214 / 26 |
-| 100 jobs/group | 11,669 | 44,635 | 225 / 74 |
-| 1,000 jobs/group | 10,143 | 54,013 | 354 / 42 |
-| 10,000 jobs/group | 10,127 | 50,472 | 344 / 41 |
-| 80/20 skew, 1k groups, 10 hot | 12,332 | 40,622 | 206 / 38 |
+| 1 job/group | 15,109 | 10,315 | 186 / 180 |
+| 10 jobs/group | 15,729 | 65,029 | 171 / 17 |
+| 100 jobs/group | 16,068 | 73,226 | 165 / 16 |
+| 1,000 jobs/group | 16,699 | 70,372 | 161 / 31 |
+| 10,000 jobs/group | 14,045 | 70,456 | 345 / 26 |
+| 80/20 skew, 1k groups, 10 hot | 16,491 | 64,641 | 138 / 35 |
 
-**Admission gating** (steady state, 10 producers, 256 keys):
+**Admission gating** (steady state, 10 producers keep 50k jobs waiting, 256 keys, average of two runs):
 
 | | no gate | rate limit | concurrency | both |
 |---|---|---|---|---|
-| ungrouped, single, 1 pool | 2,975 | 2,612 | 1,592 | 1,304 |
-| ungrouped, single, 4 pools | 6,516 | 5,865 | 4,004 | 4,010 |
-| ungrouped, batched, 1 pool | 12,772 | 9,545 | 6,647 | 5,612 |
-| 5k groups, single, 1 pool | 1,470 | 1,296 | 1,392 | 1,231 |
-| 5k groups, single, 4 pools | 2,859 | 2,834 | 3,042 | 2,624 |
-| 5k groups, batched, 1 pool | 7,194 | 6,454 | 5,868 | 4,354 |
+| ungrouped, single, 1 pool | 13,413 | 9,839 | 8,955 | 7,501 |
+| ungrouped, single, 4 pools | 23,260 | 19,830 | 16,988 | 15,050 |
+| ungrouped, batched, 1 pool | 40,039 | 24,908 | 21,659 | 15,476 |
+| 5k groups, single, 1 pool | 5,709 | 4,879 | 4,844 | 4,443 |
+| 5k groups, single, 4 pools | 10,698 | 9,591 | 9,277 | 9,154 |
+| 5k groups, batched, 1 pool | 24,476 | 16,809 | 14,610 | 10,988 |

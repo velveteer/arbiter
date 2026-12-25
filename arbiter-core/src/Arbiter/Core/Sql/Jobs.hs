@@ -19,6 +19,7 @@ module Arbiter.Core.Sql.Jobs
   , throttledPredicateSQL
   , jobStatusCaseSQL
   , claimablePred
+  , visiblePred
   , listJobsFilteredSQL
   , listJobsWithStatusSQL
   , countJobsFilteredSQL
@@ -259,13 +260,21 @@ jobStatusCaseSQL =
 -- and within the attempt budget.
 claimablePred :: Text -> Text
 claimablePred alias =
-  let attemptsLeft = attemptsLeftSQL (alias <> ".")
+  let visible = visiblePred alias
+      attemptsLeft = attemptsLeftSQL (alias <> ".")
    in [text|
-        NOT ${alias}.suspended
-        AND ${alias}.cancel_requested_at IS NULL
-        AND (${alias}.not_visible_until IS NULL OR ${alias}.not_visible_until <= NOW())
+        ${visible}
         AND ${attemptsLeft}
       |]
+
+-- | 'claimablePred' without the attempt budget.
+visiblePred :: Text -> Text
+visiblePred alias =
+  [text|
+    NOT ${alias}.suspended
+    AND ${alias}.cancel_requested_at IS NULL
+    AND (${alias}.not_visible_until IS NULL OR ${alias}.not_visible_until <= NOW())
+  |]
 
 -- | The job read columns plus the derived @status@ column, aliased @job@, for filtering.
 jobsWithStatusSubquery :: SchemaName -> TableName -> Text

@@ -953,6 +953,8 @@ operationsSpec mkMessage mkResult runM = do
               liftIO (putMVar inserted () >> takeMVar finish)
         withAsync producer $ \producing -> do
           takeMVar inserted
+          -- The snapshot of the claim then starts after the producer's savepoint.
+          void . runM env $ execQuery "SELECT pg_current_xact_id()::text AS later" [] (col "later" CText)
           claimed <- claimJobs env 1
           putMVar finish ()
           wait producing

@@ -320,13 +320,20 @@ main = hspec $ do
       rendered `shouldSatisfy` T.isInfixOf "claim_seq = job.claim_seq + 1,"
       rendered `shouldSatisfy` (not . T.isInfixOf "WHEN verdict._admit THEN job.claim_seq + 1")
 
+    it "always reserves groups, and ungrouped jobs up to a limit" $ do
+      let reserving maxBatches key =
+            T.isInfixOf ("pg_try_advisory_xact_lock(hashtext('arbiter_claim:\"arbiter\".\"" <> key) . squished $
+              claimJobsBatchedSQL "arbiter" "jobs" bothGates 10 maxBatches claimTimeoutSeconds UUID.nil
+      map (`reserving` "jobs_groups\"") [50, 51] `shouldBe` [True, True]
+      map (`reserving` "jobs\"") [50, 51] `shouldBe` [True, False]
+
     it "reads a group head as two ordered runs" $ do
       let rendered = squished (claimSQL concurrencyOnly)
       rendered
         `shouldSatisfy` T.isInfixOf
-          "AND job.attempts > 0 ORDER BY job.attempts DESC, job.priority ASC, job.id ASC LIMIT 1 ) UNION ALL ( SELECT job.attempts, job.priority, job.id"
+          "AND job.attempts > 0 ORDER BY job.attempts DESC, job.priority ASC, job.id ASC LIMIT 1 ) UNION ALL ( SELECT job.xmin, job.xmax, job.concurrency_key, job.claimed_by, job.attempts, job.priority, job.id"
       rendered
-        `shouldSatisfy` T.isInfixOf "ORDER BY merged.attempts DESC, merged.priority ASC, merged.id ASC LIMIT 1) head)"
+        `shouldSatisfy` T.isInfixOf "ORDER BY merged.attempts DESC, merged.priority ASC, merged.id ASC LIMIT 1 ) head WHERE"
       rendered `shouldSatisfy` (not . T.isInfixOf "ORDER BY head_batch.priority ASC, head_batch.id ASC")
 
     it "judges every gate in one materialized pass over the locked rows" $ do
@@ -339,7 +346,7 @@ main = hspec $ do
 
     it "range-scans the ungrouped due branch without a redundant null test" $ do
       let rendered = squished (claimSQL noGates)
-      rendered `shouldSatisfy` T.isInfixOf "AND job.cancel_requested_at IS NULL AND job.not_visible_until <= NOW()"
+      rendered `shouldSatisfy` T.isInfixOf "AND NOT job.suspended AND job.not_visible_until <= NOW()"
       rendered `shouldSatisfy` (not . T.isInfixOf "AND job.not_visible_until IS NOT NULL AND job.not_visible_until <= NOW()")
 
     it "probes the count table per candidate, never hashing it per claim" $ do

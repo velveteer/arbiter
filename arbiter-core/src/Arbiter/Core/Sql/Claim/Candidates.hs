@@ -1,12 +1,21 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
 
--- | The candidate stages of the claim. They choose the rows to try and lock them.
+-- | The candidate stages of the claim. They find rows, choose among them, then lock them.
 -- The last stage emits @locked@, the rows that the gates judge.
+--
+-- The CTE names use one word for each step:
+--
+-- [candidates] The scans found them, and no other transaction holds them.
+-- [allocated] They have a slot in this claim.
+-- [reserved] No other claim can choose them.
+-- [held] This claim has their row locks.
+-- [claimable] They passed the checks after the lock.
 module Arbiter.Core.Sql.Claim.Candidates
   ( groupCtes
   , ungroupedCtes
   , slotCtes
+  , rowCtes
   , lockCtes
   , groupHeadBatch
   , concHeadroomPred
@@ -20,125 +29,121 @@ import NeatInterpolation (text)
 
 import Arbiter.Core.Admission (effectivePolicyCol)
 import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
+import Arbiter.Core.Sql.Claim.Reserve (busyPred, reservePred, xidEpoch)
 import Arbiter.Core.Sql.Claim.Shape (ClaimAdmission (..), ClaimShape (..), idsIn)
 import Arbiter.Core.Sql.Cte (Cte, cte, materialized)
-import Arbiter.Core.Sql.Jobs (claimablePred)
+import Arbiter.Core.Sql.Jobs (claimablePred, visiblePred)
 import Arbiter.Core.Sql.Query (mwhen)
 import Arbiter.Core.SqlLiterals (attemptsLeftSQL)
 
 -- * Stage one: groups
 
--- | Lock the groups with ready or due work and find the head of each, its first row in
--- claim order. Emits @eligible_heads@, one row per group this claim can serve, and
--- @lapsed_held@, the lapsed leases it locked in them.
---
--- The claim reads job rows as of its snapshot, so it skips a group whose leases changed
--- after that. It also skips a group in which it cannot lock every lapsed lease, because the
--- holder may be extending one.
+-- | Find the groups with ready or due work and the head of each, its first row in claim
+-- order. Reserves the groups but takes no row locks. Emits @group_candidates@, one row per group this claim can try.
 groupCtes :: ClaimShape -> [Cte]
-groupCtes shape@ClaimShape {jobs, groups, slotBudget} =
-  [ cte "ready_groups" (groupSource shape "ready_count > 0 AND in_flight_until IS NULL" "min_priority ASC, min_id ASC")
+groupCtes shape@ClaimShape {slotBudget} =
+  [ xidEpoch
+  , cte "ready_groups" (groupSource shape "ready_count > 0 AND in_flight_until IS NULL" "min_priority ASC, min_id ASC")
   , cte "due_groups" (groupSource shape "next_due <= NOW()" "next_due ASC")
   , cte
       "group_candidates"
       [text|
-        SELECT group_key, in_flight_until FROM ready_groups
-        UNION
-        SELECT group_key, in_flight_until FROM due_groups
-      |]
-  , -- The candidates whose lease did not change after the snapshot, in priority order.
-    cte
-      "eligible_groups"
-      [text|
-        SELECT summary.group_key FROM ${groups} summary
-        INNER JOIN group_candidates candidate ON candidate.group_key = summary.group_key
-        WHERE summary.job_count > 0
-          AND summary.in_flight_until IS NOT DISTINCT FROM candidate.in_flight_until
-          AND (summary.in_flight_until IS NULL OR summary.in_flight_until <= NOW())
-        ORDER BY summary.min_priority ASC, summary.min_id ASC
+        SELECT candidate.group_key, candidate.in_flight_until, candidate.head_priority, candidate.head_id
+        FROM (
+          SELECT * FROM ready_groups
+          UNION
+          SELECT * FROM due_groups
+        ) candidate
+        ORDER BY candidate.min_priority ASC, candidate.min_id ASC
         LIMIT ${slotBudget}
       |]
-  , -- Every lapsed lease in those groups. OFFSET 0 keeps the probe correlated, one index
-    -- lookup per group.
-    materialized
-      "lapsed_seen"
-      [text|
-        SELECT lapsed.id, lapsed.group_key
-        FROM eligible_groups eligible
-        CROSS JOIN LATERAL (
-          SELECT lapsed.id, lapsed.group_key FROM ${jobs} lapsed
-          WHERE lapsed.group_key = eligible.group_key AND ${lapsed}
-          OFFSET 0
-        ) lapsed
-      |]
-  , -- The lapsed leases this claim could lock.
-    materialized
-      "lapsed_held"
-      [text|
-        SELECT lapsed.id, lapsed.group_key, lapsed.concurrency_key
-        FROM lapsed_seen seen
-        INNER JOIN ${jobs} lapsed ON lapsed.id = seen.id AND lapsed.group_key = seen.group_key
-        WHERE lapsed.id = ANY(ARRAY(SELECT id FROM lapsed_seen))
-          AND ${lapsed}
-        FOR UPDATE OF lapsed SKIP LOCKED
-      |]
-  , -- The head of each group with no lapsed lease left unlocked.
-    cte
-      "eligible_heads"
-      [text|
-        SELECT eligible.group_key, head.priority AS head_priority, head.id AS head_id
-        FROM eligible_groups eligible
-        CROSS JOIN LATERAL (
-          ${headRow}
-        ) head
-        WHERE NOT EXISTS (
-          SELECT 1 FROM lapsed_seen seen
-          WHERE seen.group_key = eligible.group_key
-            AND seen.id NOT IN (SELECT id FROM lapsed_held)
-        )
-      |]
   ]
-  where
-    headRow = groupHeadBatch jobs "eligible.group_key" [] "1"
-    lapsed = lapsedLeasePred "lapsed"
 
--- | The groups that match @found@, in @order@, each locked with its head row.
+-- | The groups that match @found@, in @order@, that this claim reserved. The filters sit
+-- below the limit, so a skipped group takes none of it, and the limit stops the scan early.
+groupSource :: ClaimShape -> Text -> Text -> Text
+groupSource shape@ClaimShape {groups, slotBudget} found order =
+  [text|
+    SELECT free_group.group_key, free_group.in_flight_until, free_group.min_priority,
+           free_group.min_id, free_group.head_priority, free_group.head_id
+    FROM (
+      ${free}
+    ) free_group
+    WHERE ${reserved}
+    LIMIT ${slotBudget}
+  |]
+  where
+    free = freeGroups shape (orderedGroups groups found order)
+    reserved = reservePred groups "group_key" "hashtext" "free_group"
+
+-- | The groups of @ordered@ that this claim can take, each with its head row.
 --
 -- A group is skipped when a job row in it holds a live lease, because a lease extension
 -- leaves a summary locked by another transaction behind. It is also skipped when another
--- transaction holds its summary or its head, which keeps its later rows waiting, or when its
--- head has no concurrency headroom. All of these are filters, so a skipped group takes none
--- of the limit, and the limit sits on the ordered scan and stops it early. After the limit,
--- only a group whose lease changed or whose lapsed lease is held drops out, which leaves the
--- claim short until the next one. OFFSET 0 keeps the live-lease probe correlated.
-groupSource :: ClaimShape -> Text -> Text -> Text
-groupSource shape@ClaimShape {jobs, groups, slotBudget} found order =
+-- transaction holds its summary, a lapsed lease in it or its head, or when its head has no
+-- concurrency headroom. OFFSET 0 keeps the lease probes correlated, and at the end it keeps
+-- these filters ahead of the reservation.
+freeGroups :: ClaimShape -> Text -> Text
+freeGroups ClaimShape {admission, jobs, keyCounts, concPolicies} ordered =
   [text|
-    SELECT candidate_group.group_key, candidate_group.in_flight_until FROM ${groups} candidate_group
-    WHERE ${found}
+    SELECT candidate_group.group_key, candidate_group.in_flight_until,
+           candidate_group.min_priority, candidate_group.min_id,
+           candidate_group.xmax AS seen_xmax,
+           head.priority AS head_priority, head.id AS head_id
+    FROM (
+      ${ordered}
+    ) candidate_group
+    CROSS JOIN LATERAL (
+      ${headRow}
+    ) head
+    WHERE NOT ${summaryBusy}
       AND NOT EXISTS (
         SELECT 1 FROM ${jobs} live
         WHERE live.group_key = candidate_group.group_key AND ${inFlight}
         OFFSET 0
       )
-      AND EXISTS (
-        SELECT 1
-        FROM ${jobs} job
-        WHERE job.id = (SELECT head.id FROM (${headRow}) head)
-          AND job.group_key = candidate_group.group_key
-          AND ${claimable}
-          ${headroom}
-        FOR UPDATE OF job SKIP LOCKED
+      AND NOT EXISTS (
+        SELECT 1 FROM ${jobs} lapsed
+        WHERE lapsed.group_key = candidate_group.group_key AND ${lapsed} AND ${lapsedBusy}
+        OFFSET 0
       )
-    ORDER BY ${order}
-    LIMIT ${slotBudget}
-    FOR UPDATE OF candidate_group SKIP LOCKED
+      AND NOT ${headBusy}
+      ${headroom}
+    OFFSET 0
   |]
   where
-    headroom = jobRoomFilter shape
+    gated = admitConcurrent admission
+    headroom = mwhen gated ("AND " <> concHeadroomPred keyCounts concPolicies "head")
     inFlight = inFlightPredicate "live."
-    claimable = claimablePred "job"
-    headRow = groupHeadBatch jobs "candidate_group.group_key" [] "1"
+    lapsed = lapsedLeasePred "lapsed"
+    lapsedBusy = busyPred "lapsed"
+    summaryBusy = busyPred "candidate_group"
+    headBusy = busyPred "head"
+    headRow =
+      groupHeadBatch
+        jobs
+        "candidate_group.group_key"
+        (["xmin", "xmax"] <> mwhen gated ["concurrency_key", "claimed_by"])
+        "1"
+
+-- | The group summaries that match @found@, in @order@, with no other checks. So a plan that
+-- sorts does not first run the other filters for each group.
+orderedGroups :: Text -> Text -> Text -> Text
+orderedGroups groups found order =
+  [text|
+    SELECT ordered.group_key, ordered.in_flight_until, ordered.min_priority, ordered.min_id,
+           ordered.xmin, ordered.xmax
+    FROM ${groups} ordered
+    WHERE ${found} AND ordered.job_count > 0
+    ORDER BY ${order}
+    ${indexOrder}
+  |]
+
+-- | A limit of NULL, which is no limit. The planner cannot see its value, and then expects to
+-- read only the first rows. That favors an index in order over a sort of every row, also with
+-- old statistics.
+indexOrder :: Text
+indexOrder = "LIMIT (SELECT NULL::bigint)"
 
 -- | A group's claimable rows in claim order: the two index-served head runs,
 -- merged with retried rows first. Projects @extras@, @attempts@, @priority@ and @id@ over alias @job@.
@@ -188,21 +193,21 @@ lapsedLeasePred alias =
 
 -- * Stage two: ungrouped jobs
 
--- | Read the ungrouped ready and due pools and number their rows into batches. Takes no
--- locks. Emits @ungrouped_numbered@ and @ungrouped_batch_info@.
+-- | Read the ungrouped ready and due pools and number their rows into batches. Reserves the
+-- jobs but takes no row locks. Emits @ungrouped_candidates@ and @ungrouped_batch_info@.
 ungroupedCtes :: ClaimShape -> [Cte]
-ungroupedCtes shape@ClaimShape {jobs, batchRows, rowBudget} =
+ungroupedCtes shape@ClaimShape {batchRows, rowBudget} =
   [ cte
       "ungrouped_pool"
       [text|
-        (SELECT ready_scan.*, TRUE AS ready FROM (${ready}) ready_scan)
+        (${ready})
         UNION ALL
-        (SELECT due_scan.*, FALSE AS ready FROM (${due}) due_scan)
+        (${due})
       |]
   , cte
-      "ungrouped_numbered"
+      "ungrouped_candidates"
       [text|
-        SELECT id, priority, ready,
+        SELECT id, priority,
           ((ROW_NUMBER() OVER (ORDER BY priority ASC, id ASC) - 1)
             / ${batchRows}) + 1 AS batch_num
         FROM ungrouped_pool
@@ -215,13 +220,36 @@ ungroupedCtes shape@ClaimShape {jobs, batchRows, rowBudget} =
       [text|
         SELECT batch_num, MIN(priority) AS min_priority,
           (MIN(ARRAY[priority::bigint, id]))[2] AS min_id
-        FROM ungrouped_numbered
+        FROM ungrouped_candidates
         GROUP BY batch_num
       |]
   ]
   where
-    ready = readyScan jobs (jobRoomFilter shape) rowBudget
-    due = dueScan jobs (jobRoomFilter shape) rowBudget
+    ready = reservedJobs shape readyScan
+    due = reservedJobs shape dueScan
+
+-- | The jobs of one ungrouped pool that this claim reserved. The filters sit below the limit,
+-- so a skipped job takes none of it, and the limit stops the scan early. A claim past
+-- 'maxClaimLocks' takes the free jobs as they are.
+reservedJobs :: ClaimShape -> (Text -> Text -> Text -> Text) -> Text
+reservedJobs shape@ClaimShape {jobs, rowBudget, reservesJobs} scan =
+  [text|
+    SELECT free_job.id, free_job.priority
+    FROM (
+      ${free}
+    ) free_job
+    WHERE ${reserved}
+    LIMIT ${rowBudget}
+  |]
+  where
+    free = scan jobs (freeJobFilter shape) "ALL"
+    reserved
+      | reservesJobs = reservePred jobs "id" "hashint8" "free_job"
+      | otherwise = "TRUE"
+
+-- | An @AND@ that keeps the jobs that no other transaction holds, under 'jobRoomFilter'.
+freeJobFilter :: ClaimShape -> Text
+freeJobFilter shape = "AND NOT " <> busyPred "job" <> " " <> jobRoomFilter shape
 
 -- | The ungrouped jobs that were never hidden, in priority order. @extra@ is appended to
 -- the filter.
@@ -232,20 +260,26 @@ readyScan tbl extra = ungroupedScan tbl extra "job.not_visible_until IS NULL" "j
 dueScan :: Text -> Text -> Text -> Text
 dueScan tbl extra = ungroupedScan tbl extra "job.not_visible_until <= NOW()" "job.not_visible_until ASC"
 
--- | One ungrouped pool in its index order, over alias @job@.
+-- | One ungrouped pool in its index order, over alias @job@. The inner scan has only the
+-- filters of the index, so that the planner does not expect too few rows from it.
 ungroupedScan :: Text -> Text -> Text -> Text -> Text -> Text
 ungroupedScan tbl extra visible order limit =
   let attemptsLeft = attemptsLeftSQL "job."
    in [text|
-    SELECT job.id, job.priority
-    FROM ${tbl} job
-    WHERE job.group_key IS NULL
-      AND NOT job.suspended
-      AND job.cancel_requested_at IS NULL
-      AND ${visible}
+    SELECT job.id, job.priority, job.xmax AS seen_xmax
+    FROM (
+      SELECT job.id, job.priority, job.xmin, job.xmax, job.cancel_requested_at,
+             job.attempts, job.max_attempts, job.concurrency_key, job.claimed_by
+      FROM ${tbl} job
+      WHERE job.group_key IS NULL
+        AND NOT job.suspended
+        AND ${visible}
+      ORDER BY ${order}
+      ${indexOrder}
+    ) job
+    WHERE job.cancel_requested_at IS NULL
       AND ${attemptsLeft}
       ${extra}
-    ORDER BY ${order}
     LIMIT ${limit}
   |]
 
@@ -261,7 +295,7 @@ slotCtes ClaimShape {slotBudget} =
         SELECT slot.group_key, slot.ungrouped_batch
         FROM (
           SELECT group_key, NULL::bigint AS ungrouped_batch, head_priority AS min_priority, head_id AS min_id
-          FROM eligible_heads
+          FROM group_candidates
           UNION ALL
           SELECT NULL::text, batch_num, min_priority, min_id
           FROM ungrouped_batch_info
@@ -269,59 +303,44 @@ slotCtes ClaimShape {slotBudget} =
         ) slot
         LIMIT ${slotBudget}
       |]
-  , cte "final_locked_groups" ("SELECT group_key FROM allocated_slots WHERE group_key IS NOT NULL" :: Text)
+  , cte "allocated_groups" ("SELECT group_key FROM allocated_slots WHERE group_key IS NOT NULL" :: Text)
   ]
 
--- * Stage four: row locks
+-- * Stage four: rows
 
--- | Resolve the slots to rows and lock them. Emits @locked@.
-lockCtes :: ClaimShape -> [Cte]
-lockCtes shape@ClaimShape {jobs, batchSize, rowBudget} =
-  [cte "grouped_candidates" (groupedRows shape)]
-    <> ungroupedLockCtes shape
-    <> [ cte
-           "selected"
-           [text|
-             SELECT id, expected_group FROM grouped_candidates
-             UNION ALL
-             SELECT id, expected_group FROM ungrouped_candidates
-           |]
-       , cte
-           (if batchSize == 1 then "locked" else "locked_rows")
-           [text|
-             SELECT job.id, job.priority, job.attempts, job.group_key,
-                    job.concurrency_key, job.claimed_by,
-                    job.rate_limit_key, job.rate_limit_prefix, job.rate_limit_cost
-             FROM selected
-             INNER JOIN ${jobs} job ON job.id = selected.id
-             WHERE ${selectedIds}
-               AND ${claimable}
-               AND job.group_key IS NOT DISTINCT FROM selected.expected_group
-             ORDER BY job.priority ASC, job.id ASC
-             FOR UPDATE OF job SKIP LOCKED
-             LIMIT ${rowBudget}
-           |]
-       ]
-    <> mwhen (batchSize /= 1) [cte "locked" withoutGroupGaps]
-  where
-    claimable = claimablePred "job"
-    selectedIds = idsIn "job" "selected"
+-- | Resolve the slots to rows. The scans reserved them already. Emits @grouped_rows@ and
+-- @ungrouped_rows@.
+rowCtes :: ClaimShape -> [Cte]
+rowCtes shape =
+  [ cte "grouped_rows" (groupedRows shape)
+  , cte
+      "ungrouped_rows"
+      [text|
+        SELECT id
+        FROM ungrouped_candidates
+        WHERE batch_num IN (
+          SELECT ungrouped_batch
+          FROM allocated_slots
+          WHERE ungrouped_batch IS NOT NULL
+        )
+      |]
+  ]
 
 -- | The rows each allocated group offers. A batch of one is the head, which stage one
--- found and locked. A larger batch is read in claim order, with each row's place in @pos@.
+-- found. A larger batch is read in claim order, with each row's place in @pos@.
 groupedRows :: ClaimShape -> Text
 groupedRows ClaimShape {jobs, batchSize, batchRows}
   | batchSize == 1 =
       [text|
         SELECT head.head_id AS id, head.group_key AS expected_group
-        FROM eligible_heads head
-        WHERE head.group_key IN (SELECT group_key FROM final_locked_groups)
+        FROM group_candidates head
+        WHERE head.group_key IN (SELECT group_key FROM allocated_groups)
       |]
   | otherwise =
-      let groupBatch = groupHeadBatch jobs "target_group.group_key" [] batchRows
+      let groupBatch = groupHeadBatch jobs "allocated.group_key" [] batchRows
        in [text|
-            SELECT batch.id, target_group.group_key AS expected_group, batch.pos
-            FROM final_locked_groups target_group
+            SELECT batch.id, allocated.group_key AS expected_group, batch.pos
+            FROM allocated_groups allocated
             CROSS JOIN LATERAL (
               SELECT head_batch.id,
                      ROW_NUMBER() OVER (
@@ -333,81 +352,143 @@ groupedRows ClaimShape {jobs, batchSize, batchRows}
             ) batch
           |]
 
+-- * Stage five: locks
+
+-- | Lock the chosen rows and check them again. Emits @locked@ and @lapsed_held@, the lapsed
+-- leases it locked in the claimed groups.
+--
+-- The locks follow the order of every other statement: job rows in one pass by descending
+-- id, then group summaries by ascending key. PostgreSQL can wait on a row in spite of
+-- @SKIP LOCKED@ when an update of that row commits during the lock attempt.
+lockCtes :: ClaimShape -> [Cte]
+lockCtes shape = concat [jobLockCtes shape, groupLockCtes shape, claimableCtes shape]
+
+-- | Lock the chosen jobs, and with them every lapsed lease in the allocated groups. Emits
+-- @rows_held@ and @lapsed_held@.
+jobLockCtes :: ClaimShape -> [Cte]
+jobLockCtes ClaimShape {jobs} =
+  [ -- Every lapsed lease in the allocated groups. OFFSET 0 keeps the probe correlated, one
+    -- index lookup per group.
+    materialized
+      "lapsed_leases"
+      [text|
+        SELECT lapsed.id, lapsed.group_key
+        FROM allocated_groups allocated
+        CROSS JOIN LATERAL (
+          SELECT lapsed.id, lapsed.group_key FROM ${jobs} lapsed
+          WHERE lapsed.group_key = allocated.group_key AND ${lapsed}
+          OFFSET 0
+        ) lapsed
+      |]
+  , cte
+      "selected"
+      [text|
+        SELECT id, expected_group FROM grouped_rows
+        UNION
+        SELECT id, group_key FROM lapsed_leases
+        UNION ALL
+        SELECT id, NULL::text FROM ungrouped_rows
+      |]
+  , materialized
+      "rows_held"
+      [text|
+        SELECT job.id, job.priority, job.attempts, job.group_key,
+               job.concurrency_key, job.claimed_by,
+               job.rate_limit_key, job.rate_limit_prefix, job.rate_limit_cost,
+               ${attemptsLeft} AS attempts_left
+        FROM selected
+        INNER JOIN ${jobs} job ON job.id = selected.id
+        WHERE ${selectedIds}
+          AND ${visible}
+          AND job.group_key IS NOT DISTINCT FROM selected.expected_group
+        ORDER BY job.id DESC
+        FOR UPDATE OF job SKIP LOCKED
+      |]
+  , -- The lapsed leases this claim could lock.
+    cte
+      "lapsed_held"
+      [text|
+        SELECT held.id, held.group_key, held.concurrency_key
+        FROM rows_held held
+        WHERE held.id IN (SELECT id FROM lapsed_leases)
+          AND held.claimed_by IS NOT NULL
+          AND held.attempts > 0
+      |]
+  ]
+  where
+    attemptsLeft = attemptsLeftSQL "job."
+    lapsed = lapsedLeasePred "lapsed"
+    selectedIds = idsIn "job" "selected"
+    visible = visiblePred "job"
+
+-- | Lock the summaries of the groups that have a locked job. The claim reads job rows as of
+-- its snapshot, so this drops a group whose leases changed after that. Emits @groups_held@.
+groupLockCtes :: ClaimShape -> [Cte]
+groupLockCtes ClaimShape {groups} =
+  [ materialized
+      "groups_held"
+      [text|
+        SELECT summary.group_key
+        FROM group_candidates candidate
+        INNER JOIN ${groups} summary ON summary.group_key = candidate.group_key
+        WHERE summary.group_key = ANY(ARRAY(SELECT group_key FROM rows_held WHERE group_key IS NOT NULL))
+          AND summary.job_count > 0
+          AND summary.in_flight_until IS NOT DISTINCT FROM candidate.in_flight_until
+          AND (summary.in_flight_until IS NULL OR summary.in_flight_until <= NOW())
+        ORDER BY summary.group_key ASC
+        FOR UPDATE OF summary SKIP LOCKED
+      |]
+  ]
+
+-- | Keep the locked jobs that this claim can take. This drops a group in which it could not
+-- lock every lapsed lease, because the holder may be extending one. Emits @locked@.
+claimableCtes :: ClaimShape -> [Cte]
+claimableCtes ClaimShape {batchSize, rowBudget} =
+  [ cte
+      "claimable_groups"
+      [text|
+        SELECT held.group_key FROM groups_held held
+        WHERE NOT EXISTS (
+          SELECT 1 FROM lapsed_leases seen
+          WHERE seen.group_key = held.group_key
+            AND seen.id NOT IN (SELECT id FROM lapsed_held)
+        )
+      |]
+  , cte
+      (if batchSize == 1 then "locked" else "claimable_rows")
+      [text|
+        SELECT held.id, held.priority, held.attempts, held.group_key,
+               held.concurrency_key, held.claimed_by,
+               held.rate_limit_key, held.rate_limit_prefix, held.rate_limit_cost
+        FROM rows_held held
+        WHERE held.attempts_left
+          AND (
+            held.group_key IS NULL
+            OR held.group_key IN (SELECT group_key FROM claimable_groups)
+              AND held.id IN (SELECT id FROM grouped_rows)
+          )
+        ORDER BY held.priority ASC, held.id ASC
+        LIMIT ${rowBudget}
+      |]
+  ]
+    <> mwhen (batchSize /= 1) [cte "locked" withoutGroupGaps]
+
 -- | The locked rows without those that come after a gap in their group. A group keeps only
 -- the rows ahead of its first row that this claim could not lock.
 withoutGroupGaps :: Text
 withoutGroupGaps =
   [text|
     SELECT held.*
-    FROM locked_rows held
+    FROM claimable_rows held
     WHERE NOT EXISTS (
       SELECT 1
-      FROM grouped_candidates later
-      INNER JOIN grouped_candidates earlier
+      FROM grouped_rows later
+      INNER JOIN grouped_rows earlier
         ON earlier.expected_group = later.expected_group AND earlier.pos < later.pos
       WHERE later.id = held.id
-        AND earlier.id NOT IN (SELECT id FROM locked_rows)
+        AND earlier.id NOT IN (SELECT id FROM claimable_rows)
     )
   |]
-
--- | Lock the rows of the allocated ungrouped batches. When another claim holds some of
--- them, lock the same number of other rows from the same pool in their place.
--- Emits @ungrouped_candidates@.
-ungroupedLockCtes :: ClaimShape -> [Cte]
-ungroupedLockCtes shape@ClaimShape {jobs, rowBudget} =
-  [ cte
-      "ungrouped_allocated"
-      [text|
-        SELECT id, ready
-        FROM ungrouped_numbered
-        WHERE batch_num IN (
-          SELECT ungrouped_batch
-          FROM allocated_slots
-          WHERE ungrouped_batch IS NOT NULL
-        )
-      |]
-  , materialized
-      "ungrouped_held"
-      [text|
-        SELECT job.id, allocated.ready
-        FROM ${jobs} job
-        INNER JOIN ungrouped_allocated allocated ON allocated.id = job.id
-        WHERE ${allocatedIds}
-          AND job.group_key IS NULL
-          AND ${claimable}
-        FOR UPDATE OF job SKIP LOCKED
-      |]
-  , -- How many allocated rows each pool lost to other claims.
-    cte
-      "ungrouped_shortfall"
-      [text|
-        SELECT COUNT(*) FILTER (WHERE allocated.ready) AS ready_rows,
-               COUNT(*) FILTER (WHERE NOT allocated.ready) AS due_rows
-        FROM ungrouped_allocated allocated
-        LEFT JOIN ungrouped_held held ON held.id = allocated.id
-        WHERE held.id IS NULL
-      |]
-  , materialized "ungrouped_ready_locked" (replacements readyScan "ready_rows")
-  , materialized "ungrouped_due_locked" (replacements dueScan "due_rows")
-  , cte
-      "ungrouped_candidates"
-      [text|
-        SELECT id, NULL::text AS expected_group
-        FROM (SELECT id FROM ungrouped_held LIMIT ${rowBudget}) held
-        UNION ALL
-        SELECT id, NULL::text
-        FROM (SELECT id FROM ungrouped_ready_locked LIMIT ${rowBudget}) ready_locked
-        UNION ALL
-        SELECT id, NULL::text
-        FROM (SELECT id FROM ungrouped_due_locked LIMIT ${rowBudget}) due_locked
-      |]
-  ]
-  where
-    claimable = claimablePred "job"
-    allocatedIds = idsIn "job" "ungrouped_allocated"
-    unheld = jobRoomFilter shape <> " AND job.id NOT IN (SELECT id FROM ungrouped_held)"
-    replacements scan lost =
-      scan jobs unheld ("(SELECT " <> lost <> " FROM ungrouped_shortfall)") <> "\nFOR UPDATE OF job SKIP LOCKED"
 
 -- * Concurrency headroom
 

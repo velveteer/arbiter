@@ -11,14 +11,18 @@
 -- +------------------+----------------------------------------------------+---------------------+
 -- | Stage            | Work                                               | Emits               |
 -- +==================+====================================================+=====================+
--- | 'groupCtes'      | Lock the groups with work and find each head.      | @eligible_heads@,   |
--- |                  |                                                    | @lapsed_held@       |
+-- | 'groupCtes'      | Find the groups with work and the head of each.    | @group_candidates@  |
 -- +------------------+----------------------------------------------------+---------------------+
--- | 'ungroupedCtes'  | Read the ungrouped jobs and number them in batches.| @ungrouped_numbered@|
+-- | 'ungroupedCtes'  | Reserve ungrouped jobs and number them in batches. | @ungrouped_@        |
+-- |                  |                                                    | @candidates@        |
 -- +------------------+----------------------------------------------------+---------------------+
 -- | 'slotCtes'       | Share the batch budget by priority.                | @allocated_slots@   |
 -- +------------------+----------------------------------------------------+---------------------+
--- | 'lockCtes'       | Lock the rows of the chosen slots.                 | @locked@            |
+-- | 'rowCtes'        | Resolve the slots to rows.                         | @grouped_rows@,     |
+-- |                  |                                                    | @ungrouped_rows@    |
+-- +------------------+----------------------------------------------------+---------------------+
+-- | 'lockCtes'       | Lock the job rows, then their groups.              | @locked@,           |
+-- |                  |                                                    | @lapsed_held@       |
 -- +------------------+----------------------------------------------------+---------------------+
 -- | 'gateCtes'       | Judge each locked row against the gates.           | @judged@            |
 -- +------------------+----------------------------------------------------+---------------------+
@@ -29,7 +33,9 @@
 -- | 'leaseCtes'      | Lease the admitted rows and void lapsed leases.    | @claimed@           |
 -- +------------------+----------------------------------------------------+---------------------+
 --
--- The stages lock rows with @SKIP LOCKED@, so they pass over a row that another claim holds.
+-- Only 'lockCtes' and the stages after it take locks, with @SKIP LOCKED@. The stages before it
+-- reserve their candidates with advisory try-locks, which never wait, and pass over the rows
+-- that another transaction holds.
 -- Claim order is attempts descending, then priority, then id, and it applies inside a group. Slots go by
 -- priority, then id.
 module Arbiter.Core.Sql.Claim
@@ -55,11 +61,12 @@ import Arbiter.Core.Sql.Claim.Candidates
   , groupHeadBatch
   , lockCtes
   , readyScan
+  , rowCtes
   , slotCtes
   , ungroupedCtes
   )
 import Arbiter.Core.Sql.Claim.Shape (ClaimAdmission (..), ClaimShape (..), claimShape, idsIn, isGated)
-import Arbiter.Core.Sql.Cte (Cte, cte, materialized, withCtes, withRecursiveCtes)
+import Arbiter.Core.Sql.Cte (Cte, cte, withCtes, withRecursiveCtes)
 import Arbiter.Core.Sql.Jobs (jobReadColumns)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, mwhen)
@@ -88,6 +95,7 @@ claimJobsBatchedSQL schemaName tableName gates size maxBatches timeoutSeconds cl
           [ groupCtes shape
           , ungroupedCtes shape
           , slotCtes shape
+          , rowCtes shape
           , lockCtes shape
           , gateCtes shape
           , admittedCtes shape
@@ -102,10 +110,10 @@ admittedOnlyFilter gates = mwhen (admitRateLimited gates) " WHERE _admit"
 -- | Lease the admitted rows, then void the lapsed leases left behind in their groups.
 -- Emits @claimed@.
 leaseCtes :: ClaimShape -> NominalDiffTime -> UUID -> [Cte]
-leaseCtes shape@ClaimShape {admission} timeoutSeconds claimant =
-  cte "claimed" (claimedUpdate shape timeoutSeconds claimant)
-    : mwhen (admitConcurrent admission) [materialized "voided_counts" (voidedCounts shape)]
-      <> [cte "voided" (voidedUpdate shape)]
+leaseCtes shape timeoutSeconds claimant =
+  [ cte "claimed" (claimedUpdate shape timeoutSeconds claimant)
+  , cte "voided" (voidedUpdate shape)
+  ]
 
 -- | Lease the rows to run. Under rate limiting a deferred row moves its claim token
 -- and parks, taking no attempt.
@@ -166,25 +174,13 @@ voidedUpdate ClaimShape {admission, jobs} =
       countHeld =
         mwhen
           (admitConcurrent admission)
-          "OR job.concurrency_key IN (SELECT concurrency_key FROM voided_counts)"
+          "OR job.concurrency_key IN (SELECT concurrency_key FROM conc_locked)"
    in [text|
         UPDATE ${jobs} job
         SET claim_seq = job.claim_seq + 1,
             claimed_by = CASE WHEN job.concurrency_key IS NULL ${countHeld} THEN NULL ELSE job.claimed_by END,
             updated_at = NOW()
         WHERE job.id = ANY(ARRAY(${leftBehind}))
-      |]
-
--- | The count rows of the leases to void, locked where no other transaction holds them.
-voidedCounts :: ClaimShape -> Text
-voidedCounts ClaimShape {admission, keyCounts} =
-  let leftBehind = lapsedLeftBehind admission
-   in [text|
-        SELECT counts.concurrency_key FROM ${keyCounts} counts
-        WHERE counts.concurrency_key IN (
-          SELECT keyed.concurrency_key FROM lapsed_held keyed WHERE keyed.id IN (${leftBehind})
-        )
-        FOR UPDATE SKIP LOCKED
       |]
 
 -- | The lapsed leases in the claimed groups that this claim did not lease again.
