@@ -383,8 +383,10 @@ label.queue-sort-label,
   border-bottom-color: var(--arb-border-accent) !important;
 }
 
+/* Hover draws an underline and the active tab a box. A fade between the two reads as a flicker. */
 .nav-tabs .nav-link {
   color: var(--arb-text-muted) !important;
+  transition: none;
 }
 
 .nav-tabs .nav-link:hover {
@@ -660,12 +662,12 @@ label.queue-sort-label,
   border-radius: 0.35rem;
   cursor: pointer;
   white-space: nowrap;
-  transition: color 0.15s ease, background-color 0.15s ease;
 }
 
+/* A weaker tint of the active color, so a click only deepens it. */
 .nav-primary-link:hover {
   color: var(--arb-teal-on-bg);
-  background: var(--arb-surface-hover);
+  background: color-mix(in srgb, var(--arb-nav-active) 50%, transparent);
 }
 
 .nav-primary-link.active {
