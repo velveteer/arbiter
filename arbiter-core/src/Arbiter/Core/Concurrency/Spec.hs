@@ -1,5 +1,3 @@
-{-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE DefaultSignatures #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
 -- | Internal to the arbiter packages. Not covered by the PVP.
@@ -16,7 +14,6 @@ module Arbiter.Core.Concurrency.Spec
   , concurrencyPolicy
 
     -- * Selecting a policy per job
-  , HasConcurrency (..)
   , ConcurrencyFor
   , noConcurrency
   , concurrencyBy
@@ -24,32 +21,20 @@ module Arbiter.Core.Concurrency.Spec
   , chooseWhen
   , concurrencyByCase
   , collectPolicies
-
-    -- * Registry reflection
-  , RegistryConcurrencyPolicies
-  , registryConcurrencyPolicies
-  , registryConcurrencyTables
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..))
 import Data.Int (Int32)
-import Data.Set (Set)
 import Data.Text (Text)
-import GHC.TypeError (ErrorMessage (..), Unsatisfiable, unsatisfiable)
 
 import Arbiter.Core.Admission
   ( AdmissionPolicy (..)
-  , CollectFor (..)
-  , RegistryPolicies (..)
   , prefixedKeyParseJSON
   , prefixedKeyText
   , prefixedKeyToJSON
-  , registryPolicies
-  , registryPolicyTables
   , selectBy
   , selectNone
   )
-import Arbiter.Core.Defaults (Defaults)
 import Arbiter.Core.Selector (Selector, chooseWhen, collectPolicies, selectByCase)
 
 -- | A resolved concurrency key with a policy prefix and per-key suffix. The
@@ -122,29 +107,3 @@ globalConcurrency pol suffix = concurrencyBy pol (const suffix)
 concurrencyByCase
   :: (Bounded k, Enum k, Eq k) => (payload -> k) -> (k -> ConcurrencyFor payload) -> ConcurrencyFor payload
 concurrencyByCase = selectByCase
-
--- | A payload's per-job policy selection. Every registry payload needs an instance.
--- Derive an unbounded one through 'Arbiter.Core.Defaults.Defaults'.
-class HasConcurrency payload where
-  -- | The selector deciding which policy (if any) caps a given job.
-  concurrencyFor :: ConcurrencyFor payload
-  default concurrencyFor
-    :: (Unsatisfiable ('Text "Write concurrencyFor or derive HasConcurrency through Defaults")) => ConcurrencyFor payload
-  concurrencyFor = unsatisfiable
-
-instance HasConcurrency (Defaults payload) where
-  concurrencyFor = noConcurrency
-
-instance (HasConcurrency payload) => CollectFor payload ConcurrencyPolicy where
-  collectFor = collectPolicies (concurrencyFor @payload)
-
--- | The constraint that lets the migration collect a registry's declared policies.
-type RegistryConcurrencyPolicies registry = RegistryPolicies registry ConcurrencyPolicy
-
--- | Every distinct policy declared across the registry's payloads.
-registryConcurrencyPolicies :: forall registry. (RegistryConcurrencyPolicies registry) => Set ConcurrencyPolicy
-registryConcurrencyPolicies = registryPolicies @registry @ConcurrencyPolicy
-
--- | Each registry table paired with whether its payload declares any policy.
-registryConcurrencyTables :: forall registry. (RegistryConcurrencyPolicies registry) => [(Text, Bool)]
-registryConcurrencyTables = registryPolicyTables @registry @ConcurrencyPolicy

@@ -61,15 +61,15 @@ module Arbiter.Worker
   , maintenanceOpName
 
     -- * Cron
-  , HasCron (..)
+  , QueuePayload (..)
   , OverlapPolicy (..)
   , TickKind (..)
   , validateCronScheduleUpdate
   , updateCronScheduleChecked
   ) where
 
-import Arbiter.Core.Cron (HasCron (..))
 import Arbiter.Core.JobResult
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)

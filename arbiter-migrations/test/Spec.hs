@@ -1,5 +1,4 @@
 {-# LANGUAGE DeriveAnyClass #-}
-{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Golden tests guarding migration checksums against in-place edits.
@@ -12,23 +11,20 @@
 -- @cabal test arbiter-migrations-tests --test-options=--accept@.
 module Main (main) where
 
-import Arbiter.Core.Concurrency.Spec (HasConcurrency)
 import Arbiter.Core.Cron
-  ( HasCron (..)
-  , OverlapPolicy (..)
+  ( OverlapPolicy (..)
   , schedule
   , setBackfill
   , setOverlap
   , setTimezone
   , startDisabled
   )
-import Arbiter.Core.Defaults (Defaults (..))
-import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (eventStreamingChannel)
 import Arbiter.Core.Job.Types (defaultJob)
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTableName)
-import Arbiter.Core.RateLimit.Spec (Durability (Durable), HasRateLimit, RateLimitPolicy (..))
+import Arbiter.Core.RateLimit.Spec (Durability (Durable), RateLimitPolicy (..))
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Control.Concurrent.Async (replicateConcurrently)
 import Control.Exception (SomeException, bracket, bracket_, try)
@@ -41,7 +37,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (traverse_)
 import Data.Function ((&))
 import Data.Int (Int64)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, sort)
 import Data.Maybe (listToMaybe)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
@@ -128,13 +124,11 @@ registryNameTests =
 
 newtype MigrationPayload = MigrationPayload Int
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults MigrationPayload)
+  deriving anyclass (FromJSON, QueuePayload, ToJSON)
 
 newtype RemovedQueuePayload = RemovedQueuePayload Int
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults RemovedQueuePayload)
+  deriving anyclass (FromJSON, QueuePayload, ToJSON)
 
 type MigrationRegistry = '[Queue "migration_reconciliation_q" MigrationPayload]
 type ExpandedMigrationRegistry =
@@ -145,9 +139,8 @@ type DLQSuffixRegistry = '[Queue "events_dlq" MigrationPayload]
 newtype CronPayload = CronPayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults CronPayload)
 
-instance HasCron CronPayload where
+instance QueuePayload CronPayload where
   cronSchedules =
     [ schedule "nightly" "0 3 * * *" (\_ _ -> defaultJob (CronPayload 1))
         & setTimezone America__Chicago
@@ -160,17 +153,15 @@ instance HasCron CronPayload where
 newtype ChangedCronPayload = ChangedCronPayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults ChangedCronPayload)
 
-instance HasCron ChangedCronPayload where
+instance QueuePayload ChangedCronPayload where
   cronSchedules = [schedule "nightly" "30 3 * * *" (\_ _ -> defaultJob (ChangedCronPayload 1))]
 
 newtype DuplicateCronPayload = DuplicateCronPayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasKind, HasRateLimit) via (Defaults DuplicateCronPayload)
 
-instance HasCron DuplicateCronPayload where
+instance QueuePayload DuplicateCronPayload where
   cronSchedules =
     [ schedule "nightly" "0 3 * * *" (\_ _ -> defaultJob (DuplicateCronPayload 1))
     , schedule "nightly" "0 4 * * *" (\_ _ -> defaultJob (DuplicateCronPayload 2))
@@ -563,6 +554,27 @@ migrationLockTests connStr =
           [PG.Only jobsTable] <-
             PG.query conn "SELECT to_regclass(?)::text" (PG.Only (lockSchema <> ".lock_probe_jobs"))
           jobsTable @?= (Nothing :: Maybe Text)
+    , testCase "moves the gate triggers of an older schema behind the group triggers" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          traverse_
+            ( \(current, older) ->
+                PG.execute_ conn . sql $
+                  "ALTER TRIGGER " <> current <> " ON " <> lockSchema <> ".lock_probe_jobs RENAME TO " <> older
+            )
+            olderGateTriggers
+          void . PG.execute_ conn . sql $
+            "DELETE FROM " <> lockSchema <> ".schema_migrations WHERE filename LIKE '%-triggers-v2'"
+          migrate defaultMigrationConfig >>= shouldMigrate
+          names <-
+            PG.query
+              conn
+              "SELECT tgname::text FROM pg_trigger \
+              \WHERE tgrelid = ?::regclass AND tgname ~ '^(maintain|ensure)_' ORDER BY tgname"
+              (PG.Only (lockSchema <> ".lock_probe_jobs"))
+          map PG.fromOnly names
+            @?= ["maintain_lock_probe_jobs_groups_" <> event | event <- ["delete", "insert", "update"]]
+              <> sort (map fst olderGateTriggers)
     , testCase "replaces an older trigger function on the next run" $
         withFreshSchema connStr lockSchema $ \conn -> do
           migrate defaultMigrationConfig >>= shouldMigrate
@@ -582,6 +594,14 @@ migrationLockTests connStr =
       runMigrationsTrackedForTables connStr schema [("lock_probe_jobs", allTableAdmission)] config noRegistrySeeds
     mixedCaseSchema = "Arbiter_MixedCase_Test"
     ddlBounded = defaultMigrationConfig {ddlLockTimeout = Just 0.25}
+    olderGateTriggers =
+      [ ("maintain_lock_probe_jobs_in_flight_" <> event, "maintain_lock_probe_jobs_concurrency_" <> event)
+      | event <- ["insert", "delete", "update"]
+      ]
+        <> [ ("maintain_lock_probe_jobs_tokens_" <> event, "ensure_lock_probe_jobs_rate_limit_buckets_" <> event)
+           | event <- ["insert", "update"]
+           ]
+        :: [(Text, Text)]
     groupsInsertFunction = "maintain_lock_probe_jobs_groups_insert" :: Text
     qualifiedGroupsInsert = lockSchema <> "." <> groupsInsertFunction
     stubGroupsInsert conn marker =

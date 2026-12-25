@@ -14,7 +14,6 @@ module Arbiter.Worker.Pool
   , runWorkerPoolWithCron
   ) where
 
-import Arbiter.Core.Cron (HasCron)
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.HighLevel (QueueOperation)
@@ -95,7 +94,6 @@ poolSpanShape = toConsumeShape . handlerBatchSize
 runWorkerPool
   :: forall payload m
    . ( EncodeJobResult (ResultOf m payload)
-     , HasCron payload
      , QueueOperation m payload
      )
   => WorkerConfig m payload
@@ -103,7 +101,7 @@ runWorkerPool
 runWorkerPool = runWorkerPoolWithCron (queueCronJobs @payload)
 
 -- | 'runWorkerPool' with the given cron schedules in place of the payload's
--- 'HasCron' schedules. For tests. A schedule fires only when its row exists.
+-- 'Arbiter.Core.QueuePayload.cronSchedules'. For tests. A schedule fires only when its row exists.
 runWorkerPoolWithCron
   :: forall payload m
    . ( EncodeJobResult (ResultOf m payload)

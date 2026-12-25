@@ -90,7 +90,7 @@ import Arbiter.Core.Exceptions
   , JobNackException (..)
   )
 import Arbiter.Core.Job.Schema (TableName)
-import Arbiter.Core.Job.Types (HasKind (..), Job, JobRead, JobWrite, TraceContext (..))
+import Arbiter.Core.Job.Types (Job, JobRead, JobWrite, QueuePayload, TraceContext (..), kindOf)
 import Arbiter.Core.Job.Types qualified as JT
 
 -- $enrichment
@@ -152,7 +152,7 @@ spanning mTracer name args action =
   maybe action (\tracer -> inSpan'' tracer name args (const action)) mTracer
 
 -- | Run an action inside a @publish \<queue\>@ producer span over the given jobs.
-withPublishSpan :: (HasKind payload, MonadUnliftIO m) => TableName -> [JobWrite payload] -> m a -> m a
+withPublishSpan :: (MonadUnliftIO m, QueuePayload payload) => TableName -> [JobWrite payload] -> m a -> m a
 withPublishSpan queue jobs action =
   resolveTracer >>= \tracer -> spanning tracer ("publish " <> queue) (producerArgs queue jobs) action
 
@@ -259,7 +259,7 @@ spanContextForJob job = do
 
 -- | A lone job contributes its own attributes. A batch reports its size, per the
 -- messaging conventions.
-producerArgs :: (HasKind payload) => TableName -> [JobWrite payload] -> SpanArguments
+producerArgs :: (QueuePayload payload) => TableName -> [JobWrite payload] -> SpanArguments
 producerArgs queue jobs =
   defaultSpanArguments {kind = Producer, attributes = messagingAttrs queue "publish" <> published}
   where
@@ -273,7 +273,7 @@ jobShapeAttrs job =
   ("arbiter.job.priority", toAttribute (fromIntegral (JT.priority job) :: Int))
     : foldMap (\group -> [("arbiter.job.group_key", toAttribute group)]) (JT.groupKey job)
 
-writeAttrs :: (HasKind payload) => JobWrite payload -> AttributeMap
+writeAttrs :: (QueuePayload payload) => JobWrite payload -> AttributeMap
 writeAttrs job = HM.fromList (kindAttr (kindOf (JT.payload job)) <> jobShapeAttrs job)
 
 -- | The payload's variant label, absent for a payload that declares none.

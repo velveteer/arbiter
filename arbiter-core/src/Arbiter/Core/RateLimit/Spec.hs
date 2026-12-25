@@ -1,5 +1,3 @@
-{-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE DefaultSignatures #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
 -- | Internal to the arbiter packages. Not covered by the PVP.
@@ -17,7 +15,6 @@ module Arbiter.Core.RateLimit.Spec
   , tokenBucket
 
     -- * Selecting a policy per job
-  , HasRateLimit (..)
   , RateLimitFor
   , noLimit
   , limitBy
@@ -25,32 +22,21 @@ module Arbiter.Core.RateLimit.Spec
   , chooseWhen
   , limitByCase
   , collectPolicies
-
-    -- * Registry reflection
-  , RegistryRateLimitPolicies
-  , registryRateLimitPolicies
-  , registryRateLimitTables
+  , defaultRateLimitCost
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..))
-import Data.Set (Set)
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
-import GHC.TypeError (ErrorMessage (..), Unsatisfiable, unsatisfiable)
 
 import Arbiter.Core.Admission
   ( AdmissionPolicy (..)
-  , CollectFor (..)
-  , RegistryPolicies (..)
   , prefixedKeyParseJSON
   , prefixedKeyText
   , prefixedKeyToJSON
-  , registryPolicies
-  , registryPolicyTables
   , selectBy
   , selectNone
   )
-import Arbiter.Core.Defaults (Defaults)
 import Arbiter.Core.Selector (Selector, chooseWhen, collectPolicies, selectByCase)
 
 -- | Whether the rate-limit bucket table is WAL-logged. Set by the migration config.
@@ -141,36 +127,6 @@ globalLimit pol suffix = limitBy pol (const suffix)
 limitByCase :: (Bounded k, Enum k, Eq k) => (payload -> k) -> (k -> RateLimitFor payload) -> RateLimitFor payload
 limitByCase = selectByCase
 
--- | A payload's per-job policy selection. Every registry payload needs an instance.
--- Derive an unlimited one through 'Arbiter.Core.Defaults.Defaults'.
-class HasRateLimit payload where
-  -- | The selector deciding which policy (if any) limits a given job.
-  rateLimitFor :: RateLimitFor payload
-  default rateLimitFor
-    :: (Unsatisfiable ('Text "Write rateLimitFor or derive HasRateLimit through Defaults")) => RateLimitFor payload
-  rateLimitFor = unsatisfiable
-
-  -- | How many tokens this job spends, clamped to the bucket's range. Defaults to 1.
-  rateLimitCost :: payload -> Double
-  rateLimitCost _ = defaultRateLimitCost
-
-instance HasRateLimit (Defaults payload) where
-  rateLimitFor = noLimit
-
 -- | The tokens a job spends when its payload sets no cost.
 defaultRateLimitCost :: Double
 defaultRateLimitCost = 1
-
-instance (HasRateLimit payload) => CollectFor payload RateLimitPolicy where
-  collectFor = collectPolicies (rateLimitFor @payload)
-
--- | The constraint that lets the migration collect a registry's declared policies.
-type RegistryRateLimitPolicies registry = RegistryPolicies registry RateLimitPolicy
-
--- | Every distinct policy declared across the registry's payloads.
-registryRateLimitPolicies :: forall registry. (RegistryRateLimitPolicies registry) => Set RateLimitPolicy
-registryRateLimitPolicies = registryPolicies @registry @RateLimitPolicy
-
--- | Each registry table paired with whether its payload declares any policy.
-registryRateLimitTables :: forall registry. (RegistryRateLimitPolicies registry) => [(Text, Bool)]
-registryRateLimitTables = registryPolicyTables @registry @RateLimitPolicy

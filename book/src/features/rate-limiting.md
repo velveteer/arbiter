@@ -9,16 +9,15 @@ standard = tokenBucket "standard" 100 1  -- 100/second, burst 100
 bulk     = tokenBucket "bulk" 1000 3600  -- 1000/hour, burst 1000
 
 data EmailPayload = EmailPayload {recipients :: [Text], bulkMail :: Bool}
-  deriving (Arb.HasKind, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults EmailPayload)
+  deriving stock (Generic)
+  deriving (FromJSON, ToJSON) via (Generically EmailPayload)
 
-instance HasRateLimit EmailPayload where
+instance QueuePayload EmailPayload where
   rateLimitFor =
     chooseWhen bulkMail
       (limitBy bulk recipientDomain)
       (limitBy standard recipientDomain)
   rateLimitCost p = fromIntegral (length (recipients p))  -- default 1
-
--- A payload with no limit derives HasRateLimit through Arb.Defaults
 
 -- Burst 50, then 10 per second
 api = RateLimitPolicy {policyPrefix = "api", policyMax = 50, policyRefill = 10, policyInterval = 1}
@@ -34,6 +33,10 @@ Mig.runMigrationsForRegistryOrThrow (Proxy @AppRegistry) connStr "arbiter"
 
 > [!IMPORTANT]
 > Tokens are spent at claim. Retries and redeliveries spend them again.
+
+- Run migrations before you deploy a new or changed policy. A policy with no row does not limit its jobs.
+- A job stores its key and cost when it is written. A new `rateLimitFor` or `rateLimitCost` does not change jobs already in the queue.
+- Queues that use the same policy and key share one bucket.
 
 ## Vendor Returns HTTP 429
 

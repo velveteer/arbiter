@@ -1,6 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DeriveAnyClass #-}
-{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The job engine operations the state-machine suites generate, their
@@ -52,18 +51,14 @@ module Arbiter.Test.StateMachine.Actions
 
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Concurrency.Spec
-  ( HasConcurrency (..)
-  , concurrencyBy
+  ( concurrencyBy
   , concurrencyByCase
   , concurrencyPolicy
   , noConcurrency
   )
-import Arbiter.Core.Cron (HasCron)
-import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Id (DLQId (..), JobId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
-import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueDLQTable, jobQueueTable)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
@@ -85,11 +80,11 @@ import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (RegistryTables)
 import Arbiter.Core.RateLimit.Schema (upsertRateLimitPolicyRowSQL)
 import Arbiter.Core.RateLimit.Spec
-  ( HasRateLimit (..)
-  , RateLimitPolicy
+  ( RateLimitPolicy
   , limitBy
   , limitByCase
   , noLimit
@@ -496,7 +491,6 @@ data SMPayload = SMPayload
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasCron, HasKind) via (Defaults SMPayload)
 
 smPayload :: Text -> SMPayload
 smPayload text = SMPayload text Nothing Nothing
@@ -504,7 +498,14 @@ smPayload text = SMPayload text Nothing Nothing
 data SMSlot = SlotNone | SlotA | SlotB | SlotC
   deriving stock (Bounded, Enum, Eq)
 
-instance HasConcurrency SMPayload where
+data SMRate = RateNone | RateK1 | RateK2
+  deriving stock (Bounded, Enum, Eq)
+
+-- | A binding bucket. Capacity 3 with negligible refill over a test run.
+smBucket :: RateLimitPolicy
+smBucket = tokenBucket "smrl" 3 60
+
+instance QueuePayload SMPayload where
   concurrencyFor = concurrencyByCase slotTag slotSel
     where
       slotTag payload = case smConcSlot payload of
@@ -517,14 +518,6 @@ instance HasConcurrency SMPayload where
       slotSel SlotB = concurrencyBy (concurrencyPolicy "cap-b" 2) (const smConcSuffix)
       slotSel SlotC = concurrencyBy (concurrencyPolicy "cap-c" 3) (const smConcSuffix)
 
-data SMRate = RateNone | RateK1 | RateK2
-  deriving stock (Bounded, Enum, Eq)
-
--- | A binding bucket. Capacity 3 with negligible refill over a test run.
-smBucket :: RateLimitPolicy
-smBucket = tokenBucket "smrl" 3 60
-
-instance HasRateLimit SMPayload where
   rateLimitFor = limitByCase rateTag rateSel
     where
       rateTag payload = case smRateKey payload of

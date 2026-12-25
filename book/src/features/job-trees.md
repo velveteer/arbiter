@@ -10,7 +10,8 @@ data MigrationJob
   | MigrationComplete
   deriving stock (Generic)
   deriving (ToJSON, FromJSON) via (Generically MigrationJob)
-  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults MigrationJob)
+
+instance Arb.QueuePayload MigrationJob
 
 -- One entry for the whole tree: children and parents share the queue.
 type MigrationRegistry = '[ QueueWithResult "migration_queue" MigrationJob (Sum Int) ]

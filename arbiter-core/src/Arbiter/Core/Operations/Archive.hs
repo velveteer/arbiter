@@ -26,7 +26,7 @@ import Data.Time (UTCTime)
 
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobId (..), JobPayload, Stored, StoredJob)
+import Arbiter.Core.Job.Types (JobId (..), QueuePayload, Stored, StoredJob)
 import Arbiter.Core.MonadArbiter (MonadArbiter, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Rows (payloadEdit, queryOne)
@@ -124,7 +124,7 @@ reEnqueueFromArchive schemaName tableName archiveId = reEnqueueFromArchiveEditin
 -- 'Nothing' re-enqueues the stored payload.
 reEnqueueFromArchiveWithPayload
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName -> TableName -> Int64 -> Maybe payload -> m (Maybe (StoredJob payload))
 reEnqueueFromArchiveWithPayload schemaName tableName archiveId =
   reEnqueueFromArchiveEditing schemaName tableName archiveId . fmap payloadEdit

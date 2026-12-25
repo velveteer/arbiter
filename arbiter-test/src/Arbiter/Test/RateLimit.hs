@@ -1,5 +1,4 @@
 {-# LANGUAGE DeriveAnyClass #-}
-{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Backend-parameterized integration tests for per-job rate limiting. Each
@@ -13,13 +12,9 @@ module Arbiter.Test.RateLimit
   ) where
 
 import Arbiter.Core.Admin qualified as Admin
-import Arbiter.Core.Concurrency.Spec (HasConcurrency)
-import Arbiter.Core.Cron (HasCron)
-import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Insert (InsertResult (..))
-import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
@@ -38,15 +33,16 @@ import Arbiter.Core.Job.Types
   , setPriority
   )
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema)
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry.Seeds (registryRateLimitPolicies)
 import Arbiter.Core.RateLimit.Schema
   ( arbiterRateLimitPoliciesTable
   , arbiterRateLimitsTable
   , upsertRateLimitPolicyRowSQL
   )
 import Arbiter.Core.RateLimit.Spec
-  ( HasRateLimit (..)
-  , RateLimitFor
+  ( RateLimitFor
   , RateLimitKey (..)
   , RateLimitPolicy (..)
   , chooseWhen
@@ -54,7 +50,6 @@ import Arbiter.Core.RateLimit.Spec
   , limitBy
   , limitByCase
   , noLimit
-  , registryRateLimitPolicies
   , tokenBucket
   )
 import Arbiter.Core.RateLimit.Stats
@@ -92,7 +87,6 @@ data RLPayload = RLPayload
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasCron, HasKind) via (Defaults RLPayload)
 
 -- | A one-queue registry over 'RLPayload'.
 type RLReg = '[Queue "arbiter_ratelimit_test" RLPayload]
@@ -104,7 +98,7 @@ rlPolicy = tokenBucket "rl" 3 2
 rlKey :: Text -> RateLimitKey
 rlKey suffix = RateLimitKey {rlkPrefix = "rl", rlkSuffix = suffix}
 
-instance HasRateLimit RLPayload where
+instance QueuePayload RLPayload where
   rateLimitFor = limitBy rlPolicy rlTenant
   rateLimitCost = rlCost
 
@@ -190,9 +184,24 @@ rateLimitSpec runM = do
                 RateLimitPolicyUpdate
                   { patchMaxTokens = Just Nothing
                   , patchRefillAmount = Just Nothing
-                  , patchInterval = Nothing
+                  , patchInterval = Just Nothing
                   }
             )
+      -- Run an action with no refill. A denied job waits at least @interval@ seconds.
+      withoutRefill env interval action =
+        flip finally (clearOverride env) $ do
+          void $
+            runM
+              env
+              ( Admin.updateRateLimitPolicyOverrides
+                  "rl"
+                  RateLimitPolicyUpdate
+                    { patchMaxTokens = Nothing
+                    , patchRefillAmount = Just (Just 0)
+                    , patchInterval = Just (Just interval)
+                    }
+              )
+          action
 
   it "admits up to the bucket size and defers the rest" $ \env -> do
     enqueue env (replicate 10 (job "burst"))
@@ -215,52 +224,58 @@ rateLimitSpec runM = do
     kept <- claim env
     length kept `shouldBe` 6
 
-  it "skips a throttled key's fresh jobs at claim time" $ \env -> do
-    enqueue env (replicate 10 (job "claimskip"))
-    admitted <- claim env
-    length admitted `shouldBe` 3
-    -- A drained key's fresh jobs are deferred at claim.
-    enqueue env (replicate 3 (job "claimskip"))
-    stats <- runM env (Admin.getQueueStats @RLPayload)
-    Admin.readyJobs stats `shouldBe` 0
-    Admin.blockedJobs stats `shouldBe` 3
-    skipped <- claim env
-    length skipped `shouldBe` 0
+  it "skips a throttled key's fresh jobs at claim time" $ \env ->
+    withoutRefill env 3600 $ do
+      enqueue env (replicate 10 (job "claimskip"))
+      admitted <- claim env
+      length admitted `shouldBe` 3
+      -- A drained key's fresh jobs are deferred at claim.
+      enqueue env (replicate 3 (job "claimskip"))
+      stats <- runM env (Admin.getQueueStats @RLPayload)
+      Admin.readyJobs stats `shouldBe` 0
+      Admin.blockedJobs stats `shouldBe` 3
+      skipped <- claim env
+      length skipped `shouldBe` 0
 
-  it "moves the claim token when a defer parks a lapsed claim's row" $ \env -> do
-    enqueue env [job "defertoken"]
-    [held] <- claim env
-    enqueue env (replicate 2 (job "defertoken"))
-    drained <- claim env
-    length drained `shouldBe` 2
-    void (runM env (HL.setVisibilityTimeout 0 held))
-    parked <- claim env
-    parked `shouldSatisfy` null
-    runM env (HL.setVisibilityTimeoutBatch 120 [held])
-      >>= (`shouldBe` [HL.JobReclaimed (primaryKey held) (claimSeq held) (claimSeq held + 1)])
+  it "moves the claim token when a defer parks a lapsed claim's row" $ \env ->
+    withoutRefill env 3600 $ do
+      enqueue env [job "defertoken"]
+      [held] <- claim env
+      enqueue env (replicate 2 (job "defertoken"))
+      drained <- claim env
+      length drained `shouldBe` 2
+      void (runM env (HL.setVisibilityTimeout 0 held))
+      parked <- claim env
+      parked `shouldSatisfy` null
+      runM env (HL.setVisibilityTimeoutBatch 120 [held])
+        >>= (`shouldBe` [HL.JobReclaimed (primaryKey held) (claimSeq held) (claimSeq held + 1)])
 
   it "refills over time" $ \env -> do
-    enqueue env (replicate 3 (job "refill"))
-    first <- claim env
-    length first `shouldBe` 3
-    enqueue env (replicate 3 (job "refill"))
-    emptied <- claim env
-    length emptied `shouldBe` 0
+    withoutRefill env 2 $ do
+      enqueue env (replicate 3 (job "refill"))
+      first <- claim env
+      length first `shouldBe` 3
+      enqueue env (replicate 3 (job "refill"))
+      emptied <- claim env
+      length emptied `shouldBe` 0
     fastForward env 3
     refilled <- claim env
     length refilled `shouldBe` 3
 
-  it "refills at the policy rate, partially (not all-or-nothing)" $ \env -> do
-    -- rl refills 1.5 tokens/sec. Backdating last_refill by 1s accrues about 1.5
-    -- tokens, which admits exactly one cost-1 job. The 0.5-token margin absorbs
-    -- the real time between backdate and claim.
-    enqueue env (replicate 3 (job "refilldet"))
-    drained <- claim env
-    length drained `shouldBe` 3
-    fastForward env 1
-    enqueue env (replicate 3 (job "refilldet"))
-    refilled <- claim env
-    length refilled `shouldBe` 1
+  it "refills at the policy rate, partially (not all-or-nothing)" $ \env ->
+    -- The override refills 0.005 tokens/sec. Backdating last_refill by 300s accrues
+    -- about 1.5 tokens, which admits exactly one cost-1 job. The 0.5-token margin
+    -- absorbs 100s of real time.
+    flip finally (clearOverride env) $ do
+      setOverride env 3 0.01
+      enqueue env (replicate 3 (job "refilldet"))
+      drained <- claim env
+      length drained `shouldBe` 3
+      deleteJobs env
+      fastForward env 300
+      enqueue env (replicate 3 (job "refilldet"))
+      refilled <- claim env
+      length refilled `shouldBe` 1
 
   it "caps accrued refill at the bucket max" $ \env -> do
     -- Backdating 10s accrues 15 tokens. The bucket max caps it at 3.
@@ -277,25 +292,27 @@ rateLimitSpec runM = do
     length kept `shouldBe` 3
 
   it "stalls a throttled group behind its head" $ \env -> do
-    enqueue env (replicate 3 (job "g-stall"))
-    _ <- claim env
-    enqueue env [groupedJob "stallgrp" "g-stall", groupedJob "stallgrp" "g-stall"]
-    firstClaim <- claim env
-    length firstClaim `shouldBe` 0
-    stalled <- claim env
-    length stalled `shouldBe` 0
+    withoutRefill env 2 $ do
+      enqueue env (replicate 3 (job "g-stall"))
+      _ <- claim env
+      enqueue env [groupedJob "stallgrp" "g-stall", groupedJob "stallgrp" "g-stall"]
+      firstClaim <- claim env
+      length firstClaim `shouldBe` 0
+      stalled <- claim env
+      length stalled `shouldBe` 0
     fastForward env 3
     resumed <- claim env
     length resumed `shouldBe` 1
 
   it "stalls a mixed-key group on its head" $ \env -> do
-    enqueue env (replicate 3 (job "mk-head"))
-    _ <- claim env
-    enqueue env [groupedJob "mixed" "mk-head", groupedJob "mixed" "mk-sib"]
-    firstClaim <- claim env
-    length firstClaim `shouldBe` 0
-    stalled <- claim env
-    length stalled `shouldBe` 0
+    withoutRefill env 2 $ do
+      enqueue env (replicate 3 (job "mk-head"))
+      _ <- claim env
+      enqueue env [groupedJob "mixed" "mk-head", groupedJob "mixed" "mk-sib"]
+      firstClaim <- claim env
+      length firstClaim `shouldBe` 0
+      stalled <- claim env
+      length stalled `shouldBe` 0
     fastForward env 3
     resumed <- claim env
     case resumed of
@@ -303,14 +320,15 @@ rateLimitSpec runM = do
       _ -> expectationFailure ("expected exactly the head, got " <> show (length resumed))
 
   it "does not spend a grouped job's attempt when throttled" $ \env -> do
-    -- A throttled grouped job is deferred at claim with no attempt charged. It
-    -- runs on its first attempt.
-    enqueue env (replicate 3 (job "gb"))
-    drained <- claim env
-    length drained `shouldBe` 3
-    enqueue env [groupedJob "gbgrp" "gb"]
-    throttled <- claim env
-    length throttled `shouldBe` 0
+    withoutRefill env 2 $ do
+      -- A throttled grouped job is deferred at claim with no attempt charged. It
+      -- runs on its first attempt.
+      enqueue env (replicate 3 (job "gb"))
+      drained <- claim env
+      length drained `shouldBe` 3
+      enqueue env [groupedJob "gbgrp" "gb"]
+      throttled <- claim env
+      length throttled `shouldBe` 0
     fastForward env 3
     resumed <- claim env
     case resumed of
@@ -325,13 +343,14 @@ rateLimitSpec runM = do
     map (rlTenant . payload) (concatMap NE.toList batches) `shouldBe` ["bk-head", "bk-sib"]
 
   it "stalls a throttled grouped head over a fresh-key sibling in batched mode" $ \env -> do
-    -- Drain the head's key. A batched claim of a mixed-key group defers the whole
-    -- batch on its throttled head.
-    enqueue env (replicate 3 (job "bh-head"))
-    _ <- claim env
-    enqueue env [groupedJob "bgrp" "bh-head", groupedJob "bgrp" "bh-sib"]
-    stalled <- runM env (HL.claimNextVisibleJobsBatched 5 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
-    concatMap NE.toList stalled `shouldSatisfy` null
+    withoutRefill env 2 $ do
+      -- Drain the head's key. A batched claim of a mixed-key group defers the whole
+      -- batch on its throttled head.
+      enqueue env (replicate 3 (job "bh-head"))
+      _ <- claim env
+      enqueue env [groupedJob "bgrp" "bh-head", groupedJob "bgrp" "bh-sib"]
+      stalled <- runM env (HL.claimNextVisibleJobsBatched 5 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
+      concatMap NE.toList stalled `shouldSatisfy` null
     fastForward env 3
     resumed <- runM env (HL.claimNextVisibleJobsBatched 5 100 60)
     map (rlTenant . payload) (concatMap NE.toList resumed) `shouldBe` ["bh-head", "bh-sib"]
@@ -345,57 +364,62 @@ rateLimitSpec runM = do
     second <- claim env
     length second `shouldBe` 3
 
-  it "keeps a throttled head stalled after a granted batch-mate is acked" $ \env -> do
-    -- Drain the shared key to one token. A batch grants the head and throttles
-    -- its sibling. Acking the granted head keeps the group's in-flight marker.
-    enqueue env (replicate 2 (job "ov"))
-    _ <- claim env
-    enqueue env [groupedJob "ovgrp" "ov", groupedJob "ovgrp" "ov", groupedJob "ovgrp" "ov-free"]
-    batches <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
-    let granted = concatMap NE.toList batches
-    map (rlTenant . payload) granted `shouldBe` ["ov"]
-    _ <- runM env (HL.ackJobsBatch granted)
-    -- The fresh-key sibling is never handed out ahead of the throttled head.
-    overtaken <- claim env
-    map (rlTenant . payload) overtaken `shouldSatisfy` notElem "ov-free"
+  it "keeps a throttled head stalled after a granted batch-mate is acked" $ \env ->
+    withoutRefill env 3600 $ do
+      -- Drain the shared key to one token. A batch grants the head and throttles
+      -- its sibling. Acking the granted head keeps the group's in-flight marker.
+      enqueue env (replicate 2 (job "ov"))
+      _ <- claim env
+      enqueue env [groupedJob "ovgrp" "ov", groupedJob "ovgrp" "ov", groupedJob "ovgrp" "ov-free"]
+      batches <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
+      let granted = concatMap NE.toList batches
+      map (rlTenant . payload) granted `shouldBe` ["ov"]
+      _ <- runM env (HL.ackJobsBatch granted)
+      -- The fresh-key sibling is never handed out ahead of the throttled head.
+      overtaken <- claim env
+      map (rlTenant . payload) overtaken `shouldSatisfy` notElem "ov-free"
 
-  it "keeps a throttled survivor stalled when a sibling is dedup-moved to another group" $ \env -> do
-    -- Both grouped "ov" jobs throttle on a drained key. Dedup-replacing one of them
-    -- into another group recomputes the old group's in-flight marker from the
-    -- throttled survivor.
-    enqueue env (replicate 3 (job "ov"))
-    _ <- claim env
-    let mover = setDedupKey (Just (ReplaceDuplicate "mover-key")) $ groupedJob "ovgrp" "ov"
-    enqueue env [groupedJob "ovgrp" "ov", mover, groupedJob "ovgrp" "ov-free"]
-    batches <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
-    length (concatMap NE.toList batches) `shouldBe` 0
-    enqueue env [setDedupKey (Just (ReplaceDuplicate "mover-key")) $ groupedJob "othergrp" "ov"]
-    overtaken <- claim env
-    map (rlTenant . payload) overtaken `shouldSatisfy` notElem "ov-free"
+  it "keeps a throttled survivor stalled when a sibling is dedup-moved to another group" $ \env ->
+    withoutRefill env 3600 $ do
+      -- Both grouped "ov" jobs throttle on a drained key. Dedup-replacing one of them
+      -- into another group recomputes the old group's in-flight marker from the
+      -- throttled survivor.
+      enqueue env (replicate 3 (job "ov"))
+      _ <- claim env
+      let mover = setDedupKey (Just (ReplaceDuplicate "mover-key")) $ groupedJob "ovgrp" "ov"
+      enqueue env [groupedJob "ovgrp" "ov", mover, groupedJob "ovgrp" "ov-free"]
+      batches <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
+      length (concatMap NE.toList batches) `shouldBe` 0
+      enqueue env [setDedupKey (Just (ReplaceDuplicate "mover-key")) $ groupedJob "othergrp" "ov"]
+      overtaken <- claim env
+      map (rlTenant . payload) overtaken `shouldSatisfy` notElem "ov-free"
 
   it "defers the over-budget jobs with a future wake" $ \env -> do
-    -- Five jobs share a key with bucket size 3. The claim admits 3 and parks the
-    -- rest with a future wake.
-    enqueue env (replicate 5 (job "throttlecb"))
-    kept <- claim env
-    length kept `shouldBe` 3
-    again <- claim env
-    length again `shouldBe` 0
+    withoutRefill env 2 $ do
+      -- Five jobs share a key with bucket size 3. The claim admits 3 and parks the
+      -- rest with a future wake.
+      enqueue env (replicate 5 (job "throttlecb"))
+      kept <- claim env
+      length kept `shouldBe` 3
+      again <- claim env
+      length again `shouldBe` 0
     fastForward env 3
     woken <- claim env
     length woken `shouldBe` 2
 
-  it "reports a throttle-deferred job as throttled status" $ \env -> do
-    enqueue env (replicate 5 (job "statuskey"))
-    _ <- claim env
-    throttled <- runM env (Admin.countJobsFiltered @RLPayload [Admin.FilterStatus Throttled])
-    throttled `shouldBe` 2
+  it "reports a throttle-deferred job as throttled status" $ \env ->
+    withoutRefill env 3600 $ do
+      enqueue env (replicate 5 (job "statuskey"))
+      _ <- claim env
+      throttled <- runM env (Admin.countJobsFiltered @RLPayload [Admin.FilterStatus Throttled])
+      throttled `shouldBe` 2
 
-  it "names the queues that hold a policy's throttled jobs" $ \env -> do
-    enqueue env (replicate 5 (job "holder"))
-    _ <- claim env
-    policyView <- runM env (Admin.getRateLimitPolicy "rl")
-    fmap throttledQueues policyView `shouldBe` Just [rateLimitTable]
+  it "names the queues that hold a policy's throttled jobs" $ \env ->
+    withoutRefill env 3600 $ do
+      enqueue env (replicate 5 (job "holder"))
+      _ <- claim env
+      policyView <- runM env (Admin.getRateLimitPolicy "rl")
+      fmap throttledQueues policyView `shouldBe` Just [rateLimitTable]
 
   it "spends a job's full cost" $ \env -> do
     -- The bucket holds 3. Of two cost-2 jobs only the first fits.
@@ -483,12 +507,13 @@ rateLimitSpec runM = do
     afterReset <- claim env
     length afterReset `shouldBe` 3
 
-  it "a top-up wakes only its own key's deferred jobs" $ \env -> do
-    enqueue env (replicate 5 (job "wake-a") <> replicate 5 (job "wake-b"))
-    admitted <- claim env
-    length admitted `shouldBe` 6
-    void $ runM env (HL.addRateLimitTokens (rlKey "wake-a") 3)
-    runM env (Admin.countJobsFiltered @RLPayload [Admin.FilterStatus Throttled]) `shouldReturn` 2
+  it "a top-up wakes only its own key's deferred jobs" $ \env ->
+    withoutRefill env 3600 $ do
+      enqueue env (replicate 5 (job "wake-a") <> replicate 5 (job "wake-b"))
+      admitted <- claim env
+      length admitted `shouldBe` 6
+      void $ runM env (HL.addRateLimitTokens (rlKey "wake-a") 3)
+      runM env (Admin.countJobsFiltered @RLPayload [Admin.FilterStatus Throttled]) `shouldReturn` 2
 
   it "a reset refills only its own policy's buckets" $ \env -> do
     flip finally (clearOverride env) $ do
@@ -542,15 +567,16 @@ rateLimitSpec runM = do
           Nothing -> expectationFailure "job did not reach the DLQ"
       _ -> expectationFailure ("expected exactly one claimed job, got " <> show (length claimed))
 
-  it "does not prune a drained bucket" $ \env -> do
-    -- A drained bucket is not full. Pruning leaves it in place.
-    enqueue env (replicate 3 (job "pd"))
-    drained <- claim env
-    length drained `shouldBe` 3
-    _ <- runM env (Admin.pruneRateLimitBuckets 0)
-    enqueue env (replicate 3 (job "pd"))
-    again <- claim env
-    length again `shouldBe` 0
+  it "does not prune a drained bucket" $ \env ->
+    withoutRefill env 3600 $ do
+      -- A drained bucket is not full. Pruning leaves it in place.
+      enqueue env (replicate 3 (job "pd"))
+      drained <- claim env
+      length drained `shouldBe` 3
+      _ <- runM env (Admin.pruneRateLimitBuckets 0)
+      enqueue env (replicate 3 (job "pd"))
+      again <- claim env
+      length again `shouldBe` 0
 
   it "prunes a full bucket without creating a burst" $ \env -> do
     enqueue env (replicate 3 (job "pf"))
@@ -562,11 +588,12 @@ rateLimitSpec runM = do
     kept <- claim env
     length kept `shouldBe` 3
 
-  it "never over-admits one key under concurrent claiming" $ \env -> do
-    -- Many workers claim the same key at once. Exactly the bucket size is admitted.
-    enqueue env (replicate 60 (job "conc"))
-    results <- mapConcurrently (const (claim env)) [1 .. 10 :: Int]
-    length (concat results) `shouldBe` 3
+  it "never over-admits one key under concurrent claiming" $ \env ->
+    withoutRefill env 3600 $ do
+      -- Many workers claim the same key at once. Exactly the bucket size is admitted.
+      enqueue env (replicate 60 (job "conc"))
+      results <- mapConcurrently (const (claim env)) [1 .. 10 :: Int]
+      length (concat results) `shouldBe` 3
 
   it "never over-admits across many keys under concurrent claiming" $ \env -> do
     -- A zero refill freezes the buckets. The per-key drain is exact.
@@ -609,6 +636,7 @@ rateLimitSpec runM = do
       blocked <- claim env
       length blocked `shouldBe` 0
       clearOverride env
+      deleteJobs env
       enqueue env [job "resumed"]
       admitted <- claim env
       length admitted `shouldBe` 1

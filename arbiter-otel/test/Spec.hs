@@ -1,30 +1,26 @@
 {-# LANGUAGE DeriveAnyClass #-}
-{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The three signals against a real Postgres (ARBITER_TEST_CONN_STRING).
 module Main (main) where
 
-import Arbiter.Core.Concurrency.Spec (HasConcurrency)
-import Arbiter.Core.Cron (HasCron)
-import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Job.Archive (ArchiveJob (..))
 import Arbiter.Core.Job.DLQ (DLQJob (dlqPrimaryKey))
 import Arbiter.Core.Job.Id (DLQId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
-import Arbiter.Core.Job.Kind (HasKind)
+import Arbiter.Core.Job.Kind (constructorKinds)
 import Arbiter.Core.Job.Types
   ( CancelEvent (..)
   , ClaimEvent (..)
   , DeadLetterEvent (..)
-  , HasKind (..)
   , ObservabilityHooks (..)
   , SuccessEvent (..)
   , TraceContext (..)
   , UnavailableEvent (..)
   , defaultJob
   , defaultObservabilityHooks
+  , kindsFor
   , payload
   , setArchiveFor
   , setTraceContext
@@ -33,8 +29,8 @@ import Arbiter.Core.Job.Types
 import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.PoolConfig (PoolConfig (..))
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (Queue)
-import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Arbiter.Core.Trace
   ( ConsumeShape (..)
@@ -48,7 +44,7 @@ import Arbiter.Core.Trace
   , withPublishSpan
   )
 import Arbiter.Migrations (MigrationResult (..), defaultMigrationConfig, runMigrationsForRegistry)
-import Arbiter.RateLimit (HasRateLimit (..), RateLimitPolicy, limitBy, tokenBucket)
+import Arbiter.RateLimit (RateLimitPolicy, limitBy, tokenBucket)
 import Arbiter.Simple (SimpleDb, createSimpleEnv, runSimpleDb)
 import Arbiter.Test.Config (getTestConnectionString)
 import Arbiter.Test.Ids (jobKey)
@@ -81,7 +77,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Text.IO qualified as TIO
 import Data.Time (getCurrentTime)
-import GHC.Generics (Generic, Generically (..))
+import GHC.Generics (Generic)
 import OpenTelemetry.Attributes (Attributes, lookupAttributeByKey)
 import OpenTelemetry.Attributes.Key (AttributeKey)
 import OpenTelemetry.Context (empty, insertSpan)
@@ -133,17 +129,17 @@ import Arbiter.Otel.MetricNames qualified as Names
 newtype Greeting = Greeting Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasCron, HasRateLimit) via (Defaults Greeting)
-  deriving (HasKind) via (Generically Greeting)
+
+instance QueuePayload Greeting where
+  jobKinds = constructorKinds
 
 -- | A rate-limited payload. Its policy has no buckets until a claim seeds one.
 newtype Metered = Metered Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasCron) via (Defaults Metered)
-  deriving (HasKind) via (Generically Metered)
 
-instance HasRateLimit Metered where
+instance QueuePayload Metered where
+  jobKinds = constructorKinds
   rateLimitFor = limitBy meteredPolicy (\(Metered tenant) -> tenant)
   rateLimitCost = const 1
 

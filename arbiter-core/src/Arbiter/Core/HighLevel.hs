@@ -7,7 +7,6 @@ module Arbiter.Core.HighLevel
   ( -- * Constraint aliases
     QueueOperation
   , JobOperation
-  , RegistryAdmissionPolicies
 
     -- * Job operations
   , insertJob
@@ -104,11 +103,10 @@ import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
 import Arbiter.Core.Job.Insert (InsertResult)
 import Arbiter.Core.Job.Types
   ( ClaimSeq
-  , HasKind
   , JobId (..)
   , JobRead
   , JobWrite
-  , RegistryAdmissionPolicies
+  , QueuePayload
   , claimSeq
   , claimedBy
   , primaryKey
@@ -126,7 +124,7 @@ import Arbiter.Core.Trace (withPublishSpan)
 
 publishSpan
   :: forall payload m a
-   . (HasKind payload, KnownSymbol (TableForPayload payload (RegistryOf m)), MonadUnliftIO m)
+   . (KnownSymbol (TableForPayload payload (RegistryOf m)), MonadUnliftIO m, QueuePayload payload)
   => [JobWrite payload]
   -> m a
   -> m a
@@ -392,7 +390,12 @@ addRateLimitTokens
   -> m Int64
 addRateLimitTokens key amount =
   withDbTransaction $ onRegistry $ \schemaName queues ->
-    Ops.addRateLimitTokens schemaName key amount *> Ops.wakeThrottledJobsForKey schemaName queues key
+    -- A claim defers a job only under its bucket's lock, so an existing bucket is written
+    -- before the wake. An insert waits on a new bucket while it holds its group, so a missing
+    -- one is created after the wake has locked the groups.
+    Ops.addRateLimitTokens schemaName key amount
+      *> Ops.wakeThrottledJobsForKey schemaName queues key
+      <* Ops.seedRateLimitBucket schemaName key
 
 -- | Reset every bucket of a policy to full and wake its throttled jobs. Returns
 -- the number of buckets reset. A manual (0-refill) policy plus a cron calling this

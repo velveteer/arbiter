@@ -65,7 +65,8 @@ run 8080 $
 data EmailPayload = SendWelcome Text Text | SendReceipt Text Int
   deriving stock (Generic)
   deriving (ToJSON, FromJSON) via (Generically EmailPayload)
-  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasConcurrency, Arb.HasCron) via (Arb.Defaults EmailPayload)
+
+instance Arb.QueuePayload EmailPayload
 
 instance ToSchema EmailPayload
 ```

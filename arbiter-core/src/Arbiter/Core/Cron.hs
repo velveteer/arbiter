@@ -1,14 +1,14 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE DefaultSignatures #-}
 {-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE UndecidableInstances #-}
 
--- | Cron schedules. A payload type declares its queue's schedules with a 'HasCron'
--- instance. Migrations write the schedule rows, and a worker for the queue runs them.
+-- | Cron schedules. A payload type declares its queue's schedules in its
+-- 'Arbiter.Core.QueuePayload.QueuePayload' instance. Migrations write the schedule rows,
+-- and a worker for the queue runs them.
 --
 -- @
--- instance HasCron ReportPayload where
+-- instance QueuePayload ReportPayload where
 --   cronSchedules =
 --     [ schedule "nightly-report" "0 3 * * *" (\_kind tick -> defaultJob (GenerateReport tick))
 --     , schedule "market-open" "30 9 * * 1-5" (\_kind tick -> defaultJob (OpeningBell tick))
@@ -17,8 +17,7 @@
 -- @
 module Arbiter.Core.Cron
   ( -- * Schedules
-    HasCron (..)
-  , Cron
+    Cron
   , cronDeclaration
   , cronBuilder
   , schedule
@@ -31,9 +30,6 @@ module Arbiter.Core.Cron
   , setBackfill
   , startDisabled
   , OverlapPolicy (..)
-
-    -- * Registry
-  , RegistryCronSchedules (..)
   , CronDeclaration (..)
   ) where
 
@@ -48,13 +44,10 @@ import Data.Time (NominalDiffTime, UTCTime)
 import Data.Time.Zones.All (TZLabel, toTZName)
 import Data.Type.Bool (If)
 import GHC.Generics (Generic)
-import GHC.TypeError (ErrorMessage (..), Unsatisfiable, unsatisfiable)
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 
 import Arbiter.Core.Cron.Spec (CronDeclaration (..), OverlapPolicy (..))
-import Arbiter.Core.Defaults (Defaults)
-import Arbiter.Core.Job.Types (JobWrite)
-import Arbiter.Core.QueueRegistry (JobPayloadRegistry, SpecName, SpecPayload)
+import Arbiter.Core.Job.Types.Internal (JobWrite)
 
 -- | Whether a tick is for the current minute or a replay of a past minute.
 data TickKind
@@ -130,32 +123,3 @@ startDisabled = declare (\decl -> decl {declaredEnabled = False})
 
 declare :: (CronDeclaration -> CronDeclaration) -> Cron payload -> Cron payload
 declare change cron = cron {cronDeclaration = change (cronDeclaration cron)}
-
--- | A payload type's cron schedules. Every registry payload needs an instance. Write
--- it in the payload type's module, or derive one with no schedules through
--- 'Arbiter.Core.Defaults.Defaults'.
-class HasCron payload where
-  -- | The schedules a worker for the payload's queue runs.
-  cronSchedules :: [Cron payload]
-  default cronSchedules
-    :: (Unsatisfiable ('Text "Write cronSchedules or derive HasCron through Defaults")) => [Cron payload]
-  cronSchedules = unsatisfiable
-
-instance HasCron (Defaults payload) where
-  cronSchedules = []
-
--- | Every cron schedule a registry's payloads declare, with its queue.
-class RegistryCronSchedules (registry :: JobPayloadRegistry) where
-  -- | Each schedule's queue and declaration, in registry order.
-  registryCronSchedules :: [(Text, CronDeclaration)]
-
-instance RegistryCronSchedules '[] where
-  registryCronSchedules = []
-
-instance
-  (HasCron (SpecPayload spec), KnownSymbol (SpecName spec), RegistryCronSchedules rest)
-  => RegistryCronSchedules (spec ': rest)
-  where
-  registryCronSchedules =
-    [(T.pack (symbolVal (Proxy @(SpecName spec))), cronDeclaration cron) | cron <- cronSchedules @(SpecPayload spec)]
-      <> registryCronSchedules @rest

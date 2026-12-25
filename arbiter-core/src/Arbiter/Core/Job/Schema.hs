@@ -91,6 +91,7 @@ module Arbiter.Core.Job.Schema
     -- * Maintenance trigger SQL
   , maintenanceFunctionNames
   , createMaintenanceTriggersSQL
+  , dropTriggerSQL
   , statementTriggerSQL
   ) where
 
@@ -582,32 +583,42 @@ maintenanceFunctionNames schemaName baseName =
   where
     func suffix = qualifiedName schemaName (baseName <> suffix)
 
--- | One statement-level AFTER trigger. Drops then recreates, wiring the
--- @\<baseName\>\<suffix\>@ function over @tbl@ with the given event and REFERENCING clause.
-statementTriggerSQL :: SchemaName -> Text -> Text -> Text -> Text -> Text -> Text
-statementTriggerSQL schemaName tbl baseName suffix event referencing =
-  let func = qualifiedName schemaName (baseName <> suffix)
-      trig = quoteIdentifier (baseName <> suffix)
+-- | One statement-level AFTER trigger. Drops then recreates @\<triggerBase\>\<suffix\>@,
+-- wiring the @\<functionBase\>\<suffix\>@ function over @tbl@ with the given event and
+-- REFERENCING clause.
+--
+-- PostgreSQL fires the triggers of an event in name order. The names must sort as the locks
+-- do: group summaries, then count rows, then buckets.
+statementTriggerSQL :: SchemaName -> Text -> Text -> Text -> Text -> Text -> Text -> Text
+statementTriggerSQL schemaName tbl triggerBase functionBase suffix event referencing =
+  let func = qualifiedName schemaName (functionBase <> suffix)
+      trig = quoteIdentifier (triggerBase <> suffix)
    in T.intercalate
         "\n"
-        [ "DROP TRIGGER IF EXISTS " <> trig <> " ON " <> tbl <> ";"
+        [ dropTriggerSQL tbl (triggerBase <> suffix)
         , "CREATE TRIGGER " <> trig
         , "AFTER " <> event <> " ON " <> tbl
         , "REFERENCING " <> referencing
         , "FOR EACH STATEMENT EXECUTE FUNCTION " <> func <> "();"
         ]
 
+-- | Drop a trigger if it exists.
+dropTriggerSQL :: Text -> Text -> Text
+dropTriggerSQL tbl name = "DROP TRIGGER IF EXISTS " <> quoteIdentifier name <> " ON " <> tbl <> ";"
+
 -- | The 3 statement-level AFTER triggers (insert\/delete\/update) wiring a table's
--- maintenance functions, named @\<baseName\>_{insert,delete,update}@.
-createMaintenanceTriggersSQL :: SchemaName -> Text -> Text -> Text
-createMaintenanceTriggersSQL schemaName tbl baseName =
+-- maintenance functions, named @\<triggerBase\>_{insert,delete,update}@.
+createMaintenanceTriggersSQL :: SchemaName -> Text -> Text -> Text -> Text
+createMaintenanceTriggersSQL schemaName tbl triggerBase functionBase =
   T.intercalate
     "\n\n"
-    [ statementTriggerSQL schemaName tbl baseName "_insert" "INSERT" "NEW TABLE AS new_table"
-    , statementTriggerSQL schemaName tbl baseName "_delete" "DELETE" "OLD TABLE AS old_table"
-    , statementTriggerSQL schemaName tbl baseName "_update" "UPDATE" "OLD TABLE AS old_table NEW TABLE AS new_table"
+    [ trigger "_insert" "INSERT" "NEW TABLE AS new_table"
+    , trigger "_delete" "DELETE" "OLD TABLE AS old_table"
+    , trigger "_update" "UPDATE" "OLD TABLE AS old_table NEW TABLE AS new_table"
     ]
     <> "\n"
+  where
+    trigger = statementTriggerSQL schemaName tbl triggerBase functionBase
 
 -- | SQL for the per-table NOTIFY function, fired once per insert statement.
 -- A statement that inserted nothing notifies nothing. Channel name is quoted as

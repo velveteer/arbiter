@@ -10,7 +10,7 @@ REST API for managing and monitoring Arbiter job queues, built on Servant.
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 
-import Arbiter.Core (Defaults (..), HasConcurrency, HasCron, HasKind, HasRateLimit)
+import Arbiter.Core (QueuePayload (..))
 import Arbiter.Servant (Queue, createArbiterServer, runArbiterAPI)
 import Arbiter.Simple (createSimpleEnv, runSimpleDb)
 import Data.Aeson (FromJSON, ToJSON)
@@ -22,7 +22,8 @@ import GHC.Generics (Generic, Generically (..))
 data EmailPayload = SendEmail {to :: Text, subject :: Text, body :: Text}
   deriving stock (Generic)
   deriving (FromJSON, ToJSON) via (Generically EmailPayload)
-  deriving (HasKind, HasRateLimit, HasConcurrency, HasCron) via (Defaults EmailPayload)
+
+instance QueuePayload EmailPayload
 
 type AppRegistry = '[Queue "email_queue" EmailPayload]
 

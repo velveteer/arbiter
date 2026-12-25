@@ -561,11 +561,14 @@ scheduledDueGuard
   -> IO ()
   -> IO ()
 scheduledDueGuard run reset = do
-  reset
-  void (run (mkInsert @sm id (Just "sched-g") (Just 1) 0 Nothing))
-  void (run (mkInsert @sm id Nothing (Just 1) 0 Nothing))
+  let insertScheduled delay = do
+        reset
+        void (run (mkInsert @sm id (Just "sched-g") (Just delay) 0 Nothing))
+        void (run (mkInsert @sm id Nothing (Just delay) 0 Nothing))
+  insertScheduled 3600
   early <- run (HL.claimNextVisibleJobs 5 60 :: sm [JobRead SMPayload])
   length early `shouldBe` 0
+  insertScheduled 1
   threadDelay pastScheduleMicros
   due <- run (HL.claimNextVisibleJobs 5 60 :: sm [JobRead SMPayload])
   length due `shouldBe` 2

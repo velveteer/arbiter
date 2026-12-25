@@ -55,15 +55,20 @@ extra-deps:
 **Shared** - the payload and the registry, imported by both sides:
 
 ```haskell
-import Arbiter.Core (Defaults (..), HasConcurrency, HasCron, HasKind, HasRateLimit)
+{-# LANGUAGE DataKinds, DerivingVia #-}
+
+import Arbiter.Core (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (Queue)
+import Data.Aeson (FromJSON, ToJSON)
+import Data.Text (Text)
 import GHC.Generics (Generic, Generically (..))
 
--- Each payload derives the feature classes it does not use through Defaults (DerivingVia)
 data EmailPayload = SendWelcome Text Text
   deriving stock (Eq, Show, Generic)
   deriving (ToJSON, FromJSON) via (Generically EmailPayload)
-  deriving (HasKind, HasRateLimit, HasConcurrency, HasCron) via (Defaults EmailPayload)
+
+-- Rate limits, concurrency caps, kinds and cron schedules are optional methods
+instance QueuePayload EmailPayload
 
 -- Each queue table maps to one payload type, checked at compile time.
 type AppRegistry = '[ Queue "email_queue" EmailPayload ]

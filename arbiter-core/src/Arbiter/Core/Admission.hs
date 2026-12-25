@@ -1,7 +1,5 @@
-{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
-{-# LANGUAGE UndecidableInstances #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
 -- | Internal to the arbiter packages. Not covered by the PVP.
@@ -22,12 +20,6 @@ module Arbiter.Core.Admission
   , selectNone
   , selectBy
 
-    -- * Registry reflection
-  , CollectFor (..)
-  , RegistryPolicies (..)
-  , registryPolicies
-  , registryPolicyTables
-
     -- * SQL fragments
   , effectivePolicyCol
   , excludedAssignment
@@ -36,15 +28,10 @@ module Arbiter.Core.Admission
 
 import Data.Aeson (Value, object, withObject, (.:), (.=))
 import Data.Aeson.Types (Parser)
-import Data.Proxy (Proxy (..))
-import Data.Set (Set)
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import GHC.TypeLits (KnownSymbol, symbolVal)
 import NeatInterpolation (text)
 
-import Arbiter.Core.QueueRegistry (JobPayloadRegistry, SpecName, SpecPayload)
 import Arbiter.Core.Selector (Selector, field, usePolicy)
 
 -- ---------------------------------------------------------------------------
@@ -113,38 +100,3 @@ policyUpsertSQL policiesTable prefixLit defaults =
       values = T.intercalate ", " (map snd defaults)
       setClause = T.intercalate ", " (map (excludedAssignment . fst) defaults)
    in [text|INSERT INTO ${policiesTable} (prefix_id, ${names}) VALUES (${prefixLit}, ${values}) ON CONFLICT (prefix_id) DO UPDATE SET ${setClause};|]
-
--- ---------------------------------------------------------------------------
--- Registry reflection
--- ---------------------------------------------------------------------------
-
--- | The policies of kind @p@ a single payload's selector can reach. Each feature
--- provides an instance from its t'Arbiter.RateLimit.HasRateLimit' \/
--- t'Arbiter.Concurrency.HasConcurrency' selector.
-class CollectFor payload p where
-  -- | The policies the payload's selector can reach.
-  collectFor :: Set p
-
--- | Each registry table's policies of kind @p@, in registry order.
-class RegistryPolicies (registry :: JobPayloadRegistry) p where
-  -- | Each table name paired with the policies its payload can reach.
-  registryTablePolicies :: [(Text, Set p)]
-
-instance RegistryPolicies '[] p where
-  registryTablePolicies = []
-
-instance
-  (CollectFor (SpecPayload spec) p, KnownSymbol (SpecName spec), RegistryPolicies rest p)
-  => RegistryPolicies (spec ': rest) p
-  where
-  registryTablePolicies =
-    (T.pack (symbolVal (Proxy @(SpecName spec))), collectFor @(SpecPayload spec) @p)
-      : registryTablePolicies @rest @p
-
--- | Every policy of kind @p@ declared across a registry's payloads.
-registryPolicies :: forall registry p. (Ord p, RegistryPolicies registry p) => Set p
-registryPolicies = Set.unions (map snd (registryTablePolicies @registry @p))
-
--- | Each registry table paired with whether its payload declares any policy of kind @p@.
-registryPolicyTables :: forall registry p. (RegistryPolicies registry p) => [(Text, Bool)]
-registryPolicyTables = map (fmap (not . Set.null)) (registryTablePolicies @registry @p)

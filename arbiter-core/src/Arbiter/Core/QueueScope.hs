@@ -18,14 +18,14 @@ import Data.Text qualified as T
 import GHC.TypeLits (ErrorMessage (..), KnownSymbol, TypeError, symbolVal)
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobPayload, JobRead)
+import Arbiter.Core.Job.Types (JobRead, QueuePayload)
 import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.QueueRegistry (RegistryTables (..), Resolved, TableForPayload)
 
 -- | Constraints for queue operations (requires table name lookup from registry).
 type QueueOperation m payload =
-  ( JobPayload payload
+  ( QueuePayload payload
   , Resolved (TypeError (NotArbiterMonad m)) (RegistryOf m)
   , KnownSymbol (TableForPayload payload (RegistryOf m))
   , MonadArbiter m
@@ -38,7 +38,7 @@ type NotArbiterMonad m =
     ':$$: 'Text "Run it in a backend's monad, through runSimpleDb, runHasqlDb, runOrvilleDb or inTransaction."
 
 -- | Constraints for job operations (table name stored in job).
-type JobOperation m payload = (JobPayload payload, MonadArbiter m)
+type JobOperation m payload = (MonadArbiter m, QueuePayload payload)
 
 -- | The table name @payload@'s entry in this monad's registry declares.
 queueTable :: forall payload m. (KnownSymbol (TableForPayload payload (RegistryOf m))) => Text

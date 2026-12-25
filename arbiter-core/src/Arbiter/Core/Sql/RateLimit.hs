@@ -8,6 +8,7 @@
 module Arbiter.Core.Sql.RateLimit
   ( defaultThrottleWaitSeconds
   , addRateLimitTokensSQL
+  , seedRateLimitBucketSQL
   , pruneRateLimitBucketsSQL
   , resetRateLimitBucketsSQL
   , wakeThrottledJobsSQL
@@ -42,36 +43,39 @@ import Arbiter.Core.SqlLiterals (textLiteral)
 defaultThrottleWaitSeconds :: Double
 defaultThrottleWaitSeconds = 0.5
 
--- | Add @amount@ to a key's bucket, clamped to @[0, max]@, seeding an absent bucket at
--- full. A no-op without a policy.
+-- | Add @amount@ to a key's bucket, clamped to @[0, max]@. A no-op without a bucket or a
+-- policy.
 addRateLimitTokensSQL :: SchemaName -> Text -> Text -> Double -> Query ()
 addRateLimitTokensSQL schemaName prefix key amount =
   let buckets = arbiterRateLimitsTable schemaName
       policies = arbiterRateLimitPoliciesTable schemaName
-      effMax = effectivePolicyCol "policy" "max_tokens"
-      effRefill = effectivePolicyCol "policy" "refill_amount"
-      effInterval = effectivePolicyCol "policy" "interval"
       refilled =
         refilledExpr
-          "(SELECT max_tokens FROM pol)"
-          "bucket.tokens + (SELECT amt FROM input)"
+          (effectivePolicyCol "policy" "max_tokens")
+          "bucket.tokens + input.amount"
           "bucket.last_refill"
-          "(SELECT refill_amount FROM pol)"
-          "(SELECT refill_interval FROM pol)"
+          (effectivePolicyCol "policy" "refill_amount")
+          (effectivePolicyCol "policy" "interval")
    in [sql|
-        WITH input AS (
-          SELECT #{key :: CText}::text AS key, #{prefix :: CText}::text AS prefix, #{amount :: CFloat8}::float8 AS amt
-        ),
-        pol AS (
-          SELECT ${effMax} AS max_tokens, ${effRefill} AS refill_amount, ${effInterval} AS refill_interval
-          FROM ${policies} policy WHERE policy.prefix_id = (SELECT prefix FROM input)
-        )
-        INSERT INTO ${buckets} AS bucket (rate_limit_key, policy_prefix, tokens, last_refill)
-        SELECT (SELECT key FROM input), (SELECT prefix FROM input), (SELECT max_tokens FROM pol), NOW()
-        FROM pol
-        ON CONFLICT (rate_limit_key) DO UPDATE
-          SET tokens = GREATEST(0, ${refilled}),
-              last_refill = NOW()
+        WITH input AS (SELECT #{amount :: CFloat8}::float8 AS amount)
+        UPDATE ${buckets} bucket
+        SET tokens = GREATEST(0, ${refilled}), last_refill = NOW()
+        FROM ${policies} policy, input
+        WHERE policy.prefix_id = #{prefix :: CText} AND bucket.rate_limit_key = #{key :: CText}
+      |]
+
+-- | Create a key's bucket at full if it has none. A no-op without a policy.
+seedRateLimitBucketSQL :: SchemaName -> Text -> Text -> Query ()
+seedRateLimitBucketSQL schemaName prefix key =
+  let buckets = arbiterRateLimitsTable schemaName
+      policies = arbiterRateLimitPoliciesTable schemaName
+      effMax = effectivePolicyCol "policy" "max_tokens"
+   in [sql|
+        INSERT INTO ${buckets} (rate_limit_key, policy_prefix, tokens, last_refill)
+        SELECT #{key :: CText}, policy.prefix_id, ${effMax}, NOW()
+        FROM ${policies} policy
+        WHERE policy.prefix_id = #{prefix :: CText}
+        ON CONFLICT (rate_limit_key) DO NOTHING
       |]
 
 -- | Delete idle buckets that have refilled to max.

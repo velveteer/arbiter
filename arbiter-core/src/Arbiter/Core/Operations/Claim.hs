@@ -35,9 +35,8 @@ import Data.UUID.Types qualified as UUID
 import UnliftIO (tryAny)
 
 import Arbiter.Core.Codec (jobRowCodec)
-import Arbiter.Core.Concurrency.Spec (HasConcurrency, concurrencyFor)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobPayload, JobRead, StoredJob, groupKey)
+import Arbiter.Core.Job.Types (JobRead, StoredJob, groupKey)
 import Arbiter.Core.Job.Types qualified as JT
 import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
@@ -45,7 +44,7 @@ import Arbiter.Core.Operations.Ack (AckStatements (..), mkAckStatements)
 import Arbiter.Core.Operations.DLQ (moveToDLQ)
 import Arbiter.Core.Operations.Rows (decodeRow)
 import Arbiter.Core.Operations.Tree (TreeLocks (..))
-import Arbiter.Core.RateLimit.Spec (HasRateLimit, rateLimitFor)
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.Selector (usesAnyPolicy)
 import Arbiter.Core.Sql.Claim qualified as Claim
 import Arbiter.Core.Sql.Query qualified as Q
@@ -57,7 +56,7 @@ type RejectedRow payload = (StoredJob payload, Text)
 -- dead-letters the rejected rows with 'deadLetterRejected'.
 decodeClaimed
   :: forall payload
-   . (JobPayload payload)
+   . (QueuePayload payload)
   => [StoredJob Value]
   -> ([JobRead payload], [RejectedRow payload])
 decodeClaimed = swap . partitionEithers . map (decodeOne . coerce)
@@ -72,7 +71,7 @@ deadLetterRejected (row, err) = do
   moveToDLQ TakeLocks schemaName (JT.queueName row) err row
 
 -- | The 'Claim.ClaimAdmission' for this payload type.
-claimAdmissionFor :: forall payload. (HasConcurrency payload, HasRateLimit payload) => Claim.ClaimAdmission
+claimAdmissionFor :: forall payload. (QueuePayload payload) => Claim.ClaimAdmission
 claimAdmissionFor =
   Claim.ClaimAdmission
     { Claim.admitRateLimited = usesAnyPolicy (rateLimitFor @payload)
@@ -86,7 +85,7 @@ anonymousClaimant = UUID.fromWords 0xa4b17e40 0 0 1
 -- | Claim up to @maxJobs@ visible jobs, one per group. Stamps the anonymous claimant.
 claimNextVisibleJobs
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> Int
@@ -98,7 +97,7 @@ claimNextVisibleJobs schemaName tableName maxJobs timeout =
 -- | 'claimNextVisibleJobs' under a given worker id.
 claimNextVisibleJobsAs
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> Int
@@ -115,7 +114,7 @@ claimNextVisibleJobsAs schemaName tableName maxJobs timeout workerId =
 -- for 'deadLetterRejected'.
 claimJobsCached
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => JobStatements
   -> Int
   -> m ([JobRead payload], [RejectedRow payload])
@@ -136,7 +135,7 @@ deadLetterRest (jobs, rejected) = jobs <$ traverse_ (tryAny . deadLetterRejected
 -- Each batch is one group, or ungrouped jobs batched together. Stamps the anonymous claimant.
 claimNextVisibleJobsBatched
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> Int
@@ -152,7 +151,7 @@ claimNextVisibleJobsBatched schemaName tableName batchSize maxBatches timeout =
 -- | 'claimNextVisibleJobsBatched' over a pool's staged statements.
 claimJobsBatchedCached
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => JobStatements
   -> Int
   -> m ([NonEmpty (JobRead payload)], [RejectedRow payload])
@@ -184,7 +183,7 @@ data JobStatements = JobStatements
 -- | Assemble a pool's statements once. Batch size 1 is the single-job claim.
 mkJobStatements
   :: forall payload
-   . (JobPayload payload)
+   . (QueuePayload payload)
   => SchemaName
   -> TableName
   -> Int

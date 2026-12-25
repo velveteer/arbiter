@@ -8,18 +8,20 @@ syncPolicy :: ConcurrencyPolicy
 syncPolicy = concurrencyPolicy "tenant-sync" 2
 
 data SyncPayload = SyncPayload {tenantOf :: Text}
-  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasCron) via (Arb.Defaults SyncPayload)
+  deriving stock (Generic)
+  deriving (FromJSON, ToJSON) via (Generically SyncPayload)
 
-instance HasConcurrency SyncPayload where
+instance QueuePayload SyncPayload where
   concurrencyFor = concurrencyBy syncPolicy tenantOf
   -- or globalConcurrency, chooseWhen, concurrencyByCase
-
--- A payload with no cap derives HasConcurrency through Arb.Defaults
 
 -- The vendor reports new capacity. In a transactional handler this commits with the ack.
 void $ setConcurrencyLimit syncPolicy {cpLimit = seats}
 void $ clearConcurrencyLimit syncPolicy  -- back to the declared limit
 ```
+
+- Run migrations before you deploy a new or changed policy. A policy with no row does not limit its jobs.
+- A job stores its key when it is written. A new `concurrencyFor` does not change jobs already in the queue.
 
 ## A Limit from IO
 
@@ -31,16 +33,18 @@ exportPolicy :: ConcurrencyPolicy
 exportPolicy = concurrencyPolicy "vendor-export" 1  -- until the first refresh
 
 data ExportPayload = ExportPayload {exportId :: Text}
-  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasCron) via (Arb.Defaults ExportPayload)
+  deriving stock (Generic)
+  deriving (FromJSON, ToJSON) via (Generically ExportPayload)
 
-instance HasConcurrency ExportPayload where
+instance QueuePayload ExportPayload where
   concurrencyFor = globalConcurrency exportPolicy "all"
 
 -- Refresh the limit every 5 minutes
 data VendorJob = RefreshSeats
-  deriving (Arb.HasKind, Arb.HasRateLimit, Arb.HasConcurrency) via (Arb.Defaults VendorJob)
+  deriving stock (Generic)
+  deriving (FromJSON, ToJSON) via (Generically VendorJob)
 
-instance Arb.HasCron VendorJob where
+instance QueuePayload VendorJob where
   cronSchedules = [Arb.schedule "refresh-vendor-seats" "*/5 * * * *" (\_ _ -> Arb.defaultJob RefreshSeats)]
 
 refreshSeats :: Arb.JobHandler (ArbS.SimpleDb AppRegistry IO) VendorJob ()

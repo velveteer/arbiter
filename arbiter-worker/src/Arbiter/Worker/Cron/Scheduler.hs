@@ -55,7 +55,7 @@ import Arbiter.Worker.WorkerState (WorkerState (..), isShuttingDown)
 
 -- | Upsert the default expression, overlap, timezone and initial enabled flag of
 -- each 'CronJob' into the @cron_schedules@ table. Preserves user overrides. An
--- existing row keeps its enabled state. Migrations write each payload's 'Arbiter.Core.Cron.HasCron' schedules.
+-- existing row keeps its enabled state. Migrations write each payload's 'Arbiter.Core.QueuePayload.cronSchedules'.
 -- This writes rows for schedules outside a migration, such as in tests.
 initCronSchedules
   :: (MonadArbiter m)

@@ -65,7 +65,7 @@ import Arbiter.Worker.Config
   , transactionalWorkerConfig
   , workerId
   )
-import Arbiter.Worker.Cron (HasCron, OverlapPolicy (AllowOverlap), cronJob)
+import Arbiter.Worker.Cron (OverlapPolicy (AllowOverlap), cronJob)
 import Arbiter.Worker.Logger (silentLogConfig)
 import Arbiter.Worker.Pool (runWorkerPool, runWorkerPoolWithCron)
 import Arbiter.Worker.Reaper (runReaperOp)
@@ -123,7 +123,6 @@ import Arbiter.Test.Worker.Rows (reclaimJob, updateJob)
 lifecycleSpec
   :: forall payload m env
    . ( Eq payload
-     , HasCron payload
      , QueueOperation m payload
      , RegistryTables (RegistryOf m)
      , ResultOf m payload ~ Maybe [Text]
@@ -568,17 +567,22 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
       it "renews a grouped lease while its own transaction holds the group summary" $ \env -> do
         holderRuns <- newIORef (0 :: Int)
         followUps <- newIORef (0 :: Int)
+        renewals <- newIORef (0 :: Int)
         let holder = mkSimple "summary-holder"
             handler :: JobRead payload -> m ()
             handler job
               | payload job == holder = do
                   liftIO (bumpRef holderRuns)
                   void $ HL.insertJob (setGroupKey (Just "held-summary") (defaultJob (mkSimple "summary-follow-up")))
-                  liftIO (threadDelay pastLeaseMicros)
+                  liftIO $ do
+                    seen <- readIORef renewals
+                    waitUntil 20_000 $ (>= seen + 2) <$> readIORef renewals
               | otherwise = liftIO (bumpRef followUps)
         void $ runM env (HL.insertJob (setGroupKey (Just "held-summary") (defaultJob holder)))
         config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
-        let cfg = config {pollInterval = 0.1, visibilityTimeout = 2, jobHeartbeatInterval = 0.5}
+        let hooks = defaultObservabilityHooks {onJobHeartbeat = \_ _ -> liftIO (bumpRef renewals)}
+            cfg =
+              config {pollInterval = 0.1, visibilityTimeout = 60, jobHeartbeatInterval = 0.5, observabilityHooks = hooks}
         withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
           waitUntil 30_000 $ (== 1) <$> readIORef followUps
         readIORef holderRuns `shouldReturn` 1
@@ -1888,11 +1892,13 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         updateJob connStr schema table "payload = '{\"bogus\": 1}'" (jobKey poison)
 
         withAsync (runM env $ runWorkerPool config {workerCount = 2, pollInterval = 0.1, visibilityTimeout = 60}) $ \_ -> do
+          let readDLQ =
+                withConn connStr $ \conn ->
+                  PG.query_ conn (toQuery $ "SELECT job_id, last_error FROM " <> Schema.jobQueueDLQTable schema table)
+                    :: IO [(Int64, Text)]
           waitUntil 5_000 $ (== [mkSimple "sibling"]) <$> readIORef completedRef
-          dlq <-
-            withConn connStr $ \conn ->
-              PG.query_ conn (toQuery $ "SELECT job_id, last_error FROM " <> Schema.jobQueueDLQTable schema table)
-                :: IO [(Int64, Text)]
+          waitUntil 5_000 $ not . null <$> readDLQ
+          dlq <- readDLQ
           map fst dlq `shouldBe` [jobKey poison]
           map snd dlq `shouldSatisfy` all (T.isPrefixOf "Failed to decode job payload")
 
@@ -1956,10 +1962,6 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 -- | A handler run shorter than the graceful-shutdown timeout.
 inFlightJobMicros :: Int
 inFlightJobMicros = 2_000_000
-
--- | A handler run that outlasts a 2s lease several times over.
-pastLeaseMicros :: Int
-pastLeaseMicros = 6_000_000
 
 -- | A handler run longer than the graceful-shutdown timeout.
 overrunJobMicros :: Int

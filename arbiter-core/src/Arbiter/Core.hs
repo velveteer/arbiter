@@ -43,13 +43,7 @@ module Arbiter.Core
     -- * Exceptions
   , module Arbiter.Core.Exceptions
 
-    -- * Payload feature classes
-  , HasRateLimit (..)
-  , HasConcurrency (..)
-
     -- * Cron schedules
-
-    -- | 'Arbiter.Core.Cron.RegistryCronSchedules' is in @Arbiter.Core.Cron@.
   , module Arbiter.Core.Cron
 
     -- * Connection pool settings
@@ -78,8 +72,7 @@ import Arbiter.Core.Backoff
   , linearBackoff
   , withJitter
   )
-import Arbiter.Core.Concurrency.Spec (HasConcurrency (..))
-import Arbiter.Core.Cron hiding (RegistryCronSchedules (..))
+import Arbiter.Core.Cron
 import Arbiter.Core.Exceptions hiding
   ( displayEx
   , namedJobIds
@@ -126,4 +119,3 @@ import Arbiter.Core.MonadArbiter hiding
   )
 import Arbiter.Core.PoolConfig
 import Arbiter.Core.QueueRegistry
-import Arbiter.Core.RateLimit.Spec (HasRateLimit (..))

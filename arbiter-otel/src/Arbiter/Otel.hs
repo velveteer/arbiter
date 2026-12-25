@@ -44,8 +44,8 @@ module Arbiter.Otel
   ) where
 
 import Arbiter.Core.HighLevel qualified as Arb
-import Arbiter.Core.Job.Types (HasKind)
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, getSchema)
+import Arbiter.Core.QueuePayload (QueuePayload)
 import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload, registryQueueKinds)
 import Arbiter.Core.Threads (labelArbiterThread)
 import Arbiter.Worker (WorkerPools, foldMapWorkerPools, mapWorkerPools)
@@ -147,14 +147,14 @@ poolsLogConfig = fromMaybe defaultLogConfig . getFirst . foldMapWorkerPools (Fir
 -- the payload's registry queue. Maintenance metrics come from 'instrumentPools'.
 instrumentConfig
   :: forall m payload
-   . (HasKind payload, KnownSymbol (TableForPayload payload (RegistryOf m)), MonadUnliftIO m)
+   . (KnownSymbol (TableForPayload payload (RegistryOf m)), MonadUnliftIO m, QueuePayload payload)
   => Telemetry
   -> WorkerConfig m payload
   -> WorkerConfig m payload
 instrumentConfig tel = labelledConfig tel (Arb.queueTable @payload @m)
 
 labelledConfig
-  :: (HasKind payload, MonadUnliftIO m)
+  :: (MonadUnliftIO m, QueuePayload payload)
   => Telemetry
   -> Text
   -> WorkerConfig m payload

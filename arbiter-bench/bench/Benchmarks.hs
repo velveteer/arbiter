@@ -1,17 +1,13 @@
 {-# LANGUAGE DeriveAnyClass #-}
-{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Main (main) where
 
 import Arbiter.Core.Admin qualified as Admin
-import Arbiter.Core.Concurrency.Spec (HasConcurrency (..), concurrencyBy, concurrencyPolicy)
-import Arbiter.Core.Cron (HasCron)
-import Arbiter.Core.Defaults (Defaults (..))
+import Arbiter.Core.Concurrency.Spec (concurrencyBy, concurrencyPolicy)
 import Arbiter.Core.Exceptions (throwRetryable)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
-import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Types
   ( JobRead
   , JobWrite
@@ -23,8 +19,9 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.MonadArbiter (HasRegistry, ResultOf)
 import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (Queue)
-import Arbiter.Core.RateLimit.Spec (HasRateLimit (..), limitBy, tokenBucket)
+import Arbiter.Core.RateLimit.Spec (limitBy, tokenBucket)
 import Arbiter.Hasql (HasqlDb, createHasqlEnvWithConfig, runHasqlDb)
 import Arbiter.Migrations (MigrationResult (..), defaultMigrationConfig, runMigrationsForRegistry)
 import Arbiter.Orville (OrvilleDb, runOrvilleDb, toOrvilleConnectionOptions, toOrvilleEnv)
@@ -139,24 +136,20 @@ data BenchPayload
   | -- | Fails on its first attempt, then succeeds. Populates the backoff backlog.
     BenchFlaky Int
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults BenchPayload)
+  deriving anyclass (FromJSON, QueuePayload, ToJSON)
 
 -- | Gated payloads for the overhead benches. The huge limits keep the gates open.
 newtype BenchRl = BenchRl Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasCron, HasKind) via (Defaults BenchRl)
 
 newtype BenchCc = BenchCc Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasCron, HasKind, HasRateLimit) via (Defaults BenchCc)
 
 newtype BenchBoth = BenchBoth Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
-  deriving (HasCron, HasKind) via (Defaults BenchBoth)
 
 -- | Gate-key cardinality knob. Sweep to vary the per-key sharing ratio.
 gateKeyCount :: Int
@@ -180,16 +173,14 @@ openGateRefillPeriod = 1
 openGateLimit :: Int32
 openGateLimit = 1000000
 
-instance HasRateLimit BenchRl where
+instance QueuePayload BenchRl where
   rateLimitFor = limitBy (tokenBucket "blr" openGateTokens openGateRefillPeriod) (\(BenchRl index) -> gateKey index)
 
-instance HasConcurrency BenchCc where
+instance QueuePayload BenchCc where
   concurrencyFor = concurrencyBy (concurrencyPolicy "blc" openGateLimit) (\(BenchCc index) -> gateKey index)
 
-instance HasRateLimit BenchBoth where
+instance QueuePayload BenchBoth where
   rateLimitFor = limitBy (tokenBucket "bbr" openGateTokens openGateRefillPeriod) (\(BenchBoth index) -> gateKey index)
-
-instance HasConcurrency BenchBoth where
   concurrencyFor = concurrencyBy (concurrencyPolicy "bbc" openGateLimit) (\(BenchBoth index) -> gateKey2 index)
 
 type BenchRegistry =
@@ -896,7 +887,6 @@ formatGated results =
 -- | One steady-state window over a gated queue: 10 producers insert, each 10-worker pool acks.
 runGatedSteadyTrial
   :: ( EncodeJobResult (ResultOf m payload)
-     , HasCron payload
      , QueueOperation SimpleM payload
      , QueueOperation m payload
      )
@@ -926,8 +916,7 @@ runGatedSteadyTrial runM producerRunM statsConn cfgs processedCounter table mkJo
 
 -- | What a payload must satisfy to drive the gated benches.
 type GatedPayload payload =
-  ( HasCron payload
-  , QueueOperation HasqlM payload
+  ( QueueOperation HasqlM payload
   , QueueOperation SimpleM payload
   , ResultOf HasqlM payload ~ ()
   )

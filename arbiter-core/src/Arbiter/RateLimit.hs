@@ -4,12 +4,12 @@
 --
 -- This is the user-facing rate-limit module. The @Arbiter.Core.RateLimit.*@ modules are internal.
 --
--- Declare which policy (if any) limits each job with a 'HasRateLimit' instance. Every
--- registry payload has one. Derive an unlimited one through 'Arbiter.Core.Defaults.Defaults'.
+-- Declare which policy (if any) limits each job with 'rateLimitFor' in the payload's
+-- 'QueuePayload' instance.
 -- The migration seeds every policy a selector can reach.
 module Arbiter.RateLimit
   ( -- * Declaring a payload's policy
-    HasRateLimit (..)
+    QueuePayload (..)
   , RateLimitFor
   , Selector
   , noLimit
@@ -17,7 +17,6 @@ module Arbiter.RateLimit
   , globalLimit
   , chooseWhen
   , limitByCase
-  , RegistryRateLimitPolicies
 
     -- * Policies
   , RateLimitPolicy (..)
@@ -59,13 +58,12 @@ import Arbiter.Core.Admin
   )
 import Arbiter.Core.Admission (AdmissionPolicy (..))
 import Arbiter.Core.HighLevel (addRateLimitTokens, clearRateLimit, resetRateLimitBuckets, setRateLimit)
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.RateLimit.Spec
   ( Durability (..)
-  , HasRateLimit (..)
   , RateLimitFor
   , RateLimitKey (..)
   , RateLimitPolicy (..)
-  , RegistryRateLimitPolicies
   , chooseWhen
   , globalLimit
   , limitBy

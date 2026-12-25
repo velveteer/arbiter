@@ -553,7 +553,9 @@ createGroupsTriggerFunctionsSQL schemaName tableName =
 -- functions, each handed its affected rows through a transition table.
 createGroupsTriggersSQL :: SchemaName -> TableName -> Text
 createGroupsTriggersSQL schemaName tableName =
-  createMaintenanceTriggersSQL schemaName (jobQueueTable schemaName tableName) (groupsTriggerBase tableName)
+  createMaintenanceTriggersSQL schemaName (jobQueueTable schemaName tableName) base base
+  where
+    base = groupsTriggerBase tableName
 
 -- | Base name of a queue's groups trigger functions and triggers.
 groupsTriggerBase :: TableName -> Text

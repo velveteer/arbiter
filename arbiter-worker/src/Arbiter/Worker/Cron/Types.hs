@@ -26,7 +26,6 @@ import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Cron
   ( Cron
   , CronDeclaration (..)
-  , HasCron (..)
   , TickKind (..)
   , cronBuilder
   , cronDeclaration
@@ -35,6 +34,7 @@ import Arbiter.Core.CronSchedule (OverlapPolicy (..))
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Job.Types (JobWrite)
 import Arbiter.Core.MonadArbiter (MonadArbiter)
+import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Control.Applicative ((<|>))
 import Control.Monad (join, unless)
 import Data.Either (isRight)
@@ -92,8 +92,8 @@ updateCronScheduleChecked
 updateCronScheduleChecked scheduleName upd =
   traverse (const (Admin.updateCronScheduleUnchecked scheduleName upd)) (validateCronScheduleUpdate upd)
 
--- | The schedules a worker for the payload's queue runs, from its 'HasCron' instance.
-queueCronJobs :: forall payload. (HasCron payload) => [CronJob payload]
+-- | The schedules a worker for the payload's queue runs, from its 'cronSchedules'.
+queueCronJobs :: forall payload. (QueuePayload payload) => [CronJob payload]
 queueCronJobs = map declaredCronJob (cronSchedules @payload)
 
 -- | A declared schedule with its builder.
@@ -111,7 +111,7 @@ declaredCronJob cron =
   where
     decl = cronDeclaration cron
 
--- | A cron schedule at runtime, read from a 'HasCron' instance. 'cronJob' and
+-- | A cron schedule at runtime, read from the payload's 'cronSchedules'. 'cronJob' and
 -- 'cronJobInTimezone' build one directly for tests.
 data CronJob payload = CronJob
   { name :: Text

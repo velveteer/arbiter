@@ -45,6 +45,7 @@ module Arbiter.Core.Operations
 
     -- * Rate-limit operations
   , addRateLimitTokens
+  , seedRateLimitBucket
   , pruneRateLimitBuckets
   , resetRateLimitBuckets
   , wakeThrottledJobs

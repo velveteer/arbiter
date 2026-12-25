@@ -34,13 +34,20 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Dedup (isReplaceDuplicate)
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..), insertedJob)
 import Arbiter.Core.Job.Schema qualified as Schema
-import Arbiter.Core.Job.Types (JobPayload, JobStatus, isRollup, kindsFor)
+import Arbiter.Core.Job.Types (JobStatus, QueuePayload, isRollup, kindsFor)
 import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.JobResult (EncodeJobResult, encodeJobResult)
 import Arbiter.Core.Listen (Notification (..), withChannels)
 import Arbiter.Core.MonadArbiter (HasRegistry, MonadArbiter, RegistryOf, getListener, getSchema, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistryTables (..), SpecName, SpecPayload, SpecResult)
+import Arbiter.Core.QueueRegistry
+  ( JobPayloadRegistry
+  , RegistryTables (..)
+  , SpecName
+  , SpecPayload
+  , SpecResult
+  , registryQueueKinds
+  )
 import Arbiter.Core.Queues qualified as Queues
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..))
 import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (RateLimitPolicyUpdate))
@@ -302,7 +309,7 @@ createArbiterServer run = do
 -- | Jobs API handlers for a specific table.
 jobsServer
   :: forall payload result m
-   . (EncodeJobResult result, JobPayload payload, MonadArbiter m)
+   . (EncodeJobResult result, MonadArbiter m, QueuePayload payload)
   => Text
   -> ArbiterServerConfig m
   -> JobsAPI payload result (AsServerT Handler)
@@ -393,7 +400,7 @@ listJobsHandler tableName config mLimit mOffset mGroupKey mParentId mJobId roots
 -- | Insert a new job into the queue.
 insertJobHandler
   :: forall payload m
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => Text
   -> ArbiterServerConfig m
   -> ApiJobWrite payload
@@ -423,7 +430,7 @@ insertJobHandler tableName config (ApiJobWrite jobWrite) = do
 -- | Insert multiple jobs in a single batch operation.
 insertJobsBatchHandler
   :: forall payload m
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => Text
   -> ArbiterServerConfig m
   -> BatchInsertRequest payload
@@ -588,7 +595,7 @@ resumeJobHandler tableName config jobId =
 -- | DLQ API handlers for a specific table.
 dlqServer
   :: forall payload m
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => Text
   -> ArbiterServerConfig m
   -> DLQAPI payload (AsServerT Handler)
@@ -651,7 +658,7 @@ retriedResponse config retry = BatchRetryResponse <$> runDb config (retry (serve
 -- request carries one. 409 when its parent is gone.
 retryFromDLQHandler
   :: forall (payload :: Type) m
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -694,7 +701,7 @@ deleteBatchHandler config deleteRows (BatchDeleteRequest rowIds) = do
 -- | Archive API handler for a specific table.
 archiveServer
   :: forall payload m
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => Text
   -> ArbiterServerConfig m
   -> ArchiveAPI payload (AsServerT Handler)
@@ -741,7 +748,7 @@ listArchiveHandler tableName config mLimit mOffset mParentId mJobId mGroupKey mK
 -- request carries one. 404 if the archive row is gone.
 reEnqueueArchiveHandler
   :: forall (payload :: Type) m
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -767,7 +774,7 @@ deleteArchiveHandler tableName config archiveId =
 -- | Stats API handler for a specific table.
 statsServer
   :: forall payload m
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => Text
   -> ArbiterServerConfig m
   -> StatsAPI (AsServerT Handler)
@@ -807,7 +814,7 @@ getAllStatsHandler config queueKinds =
 -- | Table API handlers for a specific table.
 tableServer
   :: forall payload result m
-   . (EncodeJobResult result, JobPayload payload, MonadArbiter m)
+   . (EncodeJobResult result, MonadArbiter m, QueuePayload payload)
   => Text
   -> ArbiterServerConfig m
   -> TableAPI payload result (AsServerT Handler)
@@ -865,7 +872,7 @@ toPage (limit, offset) total rows =
 -- contains the claim sequence and claimant required for finalization.
 claimJobsHandler
   :: forall payload m
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => Text
   -> ArbiterServerConfig m
   -> ClaimRequest
@@ -1583,7 +1590,7 @@ sharedServer config =
 
 -- | Builds a registry's per-queue server implementations. @registry@ is the whole
 -- registry. @reg@ is the part still to build. Each result type needs @FromJSON@ and an
--- 'EncodeJobResult' instance. Each payload type needs 'JobPayload'.
+-- 'EncodeJobResult' instance. Each payload type needs 'QueuePayload'.
 class BuildServer registry (reg :: JobPayloadRegistry) where
   -- | The server for the queues in @reg@, then the shared routes.
   buildServer :: (HasRegistry m registry) => ArbiterServerConfig m -> ServerT (RegistryToAPI reg) Handler
@@ -1599,8 +1606,8 @@ instance
 instance
   ( BuildServer registry rest
   , EncodeJobResult (SpecResult spec)
-  , JobPayload (SpecPayload spec)
   , KnownSymbol (SpecName spec)
+  , QueuePayload (SpecPayload spec)
   )
   => BuildServer registry (spec ': rest)
   where

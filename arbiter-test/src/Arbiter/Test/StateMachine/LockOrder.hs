@@ -21,6 +21,7 @@ import Arbiter.Core.MonadArbiter (withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTable)
+import Arbiter.Core.RateLimit.Spec (RateLimitKey)
 import Arbiter.Core.Sql.Claim (ClaimAdmission (..), claimJobsBatchedSQL)
 import Arbiter.Core.Sql.Lifecycle (setVisibilityTimeoutBatchSQL)
 import Arbiter.Core.Sql.Query (Piece (..), Query (..), mkQuery, rows)
@@ -83,6 +84,13 @@ lockOrderSpec run schema table withConn reset = do
     withinSecs 30 (newGroupLockOrder @sm run withConn reset)
   it "a spawn into a later group does not deadlock with a multi-group insert" $
     withinSecs 30 (spawnGroupLockOrder @sm run withConn reset)
+  it "a spawn then its ack do not deadlock with an ack under the same concurrency key" $
+    withinSecs 30 (spawnCountLockOrder @sm run schema withConn reset)
+  for_ newKeys $ \(kind, extras) ->
+    it ("two inserts in a transaction do not deadlock with an insert of the same new " <> kind <> " key") $
+      withinSecs 30 (newKeyLockOrder @sm extras run schema withConn reset)
+  it "a top-up of a key with no bucket does not deadlock with an insert of the key" $
+    withinSecs 30 (topUpLockOrder @sm run schema withConn reset)
   it "a rollup respawn does not deadlock with a delete of its dead-lettered child" $
     withinSecs 30 (respawnDLQDeleteLockOrder @sm run schema table withConn reset)
   it "a DLQ retry re-suspending its parent does not deadlock with a delete of the same row" $
@@ -167,6 +175,8 @@ lockOrderSpec run schema table withConn reset = do
     withinSecs 30 (ancestorSpawnLockOrder @sm False run schema table withConn reset)
   it "a spawn under a grandchild does not wait on a shared advisory lock of its tree's root" $
     withinSecs 30 (ancestorSpawnLockOrder @sm True run schema table withConn reset)
+  where
+    newKeys = [("concurrency", Extras (Just "cap-b") Nothing), ("rate limit", Extras Nothing (Just "rk-1"))]
 
 -- | Test for the cross-group trigger deadlock. Two actors repeatedly run
 -- conflicting multi-group operations. One inserts a batch across g1 and g3.
@@ -388,6 +398,111 @@ spawnGroupLockOrder run withConn reset = do
       putMVar proceed ()
       outcomes <- (,) <$> wait spawnDone <*> wait insertDone
       [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
+
+-- | A spawn into a group and then the parent's ack, against the ack of a job in that group.
+-- Both acks release a slot of one concurrency key.
+spawnCountLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+spawnCountLockOrder run schema withConn reset = do
+  resetSeeded reset schema withConn
+  let keyed = applyExtras (Extras (Just "cap-b") Nothing)
+  void (run (HL.insertJobsBatch_ [keyed (smJob (Just "aa") "sm parent"), keyed (smJob (Just "zz") "sm other")]))
+  claimed <- run (HL.claimNextVisibleJobs 2 60) :: IO [JobRead SMPayload]
+  [parent, other] <- pure (sortOn Job.groupKey claimed)
+  besidePaused
+    run
+    withConn
+    (void (HL.spawnChildren parent (smChildren (Just "zz") "sm spawn child" 1)))
+    (void (HL.ackJob parent))
+    (void (HL.ackJob other))
+
+-- | A transaction that inserts into a group and then inserts the first job of a gate key,
+-- against an insert of that key into the group.
+newKeyLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => Extras
+  -> (forall a. sm a -> IO a)
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+newKeyLockOrder extras run schema withConn reset = do
+  resetSeeded reset schema withConn
+  let insert = void . HL.insertJob :: Job.JobWrite SMPayload -> sm ()
+  besidePaused
+    run
+    withConn
+    (insert (smJob (Just "zz") "sm first"))
+    (insert (applyExtras extras (smJob Nothing "sm keyed")))
+    (insert (applyExtras extras (smJob (Just "zz") "sm keyed in group")))
+
+-- | A transaction that inserts into a group and then inserts a job of a key with no bucket,
+-- against a top-up of the key that wakes a throttled job in the group.
+topUpLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+topUpLockOrder run schema withConn reset = do
+  resetSeeded reset schema withConn
+  let insert = void . HL.insertJob :: Job.JobWrite SMPayload -> sm ()
+      keyed = applyExtras (Extras Nothing (Just "rk-1"))
+      claim = run (HL.claimNextVisibleJobs 5 60) :: IO [JobRead SMPayload]
+  run (insert (keyed (smJob (Just "zz") "sm throttled")))
+  [key] <- run (Admin.listJobs 1 0) >>= traverse (rateLimitKeyOf :: JobRead SMPayload -> IO RateLimitKey)
+  void (run (HL.addRateLimitTokens key (-1000)))
+  claim >>= (`shouldSatisfy` null)
+  withConn $ \conn -> execute_ conn ("DELETE FROM " <> arbiterRateLimitsTable schema)
+  besidePaused
+    run
+    withConn
+    (insert (smJob (Just "zz") "sm first"))
+    (insert (keyed (smJob Nothing "sm keyed")))
+    (HL.addRateLimitTokens key 1 >>= \woken -> liftIO (woken `shouldBe` 1))
+  where
+    rateLimitKeyOf = maybe (throwIO (userError "the job has no rate-limit key")) pure . Job.jobRateLimitKey . Job.payloadKeys
+
+-- | Run @opening@ and @closing@ in one transaction, with @beside@ waiting on its locks between
+-- them.
+besidePaused
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> WithConn
+  -> sm ()
+  -> sm ()
+  -> sm ()
+  -> IO ()
+besidePaused run withConn opening closing beside = do
+  paused <- newEmptyMVar
+  proceed <- newEmptyMVar
+  let pausing = tryAny . run . withDbTransaction $ do
+        opening
+        holder <- backendPid
+        liftIO (putMVar paused holder >> takeMVar proceed)
+        closing
+  withAsync pausing $ \pausingDone -> releasing proceed $ do
+    holder <- takeMVar paused
+    withAsync (tryAny (run beside)) $ \besideDone -> releasing proceed $ do
+      awaitBlockedBy withConn holder
+      putMVar proceed ()
+      outcomes <- (,) <$> wait pausingDone <*> wait besideDone
+      [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
+  where
+    backendPid :: sm Int
+    backendPid =
+      fmap (fromIntegral . sum) . MA.executeQuery . rows (col "pid" CInt8) $
+        mkQuery [Lit "SELECT pg_backend_pid()::bigint AS pid"] [] (pure ())
 
 -- | A rollup's next spawn round, against a delete of its dead-lettered child. A held parent
 -- row stops the spawn after it takes the parent lock and before it detaches the child.

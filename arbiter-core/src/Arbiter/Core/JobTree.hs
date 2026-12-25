@@ -34,7 +34,7 @@ import UnliftIO.Exception qualified as UE
 import Arbiter.Core.Exceptions (throwInternal)
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobId (..), JobPayload, JobRead, JobWrite, primaryKey)
+import Arbiter.Core.Job.Types (JobId (..), JobRead, JobWrite, QueuePayload, primaryKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Trace (markSpanError, withPublishSpan)
@@ -101,7 +101,7 @@ infixr 6 <~~
 -- 'Arbiter.Core.HighLevel.insertJobTree'.
 insertJobTree
   :: forall m payload
-   . (JobPayload payload, MonadArbiter m)
+   . (MonadArbiter m, QueuePayload payload)
   => SchemaName
   -> TableName
   -> JobTree payload

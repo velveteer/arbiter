@@ -1,5 +1,4 @@
 {-# LANGUAGE DeriveAnyClass #-}
-{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 
@@ -7,13 +6,9 @@
 module Test.Arbiter.Simple.Testing (spec) where
 
 import Arbiter.Core.Admin qualified as Admin
-import Arbiter.Core.Concurrency.Spec (HasConcurrency)
-import Arbiter.Core.Cron (HasCron)
-import Arbiter.Core.Defaults (Defaults (..))
 import Arbiter.Core.Exceptions (throwPermanent)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive qualified as Archive
-import Arbiter.Core.Job.Kind (HasKind)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
   ( JobRead
@@ -31,8 +26,8 @@ import Arbiter.Core.Job.Types
   , setNotVisibleUntil
   )
 import Arbiter.Core.MonadArbiter (executeStatement)
+import Arbiter.Core.QueuePayload (QueuePayload)
 import Arbiter.Core.QueueRegistry (QueueWithResult)
-import Arbiter.Core.RateLimit.Spec (HasRateLimit)
 import Arbiter.Core.Sql.Query (raw)
 import Arbiter.Test.Setup (cleanupData, setupOnce, withConn)
 import Arbiter.Worker.Config
@@ -87,8 +82,7 @@ data Task
   | StopTree
   | StopBranch
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (FromJSON, ToJSON)
-  deriving (HasConcurrency, HasCron, HasKind, HasRateLimit) via (Defaults Task)
+  deriving anyclass (FromJSON, QueuePayload, ToJSON)
 
 type TaskRegistry = '[QueueWithResult "testing_tasks" Task Text]
 
