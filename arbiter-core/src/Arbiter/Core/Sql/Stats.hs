@@ -19,18 +19,16 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import NeatInterpolation (text)
 
-import Arbiter.Core.Admission (effectivePolicyCol)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyPoliciesTable, arbiterConcurrencyTable)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueDLQTable, jobQueueGroupsTable, jobQueueTable)
 import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
 import Arbiter.Core.Job.Status (JobStatus (Ready), jobStatusToText)
 import Arbiter.Core.Queues (arbiterQueuesTable)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitPoliciesTable, arbiterRateLimitsTable)
-import Arbiter.Core.Sql.Claim (clampedCost, concHeadroomPred, groupHeadBatch)
+import Arbiter.Core.Sql.Claim (concHeadroomPred, groupHeadBatch, rateLimitHeadroomPred, roomColumns)
 import Arbiter.Core.Sql.Jobs (claimablePred, jobStatusCaseSQL, unionAllOverQueueTables)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, raw)
-import Arbiter.Core.Sql.RateLimit (refilledBucketTokens)
 import Arbiter.Core.Sql.Workers (workerStaleSQL)
 import Arbiter.Core.SqlLiterals (textLiteral)
 import Arbiter.Core.Worker (arbiterWorkersTable)
@@ -129,10 +127,6 @@ blockedExpr schemaName =
 headOnly :: Text
 headOnly = "1"
 
--- | The job columns the gate predicates read.
-gateColumns :: [Text]
-gateColumns = ["claimed_by", "concurrency_key", "rate_limit_key", "rate_limit_prefix", "rate_limit_cost"]
-
 -- | The id of each open group's head, the row a claim of that group takes first.
 groupHeadsSQL :: SchemaName -> TableName -> Text
 groupHeadsSQL schemaName tableName =
@@ -148,25 +142,6 @@ groupHeadsSQL schemaName tableName =
         WHERE summary.job_count > 0
           AND ((summary.ready_count > 0 AND summary.in_flight_until IS NULL) OR summary.next_due <= NOW())
           AND (summary.in_flight_until IS NULL OR summary.in_flight_until <= NOW())
-      |]
-
--- | Whether a job's rate-limit policy admits its cost, over a row alias. A key without
--- a policy is admitted. A key without a bucket is held only to the policy cap. The first
--- claim seeds a full bucket for it. OFFSET 0 keeps the probe correlated.
-rateLimitHeadroomPred :: Text -> Text -> Text -> Text
-rateLimitHeadroomPred buckets rlPolicies alias =
-  let effMax = effectivePolicyCol "policy" "max_tokens"
-      cost = clampedCost alias effMax
-   in [text|
-        (${alias}.rate_limit_key IS NULL OR NOT EXISTS (
-          SELECT 1 FROM ${rlPolicies} policy
-          LEFT JOIN ${buckets} bucket ON bucket.rate_limit_key = ${alias}.rate_limit_key
-          WHERE policy.prefix_id = ${alias}.rate_limit_prefix
-            AND NOT (${effMax} > 0
-                     AND (bucket.rate_limit_key IS NULL
-                          OR ${cost} <= ${refilledBucketTokens}))
-          OFFSET 0
-        ))
       |]
 
 -- | A stored label the payload declares, and NULL for anything else.
@@ -258,7 +233,7 @@ groupListHeadSQL :: SchemaName -> TableName -> Text
 groupListHeadSQL schemaName tableName =
   let tbl = jobQueueTable schemaName tableName
       inFlight = inFlightPredicate "job."
-      headBatch = groupHeadBatch tbl "summary.group_key" gateColumns headOnly
+      headBatch = groupHeadBatch tbl "summary.group_key" roomColumns headOnly
       ready = textLiteral (jobStatusToText Ready)
       concOk = concHeadroomPred (arbiterConcurrencyTable schemaName) (arbiterConcurrencyPoliciesTable schemaName) "head_batch"
       rlOk = rateLimitHeadroomPred (arbiterRateLimitsTable schemaName) (arbiterRateLimitPoliciesTable schemaName) "head_batch"

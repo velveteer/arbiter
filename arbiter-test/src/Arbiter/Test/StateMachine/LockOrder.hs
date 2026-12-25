@@ -460,10 +460,13 @@ topUpLockOrder run schema withConn reset = do
   let insert = void . HL.insertJob :: Job.JobWrite SMPayload -> sm ()
       keyed = applyExtras (Extras Nothing (Just "rk-1"))
       claim = run (HL.claimNextVisibleJobs 5 60) :: IO [JobRead SMPayload]
+  -- The first job takes the only token, so the claim defers the second.
+  run (insert (keyed (smJob Nothing "sm admitted")))
   run (insert (keyed (smJob (Just "zz") "sm throttled")))
   [key] <- run (Admin.listJobs 1 0) >>= traverse (rateLimitKeyOf :: JobRead SMPayload -> IO RateLimitKey)
   void (run (HL.addRateLimitTokens key (-1000)))
-  claim >>= (`shouldSatisfy` null)
+  void (run (HL.addRateLimitTokens key 1))
+  length <$> claim `shouldReturn` 1
   withConn $ \conn -> execute_ conn ("DELETE FROM " <> arbiterRateLimitsTable schema)
   besidePaused
     run
@@ -1071,15 +1074,16 @@ deferralLockOrderGuard run schema table withConn reset = do
   let ins conc rate = void (run (mkInsert @sm (applyExtras (Extras conc rate)) Nothing Nothing 0 Nothing))
       tbl = jobQueueTable schema table
       concTbl = arbiterConcurrencyTable schema
-  -- The cap-a job is rate-denied on a drained bucket. The claim defers it without
+  -- The first job takes the only token, so the cap-a job is rate-denied. The claim defers it without
   -- holding cap-a:s. The cap-b:s row parks the ordered scan between cap-a:s and
   -- cap-c:s. The cap-c job is admitted and the claim holds cap-c:s.
+  ins Nothing (Just "rk-1")
   ins (Just "cap-a") (Just "rk-1")
   ins (Just "cap-c") Nothing
   withConn $ \conn -> do
     execute_
       conn
-      ("UPDATE " <> arbiterRateLimitsTable schema <> " SET tokens = 0, last_refill = NOW() WHERE rate_limit_key = 'smrl:rk-1'")
+      ("UPDATE " <> arbiterRateLimitsTable schema <> " SET tokens = 1, last_refill = NOW() WHERE rate_limit_key = 'smrl:rk-1'")
     execute_
       conn
       ( "INSERT INTO "
@@ -1104,7 +1108,7 @@ deferralLockOrderGuard run schema table withConn reset = do
   wait holder
   claimedJobs <- wait claimer
   wait reconciler
-  length claimedJobs `shouldBe` 1
+  length claimedJobs `shouldBe` 2
   countQuery withConn ("SELECT count(*) FROM " <> tbl <> " WHERE throttled_until IS NOT NULL") >>= (`shouldBe` 1)
 
 -- | The claimed_by-flip variant of 'deferralLockOrderGuard'. Deferring a

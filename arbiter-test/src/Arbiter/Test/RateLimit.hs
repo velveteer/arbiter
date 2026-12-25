@@ -59,10 +59,10 @@ import Arbiter.Core.RateLimit.Stats
   )
 import Arbiter.Core.Selector (runSelector)
 import Control.Exception (finally)
-import Control.Monad (foldM_, void)
+import Control.Monad (foldM_, void, when)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
-import Data.Foldable (find, traverse_)
+import Data.Foldable (find, for_, traverse_)
 import Data.List.NonEmpty qualified as NE
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Set qualified as Set
@@ -236,6 +236,42 @@ rateLimitSpec runM = do
       Admin.blockedJobs stats `shouldBe` 3
       skipped <- claim env
       length skipped `shouldBe` 0
+
+  for_ [(grouped, due) | grouped <- [False, True], due <- [False, True]] $ \(grouped, due) ->
+    it
+      ( "finds "
+          <> (if grouped then "a group" else "a job")
+          <> " behind a drained key's "
+          <> (if due then "due" else "ready")
+          <> " work"
+      )
+      $ \env ->
+        withoutRefill env 3600 $ do
+          let work name tenant = if grouped then groupedJob name tenant else job tenant
+          enqueue env (replicate 3 (job "drained"))
+          length <$> claim env `shouldReturn` 3
+          enqueue env [work ("drained-" <> tshow index) "drained" | index <- [1 .. 12]]
+          enqueue env [work "behind" "behind"]
+          when due $ runM env $ do
+            schema <- getSchema
+            void $
+              execStatement
+                ( "UPDATE "
+                    <> jobQueueTable schema rateLimitTable
+                    <> " SET not_visible_until = NOW() - interval '1 day' + id * interval '1 millisecond' WHERE claimed_by IS NULL"
+                )
+                []
+          claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead RLPayload]
+          map (rlTenant . payload) claimed `shouldBe` ["behind"]
+
+  it "claims a skipped job once its key has a token" $ \env ->
+    withoutRefill env 3600 $ do
+      enqueue env (replicate 3 (job "topup"))
+      length <$> claim env `shouldReturn` 3
+      enqueue env [job "topup", groupedJob "topup" "topup"]
+      claim env >>= (`shouldSatisfy` null)
+      void (runM env (HL.addRateLimitTokens (rlKey "topup") 2))
+      length <$> claim env `shouldReturn` 2
 
   it "moves the claim token when a defer parks a lapsed claim's row" $ \env ->
     withoutRefill env 3600 $ do

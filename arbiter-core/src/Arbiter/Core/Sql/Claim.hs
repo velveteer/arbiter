@@ -42,9 +42,10 @@ module Arbiter.Core.Sql.Claim
   ( ClaimAdmission (..)
   , claimJobsBatchedSQL
   , claimableWorkSQL
-  , clampedCost
   , concHeadroomPred
   , groupHeadBatch
+  , rateLimitHeadroomPred
+  , roomColumns
   ) where
 
 import Data.Text (Text)
@@ -53,14 +54,16 @@ import Data.UUID.Types (UUID)
 import NeatInterpolation (text)
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueGroupsTable, jobQueueTable)
-import Arbiter.Core.Sql.Claim.Admission (admittedCtes, clampedCost, gateCtes, rateSpendCtes)
+import Arbiter.Core.Sql.Claim.Admission (admittedCtes, gateCtes, rateSpendCtes)
 import Arbiter.Core.Sql.Claim.Candidates
   ( concHeadroomPred
   , dueScan
   , groupCtes
   , groupHeadBatch
   , lockCtes
+  , rateLimitHeadroomPred
   , readyScan
+  , roomColumns
   , rowCtes
   , slotCtes
   , ungroupedCtes

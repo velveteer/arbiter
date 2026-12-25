@@ -19,6 +19,8 @@ module Arbiter.Core.Sql.Claim.Candidates
   , lockCtes
   , groupHeadBatch
   , concHeadroomPred
+  , rateLimitHeadroomPred
+  , roomColumns
   , readyScan
   , dueScan
   ) where
@@ -29,11 +31,13 @@ import NeatInterpolation (text)
 
 import Arbiter.Core.Admission (effectivePolicyCol)
 import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
+import Arbiter.Core.Sql.Claim.Admission (clampedCost)
 import Arbiter.Core.Sql.Claim.Reserve (busyPred, reservePred, xidEpoch)
-import Arbiter.Core.Sql.Claim.Shape (ClaimAdmission (..), ClaimShape (..), idsIn)
+import Arbiter.Core.Sql.Claim.Shape (ClaimAdmission (..), ClaimShape (..), idsIn, isGated)
 import Arbiter.Core.Sql.Cte (Cte, cte, materialized)
 import Arbiter.Core.Sql.Jobs (claimablePred, visiblePred)
 import Arbiter.Core.Sql.Query (mwhen)
+import Arbiter.Core.Sql.RateLimit (refilledBucketTokens)
 import Arbiter.Core.SqlLiterals (attemptsLeftSQL)
 
 -- * Stage one: groups
@@ -80,11 +84,11 @@ groupSource shape@ClaimShape {groups, slotBudget} found order =
 --
 -- A group is skipped when a job row in it holds a live lease, because a lease extension
 -- leaves a summary locked by another transaction behind. It is also skipped when another
--- transaction holds its summary, a lapsed lease in it or its head, or when its head has no
--- concurrency headroom. OFFSET 0 keeps the lease probes correlated, and at the end it keeps
+-- transaction holds its summary, a lapsed lease in it or its head, or when the keys of its
+-- head have no room for it. OFFSET 0 keeps the lease probes correlated, and at the end it keeps
 -- these filters ahead of the reservation.
 freeGroups :: ClaimShape -> Text -> Text
-freeGroups ClaimShape {admission, jobs, keyCounts, concPolicies} ordered =
+freeGroups shape@ClaimShape {admission, jobs} ordered =
   [text|
     SELECT candidate_group.group_key, candidate_group.in_flight_until,
            candidate_group.min_priority, candidate_group.min_id,
@@ -112,8 +116,7 @@ freeGroups ClaimShape {admission, jobs, keyCounts, concPolicies} ordered =
     OFFSET 0
   |]
   where
-    gated = admitConcurrent admission
-    headroom = mwhen gated ("AND " <> concHeadroomPred keyCounts concPolicies "head")
+    headroom = roomFilter shape "head"
     inFlight = inFlightPredicate "live."
     lapsed = lapsedLeasePred "lapsed"
     lapsedBusy = busyPred "lapsed"
@@ -123,7 +126,7 @@ freeGroups ClaimShape {admission, jobs, keyCounts, concPolicies} ordered =
       groupHeadBatch
         jobs
         "candidate_group.group_key"
-        (["xmin", "xmax"] <> mwhen gated ["concurrency_key", "claimed_by"])
+        (["xmin", "xmax"] <> mwhen (isGated admission) roomColumns)
         "1"
 
 -- | The group summaries that match @found@, in @order@, with no other checks. So a plan that
@@ -247,9 +250,9 @@ reservedJobs shape@ClaimShape {jobs, rowBudget, reservesJobs} scan =
       | reservesJobs = reservePred jobs "id" "hashint8" "free_job"
       | otherwise = "TRUE"
 
--- | An @AND@ that keeps the jobs that no other transaction holds, under 'jobRoomFilter'.
+-- | An @AND@ that keeps the jobs that no other transaction holds, under 'roomFilter'.
 freeJobFilter :: ClaimShape -> Text
-freeJobFilter shape = "AND NOT " <> busyPred "job" <> " " <> jobRoomFilter shape
+freeJobFilter shape = "AND NOT " <> busyPred "job" <> " " <> roomFilter shape "job"
 
 -- | The ungrouped jobs that were never hidden, in priority order. @extra@ is appended to
 -- the filter.
@@ -265,11 +268,12 @@ dueScan tbl extra = ungroupedScan tbl extra "job.not_visible_until <= NOW()" "jo
 ungroupedScan :: Text -> Text -> Text -> Text -> Text -> Text
 ungroupedScan tbl extra visible order limit =
   let attemptsLeft = attemptsLeftSQL "job."
+      roomCols = T.intercalate ", " (map ("job." <>) roomColumns)
    in [text|
     SELECT job.id, job.priority, job.xmax AS seen_xmax
     FROM (
       SELECT job.id, job.priority, job.xmin, job.xmax, job.cancel_requested_at,
-             job.attempts, job.max_attempts, job.concurrency_key, job.claimed_by
+             job.attempts, job.max_attempts, ${roomCols}
       FROM ${tbl} job
       WHERE job.group_key IS NULL
         AND NOT job.suspended
@@ -490,7 +494,7 @@ withoutGroupGaps =
     )
   |]
 
--- * Concurrency headroom
+-- * Headroom
 
 -- | Concurrency headroom over a candidate row alias. Keeps a full key off the
 -- bounded candidate window, in the ungrouped pool and at each group's head.
@@ -509,7 +513,34 @@ concHeadroomPred concTbl policies alias =
         ))
       |]
 
--- | Under the concurrency gate, an @AND@ that keeps the jobs whose key has headroom.
-jobRoomFilter :: ClaimShape -> Text
-jobRoomFilter ClaimShape {admission, keyCounts, concPolicies} =
-  mwhen (admitConcurrent admission) ("AND " <> concHeadroomPred keyCounts concPolicies "job")
+-- | Whether a job's rate-limit policy admits its cost, over a row alias. A key without
+-- a policy is admitted. A key without a bucket is held only to the policy cap. The first
+-- claim seeds a full bucket for it. OFFSET 0 keeps the probe correlated.
+rateLimitHeadroomPred :: Text -> Text -> Text -> Text
+rateLimitHeadroomPred buckets rlPolicies alias =
+  let effMax = effectivePolicyCol "policy" "max_tokens"
+      cost = clampedCost alias effMax
+   in [text|
+        (${alias}.rate_limit_key IS NULL OR NOT EXISTS (
+          SELECT 1 FROM ${rlPolicies} policy
+          LEFT JOIN ${buckets} bucket ON bucket.rate_limit_key = ${alias}.rate_limit_key
+          WHERE policy.prefix_id = ${alias}.rate_limit_prefix
+            AND NOT (${effMax} > 0
+                     AND (bucket.rate_limit_key IS NULL
+                          OR ${cost} <= ${refilledBucketTokens}))
+          OFFSET 0
+        ))
+      |]
+
+-- | The job columns that 'concHeadroomPred' and 'rateLimitHeadroomPred' read.
+roomColumns :: [Text]
+roomColumns = ["claimed_by", "concurrency_key", "rate_limit_key", "rate_limit_prefix", "rate_limit_cost"]
+
+-- | An @AND@ for each rendered gate that keeps the rows of @alias@ whose key has room. A row
+-- with a lapsed lease passes, so that the gate can park it and take it from its holder.
+roomFilter :: ClaimShape -> Text -> Text
+roomFilter ClaimShape {admission, keyCounts, concPolicies, buckets, ratePolicies} alias =
+  mwhen (admitConcurrent admission) ("AND " <> concHeadroomPred keyCounts concPolicies alias)
+    <> mwhen
+      (admitRateLimited admission)
+      (" AND (" <> alias <> ".claimed_by IS NOT NULL OR " <> rateLimitHeadroomPred buckets ratePolicies alias <> ")")
