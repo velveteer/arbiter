@@ -279,8 +279,8 @@ concurrencyUpdateFunction funcName concTbl =
     ${dollarQuote} LANGUAGE plpgsql;
   |]
 
--- | The three statement-level AFTER triggers on a queue's job table. Drops the triggers of
--- earlier versions, which had the functions' names and fired before the group triggers.
+-- | The three statement-level AFTER triggers on a queue's job table. Drops any trigger that
+-- has its function's name, because that name sorts before the group triggers.
 createConcurrencyTriggersSQL :: SchemaName -> TableName -> Text
 createConcurrencyTriggersSQL schemaName tableName =
   T.unlines [dropTriggerSQL tbl (functionBase <> suffix) | suffix <- ["_insert", "_delete", "_update"]]

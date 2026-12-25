@@ -1606,8 +1606,8 @@ instance
 instance
   ( BuildServer registry rest
   , EncodeJobResult (SpecResult spec)
-  , QueuePayload (SpecPayload spec)
   , KnownSymbol (SpecName spec)
+  , QueuePayload (SpecPayload spec)
   )
   => BuildServer registry (spec ': rest)
   where

@@ -3,6 +3,7 @@
 -- | Rate-limit buckets and policies.
 module Arbiter.Core.Operations.RateLimit
   ( addRateLimitTokens
+  , seedRateLimitBucket
   , pruneRateLimitBuckets
   , resetRateLimitBuckets
   , wakeThrottledJobs
@@ -27,13 +28,20 @@ import Arbiter.Core.RateLimit.Spec (RateLimitKey (..), rateLimitKeyText)
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyUpdate (..), RateLimitPolicyView)
 import Arbiter.Core.Sql.RateLimit qualified as Tmpl
 
--- | Add tokens to a key's bucket, clamped to @[0, max]@. A no-op without a policy. For
--- operator top-ups and manually-refilled policies.
+-- | Add tokens to a key's bucket, clamped to @[0, max]@. A no-op without a bucket or a
+-- policy. For operator top-ups and manually-refilled policies.
 addRateLimitTokens :: (MonadArbiter m) => SchemaName -> RateLimitKey -> Double -> m ()
 addRateLimitTokens schemaName key amount =
   void $
     MA.executeStatement
       (Tmpl.addRateLimitTokensSQL schemaName (rlkPrefix key) (rateLimitKeyText key) amount)
+
+-- | Create a key's bucket at full if it has none. A no-op without a policy.
+seedRateLimitBucket :: (MonadArbiter m) => SchemaName -> RateLimitKey -> m ()
+seedRateLimitBucket schemaName key =
+  void $
+    MA.executeStatement
+      (Tmpl.seedRateLimitBucketSQL schemaName (rlkPrefix key) (rateLimitKeyText key))
 
 -- | Delete full, idle rate-limit buckets. Returns the number pruned.
 pruneRateLimitBuckets :: (MonadArbiter m) => SchemaName -> NominalDiffTime -> m Int64

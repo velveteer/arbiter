@@ -21,6 +21,7 @@ import Arbiter.Core.MonadArbiter (withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTable)
+import Arbiter.Core.RateLimit.Spec (RateLimitKey)
 import Arbiter.Core.Sql.Claim (ClaimAdmission (..), claimJobsBatchedSQL)
 import Arbiter.Core.Sql.Lifecycle (setVisibilityTimeoutBatchSQL)
 import Arbiter.Core.Sql.Query (Piece (..), Query (..), mkQuery, rows)
@@ -88,6 +89,8 @@ lockOrderSpec run schema table withConn reset = do
   for_ newKeys $ \(kind, extras) ->
     it ("two inserts in a transaction do not deadlock with an insert of the same new " <> kind <> " key") $
       withinSecs 30 (newKeyLockOrder @sm extras run schema withConn reset)
+  it "a top-up of a key with no bucket does not deadlock with an insert of the key" $
+    withinSecs 30 (topUpLockOrder @sm run schema withConn reset)
   it "a rollup respawn does not deadlock with a delete of its dead-lettered child" $
     withinSecs 30 (respawnDLQDeleteLockOrder @sm run schema table withConn reset)
   it "a DLQ retry re-suspending its parent does not deadlock with a delete of the same row" $
@@ -439,6 +442,35 @@ newKeyLockOrder extras run schema withConn reset = do
     (insert (smJob (Just "zz") "sm first"))
     (insert (applyExtras extras (smJob Nothing "sm keyed")))
     (insert (applyExtras extras (smJob (Just "zz") "sm keyed in group")))
+
+-- | A transaction that inserts into a group and then inserts a job of a key with no bucket,
+-- against a top-up of the key that wakes a throttled job in the group.
+topUpLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+topUpLockOrder run schema withConn reset = do
+  resetSeeded reset schema withConn
+  let insert = void . HL.insertJob :: Job.JobWrite SMPayload -> sm ()
+      keyed = applyExtras (Extras Nothing (Just "rk-1"))
+      claim = run (HL.claimNextVisibleJobs 5 60) :: IO [JobRead SMPayload]
+  run (insert (keyed (smJob (Just "zz") "sm throttled")))
+  [key] <- run (Admin.listJobs 1 0) >>= traverse (rateLimitKeyOf :: JobRead SMPayload -> IO RateLimitKey)
+  void (run (HL.addRateLimitTokens key (-1000)))
+  claim >>= (`shouldSatisfy` null)
+  withConn $ \conn -> execute_ conn ("DELETE FROM " <> arbiterRateLimitsTable schema)
+  besidePaused
+    run
+    withConn
+    (insert (smJob (Just "zz") "sm first"))
+    (insert (keyed (smJob Nothing "sm keyed")))
+    (HL.addRateLimitTokens key 1 >>= \woken -> liftIO (woken `shouldBe` 1))
+  where
+    rateLimitKeyOf = maybe (throwIO (userError "the job has no rate-limit key")) pure . Job.jobRateLimitKey . Job.payloadKeys
 
 -- | Run @opening@ and @closing@ in one transaction, with @beside@ waiting on its locks between
 -- them.

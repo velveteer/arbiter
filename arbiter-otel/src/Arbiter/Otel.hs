@@ -44,8 +44,8 @@ module Arbiter.Otel
   ) where
 
 import Arbiter.Core.HighLevel qualified as Arb
-import Arbiter.Core.QueuePayload (QueuePayload)
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf, getSchema)
+import Arbiter.Core.QueuePayload (QueuePayload)
 import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload, registryQueueKinds)
 import Arbiter.Core.Threads (labelArbiterThread)
 import Arbiter.Worker (WorkerPools, foldMapWorkerPools, mapWorkerPools)

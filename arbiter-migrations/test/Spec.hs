@@ -574,7 +574,7 @@ migrationLockTests connStr =
               (PG.Only (lockSchema <> ".lock_probe_jobs"))
           map PG.fromOnly names
             @?= ["maintain_lock_probe_jobs_groups_" <> event | event <- ["delete", "insert", "update"]]
-            <> sort (map fst olderGateTriggers)
+              <> sort (map fst olderGateTriggers)
     , testCase "replaces an older trigger function on the next run" $
         withFreshSchema connStr lockSchema $ \conn -> do
           migrate defaultMigrationConfig >>= shouldMigrate

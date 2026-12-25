@@ -217,8 +217,8 @@ bucketUpdateFunction funcName buckets policies =
   |]
 
 -- | The statement-level AFTER INSERT and AFTER UPDATE triggers backing
--- 'createRateLimitBucketTriggerFunctionsSQL'. There is no delete trigger. Drops the triggers
--- of earlier versions, which had the functions' names and fired before the group triggers.
+-- 'createRateLimitBucketTriggerFunctionsSQL'. There is no delete trigger. Drops any
+-- trigger that has its function's name, because that name sorts before the group triggers.
 createRateLimitBucketTriggersSQL :: SchemaName -> TableName -> Text
 createRateLimitBucketTriggersSQL schemaName tableName =
   let tbl = jobQueueTable schemaName tableName
