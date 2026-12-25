@@ -66,7 +66,7 @@ registerInstruments meter cache = do
         ]
   reg Name.QueueDlqDepth "{job}" "Jobs in a queue's dead-letter table" $
     perQueue (Just . fromIntegral . dlqJobs)
-  reg Name.QueuePaused "1" "1 when the queue is paused, 0 when not" $
+  reg Name.QueuePaused "{queue}" "1 when the queue is paused, 0 when not" $
     observed $
       over queues $
         \overview -> [([(Name.queueKey, overviewQueue overview)], if overviewQueuePaused overview then 1 else 0)]
@@ -103,7 +103,7 @@ registerInstruments meter cache = do
   reg Name.PgTableDeadTuples "{tuple}" "Dead tuples pending vacuum" $ perTable (fromIntegral . Health.deadTup)
   reg Name.PgTableLiveTuples "{tuple}" "Estimated live tuples" $ perTable (fromIntegral . Health.liveTup)
   reg Name.PgTableVacuumAge "s" "Seconds since the last vacuum or autovacuum, absent until one runs" $
-    perTableMaybe Health.vacuumAge
+    perTableMaybe Health.vacuumAgeSeconds
   reg Name.PgTableSize "By" "Total relation size" $ perTable (fromIntegral . Health.totalBytes)
   reg Name.PgTableXidAge "{transaction}" "Transaction-id age of the table" $
     perTableMaybe (fmap fromIntegral . Health.xidAge)
@@ -111,7 +111,7 @@ registerInstruments meter cache = do
   -- Absent until the first scan.
   regGauge
     Name.DbReachable
-    "1"
+    "{database}"
     "1 when the last gauge scan reached the database, 0 when it failed. An abandoned slow scan leaves it as it was"
     [ \res ->
         readTVarIO (databaseReachable cache) >>= traverse_ (\reachable -> observe res (if reachable then 1 else 0) (attrs []))

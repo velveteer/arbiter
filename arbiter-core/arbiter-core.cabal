@@ -75,6 +75,7 @@ library
     Arbiter.Core.Job.Schema.Groups
     Arbiter.Core.Job.Status
     Arbiter.Core.Job.TraceContext
+    Arbiter.Core.Job.Event.Internal
     Arbiter.Core.Job.Types
     Arbiter.Core.Job.Types.Internal
     Arbiter.Core.JobResult

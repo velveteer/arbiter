@@ -215,7 +215,7 @@ const OverrideEditor = {
 // A policy's settings in force: the override, else the default.
 const effMax = (p) => p.overrideMaxTokens ?? p.defaultMaxTokens;
 const effRefill = (p) => p.overrideRefillAmount ?? p.defaultRefillAmount;
-const effInterval = (p) => p.overrideInterval ?? p.defaultInterval;
+const effInterval = (p) => p.overrideIntervalSeconds ?? p.defaultIntervalSeconds;
 // Average tokens that remain, as a fraction of max. Unknown without a value or a max.
 const fillRatio = (p) => (p.avgTokens == null || !effMax(p) ? null : p.avgTokens / effMax(p));
 
@@ -268,8 +268,8 @@ const RL_FIELDS = [
   {
     key: 'interval',
     label: 'Interval (seconds)',
-    override: 'overrideInterval',
-    def: 'defaultInterval',
+    override: 'overrideIntervalSeconds',
+    def: 'defaultIntervalSeconds',
     ok: (n) => n > 0,
     error: 'Interval must be a number > 0',
   },

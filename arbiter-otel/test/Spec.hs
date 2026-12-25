@@ -7,17 +7,19 @@ module Main (main) where
 
 import Arbiter.Core.Job.Archive (ArchiveJob (..))
 import Arbiter.Core.Job.DLQ (DLQJob (dlqPrimaryKey))
+import Arbiter.Core.Job.Event.Internal
+  ( CancelEvent (..)
+  , ClaimEvent (..)
+  , DeadLetterEvent (..)
+  , SuccessEvent (..)
+  , UnavailableEvent (..)
+  )
 import Arbiter.Core.Job.Id (DLQId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Kind (constructorKinds)
 import Arbiter.Core.Job.Types
-  ( CancelEvent (..)
-  , ClaimEvent (..)
-  , DeadLetterEvent (..)
-  , ObservabilityHooks (..)
-  , SuccessEvent (..)
+  ( ObservabilityHooks (..)
   , TraceContext (..)
-  , UnavailableEvent (..)
   , defaultJob
   , defaultObservabilityHooks
   , kindsFor

@@ -55,7 +55,13 @@ import Arbiter.Core.Sql.Jobs
 import Arbiter.Core.Worker (WorkerHealth, workerHealthToText)
 import Arbiter.Servant.API (ArbiterAPI, Throws')
 import Arbiter.Servant.Types
-import Arbiter.Servant.Types.Internal (AckRequest (..), ClaimRequest (..), ExtendRequest (..), FailRequest (..))
+import Arbiter.Servant.Types.Internal
+  ( AckRequest (..)
+  , ClaimRequest (..)
+  , ExtendRequest (..)
+  , FailRequest (..)
+  , NackRequest (..)
+  )
 import Control.Applicative ((<|>))
 import Data.Aeson (ToJSON (..), Value (Null))
 import Data.Char (isAsciiLower, isDigit, ord, toUpper)
@@ -604,7 +610,7 @@ jobFields =
     <*> prop @Bool "suspended"
     <*> opt @UUID "claimedBy"
     <*> prop @Int64 "claimSeq"
-    <*> opt @Int32 "archiveFor"
+    <*> opt @Int32 "archiveForSeconds"
     <*> opt @RetryBackoff "backoff"
     <*> ( PayloadKeys
             <$> opt @Text "kind"
@@ -638,7 +644,7 @@ instance (ToSchema payload) => ToSchema (ApiJobWrite payload) where
         <*> opt @UTCTime "notVisibleUntil"
         <*> opt @DedupKey "dedupKey"
         <*> opt @Int32 "maxAttempts"
-        <*> opt @Int32 "archiveFor"
+        <*> opt @Int32 "archiveForSeconds"
         <*> opt @RetryBackoff "backoff"
 
 instance (ToSchema payload) => ToSchema (DLQ.DLQJob payload) where
@@ -660,8 +666,10 @@ instance (ToSchema payload) => ToSchema (Archive.ArchiveJob payload) where
         <*> prop @(JobRead payload) "jobSnapshot"
         <*> opt @Value "result"
 
-instance ToSchema JobLease where
-  declareNamedSchema _ = closedSchema "JobLease" leaseFields
+instance ToSchema NackRequest where
+  declareNamedSchema _ =
+    objectSchema "NackRequest" leaseRequired $
+      NackRequest <$> leaseFields <*> optWithin retryAfterSecondsRange Nothing (opt @Double "retryAfterSeconds")
 
 -- | Ack request with an optional queue result.
 instance (ToSchema result) => ToSchema (AckRequest result) where
@@ -789,7 +797,7 @@ instance ToSchema QueueOverview where
   declareNamedSchema _ =
     closedSchema "QueueOverview" $
       QueueOverview
-        <$> prop @Text "queue"
+        <$> prop @Text "queueName"
         <*> prop @QueueStats "stats"
         <*> prop @Bool "paused"
         <*> prop @Int64 "workersLive"
@@ -814,7 +822,7 @@ instance ToSchema RateLimitPolicyUpdate where
       RateLimitPolicyUpdate
         <$> patch @Double "overrideMaxTokens"
         <*> patch @Double "overrideRefillAmount"
-        <*> patch @Double "overrideInterval"
+        <*> patch @Double "overrideIntervalSeconds"
 
 instance ToSchema ConcurrencyKeyView where
   declareNamedSchema _ =

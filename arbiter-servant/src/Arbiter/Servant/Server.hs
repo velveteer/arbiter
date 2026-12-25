@@ -54,7 +54,7 @@ import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (RateLimitPolicyUpdat
 import Arbiter.Core.Sql.DLQ (DLQMove (MoveIfHeld))
 import Arbiter.Core.Sql.Jobs (ArchiveSortColumn, DLQSortColumn, JobFilter (..), JobSortColumn, SortDir)
 import Arbiter.Core.Trace (withPublishSpan)
-import Arbiter.Worker (runMaintenancePass, storeEncodedResult)
+import Arbiter.Worker (runMaintenancePass)
 import Arbiter.Worker.Config
   ( MaintenanceConfig (..)
   , defaultMaintenanceConfig
@@ -915,24 +915,23 @@ ackClaimedJobHandler
   -> Handler NoContent
 ackClaimedJobHandler tableName config jobId req =
   withHeldJob tableName config jobId (arLease req) $ \schemaName job ->
-    withDbTransaction $ do
-      rows <- Ops.ackJob schemaName tableName job
-      when (rows > 0) $ storeEncodedResult job (arResult req >>= encodeJobResult)
-      pure (landed NoContent rows)
+    landed NoContent <$> Ops.ackJobStoring schemaName tableName job (arResult req >>= encodeJobResult)
 
 -- | Restore the attempt used by a claim. The job becomes available when its
--- lease expires.
+-- lease expires, or after the delay in the request.
 nackClaimedJobHandler
   :: forall m
    . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
-  -> JobLease
+  -> NackRequest
   -> Handler NoContent
-nackClaimedJobHandler tableName config jobId lease =
-  withHeldJob tableName config jobId lease $ \schemaName job ->
-    landed NoContent <$> Ops.nackJob schemaName tableName Nothing job
+nackClaimedJobHandler tableName config jobId req =
+  withHeldJob tableName config jobId (nrLease req) $ \schemaName job ->
+    landed NoContent <$> Ops.nackJob schemaName tableName delay job
+  where
+    delay = realToFrac . clamp retryAfterSecondsRange <$> nrRetryAfter req
 
 -- | Record a held job's failure. Retry it, or move it to the DLQ when it is permanent
 -- or out of attempts.
@@ -1405,18 +1404,21 @@ listRateLimitBucketsHandler
   -> Maybe KeyPageLimit
   -> Maybe Int
   -> Handler RateLimitBucketsResponse
-listRateLimitBucketsHandler config prefix = keyPage config (Admin.listRateLimitBuckets prefix)
+listRateLimitBucketsHandler config prefix =
+  keyPage config rateLimitPolicyNotFound $ \limit offset ->
+    onRateLimitPolicy prefix (Admin.listRateLimitBuckets prefix limit offset)
 
--- | Read one page of keys at a limit and offset.
+-- | Read one page of keys at a limit and offset. 'Nothing' throws the given error.
 keyPage
   :: ArbiterServerConfig m
-  -> (Int -> Int -> m [a])
+  -> ServerError
+  -> (Int -> Int -> m (Maybe [a]))
   -> Maybe KeyPageLimit
   -> Maybe Int
   -> Handler (Items a)
-keyPage config page mLimit mOffset =
+keyPage config notFound page mLimit mOffset =
   let (limit, offset) = validatePagination mLimit mOffset
-   in (\rows -> Items {items = rows}) <$> runDb config (page limit offset)
+   in (\rows -> Items {items = rows}) <$> orNotFound config notFound (page limit offset)
 
 -- | Run an action. 'Nothing' throws the given error.
 orNotFound
@@ -1535,7 +1537,10 @@ listConcurrencyKeysHandler
   -> Maybe KeyPageLimit
   -> Maybe Int
   -> Handler ConcurrencyKeysResponse
-listConcurrencyKeysHandler config prefix = keyPage config (Admin.listConcurrencyKeys prefix)
+listConcurrencyKeysHandler config prefix =
+  keyPage config concurrencyPolicyNotFound $ \limit offset -> do
+    known <- Admin.concurrencyPolicyExists prefix
+    if known then Just <$> Admin.listConcurrencyKeys prefix limit offset else pure Nothing
 
 -- | Set or clear a concurrency policy's override limit, then return the updated view.
 updateConcurrencyPolicyHandler

@@ -16,7 +16,9 @@ module Arbiter.Core.HighLevel
   , claimNextVisibleJobsAs
   , claimNextVisibleJobsBatched
   , ackJob
+  , ackJobWith
   , ackJobsBatch
+  , ackJobsBatchWith
   , updateJobForRetry
   , nackJob
   , nackJobAfter
@@ -222,12 +224,27 @@ claimNextVisibleJobsBatched batchSize maxBatches timeout =
 --
 -- Pass only a job that you claimed. A job from a lookup or an 'Arbiter.Core.Admin' list is
 -- deleted without a run, even while a worker runs it. To delete a job, use 'cancelJob'.
+--
+-- Stores no result. A child acked this way is absent from its parent rollup's child results.
+-- 'ackJobWith' stores one.
 ackJob
   :: forall payload m
    . (MonadArbiter m)
   => JobRead payload
   -> m Int64
 ackJob job = onJob job $ \schemaName tableName -> Ops.ackJob schemaName tableName job
+
+-- | 'ackJob' storing the job's result in the same transaction. A child's result goes to its
+-- parent rollup. A root's goes to its archive entry, or nowhere when it does not archive. A
+-- job that is not acked stores nothing.
+ackJobWith
+  :: forall payload m
+   . (EncodeJobResult (ResultOf m payload), MonadArbiter m)
+  => JobRead payload
+  -> ResultOf m payload
+  -> m Int64
+ackJobWith job result =
+  onJob job $ \schemaName tableName -> Ops.ackJobStoring schemaName tableName job (encodeJobResult result)
 
 -- | 'ackJob' over a batch from one queue in one statement, returning the ids acked.
 -- Gone, already acked, reclaimed or voided jobs are absent.
@@ -239,6 +256,16 @@ ackJobsBatch
 ackJobsBatch jobs =
   onJobs id [] jobs $ \schemaName tableName ->
     map JobId <$> Ops.ackJobsBatch schemaName tableName jobs
+
+-- | 'ackJobsBatch' storing each acked job's result, as 'ackJobWith' does.
+ackJobsBatchWith
+  :: forall payload m
+   . (EncodeJobResult (ResultOf m payload), MonadArbiter m)
+  => [(JobRead payload, ResultOf m payload)]
+  -> m [JobId payload]
+ackJobsBatchWith pairs =
+  onJobs fst [] pairs $ \schemaName tableName ->
+    map JobId <$> Ops.ackJobsBatchStoring schemaName tableName (map (fmap encodeJobResult) pairs)
 
 -- | Park a failed job for its retry backoff. Returns 0 for a job another worker holds or
 -- a suspended job.
@@ -414,7 +441,7 @@ setRateLimit policy =
     RateLimitPolicyUpdate
       { patchMaxTokens = Just (Just (policyMax policy))
       , patchRefillAmount = Just (Just (policyRefill policy))
-      , patchInterval = Just (Just (realToFrac (policyInterval policy)))
+      , patchIntervalSeconds = Just (Just (realToFrac (policyInterval policy)))
       }
 
 -- | Drop a policy's overrides. Its declared params apply again. Returns rows affected.
@@ -424,7 +451,7 @@ clearRateLimit policy =
     RateLimitPolicyUpdate
       { patchMaxTokens = Just Nothing
       , patchRefillAmount = Just Nothing
-      , patchInterval = Just Nothing
+      , patchIntervalSeconds = Just Nothing
       }
 
 -- | Override the policy's limit with its 'cpLimit', until it is cleared. Returns rows affected.
@@ -451,16 +478,16 @@ moveToDLQ errorMsg job =
   onJob job $ \schemaName tableName ->
     Ops.moveToDLQ Ops.TakeLocks schemaName tableName errorMsg job
 
--- | Move a batch of jobs to the DLQ, skipping any another worker holds. Returns the
--- number moved.
+-- | Move a batch of jobs to the DLQ, skipping any another worker holds. Returns
+-- the ids moved. Children that move with a rollup parent are not listed.
 moveToDLQBatch
   :: forall payload m
    . (MonadArbiter m)
   => [(JobRead payload, Text)]
   -- ^ List of (job, error message) pairs. All jobs must be from the same queue.
-  -> m Int64
+  -> m [JobId payload]
 moveToDLQBatch jobsWithErrors =
-  onJobs fst 0 jobsWithErrors $ \schemaName tableName -> Ops.moveToDLQBatch schemaName tableName jobsWithErrors
+  onJobs fst [] jobsWithErrors $ \schemaName tableName -> map JobId <$> Ops.moveToDLQBatch schemaName tableName jobsWithErrors
 
 -- | Fetch a job by id.
 getJobById

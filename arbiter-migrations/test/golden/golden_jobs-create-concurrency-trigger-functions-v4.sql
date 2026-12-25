@@ -136,3 +136,7 @@ BEGIN
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_concurrency_insert"() IS 'arbiter-trigger-functions:v4';
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_concurrency_delete"() IS 'arbiter-trigger-functions:v4';
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_concurrency_update"() IS 'arbiter-trigger-functions:v4';
+

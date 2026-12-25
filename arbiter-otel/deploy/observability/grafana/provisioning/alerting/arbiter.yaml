@@ -15,7 +15,7 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.messaging_destination_name }}: the oldest ready job has waited over 5m."
-          description: Ready work is not being claimed. Check for a paused queue (arbiter_queue_paused_ratio), an exhausted admission policy, or workers that are up but not claiming.
+          description: Ready work is not being claimed. Check for a paused queue (arbiter_queue_paused), an exhausted admission policy, or workers that are up but not claiming.
         noDataState: OK
         execErrState: Error
         data:

@@ -111,12 +111,14 @@ import Arbiter.Servant.Types
   , JobsResponse (..)
   , KindsResponse (..)
   , MaintenanceResponse (..)
+  , NackRequest (nrRetryAfter)
   , Page (..)
   , StatsResponse (..)
   , WorkersResponse (..)
   , toAckRequest
   , toExtendRequest
   , toFailRequest
+  , toNackRequest
   )
 
 -- | Clock slack for a server-stamped time.
@@ -1729,6 +1731,19 @@ spec connStr = do
           runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
         attempts back `shouldBe` attempts job - 1
 
+    it "POST /:id/nack hides the job for the delay it names" $ do
+      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "nack me later"))
+      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
+      let job = head claimed
+      nackedAt <- liftIO getCurrentTime
+      postJson (nackPath job) (encode (toNackRequest (jobLease job)) {nrRetryAfter = Just 600}) `shouldRespondWith` 204
+
+      liftIO $ do
+        Just back :: Maybe (StoredJob ServantTestPayload) <-
+          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
+        attempts back `shouldBe` attempts job - 1
+        notVisibleUntil back `shouldSatisfy` maybe False (>= addUTCTime (600 - clockSlack) nackedAt)
+
     let claimOne write = do
           liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob write
           head . decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
@@ -2239,6 +2254,13 @@ spec connStr = do
         postJson "/api/rate-limits/nope/buckets/nope:x/tokens" (encode (object ["tokens" .= (1 :: Double)]))
           `shouldRespondWith` 404
         grant "other:x" 1 `shouldRespondWith` 400
+
+      it "GET /rate-limits/:prefix/buckets returns 404 for an unknown prefix" $ do
+        get "/api/rate-limits/nope/buckets" `shouldRespondWith` 404
+        get "/api/rate-limits/rl/buckets" `shouldRespondWith` 200
+
+      it "GET /concurrency/:prefix/keys returns 404 for an unknown prefix" $
+        get "/api/concurrency/nope/keys" `shouldRespondWith` 404
 
       it "POST /rate-limits/:prefix/buckets/:key/tokens refuses an amount that is not positive" $ do
         grant "rl:tenant" 0 `shouldRespondWith` 400

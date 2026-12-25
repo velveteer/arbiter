@@ -180,7 +180,7 @@ data QueueOverview = QueueOverview
 instance ToJSON QueueOverview where
   toJSON overview =
     object
-      [ "queue" .= overviewQueue overview
+      [ "queueName" .= overviewQueue overview
       , "stats" .= overviewStats overview
       , "paused" .= overviewQueuePaused overview
       , "workersLive" .= overviewWorkersLive overview
@@ -190,7 +190,7 @@ instance ToJSON QueueOverview where
 instance FromJSON QueueOverview where
   parseJSON = withObject "QueueOverview" $ \obj ->
     QueueOverview
-      <$> obj .: "queue"
+      <$> obj .: "queueName"
       <*> obj .: "stats"
       <*> obj .: "paused"
       <*> obj .: "workersLive"

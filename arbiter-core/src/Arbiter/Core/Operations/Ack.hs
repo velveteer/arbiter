@@ -2,19 +2,31 @@
 module Arbiter.Core.Operations.Ack
   ( archivesOnAck
   , ackJob
+  , ackJobStoring
   , AckStatements (..)
   , mkAckStatements
   , ackJobWith
   , ackJobsBatch
+  , ackJobsBatchStoring
   , ackJobsBatchWith
+  , storeAckedResult
+  , storeAckedResults
   ) where
 
+import Control.Monad (void, when)
+import Data.Aeson (Value)
+import Data.Either (partitionEithers)
+import Data.Foldable (traverse_)
 import Data.Int (Int64)
+import Data.Maybe (mapMaybe)
+import Data.Set qualified as Set
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types (JobId (..), JobRead, archiveFor, claimSeq, isRollup, parentId, primaryKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter, countOr0Prepared, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
+import Arbiter.Core.Operations.Archive (updateArchiveResult, updateArchiveResultsBatch)
+import Arbiter.Core.Operations.Results (insertResult, insertResultsBatch)
 import Arbiter.Core.Operations.Tree (lockJobParents)
 import Arbiter.Core.Sql.Lifecycle qualified as Tmpl
 import Arbiter.Core.Sql.Query qualified as Q
@@ -35,6 +47,15 @@ ackJob
   -> JobRead payload
   -> m Int64
 ackJob schemaName tableName = withDbTransaction . ackJobWith (mkAckStatements schemaName tableName)
+
+-- | 'ackJob' storing the job's encoded result in the same transaction. A job that is not
+-- acked stores nothing.
+ackJobStoring
+  :: (MonadArbiter m) => SchemaName -> TableName -> JobRead payload -> Maybe Value -> m Int64
+ackJobStoring schemaName tableName job result = withDbTransaction $ do
+  acked <- ackJobWith (mkAckStatements schemaName tableName) job
+  when (acked > 0) $ storeAckedResult schemaName tableName (job, result)
+  pure acked
 
 -- | A table's ack statements, rendered once. A call binds only its parameters.
 data AckStatements = AckStatements
@@ -84,6 +105,15 @@ ackJobsBatch
   -- ^ Ids acked (deleted or suspended). Gone or reclaimed jobs are absent.
 ackJobsBatch schemaName tableName = withDbTransaction . ackJobsBatchWith (mkAckStatements schemaName tableName)
 
+-- | 'ackJobsBatch' storing each acked job's encoded result in the same transaction.
+ackJobsBatchStoring
+  :: (MonadArbiter m) => SchemaName -> TableName -> [(JobRead payload, Maybe Value)] -> m [Int64]
+ackJobsBatchStoring schemaName tableName pairs = withDbTransaction $ do
+  acked <- ackJobsBatchWith (mkAckStatements schemaName tableName) (map fst pairs)
+  let landed = Set.fromList acked
+  storeAckedResults schemaName tableName (filter ((`Set.member` landed) . unJobId . primaryKey . fst) pairs)
+  pure acked
+
 -- | 'ackJobsBatch' inside the caller's transaction, over staged statements.
 ackJobsBatchWith :: (MonadArbiter m) => AckStatements -> [JobRead payload] -> m [Int64]
 ackJobsBatchWith _ [] = pure []
@@ -91,3 +121,32 @@ ackJobsBatchWith statements jobs = do
   lockForAck statements jobs
   MA.executeQueryPrepared
     (ackBatchFor statements (any archivesOnAck jobs) (map (unJobId . primaryKey) jobs) (map claimSeq jobs))
+
+-- | Store an acked job's result for its parent rollup, or on its archive entry for an
+-- archived root. 'Nothing' stores nothing. The archive entry exists only after the ack.
+storeAckedResult :: (MonadArbiter m) => SchemaName -> TableName -> (JobRead payload, Maybe Value) -> m ()
+storeAckedResult schemaName tableName =
+  traverse_ (either storeChild storeRoot) . resultRow
+  where
+    storeChild (parent, child, result) = void $ insertResult schemaName tableName parent child result
+    storeRoot (jobId, result) = void $ updateArchiveResult schemaName tableName jobId result
+
+-- | 'storeAckedResult' over a batch. One statement stores the child results and one the
+-- archived roots.
+storeAckedResults :: (MonadArbiter m) => SchemaName -> TableName -> [(JobRead payload, Maybe Value)] -> m ()
+storeAckedResults schemaName tableName pairs = do
+  void $ insertResultsBatch schemaName tableName childRows
+  void $ updateArchiveResultsBatch schemaName tableName rootRows
+  where
+    (childRows, rootRows) = partitionEithers (mapMaybe resultRow pairs)
+
+-- | Where a result goes: the results table for a child, the archive entry for an
+-- archived root, nowhere otherwise.
+resultRow :: (JobRead payload, Maybe Value) -> Maybe (Either (Int64, Int64, Value) (Int64, Value))
+resultRow (job, mVal) = do
+  val <- mVal
+  case parentId job of
+    Just pid -> Just (Left (unJobId pid, unJobId (primaryKey job), val))
+    Nothing
+      | archivesOnAck job -> Just (Right (unJobId (primaryKey job), val))
+      | otherwise -> Nothing

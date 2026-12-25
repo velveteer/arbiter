@@ -696,7 +696,7 @@ export interface paths {
         put?: never;
         /**
          * Return a held job
-         * @description Restores the attempt that the claim used. The job becomes claimable when its lease expires.
+         * @description Restores the attempt that the claim used. The job becomes claimable when its lease expires, or after retryAfterSeconds.
          */
         post: operations["queuePostJobsByIdNack"];
         delete?: never;
@@ -1304,11 +1304,6 @@ export interface components {
         };
         /** @enum {string} */
         HealthStatus: "ok" | "down";
-        JobLease: {
-            /** Format: int64 */
-            claimSeq: number;
-            claimedBy: components["schemas"]["UUID"];
-        };
         JobResponse_AnyJson: {
             job: components["schemas"]["Job_AnyJson"];
         };
@@ -1319,7 +1314,7 @@ export interface components {
         };
         JobWithStatus_AnyJson: {
             /** Format: int32 */
-            archiveFor: number | null;
+            archiveForSeconds: number | null;
             /** Format: int32 */
             attempts: number;
             backoff: components["schemas"]["RetryBackoff"] | (never | null);
@@ -1355,7 +1350,7 @@ export interface components {
         };
         JobWrite_AnyJson: {
             /** Format: int32 */
-            archiveFor?: number | null;
+            archiveForSeconds?: number | null;
             backoff?: components["schemas"]["RetryBackoff"] | (never | null);
             dedupKey?: components["schemas"]["DedupKey"] | (never | null);
             groupKey?: string | null;
@@ -1368,7 +1363,7 @@ export interface components {
         };
         Job_AnyJson: {
             /** Format: int32 */
-            archiveFor: number | null;
+            archiveForSeconds: number | null;
             /** Format: int32 */
             attempts: number;
             backoff: components["schemas"]["RetryBackoff"] | (never | null);
@@ -1426,6 +1421,16 @@ export interface components {
                 [key: string]: number;
             };
         };
+        NackRequest: {
+            /** Format: int64 */
+            claimSeq: number;
+            claimedBy: components["schemas"]["UUID"];
+            /**
+             * Format: double
+             * @description Clamped to 0 to 31536000.
+             */
+            retryAfterSeconds?: number | null;
+        };
         /** @enum {string} */
         OverlapPolicy: "skip" | "allow";
         PayloadEdit_AnyJson: {
@@ -1447,9 +1452,9 @@ export interface components {
             /** Format: int64 */
             numBackends: number;
             /** Format: double */
-            oldestQueryAge: number;
+            oldestQueryAgeSeconds: number;
             /** Format: double */
-            oldestTxnAge: number;
+            oldestTxnAgeSeconds: number;
         };
         PruneResponse: {
             /** Format: int64 */
@@ -1457,7 +1462,7 @@ export interface components {
         };
         QueueOverview: {
             paused: boolean;
-            queue: string;
+            queueName: string;
             stats: components["schemas"]["QueueStats"];
             /** Format: int64 */
             workersLive: number;
@@ -1534,7 +1539,7 @@ export interface components {
         };
         RateLimitPolicyUpdate: {
             /** Format: double */
-            overrideInterval?: number | null;
+            overrideIntervalSeconds?: number | null;
             /** Format: double */
             overrideMaxTokens?: number | null;
             /** Format: double */
@@ -1546,7 +1551,7 @@ export interface components {
             /** Format: int64 */
             bucketCount: number;
             /** Format: double */
-            defaultInterval: number;
+            defaultIntervalSeconds: number;
             /** Format: double */
             defaultMaxTokens: number;
             /** Format: double */
@@ -1554,7 +1559,7 @@ export interface components {
             /** Format: double */
             minTokens?: number | null;
             /** Format: double */
-            overrideInterval?: number | null;
+            overrideIntervalSeconds?: number | null;
             /** Format: double */
             overrideMaxTokens?: number | null;
             /** Format: double */
@@ -1613,7 +1618,7 @@ export interface components {
             queueName: string;
             shuttingDown: boolean;
             /** Format: double */
-            staleThresholdSecs: number;
+            staleThresholdSeconds: number;
             startedAt: components["schemas"]["UTCTime"];
             /** Format: int32 */
             workerCount?: number | null;
@@ -2798,7 +2803,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json;charset=utf-8": components["schemas"]["JobLease"];
+                "application/json;charset=utf-8": components["schemas"]["NackRequest"];
             };
         };
         responses: {

@@ -46,6 +46,8 @@ module Arbiter.Servant.Types
   , JobLease (..)
   , AckRequest (arLease, arResult)
   , toAckRequest
+  , NackRequest (nrLease, nrRetryAfter)
+  , toNackRequest
   , ExtendRequest (erLease, erSeconds)
   , toExtendRequest
   , ExtendResponse (..)
@@ -96,7 +98,7 @@ module Arbiter.Servant.Types
   , WorkerRow (..)
   , RateLimitPolicyView (..)
   , RateLimitBucketView (..)
-  , RateLimitPolicyUpdate (patchMaxTokens, patchRefillAmount, patchInterval)
+  , RateLimitPolicyUpdate (patchMaxTokens, patchRefillAmount, patchIntervalSeconds)
   , unchangedRateLimitPolicy
   , ConcurrencyPolicyView (..)
   , ConcurrencyKeyView (..)

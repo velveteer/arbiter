@@ -16,7 +16,7 @@ import Arbiter.Core.Job.Types
   ( JobRead
   , JobWrite
   , ObservabilityHooks (..)
-  , UnavailableEvent (..)
+  , UnavailableEvent (errorMessage)
   , defaultJob
   , defaultObservabilityHooks
   , lastError

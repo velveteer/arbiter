@@ -11,6 +11,8 @@ module Arbiter.Servant.Types.Internal
   , JobLease (..)
   , AckRequest (..)
   , toAckRequest
+  , NackRequest (..)
+  , toNackRequest
   , ExtendRequest (..)
   , toExtendRequest
   , FailRequest (..)
@@ -84,6 +86,27 @@ instance (FromJSON result) => FromJSON (AckRequest result) where
 
 instance (ToJSON result) => ToJSON (AckRequest result) where
   toJSON req = object (jobLeasePairs (arLease req) <> foldMap (\stored -> ["result" .= stored]) (arResult req))
+
+-- | A lease and an optional delay before the job is claimable again.
+data NackRequest = NackRequest
+  { nrLease :: JobLease
+  -- ^ The lease. Its fields are flattened into the object.
+  , nrRetryAfter :: Maybe Double
+  -- ^ Delay in seconds, in place of the lease's end. Clamped to 'Arbiter.Servant.Types.retryAfterSecondsRange'.
+  }
+  deriving stock (Eq, Show)
+
+-- | Give the job back. It is claimable when its lease ends.
+toNackRequest :: JobLease -> NackRequest
+toNackRequest lease = NackRequest {nrLease = lease, nrRetryAfter = Nothing}
+
+instance FromJSON NackRequest where
+  parseJSON = withObject "NackRequest" $ \obj ->
+    NackRequest <$> parseJSON (Object obj) <*> obj .:? "retryAfterSeconds"
+
+instance ToJSON NackRequest where
+  toJSON req =
+    object (jobLeasePairs (nrLease req) <> foldMap (\delay -> ["retryAfterSeconds" .= delay]) (nrRetryAfter req))
 
 -- | A lease plus the window to hide the job for, counted from now.
 data ExtendRequest = ExtendRequest

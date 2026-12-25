@@ -209,7 +209,7 @@ consumeSpanFor :: TableName -> ConsumeShape -> ConsumeSpan
 consumeSpanFor queue shape =
   ConsumeSpan
     { consumeName = "process " <> queue
-    , consumeAttrs = messagingAttrs queue "process"
+    , consumeAttrs = messagingAttrs queue "process" "process"
     , consumeShape = shape
     }
 
@@ -261,7 +261,7 @@ spanContextForJob job = do
 -- messaging conventions.
 producerArgs :: (QueuePayload payload) => TableName -> [JobWrite payload] -> SpanArguments
 producerArgs queue jobs =
-  defaultSpanArguments {kind = Producer, attributes = messagingAttrs queue "publish" <> published}
+  defaultSpanArguments {kind = Producer, attributes = messagingAttrs queue "send" "publish" <> published}
   where
     published = case jobs of
       [job] -> writeAttrs job
@@ -304,13 +304,14 @@ batchConsumerArgs consumeSpan jobs =
 maxSpanLinks :: Int
 maxSpanLinks = 128
 
-messagingAttrs :: Text -> Text -> AttributeMap
-messagingAttrs queue operation =
+-- | The operation type is one of the messaging semantic conventions' values. The name is arbiter's.
+messagingAttrs :: Text -> Text -> Text -> AttributeMap
+messagingAttrs queue operationType operationName =
   HM.fromList
     [ ("messaging.system", toAttribute ("arbiter" :: Text))
     , ("messaging.destination.name", toAttribute queue)
-    , ("messaging.operation.type", toAttribute operation)
-    , ("messaging.operation.name", toAttribute operation)
+    , ("messaging.operation.type", toAttribute operationType)
+    , ("messaging.operation.name", toAttribute operationName)
     ]
 
 -- | Textual, per the messaging semantic conventions.

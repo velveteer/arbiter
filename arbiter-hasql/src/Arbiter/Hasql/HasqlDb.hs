@@ -45,6 +45,8 @@ module Arbiter.Hasql.HasqlDb
 
     -- * Exceptions
   , HasqlConnectionError (..)
+  , HasqlError (sqlState, sqlMessage)
+  , orThrowHasql
   ) where
 
 import Arbiter.Core.Backend
@@ -87,6 +89,7 @@ import Arbiter.Hasql.Compat
   , withoutPreparedStatements
   )
 import Arbiter.Hasql.Connect (connectPrepares)
+import Arbiter.Hasql.Error (HasqlError (..), orThrowHasql)
 import Arbiter.Hasql.MonadArbiter
   ( hasqlExecuteQuery
   , hasqlExecuteQueryPrepared

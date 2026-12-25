@@ -23,6 +23,7 @@ module Arbiter.Core.Concurrency.Schema
   , addConcurrencyColumnsSQL
   , createConcurrencyIndexSQL
   , createConcurrencyTriggerFunctionsSQL
+  , concurrencyTriggerFunctionsVersion
   , createConcurrencyTriggersSQL
   , upsertConcurrencyPolicyRowSQL
   , concurrencyTriggerBase
@@ -44,6 +45,7 @@ import Arbiter.Core.Job.Schema
   , jobQueueTable
   , maintenanceFunctionNames
   , queueIndexName
+  , stampTriggerFunctionsSQL
   )
 import Arbiter.Core.SqlLiterals (addColumnSQL, dollarQuote, intLiteral, sharedTable, textLiteral)
 
@@ -121,7 +123,13 @@ createConcurrencyTriggerFunctionsSQL schemaName tableName =
         [ concurrencyInsertFunction funcInsert concTbl
         , concurrencyDeleteFunction funcDelete concTbl
         , concurrencyUpdateFunction funcUpdate concTbl
+        , stampTriggerFunctionsSQL concurrencyTriggerFunctionsVersion [funcInsert, funcDelete, funcUpdate]
         ]
+
+-- | The version stamped on the functions 'createConcurrencyTriggerFunctionsSQL' installs. Raise it with
+-- any change to that SQL. The tracked migration takes its name from it.
+concurrencyTriggerFunctionsVersion :: Int
+concurrencyTriggerFunctionsVersion = 4
 
 -- | Seed a count row for a fresh key. A per-key shared advisory lock makes a
 -- concurrent prune skip the key.

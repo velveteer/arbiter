@@ -30,7 +30,7 @@ curl -X POST http://localhost:8080/arbiter/api/queues/email_queue/jobs \
        "notVisibleUntil": "2027-01-15T09:00:00Z",
        "dedupKey": {"key": "welcome-alice", "strategy": "ignore"},
        "maxAttempts": 10,
-       "archiveFor": 86400,
+       "archiveForSeconds": 86400,
        "backoff": {"strategy": "exponential", "initial": 30, "base": 2, "cap": 3600}}'
 
 # Many at once
@@ -118,6 +118,9 @@ POST /arbiter/api/queues/image_queue/jobs/41/fail
 # Give it back without spending the attempt
 POST /arbiter/api/queues/image_queue/jobs/41/nack
 {"claimSeq": 7, "claimedBy": "0f5e...c31"}
+
+# The same, claimable again after a set delay
+{"claimSeq": 7, "claimedBy": "0f5e...c31", "retryAfterSeconds": 30}
 ```
 
 > [!IMPORTANT]

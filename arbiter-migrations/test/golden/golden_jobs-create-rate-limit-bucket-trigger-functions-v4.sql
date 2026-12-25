@@ -44,3 +44,6 @@ BEGIN
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
+COMMENT ON FUNCTION "arbiter"."ensure_golden_jobs_rate_limit_buckets_insert"() IS 'arbiter-trigger-functions:v4';
+COMMENT ON FUNCTION "arbiter"."ensure_golden_jobs_rate_limit_buckets_update"() IS 'arbiter-trigger-functions:v4';
+

@@ -587,6 +587,20 @@ migrationLockTests connStr =
           stubGroupsInsert conn "arbiter-trigger-functions:v999"
           migrate defaultMigrationConfig >>= shouldMigrate
           groupsInsertBody conn >>= assertBool "expected the newer function body" . not . T.isInfixOf "group_key"
+    , testCase "a tracked script stamps the trigger functions it replaces" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          stubGroupsInsert conn "arbiter-trigger-functions:v999"
+          void . PG.execute_ conn . sql $
+            "DELETE FROM " <> lockSchema <> ".schema_migrations WHERE filename LIKE '%-trigger-functions%'"
+          migrate defaultMigrationConfig >>= shouldMigrate
+          groupsInsertBody conn >>= assertBool "expected the script's function body" . T.isInfixOf "group_key"
+          [PG.Only stamp] <-
+            PG.query
+              conn
+              "SELECT obj_description(to_regprocedure(?), 'pg_proc')"
+              (PG.Only (qualifiedGroupsInsert <> "()"))
+          assertBool "expected the script's own stamp" (stamp /= Just ("arbiter-trigger-functions:v999" :: Text))
     ]
   where
     migrate = migrateIn lockSchema

@@ -92,14 +92,14 @@ module Arbiter.Core.Job.Types
   , defaultObservabilityHooks
   , hoistObservabilityHooks
   , andThen
-  , ClaimEvent (..)
-  , SuccessEvent (..)
-  , FailureEvent (..)
-  , RetryEvent (..)
-  , DeadLetterEvent (..)
-  , CancelEvent (..)
-  , UnavailableEvent (..)
-  , HeartbeatEvent (..)
+  , ClaimEvent (startedAt)
+  , SuccessEvent (startedAt, finishedAt)
+  , FailureEvent (errorMessage, startedAt, finishedAt)
+  , RetryEvent (retryDelay)
+  , DeadLetterEvent (errorMessage)
+  , CancelEvent (errorMessage)
+  , UnavailableEvent (errorMessage)
+  , HeartbeatEvent (startedAt, extendedAt)
 
     -- * Internal
 
@@ -139,6 +139,7 @@ import Arbiter.Core.Backoff (RetryBackoff, defaultBackoff)
 import Arbiter.Core.Backoff qualified as Backoff
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey)
 import Arbiter.Core.Job.Dedup (DedupKey (..), dedupParts)
+import Arbiter.Core.Job.Event.Internal
 import Arbiter.Core.Job.Id (JobId (..))
 import Arbiter.Core.Job.Kind (Kinds (..), constructorKinds, noKinds)
 import Arbiter.Core.Job.Status (JobStatus (..), jobStatusFromText, jobStatusToText)
@@ -266,7 +267,7 @@ instance (FromJSON payload) => FromJSON (Job payload (JobId queue) Text UTCTime 
       <*> obj .: "suspended"
       <*> obj .:? "claimedBy"
       <*> obj .: "claimSeq"
-      <*> obj .:? "archiveFor"
+      <*> obj .:? "archiveForSeconds"
       <*> obj .:? "backoff"
       <*> (PayloadKeys <$> obj .:? "kind" <*> obj .:? "rateLimit" <*> obj .:? "concurrency")
 
@@ -305,7 +306,7 @@ jobReadFields job =
   , "suspended" .= suspended job
   , "claimedBy" .= claimedBy job
   , "claimSeq" .= claimSeq job
-  , "archiveFor" .= archiveFor job
+  , "archiveForSeconds" .= archiveFor job
   , "backoff" .= backoff job
   , "kind" .= jobKind (payloadKeys job)
   , "rateLimit" .= jobRateLimitKey (payloadKeys job)
@@ -391,66 +392,6 @@ mapPayload transform job = job {payload = transform (payload job)}
 
 -- | The token identifying one claim of a job.
 type ClaimSeq = Int64
-
--- | What 'onJobClaimed' reports.
-newtype ClaimEvent = ClaimEvent
-  { startedAt :: UTCTime
-  -- ^ When the worker thread received the job's batch.
-  }
-  deriving stock (Eq, Show)
-
--- | What 'onJobSuccess' reports.
-data SuccessEvent = SuccessEvent
-  { startedAt :: UTCTime
-  -- ^ When the worker thread received the job's batch.
-  , finishedAt :: UTCTime
-  -- ^ When the ack committed.
-  }
-  deriving stock (Eq, Show)
-
--- | What 'onJobFailure' reports.
-data FailureEvent = FailureEvent
-  { errorMessage :: Text
-  , startedAt :: UTCTime
-  -- ^ When the worker thread received the job's batch.
-  , finishedAt :: UTCTime
-  -- ^ When the handler failed the job.
-  }
-  deriving stock (Eq, Show)
-
--- | What 'onJobRetry' reports.
-newtype RetryEvent = RetryEvent
-  { retryDelay :: NominalDiffTime
-  -- ^ How long the job waits before the next attempt.
-  }
-  deriving stock (Eq, Show)
-
--- | What 'onJobFailedAndMovedToDLQ' reports.
-newtype DeadLetterEvent = DeadLetterEvent
-  { errorMessage :: Text
-  }
-  deriving stock (Eq, Show)
-
--- | What 'onJobCancelled' reports.
-newtype CancelEvent = CancelEvent
-  { errorMessage :: Text
-  }
-  deriving stock (Eq, Show)
-
--- | What 'onJobUnavailable' reports.
-newtype UnavailableEvent = UnavailableEvent
-  { errorMessage :: Text
-  }
-  deriving stock (Eq, Show)
-
--- | What 'onJobHeartbeat' reports.
-data HeartbeatEvent = HeartbeatEvent
-  { startedAt :: UTCTime
-  -- ^ When the worker thread received the job's batch.
-  , extendedAt :: UTCTime
-  -- ^ The worker's clock reading after the extend landed.
-  }
-  deriving stock (Eq, Show)
 
 -- | Callbacks fired at each point of a job's lifecycle, for metrics, logging or tracing.
 -- The worker catches an exception thrown inside one and logs it at Warning.

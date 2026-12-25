@@ -24,8 +24,10 @@ import Arbiter.Servant.Types
   , GroupsResponse
   , JobLease (..)
   , JobsResponse (..)
+  , NackRequest (nrRetryAfter)
   , Page (..)
   , toFailRequest
+  , toNackRequest
   )
 import Data.Aeson (Object, ToJSON, Value (Array, Object, String), toJSON)
 import Data.Aeson.Key (fromText, toText)
@@ -118,6 +120,10 @@ main =
               keyDrift
                 (toFailRequest JobLease {jlClaimSeq = 1, jlClaimedBy = UUID.nil} "x") {frRetryAfter = Just 1}
                 @?= ([], [])
+          , testCase "NackRequest" $
+              keyDrift
+                (toNackRequest JobLease {jlClaimSeq = 1, jlClaimedBy = UUID.nil}) {nrRetryAfter = Just 1}
+                @?= ([], [])
           , testCase "FailResponse" $ keyDrift (JobRetried 1) @?= ([], [])
           , testCase "ExtendResponse" $ keyDrift ExtendResponse {leaseSeconds = 1} @?= ([], [])
           , testCase "RateLimitPolicyUpdate" $
@@ -125,7 +131,7 @@ main =
                 RateLimitPolicyUpdate
                   { patchMaxTokens = Just (Just 1)
                   , patchRefillAmount = Just (Just 1)
-                  , patchInterval = Just (Just 1)
+                  , patchIntervalSeconds = Just (Just 1)
                   }
                 @?= ([], [])
           , testCase "ConcurrencyPolicyUpdate" $ keyDrift ConcurrencyPolicyUpdate {patchLimit = Just (Just 1)} @?= ([], [])

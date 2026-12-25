@@ -31,13 +31,13 @@ data RateLimitPolicyView = RateLimitPolicyView
   -- ^ The declared bucket capacity, in tokens.
   , defaultRefillAmount :: Double
   -- ^ The declared tokens added per interval.
-  , defaultInterval :: Double
+  , defaultIntervalSeconds :: Double
   -- ^ The declared refill interval, in seconds.
   , overrideMaxTokens :: Maybe Double
   -- ^ The operator's bucket capacity, in tokens. 'Nothing' when unset.
   , overrideRefillAmount :: Maybe Double
   -- ^ The operator's tokens added per interval. 'Nothing' when unset.
-  , overrideInterval :: Maybe Double
+  , overrideIntervalSeconds :: Maybe Double
   -- ^ The operator's refill interval, in seconds. 'Nothing' when unset.
   , bucketCount :: Int64
   -- ^ Buckets under the prefix.
@@ -101,7 +101,7 @@ data RateLimitPolicyUpdate = RateLimitPolicyUpdate
   -- ^ The bucket capacity override, in tokens.
   , patchRefillAmount :: Maybe (Maybe Double)
   -- ^ The tokens-per-interval override.
-  , patchInterval :: Maybe (Maybe Double)
+  , patchIntervalSeconds :: Maybe (Maybe Double)
   -- ^ The refill interval override, in seconds.
   }
   deriving stock (Eq, Generic, Show)
@@ -109,7 +109,7 @@ data RateLimitPolicyUpdate = RateLimitPolicyUpdate
 -- | The patch that changes nothing.
 unchangedRateLimitPolicy :: RateLimitPolicyUpdate
 unchangedRateLimitPolicy =
-  RateLimitPolicyUpdate {patchMaxTokens = Nothing, patchRefillAmount = Nothing, patchInterval = Nothing}
+  RateLimitPolicyUpdate {patchMaxTokens = Nothing, patchRefillAmount = Nothing, patchIntervalSeconds = Nothing}
 
 instance ToJSON RateLimitPolicyUpdate where
   toJSON = Aeson.genericToJSON patchOptions
@@ -122,4 +122,4 @@ instance FromJSON RateLimitPolicyUpdate where
     RateLimitPolicyUpdate
       <$> obj .:! "overrideMaxTokens"
       <*> obj .:! "overrideRefillAmount"
-      <*> obj .:! "overrideInterval"
+      <*> obj .:! "overrideIntervalSeconds"

@@ -69,11 +69,15 @@ module Arbiter.Core.Operations
 
     -- * Ack, nack and visibility
   , ackJob
+  , ackJobStoring
   , statementsAck
   , AckStatements
   , ackJobWith
   , ackJobsBatchWith
   , ackJobsBatch
+  , ackJobsBatchStoring
+  , storeAckedResult
+  , storeAckedResults
   , archivesOnAck
   , setVisibilityTimeout
   , setVisibilityTimeoutBatch

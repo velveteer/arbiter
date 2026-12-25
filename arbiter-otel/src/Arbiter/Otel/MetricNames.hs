@@ -48,7 +48,7 @@ data MetricName
     QueueDepthByKind
   | -- | Gauge, @{job}@. Attributes: @messaging.destination.name@.
     QueueDlqDepth
-  | -- | Gauge, @1@, 1 when the queue is paused and 0 when not. Attributes: @messaging.destination.name@.
+  | -- | Gauge, @{queue}@, 1 when the queue is paused and 0 when not. Attributes: @messaging.destination.name@.
     QueuePaused
   | -- | Gauge, @s@. Attributes: @messaging.destination.name@.
     QueueOldestReadyAge
@@ -80,7 +80,7 @@ data MetricName
     PgTableSize
   | -- | Gauge, @{transaction}@. Attributes: @db.collection.name@.
     PgTableXidAge
-  | -- | Gauge, @1@, 1 when reachable and 0 when not. No attributes.
+  | -- | Gauge, @{database}@, 1 when reachable and 0 when not. No attributes.
     DbReachable
   | -- | Gauge, @s@. No attributes.
     GaugesAge

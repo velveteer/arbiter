@@ -170,7 +170,7 @@ export const WorkersView = {
           <kv l="Threads">{{ d.cur.workerCount ?? EMPTY }}</kv>
           <kv l="Started at">{{ formatTime(d.cur.startedAt, EMPTY) }}</kv>
           <kv l="Last heartbeat">{{ formatTime(d.cur.lastHeartbeat, EMPTY) }} <span class="text-muted ms-2">({{ formatAge(d.cur.lastHeartbeat) }})</span></kv>
-          <kv l="Stale threshold">{{ d.cur.staleThresholdSecs }}s</kv>
+          <kv l="Stale threshold">{{ d.cur.staleThresholdSeconds }}s</kv>
           <kv l="Paused">{{ d.cur.paused ? 'Yes' : 'No' }}</kv>
           <kv v-if="d.cur.metadata != null" l="Metadata" wide><copy-block :text="formatJson(d.cur.metadata)"/></kv>
         </dl>

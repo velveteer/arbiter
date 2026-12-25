@@ -24,6 +24,7 @@ module Arbiter.Core.RateLimit.Schema
   , addRateLimitCostColumnSQL
   , createThrottledIndexSQL
   , createRateLimitBucketTriggerFunctionsSQL
+  , rateLimitBucketTriggerFunctionsVersion
   , createRateLimitBucketTriggersSQL
   , bucketTriggerBase
   ) where
@@ -42,6 +43,7 @@ import Arbiter.Core.Job.Schema
   , jobQueueTable
   , maintenanceFunctionNames
   , queueIndexName
+  , stampTriggerFunctionsSQL
   , statementTriggerSQL
   )
 import Arbiter.Core.RateLimit.Spec (Durability (..), RateLimitPolicy (..))
@@ -147,7 +149,13 @@ createRateLimitBucketTriggerFunctionsSQL schemaName tableName =
    in T.unlines
         [ bucketInsertFunction funcInsert buckets policies
         , bucketUpdateFunction funcUpdate buckets policies
+        , stampTriggerFunctionsSQL rateLimitBucketTriggerFunctionsVersion [funcInsert, funcUpdate]
         ]
+
+-- | The version stamped on the functions 'createRateLimitBucketTriggerFunctionsSQL' installs. Raise it with
+-- any change to that SQL. The tracked migration takes its name from it.
+rateLimitBucketTriggerFunctionsVersion :: Int
+rateLimitBucketTriggerFunctionsVersion = 4
 
 -- | The seed INSERT shared by the trigger functions and the claim's @rl_seed@ CTE,
 -- parameterized over the source rows (aliased @n@) and key filter.

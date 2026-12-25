@@ -14,11 +14,11 @@ import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Test.Fixtures (TestPayload (..))
 import Arbiter.Test.Operations (operationsSpec)
 import Arbiter.Test.Setup (cleanupOnce, setupOnce, sharedPoolSize)
-import Control.Exception (SomeException, bracket, catch, throwIO)
+import Control.Exception (SomeException, bracket, catch, displayException, throwIO, try)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.Int (Int64)
 import Data.Pool (withResource)
 import Data.Proxy (Proxy (..))
@@ -52,6 +52,9 @@ type HasqlOpsDb = HasqlDb HasqlOpsTestRegistry IO
 preparedCountSQL :: Query Int64
 preparedCountSQL = [sql|SELECT @{n :: CInt8} FROM (SELECT count(*) AS n FROM pg_prepared_statements) counted|]
 
+failingSQL :: Text -> Query Int64
+failingSQL secret = [sql|SELECT @{n :: CInt8} FROM (SELECT (1 / 0)::bigint AS n WHERE #{secret :: CText} IS NOT NULL) failing|]
+
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createHasqlPool sharedPoolSize connStr)
@@ -66,6 +69,15 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
           [job] <- HL.claimNextVisibleJobs 1 60 :: HasqlOpsDb [JobRead TestPayload]
           runHandlerWithConnection (\conn _ -> ["ran"] <$ liftIO (Compat.runSQL conn "SELECT 1")) job
         result `shouldBe` ["ran"]
+
+    describe "Statement errors" $ do
+      it "leaves the parameters and the SQL out of a failed statement's text" $ \env -> do
+        let secret = "secret-payload" :: Text
+        Left (failure :: SomeException) <- try . runHasqlDb env $ executeQuery (failingSQL secret)
+        for_ [show failure, displayException failure] $ \rendered -> do
+          rendered `shouldNotContain` "secret-payload"
+          rendered `shouldNotContain` "SELECT"
+          rendered `shouldContain` "division by zero"
 
     describe "Transaction Participation (inTransaction)" $ do
       it "commits job insertion within user transaction" $ \env -> do

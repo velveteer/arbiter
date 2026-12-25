@@ -190,7 +190,7 @@ snapshotTreeRollups schemaName tableName parentJobId = do
       $ persistParentState schemaName tableName rid (toJSON merged)
 
 -- | 'moveToDLQ' over a batch, each job under its own error message. Jobs another worker
--- reclaimed are skipped. Returns the number moved.
+-- reclaimed are skipped. Returns the ids moved, without the children that move with a parent.
 moveToDLQBatch
   :: forall m payload
    . (MonadArbiter m)
@@ -198,8 +198,8 @@ moveToDLQBatch
   -> TableName
   -> [(JobRead payload, Text)]
   -- ^ List of (job, error message) pairs
-  -> m Int64
-moveToDLQBatch _ _ [] = pure 0
+  -> m [Int64]
+moveToDLQBatch _ _ [] = pure []
 moveToDLQBatch schemaName tableName jobsWithErrors = withDbTransaction $ do
   -- Every row the move will lock, plus the trees, in one descending pass.
   held <-
@@ -221,7 +221,7 @@ moveToDLQBatch schemaName tableName jobsWithErrors = withDbTransaction $ do
       $ void
       $ cascadeChildrenToDLQ schemaName tableName (unJobId (primaryKey job)) parentMovedToDLQ
   resumeJobParents held schemaName tableName (map (fmap unJobId . parentId . fst) movedJobs)
-  pure (fromIntegral (Set.size moved))
+  pure (Set.toList moved)
 
 -- | Retry the whole DLQ tree that holds a DLQ row, with a fresh attempt count. The dedup
 -- key is left behind. Returns the restored job for that row. 'Nothing' when the row is

@@ -963,24 +963,6 @@
                 ],
                 "type": "string"
             },
-            "JobLease": {
-                "properties": {
-                    "claimSeq": {
-                        "format": "int64",
-                        "maximum": 9223372036854775807,
-                        "minimum": -9223372036854775808,
-                        "type": "integer"
-                    },
-                    "claimedBy": {
-                        "$ref": "#/components/schemas/UUID"
-                    }
-                },
-                "required": [
-                    "claimSeq",
-                    "claimedBy"
-                ],
-                "type": "object"
-            },
             "JobResponse_AnyJson": {
                 "properties": {
                     "job": {
@@ -1018,7 +1000,7 @@
             },
             "JobWithStatus_AnyJson": {
                 "properties": {
-                    "archiveFor": {
+                    "archiveForSeconds": {
                         "format": "int32",
                         "maximum": 2147483647,
                         "minimum": -2147483648,
@@ -1249,7 +1231,7 @@
                     "suspended",
                     "claimedBy",
                     "claimSeq",
-                    "archiveFor",
+                    "archiveForSeconds",
                     "backoff",
                     "kind",
                     "rateLimit",
@@ -1261,7 +1243,7 @@
             },
             "JobWrite_AnyJson": {
                 "properties": {
-                    "archiveFor": {
+                    "archiveForSeconds": {
                         "format": "int32",
                         "maximum": 2147483647,
                         "minimum": -2147483648,
@@ -1338,7 +1320,7 @@
             },
             "Job_AnyJson": {
                 "properties": {
-                    "archiveFor": {
+                    "archiveForSeconds": {
                         "format": "int32",
                         "maximum": 2147483647,
                         "minimum": -2147483648,
@@ -1566,7 +1548,7 @@
                     "suspended",
                     "claimedBy",
                     "claimSeq",
-                    "archiveFor",
+                    "archiveForSeconds",
                     "backoff",
                     "kind",
                     "rateLimit",
@@ -1686,6 +1668,30 @@
                 ],
                 "type": "object"
             },
+            "NackRequest": {
+                "properties": {
+                    "claimSeq": {
+                        "format": "int64",
+                        "maximum": 9223372036854775807,
+                        "minimum": -9223372036854775808,
+                        "type": "integer"
+                    },
+                    "claimedBy": {
+                        "$ref": "#/components/schemas/UUID"
+                    },
+                    "retryAfterSeconds": {
+                        "description": "Clamped to 0 to 31536000.",
+                        "format": "double",
+                        "nullable": true,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "claimSeq",
+                    "claimedBy"
+                ],
+                "type": "object"
+            },
             "OverlapPolicy": {
                 "enum": [
                     "skip",
@@ -1748,11 +1754,11 @@
                         "minimum": -9223372036854775808,
                         "type": "integer"
                     },
-                    "oldestQueryAge": {
+                    "oldestQueryAgeSeconds": {
                         "format": "double",
                         "type": "number"
                     },
-                    "oldestTxnAge": {
+                    "oldestTxnAgeSeconds": {
                         "format": "double",
                         "type": "number"
                     }
@@ -1765,8 +1771,8 @@
                     "connIdleInTxnAborted",
                     "connBlocked",
                     "connOther",
-                    "oldestTxnAge",
-                    "oldestQueryAge"
+                    "oldestTxnAgeSeconds",
+                    "oldestQueryAgeSeconds"
                 ],
                 "type": "object"
             },
@@ -1789,7 +1795,7 @@
                     "paused": {
                         "type": "boolean"
                     },
-                    "queue": {
+                    "queueName": {
                         "type": "string"
                     },
                     "stats": {
@@ -1809,7 +1815,7 @@
                     }
                 },
                 "required": [
-                    "queue",
+                    "queueName",
                     "stats",
                     "paused",
                     "workersLive",
@@ -2086,7 +2092,7 @@
             },
             "RateLimitPolicyUpdate": {
                 "properties": {
-                    "overrideInterval": {
+                    "overrideIntervalSeconds": {
                         "format": "double",
                         "nullable": true,
                         "type": "number"
@@ -2117,7 +2123,7 @@
                         "minimum": -9223372036854775808,
                         "type": "integer"
                     },
-                    "defaultInterval": {
+                    "defaultIntervalSeconds": {
                         "format": "double",
                         "type": "number"
                     },
@@ -2134,7 +2140,7 @@
                         "nullable": true,
                         "type": "number"
                     },
-                    "overrideInterval": {
+                    "overrideIntervalSeconds": {
                         "format": "double",
                         "nullable": true,
                         "type": "number"
@@ -2169,7 +2175,7 @@
                     "prefix",
                     "defaultMaxTokens",
                     "defaultRefillAmount",
-                    "defaultInterval",
+                    "defaultIntervalSeconds",
                     "bucketCount",
                     "throttledCount",
                     "throttledQueues"
@@ -2319,7 +2325,7 @@
                     "shuttingDown": {
                         "type": "boolean"
                     },
-                    "staleThresholdSecs": {
+                    "staleThresholdSeconds": {
                         "format": "double",
                         "type": "number"
                     },
@@ -2344,7 +2350,7 @@
                     "lastHeartbeat",
                     "shuttingDown",
                     "paused",
-                    "staleThresholdSecs",
+                    "staleThresholdSeconds",
                     "health"
                 ],
                 "type": "object"
@@ -4093,7 +4099,7 @@
         },
         "/api/queues/queue/jobs/{id}/nack": {
             "post": {
-                "description": "Restores the attempt that the claim used. The job becomes claimable when its lease expires.",
+                "description": "Restores the attempt that the claim used. The job becomes claimable when its lease expires, or after retryAfterSeconds.",
                 "operationId": "queuePostJobsByIdNack",
                 "parameters": [
                     {
@@ -4112,7 +4118,7 @@
                     "content": {
                         "application/json;charset=utf-8": {
                             "schema": {
-                                "$ref": "#/components/schemas/JobLease"
+                                "$ref": "#/components/schemas/NackRequest"
                             }
                         }
                     }

@@ -18,8 +18,7 @@ module Arbiter.Hasql.Compat
   , withDedicatedListenConn
   ) where
 
-import Arbiter.Core.Enum (showText)
-import Arbiter.Core.Exceptions (orThrowInternal, throwInternal)
+import Arbiter.Core.Exceptions (throwInternal)
 import Arbiter.Core.Listen (ListenConn (..), Notification (..))
 import Arbiter.Core.Listen.Driver
   ( ConnStatus (..)
@@ -42,12 +41,13 @@ import Hasql.Session qualified as Session
 import Pqi qualified as PQ
 
 import Arbiter.Hasql.Connect (HasqlConnect (..), toHasqlConnect, withoutPreparedStatements)
+import Arbiter.Hasql.Error (orThrowHasql)
 
 -- | Run a bare SQL command, such as @BEGIN@ or @COMMIT@.
 runSQL :: Hasql.Connection -> ByteString -> IO ()
 runSQL conn sql =
   Hasql.use conn (Session.script (lenientText sql))
-    >>= orThrowInternal (("hasql runSQL error: " <>) . showText)
+    >>= orThrowHasql
 
 -- | Decode UTF-8, replacing invalid bytes.
 lenientText :: ByteString -> Text

@@ -25,6 +25,7 @@ module Arbiter.Core.Job.Schema.Groups
 
     -- * Groups trigger SQL
   , createGroupsTriggerFunctionsSQL
+  , groupsTriggerFunctionsVersion
   , createGroupsTriggersSQL
   , groupsTriggerBase
   ) where
@@ -43,6 +44,7 @@ import Arbiter.Core.Job.Schema
   , maintenanceFunctionNames
   , qualifiedName
   , queueIndexName
+  , stampTriggerFunctionsSQL
   )
 import Arbiter.Core.SqlLiterals (addColumnSQL, attemptsLeftSQL, dollarQuote, lockGroupKeyOnConflictSQL, quoteIdentifier)
 
@@ -547,7 +549,13 @@ createGroupsTriggerFunctionsSQL schemaName tableName =
         [ groupsInsertFunction funcInsert groupsTbl
         , groupsDeleteFunction funcDelete groupsTbl tbl
         , groupsUpdateFunction funcUpdate groupsTbl tbl
+        , stampTriggerFunctionsSQL groupsTriggerFunctionsVersion [funcInsert, funcDelete, funcUpdate]
         ]
+
+-- | The version stamped on the functions 'createGroupsTriggerFunctionsSQL' installs. Raise it with
+-- any change to that SQL. The tracked migration takes its name from it.
+groupsTriggerFunctionsVersion :: Int
+groupsTriggerFunctionsVersion = 15
 
 -- | The three statement-level AFTER triggers calling a queue's groups maintenance
 -- functions, each handed its affected rows through a transition table.

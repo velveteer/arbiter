@@ -32,6 +32,7 @@ module Arbiter.Core.Job.Schema
   , createDLQGroupKeyIndexSQL
   , createDLQFailedAtIndexSQL
   , createDLQParentIdIndexSQL
+  , createDLQJobIdIndexSQL
   , createArchiveCompletedAtIndexSQL
   , createArchiveExpiresAtIndexSQL
   , createArchiveJobIdIndexSQL
@@ -90,6 +91,8 @@ module Arbiter.Core.Job.Schema
 
     -- * Maintenance trigger SQL
   , maintenanceFunctionNames
+  , stampTriggerFunctionsSQL
+  , triggerFunctionsCommentPrefix
   , createMaintenanceTriggersSQL
   , dropTriggerSQL
   , statementTriggerSQL
@@ -215,6 +218,22 @@ notifyObjectVersion = 1
 -- | A marker prefix with the version the reconcile compares.
 versionedComment :: Text -> Int -> Text
 versionedComment prefix version = prefix <> "v" <> showText version
+
+-- | The marker prefix on the functions behind a queue's maintenance triggers.
+triggerFunctionsCommentPrefix :: Text
+triggerFunctionsCommentPrefix = "arbiter-trigger-functions:"
+
+-- | Stamp each qualified trigger function with its generator's version.
+stampTriggerFunctionsSQL :: Int -> [Text] -> Text
+stampTriggerFunctionsSQL version functions =
+  T.unlines
+    [ "COMMENT ON FUNCTION "
+        <> function
+        <> "() IS "
+        <> textLiteral (versionedComment triggerFunctionsCommentPrefix version)
+        <> ";"
+    | function <- functions
+    ]
 
 -- | The marker prefix identifying a notify object as arbiter's, across versions.
 notifyObjectCommentPrefix :: Text
@@ -538,6 +557,11 @@ createDLQParentIdIndexSQL schemaName tableName =
     (jobQueueDLQTable schemaName tableName)
     "parent_id"
     (Just "parent_id IS NOT NULL")
+
+-- | Index on DLQ @job_id@, for the walks from a dead job to its parent and children.
+createDLQJobIdIndexSQL :: SchemaName -> TableName -> Text
+createDLQJobIdIndexSQL schemaName tableName =
+  indexSQL (queueIndexName tableName "dlq_job_id") (jobQueueDLQTable schemaName tableName) "job_id" Nothing
 
 -- | Unique index on @dedup_key@. The dedup @ON CONFLICT@ resolves against it.
 createDedupKeyIndexSQL :: SchemaName -> TableName -> Text

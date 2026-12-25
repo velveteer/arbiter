@@ -18,6 +18,7 @@ import Arbiter.Worker.Cron
   ( BackfillPolicy (..)
   , CronJob (..)
   , OverlapPolicy (..)
+  , TickKind (..)
   , cronJob
   , cronJobInTimezone
   , formatMinute
@@ -509,20 +510,20 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
         length jobs `shouldBe` 0
 
-      it "passes the builder a minute-truncated OnSchedule tick" $ \env -> do
+      it "passes the builder a minute-truncated Manual tick" $ \env -> do
         let Right cron =
               cronJob
                 "run-tick"
                 "0 3 * * *"
                 AllowOverlap
-                (\_ tickAt -> defaultJob (mkSimple (T.pack (show tickAt))))
+                (\kind tickAt -> defaultJob (mkSimple (T.pack (show (kind, tickAt)))))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           _ <- Ops.requestCronRun schema "run-tick"
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 45)
 
         jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
-        map payload jobs `shouldBe` [mkSimple (T.pack (show (mkTime 2025 6 15 12 30 0)))]
+        map payload jobs `shouldBe` [mkSimple (T.pack (show (Manual, mkTime 2025 6 15 12 30 0)))]
 
       it "refuses a second request while one is still pending" $ \env -> do
         let Right cron = cronJob "run-coalesce" "0 3 * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "once"))

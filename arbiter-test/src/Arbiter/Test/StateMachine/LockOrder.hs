@@ -34,7 +34,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
-import Data.List (isInfixOf, sort, sortOn)
+import Data.List (genericLength, isInfixOf, sort, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (isJust, listToMaybe)
 import Data.Text (Text)
@@ -166,7 +166,9 @@ lockOrderSpec run schema table withConn reset = do
       30
       (replacedRowLockOrder @sm (HL.cancelJobsBatch @SMPayload . map primaryKey) run schema table withConn reset)
   it "a batch dead-letter move leaves a row replaced under the same id while it waited" $
-    withinSecs 30 (replacedRowLockOrder @sm (HL.moveToDLQBatch . map (,"sm dlq")) run schema table withConn reset)
+    withinSecs
+      30
+      (replacedRowLockOrder @sm (fmap genericLength . HL.moveToDLQBatch . map (,"sm dlq")) run schema table withConn reset)
   it "a tree lock holds the group a waited-on job moved to" $
     withinSecs 30 (movedGroupLockOrder @sm run schema table withConn reset)
   it "a dead-letter move of a child locks the parent row before the parent's group" $

@@ -729,7 +729,7 @@ export const JobsTab = {
             <kv v-if="d.cur.updatedAt" l="Updated at">{{ formatTime(d.cur.updatedAt) }}</kv>
             <kv v-if="d.cur.lastAttemptedAt" l="Last attempt">{{ formatTime(d.cur.lastAttemptedAt) }}</kv>
             <kv v-if="d.cur.notVisibleUntil" l="Visible at">{{ formatTime(d.cur.notVisibleUntil) }}</kv>
-            <kv v-if="d.cur.archiveFor" l="Archive for">{{ formatDuration(d.cur.archiveFor) }}</kv>
+            <kv v-if="d.cur.archiveForSeconds" l="Archive for">{{ formatDuration(d.cur.archiveForSeconds) }}</kv>
           </dl>
           <h3 class="drawer-section">Claim</h3>
           <dl class="row">

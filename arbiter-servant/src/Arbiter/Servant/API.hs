@@ -211,11 +211,12 @@ data JobsAPI payload result mode = JobsAPI
   , nackClaimedJob
       :: mode
         :- Summary "Return a held job"
-          :> Description "Restores the attempt that the claim used. The job becomes claimable when its lease expires."
+          :> Description
+               "Restores the attempt that the claim used. The job becomes claimable when its lease expires, or after retryAfterSeconds."
           :> Throws 409 LeaseRefusal
           :> Capture "id" Int64
           :> "nack"
-          :> ReqBody '[JSON] JobLease
+          :> ReqBody '[JSON] NackRequest
           :> PostNoContent
   -- ^ @POST \/queues\/:queue\/jobs\/:id\/nack@
   , failClaimedJob

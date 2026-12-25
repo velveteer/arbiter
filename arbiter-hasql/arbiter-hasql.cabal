@@ -55,6 +55,7 @@ library
     Arbiter.Hasql.Connect
     Arbiter.Hasql.Decode
     Arbiter.Hasql.Encode
+    Arbiter.Hasql.Error
 
   build-depends:
     , arbiter-core   >=0.1  && <0.2

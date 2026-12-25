@@ -73,7 +73,7 @@ data WorkerRow = WorkerRow
   -- ^ Whether the worker is draining.
   , paused :: Bool
   -- ^ The worker's own pause flag. The queue's flag is separate.
-  , staleThresholdSecs :: Double
+  , staleThresholdSeconds :: Double
   -- ^ Heartbeat age in seconds after which the worker counts as stale.
   , metadata :: Maybe Value
   -- ^ Free-form metadata the worker registered.

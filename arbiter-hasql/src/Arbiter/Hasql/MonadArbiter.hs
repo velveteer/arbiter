@@ -37,13 +37,10 @@ module Arbiter.Hasql.MonadArbiter
   ) where
 
 import Arbiter.Core.Backend (HasPoolState, withConn, withSavepointTransaction)
-import Arbiter.Core.Enum (showText)
-import Arbiter.Core.Exceptions (orThrowInternal)
 import Arbiter.Core.MonadArbiter (Query (..))
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Int (Int64)
-import Data.Text (Text)
 import Hasql.Connection qualified as Hasql
 import Hasql.Decoders qualified as D
 import Hasql.Session qualified as Session
@@ -53,6 +50,7 @@ import UnliftIO (MonadUnliftIO, mask, onException, tryAny)
 import Arbiter.Hasql.Compat (connectionInTransaction, runSQL)
 import Arbiter.Hasql.Decode qualified as Decode
 import Arbiter.Hasql.Encode qualified as Encode
+import Arbiter.Hasql.Error (orThrowHasql)
 
 -- | Run a query unprepared, decoding rows.
 hasqlExecuteQuery
@@ -68,7 +66,7 @@ hasqlExecuteQueryPrepared
   -> Query a
   -> m [a]
 hasqlExecuteQueryPrepared prepare query = withConn $ \conn ->
-  liftIO . runStatement "query" conn $
+  liftIO . runStatement conn $
     mkStatement (qPositional query) (Encode.buildEncoder (qParams query)) (Decode.hasqlRowDecoder (qDecode query))
   where
     mkStatement = if prepare then S.preparable else S.unpreparable
@@ -79,13 +77,11 @@ hasqlExecuteStatement
   => Query a
   -> m Int64
 hasqlExecuteStatement query = withConn $ \conn ->
-  liftIO . runStatement "statement" conn $
+  liftIO . runStatement conn $
     S.unpreparable (qPositional query) (Encode.buildEncoder (qParams query)) D.rowsAffected
 
-runStatement :: Text -> Hasql.Connection -> S.Statement () r -> IO r
-runStatement label conn stmt =
-  Hasql.use conn (Session.statement () stmt)
-    >>= orThrowInternal (\err -> "hasql " <> label <> " error: " <> showText err)
+runStatement :: Hasql.Connection -> S.Statement () r -> IO r
+runStatement conn stmt = Hasql.use conn (Session.statement () stmt) >>= orThrowHasql
 
 -- | Transaction bracket. Nests via savepoints.
 hasqlWithDbTransaction :: (HasPoolState Hasql.Connection m, MonadUnliftIO m) => m a -> m a

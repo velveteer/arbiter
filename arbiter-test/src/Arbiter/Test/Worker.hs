@@ -25,10 +25,12 @@ import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, withJitter)
 import Arbiter.Core.Codec (Col (..), col, pval)
 import Arbiter.Core.Exceptions
-  ( JobException (..)
+  ( BranchCancelException (..)
+  , JobException (..)
   , JobGoneException (..)
   , JobPermanentException (..)
   , JobScopedFailure (..)
+  , TreeCancelException (..)
   , throwBranchCancel
   , throwJobGone
   , throwNack
@@ -48,13 +50,13 @@ import Arbiter.Core.Job.Id (JobId (..))
 import Arbiter.Core.Job.Insert (InsertResult (..), insertedJob)
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.Job.Types
-  ( ClaimEvent (..)
-  , DeadLetterEvent (..)
-  , FailureEvent (..)
+  ( ClaimEvent (startedAt)
+  , DeadLetterEvent (errorMessage)
+  , FailureEvent (finishedAt, startedAt)
   , JobRead
   , ObservabilityHooks (..)
-  , RetryEvent (..)
-  , SuccessEvent (..)
+  , RetryEvent (retryDelay)
+  , SuccessEvent (finishedAt, startedAt)
   , attempts
   , claimedBy
   , dayRetention
@@ -134,7 +136,7 @@ import Database.PostgreSQL.Simple (Only (..))
 import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.Types (Identifier (..))
 import Test.Hspec
-import UnliftIO (atomically, bracket, newEmptyMVar, putMVar, takeMVar, try)
+import UnliftIO (atomically, bracket, newEmptyMVar, putMVar, takeMVar, throwIO, try)
 import UnliftIO.Async (concurrently_, race, wait, withAsync)
 
 import Arbiter.Test.Ids (jobKey, storedPayload)
@@ -653,6 +655,25 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         length dlqJobs `shouldBe` 1
         storedPayload (DLQ.jobSnapshot (head dlqJobs)) `shouldBe` mkSimple "PermanentFail"
         attempts (DLQ.jobSnapshot (head dlqJobs)) `shouldBe` 1
+
+    it "an unwrapped permanent exception goes straight to DLQ on first attempt" $ \env -> do
+      config <- mkConfig $ \_job -> liftIO $ throwIO (JobPermanentException "unwrapped")
+      void $ runM env $ HL.insertJob (defaultJob (mkSimple "UnwrappedPermanent"))
+      withAsync (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
+        waitUntil 5_000 $ (== 1) . length <$> dlqAll env
+        map (attempts . DLQ.jobSnapshot) <$> dlqAll env `shouldReturn` [1]
+
+    it "an unwrapped cancel exception deletes the job" $ \env -> do
+      config <- mkConfig $ \job ->
+        liftIO $
+          if payload job == mkSimple "UnwrappedTree"
+            then throwIO (TreeCancelException "unwrapped")
+            else throwIO (BranchCancelException "unwrapped")
+      inserted <-
+        runM env $ mapMaybe insertedJob <$> traverse (HL.insertJob . defaultJob . mkSimple) ["UnwrappedTree", "UnwrappedBranch"]
+      withAsync (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
+        waitUntil 5_000 $ not . or <$> runM env (traverse (HL.jobExists @payload . primaryKey) inserted)
+        dlqAll env `shouldReturn` []
 
     it "heartbeat keeps leases alive when every worker holds a long transaction" $ \env -> do
       -- workerCnt stays below the shared pool size, leaving connections for

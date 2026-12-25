@@ -346,7 +346,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (messaging_destination_name) (arbiter_queue_paused_ratio)",
+          "expr": "max by (messaging_destination_name) (arbiter_queue_paused)",
           "legendFormat": "{{messaging_destination_name}}"
         }
       ]
@@ -643,7 +643,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "min(arbiter_pg_database_reachable_ratio)"
+          "expr": "min(arbiter_pg_database_reachable)"
         }
       ]
     },

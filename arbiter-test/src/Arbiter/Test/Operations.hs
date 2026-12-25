@@ -41,7 +41,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Aeson qualified as Aeson
 import Data.Foldable (for_, traverse_)
 import Data.Int (Int32, Int64)
-import Data.List (find, sort)
+import Data.List (find, genericLength, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
@@ -1321,7 +1321,7 @@ operationsSpec mkMessage mkResult runM = do
           seen <- runM env (Ops.readChildResultsRaw schemaName (HL.queueTable @payload @m) (jobKey final))
           Ops.mergeRawChildResults seen `shouldBe` Map.empty
     leavesNoError "moveToDLQ" (HL.moveToDLQ "late")
-    leavesNoError "moveToDLQBatch" (\job -> HL.moveToDLQBatch [(job, "late")])
+    leavesNoError "moveToDLQBatch" (\job -> genericLength <$> HL.moveToDLQBatch [(job, "late")])
     leavesNoError "an exhausted sweep's move" $ \job -> do
       schemaName <- getSchema
       Ops.moveToDLQFields
@@ -1547,7 +1547,7 @@ operationsSpec mkMessage mkResult runM = do
             (runM env (HL.ackJobsBatch [ackB, ackA]))
             (runM env (HL.moveToDLQBatch [(dlqA, "boom"), (dlqB, "boom")]))
         length acked `shouldBe` 2
-        moved `shouldBe` 2
+        moved `shouldMatchList` map primaryKey [dlqA, dlqB]
         -- Both parents woke. The two settles serialized on the parent lock.
         parents <- claimJobs env 2
         length parents `shouldBe` 2
@@ -3274,7 +3274,7 @@ operationsSpec mkMessage mkResult runM = do
       -- Move all to DLQ with different error messages
       let jobsWithErrors = zip claimedJobs ["Error 1", "Error 2", "Error 3"]
       moved <- runM env (HL.moveToDLQBatch jobsWithErrors)
-      moved `shouldBe` 3
+      moved `shouldMatchList` map primaryKey claimedJobs
 
       -- Verify all are in DLQ with correct error messages
       dlqJobs <- dlqAll env
@@ -3282,9 +3282,9 @@ operationsSpec mkMessage mkResult runM = do
       let errors = map (lastError . DLQ.jobSnapshot) dlqJobs
       sort errors `shouldBe` [Just "Error 1", Just "Error 2", Just "Error 3"]
 
-    it "moveToDLQBatch returns 0 for empty list" $ \env -> do
+    it "moveToDLQBatch returns no id for an empty list" $ \env -> do
       moved <- runM env (HL.moveToDLQBatch @payload [])
-      moved `shouldBe` 0
+      moved `shouldBe` []
 
     it "moveToDLQBatch skips jobs whose claim was replaced" $ \env -> do
       -- Insert and claim 2 jobs
@@ -3301,7 +3301,7 @@ operationsSpec mkMessage mkResult runM = do
       -- Move both to the DLQ. job1 has a stale claim token and fails, job2 succeeds.
       let jobsWithErrors = [(job1, "Error 1"), (job2, "Error 2")]
       moved <- runM env (HL.moveToDLQBatch jobsWithErrors)
-      moved `shouldBe` 1
+      moved `shouldBe` [primaryKey job2]
 
       -- Verify only job2 is in DLQ
       dlqJobs <- dlqAll env
@@ -5250,6 +5250,49 @@ operationsSpec mkMessage mkResult runM = do
       finalMerged
         `shouldMatchList` ["sales", "growth", "revenue", "forecast", "trend", "outlook"]
 
+  describe "acks with a result" $ do
+    let archivedResultOf env job =
+          (>>= Archive.archivedResult) <$> runM env (Admin.getArchiveJobById @payload (primaryKey job))
+        encoded = Just . Aeson.toJSON . mkResult
+        insertFamily env =
+          runM env
+            $ HL.insertJobTree
+            $ JT.rollup
+              (defaultJob (mkMessage "ack-with-parent"))
+              (JT.leaf (defaultJob (mkMessage "ack-with-a")) :| [JT.leaf (defaultJob (mkMessage "ack-with-b"))])
+
+    it "ackJobWith stores a child's result for its parent and a root's on its archive entry" $ \env -> do
+      Right (parent :| _) <- insertFamily env
+      kids <- claimJobs env 10
+      for_ kids $ \kid -> runM env (HL.ackJobWith kid (mkResult "kid")) `shouldReturn` 1
+      stored <- runM env (HL.getResultsByParent @payload (primaryKey parent))
+      stored `shouldBe` Map.fromList [(primaryKey kid, Aeson.toJSON (mkResult "kid")) | kid <- kids]
+      void $ claimJobs env 1 >>= traverse (runM env . HL.ackJob)
+
+      Inserted root <- runM env (HL.insertJob (setArchiveFor (Just 3600) (defaultJob (mkMessage "ack-with-root"))))
+      [held] <- claimJobs env 1
+      runM env (HL.ackJobWith held (mkResult "root")) `shouldReturn` 1
+      archivedResultOf env root `shouldReturn` encoded "root"
+
+    it "ackJobWith stores nothing for a stale claim" $ \env -> do
+      Right (parent :| _) <- insertFamily env
+      [stale] <- claimJobs env 1
+      runM env (HL.setVisibilityTimeout 0 stale) `shouldReturn` 1
+      void $ claimJobs env 10
+      runM env (HL.ackJobWith stale (mkResult "stale")) `shouldReturn` 0
+      runM env (HL.getResultsByParent @payload (primaryKey parent)) `shouldReturn` Map.empty
+
+    it "ackJobsBatchWith stores the results of the jobs it acks" $ \env -> do
+      Right (parent :| _) <- insertFamily env
+      [first] <- claimJobs env 1
+      runM env (HL.setVisibilityTimeout 0 first) `shouldReturn` 1
+      held <- claimJobs env 10
+      let [fresh] = filter ((/= primaryKey first) . primaryKey) held
+      runM env (HL.ackJobsBatchWith [(first, mkResult "stale"), (fresh, mkResult "fresh")])
+        `shouldReturn` [primaryKey fresh]
+      runM env (HL.getResultsByParent @payload (primaryKey parent))
+        `shouldReturn` Map.singleton (primaryKey fresh) (Aeson.toJSON (mkResult "fresh"))
+
   describe "Results Table" $ do
     it "insertResult encodes the queue's declared result type" $ \env -> do
       Right (parent :| [child]) <-
@@ -5596,7 +5639,8 @@ operationsSpec mkMessage mkResult runM = do
       Map.size resultMap `shouldBe` 1
 
       -- Naming both puts the child's delete in the same statement as the parent's.
-      runM env (HL.moveToDLQBatch [(root, "root err"), (mid, "mid err")]) `shouldReturn` 2
+      runM env (HL.moveToDLQBatch [(root, "root err"), (mid, "mid err")])
+        >>= (`shouldMatchList` map primaryKey [root, mid])
 
       dlqJobs <- dlqAll env
       Just midDlq <- pure (find ((== mkMessage "BatchSnapMid") . storedPayload . DLQ.jobSnapshot) dlqJobs)
@@ -5614,7 +5658,7 @@ operationsSpec mkMessage mkResult runM = do
 
       -- moveToDLQBatch on the parent
       moved <- runM env (HL.moveToDLQBatch [(parent, "Batch admin DLQ")])
-      moved `shouldBe` 1
+      moved `shouldBe` [primaryKey parent]
 
       -- All 3 are in the DLQ
       dlqJobs <- dlqAll env
@@ -6023,7 +6067,7 @@ operationsSpec mkMessage mkResult runM = do
 
       -- moveToDLQBatch with both the rollup parent and the standalone job
       moved <- runM env (HL.moveToDLQBatch [(parent, "rollup error"), (standaloneClaimed, "standalone error")])
-      moved `shouldBe` 2
+      moved `shouldMatchList` map primaryKey [parent, standaloneClaimed]
 
       -- The DLQ holds the parent, 2 cascaded children, and the standalone job
       dlqJobs <- dlqAll env

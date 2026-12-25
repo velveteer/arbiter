@@ -9,7 +9,7 @@ import { useArm, useBusy, useSort, useStored, useView } from '../use.js';
 
 // An absent age sorts below any present one.
 const SORT_KEYS = {
-  queue: (r) => r.queue,
+  queue: (r) => r.queueName,
   waiting: (r) => waitingJobs(r.stats) ?? 0,
   ready: (r) => r.stats.readyJobs,
   blocked: (r) => r.stats.blockedJobs,
@@ -125,7 +125,7 @@ export const QueueList = {
     });
     const matching = () => {
       const needle = search.value.trim().toLowerCase();
-      return needle ? rows.value.filter((r) => r.queue.toLowerCase().includes(needle)) : rows.value;
+      return needle ? rows.value.filter((r) => r.queueName.toLowerCase().includes(needle)) : rows.value;
     };
     const sort = useSort(matching, SORT_KEYS, 'queue', ['queue'], ['queue']);
     // One pass of the work a pool's reaper does, for when no pool runs. An
@@ -218,14 +218,14 @@ export const QueueList = {
           <div aria-hidden="true"><span v-for="i in 4" :key="i" class="skeleton-bar"></span></div>
         </div>
       </template>
-      <div v-for="r in sort.rows" :key="r.queue" class="queue-card" :class="{ 'is-paused': r.paused, 'is-failing': r.stats.dlqJobs > 0 }">
-        <a class="queue-card-head" v-bind="queueLink(r.queue)">
-          <span class="queue-card-name" :title="r.queue">{{ r.queue }}</span>
+      <div v-for="r in sort.rows" :key="r.queueName" class="queue-card" :class="{ 'is-paused': r.paused, 'is-failing': r.stats.dlqJobs > 0 }">
+        <a class="queue-card-head" v-bind="queueLink(r.queueName)">
+          <span class="queue-card-name" :title="r.queueName">{{ r.queueName }}</span>
           <span class="queue-card-arrow" aria-hidden="true">&rarr;</span>
         </a>
         <div class="queue-card-body">
           <div class="queue-card-headline">
-            <a class="queue-card-hero" v-bind="queueLink(r.queue, 'jobs', { status: 'ready' })">
+            <a class="queue-card-hero" v-bind="queueLink(r.queueName, 'jobs', { status: 'ready' })">
               <span class="queue-card-ready" :class="zeroClass(waitingJobs(r.stats))">{{ formatCompact(waitingJobs(r.stats)) }}</span>
               <span class="queue-card-ready-label">waiting</span>
             </a>
@@ -248,17 +248,17 @@ export const QueueList = {
             </span>
           </div>
           <div class="queue-card-stats">
-            <a v-for="[status, label] in CARD_STATS" :key="status" class="queue-card-stat" v-bind="queueLink(r.queue, 'jobs', { status })">
+            <a v-for="[status, label] in CARD_STATS" :key="status" class="queue-card-stat" v-bind="queueLink(r.queueName, 'jobs', { status })">
               <span class="qc-val" :class="statusClass(r, status)">{{ formatCompact(statusCount(r.stats, status)) }}</span><span class="qc-lbl">{{ label }}</span>
             </a>
           </div>
           <div class="queue-card-ages">
-            <a class="queue-card-age" v-bind="queueLink(r.queue, 'jobs', { status: 'ready' })"
+            <a class="queue-card-age" v-bind="queueLink(r.queueName, 'jobs', { status: 'ready' })"
               :title="OLDEST_READY_TITLE">
               <span class="qa-lbl">oldest ready</span>
               <span class="qa-val" :class="zeroClass(r.stats.oldestReadyAgeSeconds)">{{ formatDuration(r.stats.oldestReadyAgeSeconds) }}</span>
             </a>
-            <a class="queue-card-age" v-bind="queueLink(r.queue, 'jobs', { status: 'in_flight' })"
+            <a class="queue-card-age" v-bind="queueLink(r.queueName, 'jobs', { status: 'in_flight' })"
               :title="OLDEST_RUNNING_TITLE">
               <span class="qa-lbl">oldest running</span>
               <span class="qa-val" :class="zeroClass(r.stats.oldestInFlightAgeSeconds)">{{ formatDuration(r.stats.oldestInFlightAgeSeconds) }}</span>
@@ -266,12 +266,12 @@ export const QueueList = {
           </div>
         </div>
         <div class="queue-card-foot">
-          <a class="queue-card-workers" :class="{ 'is-unserved': unserved(r) }" v-bind="queueLink(r.queue, 'workers')"
-            :title="unserved(r) ? 'Jobs wait and no live worker serves this queue' : 'Show the workers for ' + r.queue"
+          <a class="queue-card-workers" :class="{ 'is-unserved': unserved(r) }" v-bind="queueLink(r.queueName, 'workers')"
+            :title="unserved(r) ? 'Jobs wait and no live worker serves this queue' : 'Show the workers for ' + r.queueName"
             >{{ r.workersLive ? formatCompact(r.workersLive) + ' ' + pluralize(r.workersLive, 'worker') : 'no workers' }}</a>
           <pause-badge :row="r"/>
-          <a v-if="r.stats.dlqJobs > 0" class="queue-card-dlq" v-bind="queueLink(r.queue, 'dlq')"
-            :title="'Open the dead-letter queue for ' + r.queue">{{ formatCompact(r.stats.dlqJobs) }} in DLQ</a>
+          <a v-if="r.stats.dlqJobs > 0" class="queue-card-dlq" v-bind="queueLink(r.queueName, 'dlq')"
+            :title="'Open the dead-letter queue for ' + r.queueName">{{ formatCompact(r.stats.dlqJobs) }} in DLQ</a>
         </div>
       </div>
     </div>
@@ -280,18 +280,18 @@ export const QueueList = {
       <table class="table table-striped table-hover table-sm sticky-head queue-table">
         <t-head :cols="COLS" :sort="sort"/>
         <tbody>
-          <tr v-for="r in sort.rows" :key="r.queue" class="detail-row" @click="isRowClick($event) && navigate(queueUrl(r.queue, 'jobs'))">
-            <td class="text-truncate"><a class="queue-row-name" v-bind="queueLink(r.queue, 'jobs')" :title="r.queue">{{ r.queue }}</a></td>
-            <td class="num"><a class="queue-row-num" :class="zeroClass(waitingJobs(r.stats))" v-bind="queueLink(r.queue, 'jobs', { status: 'ready' })">{{ formatCompact(waitingJobs(r.stats)) }}</a></td>
+          <tr v-for="r in sort.rows" :key="r.queueName" class="detail-row" @click="isRowClick($event) && navigate(queueUrl(r.queueName, 'jobs'))">
+            <td class="text-truncate"><a class="queue-row-name" v-bind="queueLink(r.queueName, 'jobs')" :title="r.queueName">{{ r.queueName }}</a></td>
+            <td class="num"><a class="queue-row-num" :class="zeroClass(waitingJobs(r.stats))" v-bind="queueLink(r.queueName, 'jobs', { status: 'ready' })">{{ formatCompact(waitingJobs(r.stats)) }}</a></td>
             <td class="num" :class="zeroClass(r.stats.readyJobs)">{{ formatCompact(r.stats.readyJobs) }}</td>
             <td class="num" :class="zeroClass(r.stats.blockedJobs)">{{ formatCompact(r.stats.blockedJobs) }}</td>
             <td v-for="[status] in CARD_STATS" :key="status" class="num">
-              <a class="queue-row-num" :class="statusClass(r, status)" v-bind="queueLink(r.queue, 'jobs', { status })">{{ formatCompact(statusCount(r.stats, status)) }}</a>
+              <a class="queue-row-num" :class="statusClass(r, status)" v-bind="queueLink(r.queueName, 'jobs', { status })">{{ formatCompact(statusCount(r.stats, status)) }}</a>
             </td>
-            <td class="num"><a class="queue-row-num" :class="r.stats.dlqJobs > 0 ? 'bad' : 'is-zero'" v-bind="queueLink(r.queue, 'dlq')">{{ formatCompact(r.stats.dlqJobs) }}</a></td>
+            <td class="num"><a class="queue-row-num" :class="r.stats.dlqJobs > 0 ? 'bad' : 'is-zero'" v-bind="queueLink(r.queueName, 'dlq')">{{ formatCompact(r.stats.dlqJobs) }}</a></td>
             <td class="num" :class="zeroClass(r.stats.oldestReadyAgeSeconds)">{{ formatDuration(r.stats.oldestReadyAgeSeconds) }}</td>
             <td class="num" :class="zeroClass(r.stats.oldestInFlightAgeSeconds)">{{ formatDuration(r.stats.oldestInFlightAgeSeconds) }}</td>
-            <td class="num"><a class="queue-row-num" :class="unserved(r) ? 'warn' : zeroClass(r.workersLive)" v-bind="queueLink(r.queue, 'workers')"
+            <td class="num"><a class="queue-row-num" :class="unserved(r) ? 'warn' : zeroClass(r.workersLive)" v-bind="queueLink(r.queueName, 'workers')"
               :title="unserved(r) ? 'Jobs wait and no live worker serves this queue' : null">{{ r.workersLive ?? 0 }}</a></td>
             <td><pause-badge :row="r" placeholder/></td>
           </tr>

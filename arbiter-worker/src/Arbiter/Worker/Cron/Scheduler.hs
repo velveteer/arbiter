@@ -297,7 +297,7 @@ processRunRequests cronLog schemaName jobs now = do
         Right (RunSkipped reason) ->
           logCron cronLog Warning $ cronLabel cron <> " run-now skipped, " <> skipText reason
     fireClaimed cron row = do
-      result <- HL.insertJob . withScheduleKey cron (CS.effectiveOverlap row) Nothing $ builder cron OnSchedule tick
+      result <- HL.insertJob . withScheduleKey cron (CS.effectiveOverlap row) Nothing $ builder cron Manual tick
       case result of
         Skipped reason -> pure (RunSkipped reason)
         _ -> do

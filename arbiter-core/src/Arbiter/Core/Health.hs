@@ -39,9 +39,9 @@ data PgDbHealth = PgDbHealth
   , connOther :: Int64
   -- ^ Connections in any other state, including ones whose state is hidden without
   -- @pg_read_all_stats@.
-  , oldestTxnAge :: Double
+  , oldestTxnAgeSeconds :: Double
   -- ^ Age of the oldest open transaction, in seconds. 0 when none is open.
-  , oldestQueryAge :: Double
+  , oldestQueryAgeSeconds :: Double
   -- ^ Age of the oldest running query, in seconds. 0 when none runs.
   }
   deriving stock (Eq, Generic, Show)
@@ -54,7 +54,7 @@ data PgTableHealth = PgTableHealth
   -- ^ Estimated live rows.
   , deadTup :: Int64
   -- ^ Estimated dead rows.
-  , vacuumAge :: Maybe Double
+  , vacuumAgeSeconds :: Maybe Double
   -- ^ Seconds since the last vacuum, manual or auto. 'Nothing' when the table has never been vacuumed.
   , totalBytes :: Int64
   -- ^ Size with indexes and TOAST, in bytes.

@@ -15,9 +15,9 @@ module Arbiter.Worker.Heartbeat
 
 import Arbiter.Core.HighLevel (JobOperation)
 import Arbiter.Core.HighLevel qualified as Arb
+import Arbiter.Core.Job.Event.Internal (HeartbeatEvent (..))
 import Arbiter.Core.Job.Types
-  ( HeartbeatEvent (..)
-  , JobId (..)
+  ( JobId (..)
   , JobRead
   , ObservabilityHooks (..)
   , notVisibleUntil

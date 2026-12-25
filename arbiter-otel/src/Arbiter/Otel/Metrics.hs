@@ -16,11 +16,11 @@ module Arbiter.Otel.Metrics
 
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (..))
 import Arbiter.Core.Job.Types
-  ( FailureEvent (..)
+  ( FailureEvent (finishedAt, startedAt)
   , ObservabilityHooks (..)
   , PayloadKeys (..)
   , QueuePayload
-  , SuccessEvent (..)
+  , SuccessEvent (finishedAt, startedAt)
   , defaultObservabilityHooks
   , kindsFor
   , payloadKeys

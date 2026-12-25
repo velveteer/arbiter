@@ -96,7 +96,7 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.Foldable (traverse_)
 import Data.Int (Int32, Int64)
-import Data.List (isInfixOf)
+import Data.List (genericLength, isInfixOf)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (catMaybes, isNothing, listToMaybe)
 import Data.Set qualified as Set
@@ -408,7 +408,7 @@ onJobs env op ids = case op of
     reported <- HL.moveToDLQBatch (map (,"sm batch dlq") jobs)
     pure $ do
       lost <- filterM (\jid -> (&&) <$> (isNothing <$> readRow env jid) <*> (not <$> dlqHoldsJob env jid)) ids
-      pure [violation op ids reported ids lost | not (null lost)]
+      pure [violation op ids (genericLength reported) ids lost | not (null lost)]
 
 -- | Run an operation on a rollup finalizer. A reported cascade cancel removes or flags it.
 onParent :: forall sm. (ArbiterC sm) => Env -> ParentOp -> Int64 -> sm Check

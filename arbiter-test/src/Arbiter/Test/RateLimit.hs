@@ -172,7 +172,7 @@ rateLimitSpec runM = do
                 RateLimitPolicyUpdate
                   { patchMaxTokens = Just (Just maxTokens)
                   , patchRefillAmount = Just (Just refillAmount)
-                  , patchInterval = Nothing
+                  , patchIntervalSeconds = Nothing
                   }
             )
       clearOverride env =
@@ -184,7 +184,7 @@ rateLimitSpec runM = do
                 RateLimitPolicyUpdate
                   { patchMaxTokens = Just Nothing
                   , patchRefillAmount = Just Nothing
-                  , patchInterval = Just Nothing
+                  , patchIntervalSeconds = Just Nothing
                   }
             )
       -- Run an action with no refill. A denied job waits at least @interval@ seconds.
@@ -198,7 +198,7 @@ rateLimitSpec runM = do
                   RateLimitPolicyUpdate
                     { patchMaxTokens = Nothing
                     , patchRefillAmount = Just (Just 0)
-                    , patchInterval = Just (Just interval)
+                    , patchIntervalSeconds = Just (Just interval)
                     }
               )
           action
@@ -629,7 +629,7 @@ rateLimitSpec runM = do
           env
           ( Admin.updateRateLimitPolicyOverrides
               "rl"
-              RateLimitPolicyUpdate {patchMaxTokens = Just (Just 0), patchRefillAmount = Nothing, patchInterval = Nothing}
+              RateLimitPolicyUpdate {patchMaxTokens = Just (Just 0), patchRefillAmount = Nothing, patchIntervalSeconds = Nothing}
           )
       updated `shouldBe` 1
       enqueue env [job "paused"]

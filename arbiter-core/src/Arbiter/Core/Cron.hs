@@ -49,12 +49,14 @@ import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 import Arbiter.Core.Cron.Spec (CronDeclaration (..), OverlapPolicy (..))
 import Arbiter.Core.Job.Types.Internal (JobWrite)
 
--- | Whether a tick is for the current minute or a replay of a past minute.
+-- | Why the scheduler builds a job.
 data TickKind
   = -- | The current scheduler minute.
     OnSchedule
   | -- | A past minute, replayed at startup or in mid-flight catch-up.
     Replayed
+  | -- | A run an operator requested. The tick is the minute the scheduler fired it.
+    Manual
   deriving stock (Eq, Generic, Show)
 
 -- | A schedule and the job it inserts on each tick. Build one with 'schedule'.

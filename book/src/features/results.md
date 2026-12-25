@@ -23,6 +23,9 @@ pure (Worker.Done (Just report))
 -- Batched handlers
 Worker.ackWith cbs job (Just report)
 
+-- A job you claimed yourself, with no worker
+Arb.ackJobWith job (Just report)
+
 -- A parent reads its children's results
 (total, dlqFailures) <- Worker.mergedChildResults job  -- merged with <>
 (perChild, dlqFailures) <- Worker.childResults job     -- one Either per child

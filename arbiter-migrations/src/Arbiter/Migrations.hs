@@ -54,6 +54,7 @@ module Arbiter.Migrations
 import Arbiter.Core.Concurrency.Schema
   ( addConcurrencyColumnsSQL
   , concurrencyTriggerBase
+  , concurrencyTriggerFunctionsVersion
   , createConcurrencyIndexSQL
   , createConcurrencyPoliciesTableSQL
   , createConcurrencyTableSQL
@@ -94,6 +95,7 @@ import Arbiter.Core.Job.Schema
   , createArchiveParentIdIndexSQL
   , createDLQFailedAtIndexSQL
   , createDLQGroupKeyIndexSQL
+  , createDLQJobIdIndexSQL
   , createDLQParentIdIndexSQL
   , createDedupKeyIndexSQL
   , createEventStreamingFunctionSQL
@@ -127,6 +129,7 @@ import Arbiter.Core.Job.Schema
   , qualifiedName
   , queueTableNames
   , setMaxAttemptsDefaultSQL
+  , triggerFunctionsCommentPrefix
   )
 import Arbiter.Core.Job.Schema.Groups
   ( createGroupsEmptiedIndexSQL
@@ -138,6 +141,7 @@ import Arbiter.Core.Job.Schema.Groups
   , createJobQueueGroupRetriedIndexSQL
   , createJobQueueGroupedDueIndexSQL
   , groupsTriggerBase
+  , groupsTriggerFunctionsVersion
   , migrateGroupsReadyRankingSQL
   )
 import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..), RegistryTables (..))
@@ -160,6 +164,7 @@ import Arbiter.Core.RateLimit.Schema
   , createRateLimitPoliciesTableSQL
   , createRateLimitsTableSQL
   , createThrottledIndexSQL
+  , rateLimitBucketTriggerFunctionsVersion
   , upsertRateLimitPolicyRowSQL
   )
 import Arbiter.Core.RateLimit.Spec
@@ -555,38 +560,28 @@ withDDLLockTimeout conn timeout@(Just _) act =
 -- | Replace a queue's trigger functions with the current versions.
 reconcileTriggerFunctions :: PG.Connection -> SchemaName -> TableName -> TableAdmission -> IO ()
 reconcileTriggerFunctions conn schemaName table admission =
-  traverse_ (replaceOlderFunctions conn . (\sql -> sql schemaName table)) $
-    [createGroupsTriggerFunctionsSQL]
-      <> [createConcurrencyTriggerFunctionsSQL | tableConcurrency admission]
-      <> [createRateLimitBucketTriggerFunctionsSQL | tableRateLimit admission]
+  traverse_ (\(version, sql) -> replaceOlderFunctions conn version (sql schemaName table)) $
+    [(groupsTriggerFunctionsVersion, createGroupsTriggerFunctionsSQL)]
+      <> [(concurrencyTriggerFunctionsVersion, createConcurrencyTriggerFunctionsSQL) | tableConcurrency admission]
+      <> [(rateLimitBucketTriggerFunctionsVersion, createRateLimitBucketTriggerFunctionsSQL) | tableRateLimit admission]
 
--- | The version stamped on the trigger functions this release installs. Raise it
--- with any change to a trigger function generator.
-triggerFunctionsVersion :: Int
-triggerFunctionsVersion = 3
-
--- | The comment marking a trigger function's version.
-triggerFunctionsMarker :: Int -> Text
-triggerFunctionsMarker version = "arbiter-trigger-functions:v" <> T.pack (show version)
-
--- | Install rendered trigger functions and stamp each with 'triggerFunctionsVersion',
--- unless every one already carries that version or a newer one.
-replaceOlderFunctions :: PG.Connection -> Text -> IO ()
-replaceOlderFunctions conn functionsSQL = do
+-- | Install rendered trigger functions, unless every one already carries the given
+-- version or a newer one. The SQL stamps the version.
+replaceOlderFunctions :: PG.Connection -> Int -> Text -> IO ()
+replaceOlderFunctions conn version functionsSQL = do
   current <-
     exists
       conn
-      "SELECT COALESCE(bool_and(COALESCE(substring(obj_description(to_regprocedure(fn || '()'), 'pg_proc') \
-      \FROM '^arbiter-trigger-functions:v([0-9]+)$')::int, 0) >= ?), FALSE) FROM unnest(?::text[]) fn"
-      (triggerFunctionsVersion, PGArray functionNames)
-  unless current $ do
-    executeSQL conn functionsSQL
-    traverse_ (executeSQL conn . stamp) functionNames
+      ( "SELECT COALESCE(bool_and("
+          <> markerVersion "obj_description(to_regprocedure(fn || '()'), 'pg_proc')"
+          <> " >= ?), FALSE) FROM unnest(?::text[]) fn"
+      )
+      (triggerFunctionsCommentPrefix, version, PGArray functionNames)
+  unless current $ executeSQL conn functionsSQL
   where
     createPrefix = "CREATE OR REPLACE FUNCTION "
     functionNames =
       map (T.takeWhile (/= '(') . T.drop (T.length createPrefix) . snd) (T.breakOnAll createPrefix functionsSQL)
-    stamp name = "COMMENT ON FUNCTION " <> name <> "() IS '" <> triggerFunctionsMarker triggerFunctionsVersion <> "'"
 
 -- | Add an @arbiter_queues@ row for each migrated queue. Maintenance sweeps every
 -- queue listed there, including queues outside the pool's registry. Existing rows
@@ -1141,6 +1136,7 @@ jobQueueMigrationsForTable schemaName tableName admission =
   where
     prefix = T.unpack tableName <> "-"
     script name sql = MigrationScript (prefix <> name) (encodeUtf8 (sql schemaName tableName))
+    versioned name version = name <> "-v" <> show version
 
     coreMigrations =
       [ script "create-table" createJobQueueTableSQL
@@ -1151,6 +1147,7 @@ jobQueueMigrationsForTable schemaName tableName admission =
       , script "create-group-key-index" createJobQueueGroupKeyIndexSQL
       , script "create-parent-id-index" createParentIdIndexSQL
       , script "create-dlq-parent-id-index" createDLQParentIdIndexSQL
+      , script "create-dlq-job-id-index" createDLQJobIdIndexSQL
       , script "create-results-table" createResultsTableSQL
       , script "create-groups-table" createGroupsTableSQL
       , script "add-claimed-by-column" addClaimedByColumnSQL
@@ -1178,20 +1175,24 @@ jobQueueMigrationsForTable schemaName tableName admission =
       , script "create-group-retried-index" createJobQueueGroupRetriedIndexSQL
       , script "create-grouped-due-index" createJobQueueGroupedDueIndexSQL
       , script "create-group-in-flight-index" createJobQueueGroupInFlightIndexSQL
-      , script "create-groups-trigger-functions-v14" createGroupsTriggerFunctionsSQL
+      , script (versioned "create-groups-trigger-functions" groupsTriggerFunctionsVersion) createGroupsTriggerFunctionsSQL
       , script "create-groups-triggers" createGroupsTriggersSQL
       , script "add-kind-column" addKindColumnSQL
       , script "add-backoff-column" addBackoffColumnSQL
       ]
     concurrencyTriggers
       | tableConcurrency admission =
-          [ script "create-concurrency-trigger-functions" createConcurrencyTriggerFunctionsSQL
+          [ script
+              (versioned "create-concurrency-trigger-functions" concurrencyTriggerFunctionsVersion)
+              createConcurrencyTriggerFunctionsSQL
           , script "create-concurrency-triggers-v2" createConcurrencyTriggersSQL
           ]
       | otherwise = []
     rateLimitTriggers
       | tableRateLimit admission =
-          [ script "create-rate-limit-bucket-trigger-functions" createRateLimitBucketTriggerFunctionsSQL
+          [ script
+              (versioned "create-rate-limit-bucket-trigger-functions" rateLimitBucketTriggerFunctionsVersion)
+              createRateLimitBucketTriggerFunctionsSQL
           , script "create-rate-limit-bucket-triggers-v2" createRateLimitBucketTriggersSQL
           ]
       | otherwise = []

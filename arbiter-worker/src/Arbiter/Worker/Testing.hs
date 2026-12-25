@@ -1,4 +1,4 @@
-{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE OverloadedRecordDot #-}
 
 -- | Run a queue inside a test, with no pool and no waiting.
 --
@@ -21,11 +21,11 @@ import Arbiter.Core.Exceptions (JobForceCancelled (..), throwParsing)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.Job.Types
-  ( CancelEvent (..)
-  , DeadLetterEvent (..)
+  ( CancelEvent (errorMessage)
+  , DeadLetterEvent (errorMessage)
   , JobRead
   , ObservabilityHooks (..)
-  , RetryEvent (..)
+  , RetryEvent (retryDelay)
   , defaultObservabilityHooks
   , primaryKey
   )
@@ -112,9 +112,9 @@ drainQueue poolConfig = do
             -- A job that waits for its children is still in the queue.
             waiting <- Arb.jobExists (primaryKey job)
             record ref job (if waiting then Spawned else Completed)
-        , onJobRetry = \job RetryEvent {retryDelay = delay} -> record ref job (Retrying delay)
-        , onJobFailedAndMovedToDLQ = \job DeadLetterEvent {errorMessage = msg} -> record ref job (DeadLettered msg)
-        , onJobCancelled = \job CancelEvent {errorMessage = msg} -> record ref job (Cancelled msg)
+        , onJobRetry = \job event -> record ref job (Retrying event.retryDelay)
+        , onJobFailedAndMovedToDLQ = \job event -> record ref job (DeadLettered event.errorMessage)
+        , onJobCancelled = \job event -> record ref job (Cancelled event.errorMessage)
         }
     record ref job settled = atomicModifyIORef' ref (\seen -> ((job, settled) : seen, ()))
 

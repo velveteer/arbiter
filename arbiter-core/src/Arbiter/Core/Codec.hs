@@ -491,7 +491,7 @@ workerRowWithHealthCodec =
           , lastHeartbeat = heartbeat
           , shuttingDown = shuttingDown
           , paused = paused
-          , staleThresholdSecs = stale
+          , staleThresholdSeconds = stale
           , metadata = metadata
           , health = Live
           }

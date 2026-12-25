@@ -10,21 +10,17 @@ module Arbiter.Worker.Results
   ) where
 
 import Arbiter.Core.Job.DLQ (DLQId (..))
-import Arbiter.Core.Job.Types (JobId (..), JobRead, parentId, primaryKey, queueName)
+import Arbiter.Core.Job.Types (JobId (..), JobRead, primaryKey, queueName)
 import Arbiter.Core.JobResult (EncodeJobResult, decodeJobResult, encodeJobResult)
 import Arbiter.Core.MonadArbiter (MonadArbiter, ResultOf, getSchema)
 import Arbiter.Core.Operations qualified as Ops
 import Control.DeepSeq (force)
 import Control.Exception (evaluate)
-import Control.Monad (void)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (FromJSON, Value)
-import Data.Either (partitionEithers)
-import Data.Foldable (fold, foldMap', for_)
-import Data.Int (Int64)
+import Data.Foldable (fold, foldMap')
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 
 -- | A rollup parent's immediate child results, keyed by child id, and its DLQ
@@ -81,13 +77,9 @@ storeEncodedResult
   -> m ()
 storeEncodedResult job mVal = do
   schemaName <- getSchema
-  for_ (resultRow (job, mVal)) $
-    either
-      (\(pid, cid, val) -> void $ Ops.insertResult schemaName (queueName job) pid cid val)
-      (\(cid, val) -> void $ Ops.updateArchiveResult schemaName (queueName job) cid val)
+  Ops.storeAckedResult schemaName (queueName job) (job, mVal)
 
--- | 'storeEncodedResult' over a batch from one queue. One statement stores the
--- child results and one the archived roots.
+-- | 'storeEncodedResult' over a batch from one queue.
 storeEncodedResults
   :: (MonadArbiter m)
   => [(JobRead payload, Maybe Value)]
@@ -95,18 +87,4 @@ storeEncodedResults
 storeEncodedResults [] = pure ()
 storeEncodedResults pairs@((firstJob, _) : _) = do
   schemaName <- getSchema
-  let (childRows, rootRows) = partitionEithers (mapMaybe resultRow pairs)
-      queue = queueName firstJob
-  void $ Ops.insertResultsBatch schemaName queue childRows
-  void $ Ops.updateArchiveResultsBatch schemaName queue rootRows
-
--- | Where a result goes: the results table for a child, the archive entry for an
--- archived root, nowhere otherwise.
-resultRow :: (JobRead payload, Maybe Value) -> Maybe (Either (Int64, Int64, Value) (Int64, Value))
-resultRow (job, mVal) = do
-  val <- mVal
-  case parentId job of
-    Just pid -> Just (Left (unJobId pid, unJobId (primaryKey job), val))
-    Nothing
-      | Ops.archivesOnAck job -> Just (Right (unJobId (primaryKey job), val))
-      | otherwise -> Nothing
+  Ops.storeAckedResults schemaName (queueName firstJob) pairs

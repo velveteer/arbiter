@@ -52,7 +52,7 @@ import Control.Monad (unless, void, when)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (Exception (..), MonadCatch (..), MonadMask (..), MonadThrow (..), SomeException)
 import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime, MonadTime (..), UTCTime)
-import Data.Foldable (toList, traverse_)
+import Data.Foldable (asum, toList, traverse_)
 import Data.Int (Int64)
 import Data.List (partition, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -691,14 +691,25 @@ reportBatchOutcome run jobs startTime endTime outcome = do
 -- | Classify a handler exception into an error message and failure disposition.
 classifyException :: SomeException -> Failure
 classifyException exception
-  | Just (Retryable (JobRetryableException msg delay)) <- fromException exception =
-      (msg, maybe RetryFailure RetryAfterFailure delay)
-  | Just (Permanent (JobPermanentException msg)) <- fromException exception = (msg, PermanentFailure)
-  | Just (TreeCancel (TreeCancelException msg)) <- fromException exception = (msg, TreeCancelFailure)
-  | Just (BranchCancel (BranchCancelException msg)) <- fromException exception = (msg, BranchCancelFailure)
+  | Just decision <- jobDecision exception = case decision of
+      Retryable (JobRetryableException msg delay) -> (msg, maybe RetryFailure RetryAfterFailure delay)
+      Permanent (JobPermanentException msg) -> (msg, PermanentFailure)
+      TreeCancel (TreeCancelException msg) -> (msg, TreeCancelFailure)
+      BranchCancel (BranchCancelException msg) -> (msg, BranchCancelFailure)
   | Just (ParsingException msg) <- fromException exception = (msg, PermanentFailure)
   | Just (JobDeadlineExceeded msg) <- fromException exception = (msg, RetryFailure)
   | otherwise = (displayEx exception, RetryFailure)
+
+-- | The decision an exception carries, thrown as a 'JobException' or as one of its members.
+jobDecision :: SomeException -> Maybe JobException
+jobDecision exception =
+  asum
+    [ fromException exception
+    , Retryable <$> fromException exception
+    , Permanent <$> fromException exception
+    , TreeCancel <$> fromException exception
+    , BranchCancel <$> fromException exception
+    ]
 
 -- | Whether a failure deletes a job tree or updates the job claim.
 cancelsTree :: FailureKind -> Bool

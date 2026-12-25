@@ -334,3 +334,7 @@ BEGIN
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_groups_insert"() IS 'arbiter-trigger-functions:v15';
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_groups_delete"() IS 'arbiter-trigger-functions:v15';
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_groups_update"() IS 'arbiter-trigger-functions:v15';
+
