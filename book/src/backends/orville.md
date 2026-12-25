@@ -1,58 +1,108 @@
 # arbiter-orville (orville-postgresql)
 
-```haskell
--- The schema arbiter uses. Define it once in your app.
-arbiterEnv :: ArbO.OrvilleEnv AppRegistry
-arbiterEnv = ArbO.toOrvilleEnv "arbiter"
-
--- Enqueue in the same Orville transaction as your own writes
-O.withTransaction $ do
-  O.insertEntity ordersTable order
-  ArbO.runOrvilleDb arbiterEnv $
-    Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
-```
+The examples use this app monad and registry:
 
 ```haskell
--- Workers: withOrvilleDb opens the Orville pool at the size they need.
--- AppM needs MonadOrville and MonadUnliftIO.
-import Arbiter.LibPQ (newLibPQListener)
-import Arbiter.Orville.Worker (withOrvilleDb)
+import Arbiter.Core qualified as Arb
+import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.LibPQ qualified as LibPQ
+import Arbiter.Orville qualified as ArbO
+import Arbiter.Orville.Worker qualified as ArbO
+import Arbiter.Worker qualified as Worker
+import Orville.PostgreSQL qualified as O
+
+type AppRegistry =
+  '[ Queue "order_queue" OrderPayload
+   , Queue "email_queue" EmailPayload
+   ]
+
+newtype AppM a = AppM (ReaderT O.OrvilleState IO a)
+  deriving newtype
+    ( Functor, Applicative, Monad, MonadIO, MonadUnliftIO
+    , O.HasOrvilleState, O.MonadOrvilleControl, O.MonadOrville
+    )
 
 runAppM :: O.OrvilleState -> AppM a -> IO a
-
--- AppM is the MonadArbiter instance (see Writing a Backend)
-Worker.runWorkerPoolsIn (withOrvilleDb connStr runAppM) workers
-
--- AppM is not: the workers run in OrvilleDb over AppM
-listen <- newLibPQListener connStr -- or use arbiterEnv itself to poll
-let workerEnv = ArbO.withListener listen arbiterEnv
-Worker.runWorkerPoolsIn (withOrvilleDb connStr (\st -> runAppM st . ArbO.runOrvilleDb workerEnv)) workers
+runAppM st (AppM action) = runReaderT action st
 ```
+
+## Enqueue
+
+`runArbiter` runs arbiter operations in `AppM`, on its current connection.
 
 ```haskell
-import Arbiter.Orville.Worker (orvilleHandler, orvilleHooks)
+arbiterEnv :: ArbO.OrvilleEnv AppRegistry
+arbiterEnv = ArbO.toOrvilleEnv "arbiter" -- the schema you migrated
 
--- A single-job handler receives only the job. It runs in AppM inside the worker's
--- Orville transaction. To enqueue, it calls runOrvilleDb. The insert uses AppM's
--- connection and commits or rolls back with the job.
-processOrder :: Arb.JobRead OrderPayload -> AppM ()
-processOrder job = case Arb.payload job of
-  ProcessOrder orderId -> do
-    recipient <- customerEmail orderId
-    void $ ArbO.runOrvilleDb arbiterEnv $ Arb.insertJob (Arb.defaultJob (SendReceipt recipient orderId))
+-- AppM with arbiter operations
+type App = ArbO.OrvilleDb AppRegistry AppM
 
--- Wire it with no adapter
-orderPool <- Worker.transactionalWorkerConfig 5 processOrder
+runArbiter :: App a -> AppM a
+runArbiter = ArbO.runOrvilleDb arbiterEnv
 
--- Other handlers and hooks, written in AppM. For a batched one, orvilleBatchedHandler.
--- processEmail :: Arb.JobRead EmailPayload -> AppM (Worker.Outcome AppM EmailPayload ())
-config <- Worker.workerConfig 5 (orvilleHandler processEmail)
-let emailPool = config {Worker.observabilityHooks = orvilleHooks appHooks}
+-- The order and its job commit together, or not at all
+placeOrder :: Order -> AppM ()
+placeOrder order = O.withTransaction $ do
+  _ <- O.insertEntity ordersTable order
+  void $ runArbiter $ Arb.insertJob (Arb.defaultJob (ProcessOrder (orderId order)))
 ```
 
-Handlers that call arbiter themselves: make `AppM` the `MonadArbiter` instance,
-as [Writing a Backend](custom.md) shows. They then use the worker's env and
-listener with no `runOrvilleDb`.
+## Handlers
 
-Connection options:
-[arbiter-orville Haddocks](https://arbiterq.dev/arbiter-orville/Arbiter-Orville.html).
+Each handler receives only the job. A transactional handler runs in `AppM`, the others in
+`App`. Orville operations work in both. `lift` runs an `AppM` action in `App`.
+
+```haskell
+-- Database work: runs in the worker's transaction and commits with the ack
+processOrder :: Arb.JobRead OrderPayload -> AppM ()
+processOrder job = case Arb.payload job of
+  ProcessOrder oid -> do
+    recipient <- customerEmail oid
+    void $ runArbiter $ Arb.insertJob (Arb.defaultJob (SendReceipt recipient oid))
+
+-- External calls: runs outside a transaction. Commit runs its action with the ack.
+processEmail :: Worker.OutcomeHandler App EmailPayload
+processEmail job = do
+  result <- liftIO $ sendEmail (Arb.payload job)
+  pure $ either Worker.Retry (\() -> Worker.Commit (lift (recordSent job))) result
+```
+
+## Run the Workers
+
+```haskell
+main :: IO ()
+main = do
+  orders <- Worker.transactionalWorkerConfig 5 processOrder
+  emails <- Worker.workerConfig 5 processEmail
+
+  -- Wakes workers on insert. Without a listener they poll.
+  listener <- LibPQ.newLibPQListener connStr
+  let workerEnv = ArbO.withListener listener arbiterEnv
+
+  -- Opens an Orville pool sized for the workers
+  Worker.runWorkerPoolsIn
+    (ArbO.withOrvilleDb connStr (\st -> runAppM st . ArbO.runOrvilleDb workerEnv))
+    (orders, emails)
+```
+
+Adapters for handlers and hooks already written in `AppM`:
+
+| Config | Adapter |
+| --- | --- |
+| `workerConfig` | `ArbO.orvilleHandler` |
+| `batchedWorkerConfig` | `ArbO.orvilleBatchedHandler` |
+| `observabilityHooks` | `ArbO.orvilleHooks` |
+
+## Without `OrvilleDb`
+
+To call arbiter in `AppM` directly, give `AppM` a `MonadArbiter` instance, as
+[Writing a Backend](custom.md) shows. Then write every handler in `AppM`, with no `runArbiter`, `lift` or adapters:
+
+```haskell
+orders <- Worker.transactionalWorkerConfig 5 processOrder
+emails <- Worker.workerConfig 5 processEmail
+Worker.runWorkerPoolsIn (ArbO.withOrvilleDb connStr runAppM) (orders, emails)
+```
+
+Haddocks: [`Arbiter.Orville`](https://arbiterq.dev/arbiter-orville/Arbiter-Orville.html),
+[`Arbiter.Orville.Worker`](https://arbiterq.dev/arbiter-orville/Arbiter-Orville-Worker.html).
