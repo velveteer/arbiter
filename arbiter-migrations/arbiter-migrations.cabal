@@ -25,7 +25,9 @@ extra-doc-files:
   CHANGELOG.md
   README.md
 
-extra-source-files: test/golden/*.sql
+extra-source-files:
+  test/golden/*.sql
+  test/golden/*.txt
 homepage:           https://github.com/velveteer/arbiter
 bug-reports:        https://github.com/velveteer/arbiter/issues
 
@@ -73,7 +75,6 @@ test-suite arbiter-migrations-tests
     , base                  >=4.20 && <5
     , bytestring            >=0.10.12 && <0.13
     , filepath              >=1.4  && <1.6
-    , postgresql-migration  >=0.2  && <0.3
     , postgresql-simple     >=0.6  && <0.8
     , tasty                 >=1.4  && <1.6
     , tasty-golden          >=2.3  && <2.4

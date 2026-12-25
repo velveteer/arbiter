@@ -44,10 +44,12 @@ import Arbiter.Core.MonadArbiter
   , runCodec
   , storedBytes
   )
+import Control.Exception (catch, throwIO)
 import Control.Monad ((<=<))
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (Value, eitherDecodeStrict', encode)
 import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as BS8
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -87,7 +89,21 @@ orvilleExecuteStatement query = O.withConnection $ \conn -> runRaw conn query >>
 runRaw :: (MonadIO m) => Conn.Connection -> Query a -> m LibPQ.Result
 runRaw conn query = do
   pgParams <- encodeParams (qParams query)
-  liftIO $ Conn.executeRaw conn (TE.encodeUtf8 (qPositional query)) pgParams
+  liftIO $
+    Conn.executeRaw conn (TE.encodeUtf8 (qPositional query)) pgParams
+      `catch` (throwIO . withoutStatement)
+
+-- | The error with no SQL and no row values. The lines after the first of a server
+-- message can quote both. A message without a SQLSTATE comes from libpq and stays whole.
+withoutStatement :: Conn.SqlExecutionError -> Conn.SqlExecutionError
+withoutStatement err =
+  err
+    { Conn.sqlExecutionErrorSqlQuery = "<omitted>"
+    , Conn.sqlExecutionErrorMessage =
+        maybe id (const firstLine) (Conn.sqlExecutionErrorSqlState err) (Conn.sqlExecutionErrorMessage err)
+    }
+  where
+    firstLine = BS8.takeWhile (/= '\n')
 
 -- | Transaction bracket. Nests via savepoints.
 orvilleWithDbTransaction :: (O.MonadOrville m) => m a -> m a

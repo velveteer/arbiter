@@ -20,10 +20,12 @@ module Arbiter.Migrations
     -- * Tracked migrations
   , runMigrationsForRegistry
   , runMigrationsForRegistryOrThrow
+  , MigrationResult (..)
   , MigrationFailed (..)
   , runMigrationsTrackedForTables
   , jobQueueMigrationsForTable
   , schemaLevelMigrations
+  , MigrationScript (scriptName, scriptSql)
   , RegistrySeeds (..)
   , noRegistrySeeds
   , TableAdmission (..)
@@ -42,8 +44,6 @@ module Arbiter.Migrations
     -- * Re-exports
   , QueueSpec (..)
   , Queue
-  , MigrationCommand (..)
-  , MigrationResult (..)
   , Durability (..)
   , RateLimitPolicy (..)
   , ConcurrencyPolicy (..)
@@ -195,15 +195,7 @@ import Database.PostgreSQL.LibPQ qualified as LibPQ
 import Database.PostgreSQL.Simple (Only (..), close, connectPostgreSQL, execute_, query, query_)
 import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.Internal (withConnection)
-import Database.PostgreSQL.Simple.Migration
-  ( MigrationCommand (..)
-  , MigrationOptions (..)
-  , MigrationResult (..)
-  , TransactionControl (..)
-  , Verbosity (..)
-  , defaultOptions
-  , runMigrations
-  )
+import Database.PostgreSQL.Simple.Migration qualified as PGM
 import Database.PostgreSQL.Simple.Types (PGArray (..), Query (..))
 import UnliftIO.Exception (tryAny)
 
@@ -286,7 +278,7 @@ runMigrationsForRegistry
   -- ^ Schema for the arbiter tables
   -> MigrationConfig
   -- ^ Migration options
-  -> IO (MigrationResult String)
+  -> IO MigrationResult
 runMigrationsForRegistry proxy connStr schemaName config = do
   let ccTables = Map.fromList (registryConcurrencyTables @registry)
       rlTables = Map.fromList (registryRateLimitTables @registry)
@@ -322,6 +314,22 @@ runMigrationsForRegistryOrThrow proxy connStr schemaName config =
   runMigrationsForRegistry proxy connStr schemaName config >>= \case
     MigrationSuccess -> pure ()
     MigrationError err -> throwIO (MigrationFailed err)
+
+-- | The outcome of a migration run or a queue drop.
+data MigrationResult
+  = MigrationSuccess
+  | -- | The reason the run failed or the drop was refused.
+    MigrationError String
+  deriving stock (Eq, Show)
+
+-- | One tracked migration.
+data MigrationScript = MigrationScript
+  { scriptName :: Text
+  -- ^ The name the migration history records.
+  , scriptSql :: Text
+  -- ^ The SQL to run. It can hold several statements.
+  }
+  deriving stock (Eq, Show)
 
 -- | A migration run failed, with the reason.
 newtype MigrationFailed = MigrationFailed String
@@ -371,7 +379,7 @@ maxQueueNameBytes = length (takeWhile identifiersDistinct [1 .. maxIdentifierByt
 renderedIdentifiers :: TableName -> [Text]
 renderedIdentifiers table =
   concatMap quoted $
-    [decodeUtf8 body | MigrationScript _ body <- jobQueueMigrationsForTable probeSchema table allTableAdmission]
+    map scriptSql (jobQueueMigrationsForTable probeSchema table allTableAdmission)
       <> [ createNotifyFunctionSQL probeSchema table
          , createNotifyTriggerSQL probeSchema table
          , createEventStreamingTriggersSQL probeSchema table
@@ -434,7 +442,7 @@ runMigrationsTrackedForTables
   -- ^ Migration options
   -> RegistrySeeds
   -- ^ Policy and cron schedule rows to seed
-  -> IO (MigrationResult String)
+  -> IO MigrationResult
 runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
   case validateRegistryNames schemaName tables >> traverse_ validateRetired (retiredQueues config) >> validateCron of
     Left err -> pure (MigrationError (T.unpack err))
@@ -458,8 +466,8 @@ withMigrationLock
   :: PG.Connection
   -> SchemaName
   -> Maybe NominalDiffTime
-  -> IO (MigrationResult String)
-  -> IO (MigrationResult String)
+  -> IO MigrationResult
+  -> IO MigrationResult
 withMigrationLock conn schemaName timeout act = bracket acquire release run
   where
     lockName = Only ("arbiter.migrations:" <> schemaName)
@@ -500,7 +508,7 @@ migrateSchema
   -> [(TableName, TableAdmission)]
   -> MigrationConfig
   -> RegistrySeeds
-  -> IO (MigrationResult String)
+  -> IO MigrationResult
 migrateSchema conn schemaName tableAdmissions config seeds = do
   withConnection conn LibPQ.disableNoticeReporting
 
@@ -511,21 +519,23 @@ migrateSchema conn schemaName tableAdmissions config seeds = do
   let schemaMigrations = schemaLevelMigrations schemaName
       tableMigrations = concatMap (uncurry (jobQueueMigrationsForTable schemaName)) tableAdmissions
       migrations = schemaMigrations <> tableMigrations
+      command script = PGM.MigrationScript (T.unpack (scriptName script)) (encodeUtf8 (scriptSql script))
       options =
-        defaultOptions
-          { optVerbose = Quiet
-          , optTableName = encodeUtf8 (migrationTable schemaName)
-          , optTransactionControl = maybe TransactionPerRun (const TransactionPerStep) (ddlLockTimeout config)
+        PGM.defaultOptions
+          { PGM.optVerbose = PGM.Quiet
+          , PGM.optTableName = encodeUtf8 (migrationTable schemaName)
+          , PGM.optTransactionControl =
+              maybe PGM.TransactionPerRun (const PGM.TransactionPerStep) (ddlLockTimeout config)
           }
 
   withDDLLockTimeout conn (ddlLockTimeout config) $ do
-    void (runMigrations conn options [MigrationInitialization])
-    migrationResult <- runMigrations conn options migrations
+    void (PGM.runMigrations conn options [PGM.MigrationInitialization])
+    migrationResult <- PGM.runMigrations conn options (map command migrations)
     case migrationResult of
       -- A reconcile throws on a conflicting prefix or a failed ALTER. Async exceptions propagate.
-      MigrationSuccess ->
+      PGM.MigrationSuccess ->
         either (MigrationError . T.unpack . displayEx) (const MigrationSuccess) <$> tryAny reconcile
-      other -> pure other
+      PGM.MigrationError err -> pure (MigrationError err)
   where
     reconcile = do
       PG.withTransaction conn $ traverse_ (uncurry (reconcileTriggerFunctions conn schemaName)) tableAdmissions
@@ -544,8 +554,8 @@ migrateSchema conn schemaName tableAdmissions config seeds = do
 withDDLLockTimeout
   :: PG.Connection
   -> Maybe NominalDiffTime
-  -> IO (MigrationResult String)
-  -> IO (MigrationResult String)
+  -> IO MigrationResult
+  -> IO MigrationResult
 withDDLLockTimeout _ Nothing act = act
 withDDLLockTimeout conn timeout@(Just _) act =
   bracket_ (setSession (lockTimeoutSetting timeout)) (execute_ conn "RESET lock_timeout") act `catch` lockTimedOut
@@ -606,7 +616,7 @@ dropQueue
   -- ^ Only 'migrationLockTimeout' applies
   -> TableName
   -- ^ Queue table name
-  -> IO (MigrationResult String)
+  -> IO MigrationResult
 dropQueue connStr schemaName config = runDrop connStr schemaName config RefuseInUse
 
 -- | 'dropQueue' without the in-use refusals. Drops the queue with its jobs, DLQ rows
@@ -625,11 +635,11 @@ forceDropQueue
   -- ^ Only 'migrationLockTimeout' applies
   -> TableName
   -- ^ Queue table name
-  -> IO (MigrationResult String)
+  -> IO MigrationResult
 forceDropQueue connStr schemaName config =
   runDrop connStr schemaName config (Force (migrationLockTimeout config))
 
-runDrop :: ByteString -> SchemaName -> MigrationConfig -> DropMode -> TableName -> IO (MigrationResult String)
+runDrop :: ByteString -> SchemaName -> MigrationConfig -> DropMode -> TableName -> IO MigrationResult
 runDrop connStr schemaName config mode table =
   case validateRegistryNames schemaName [table] of
     Left err -> pure (MigrationError (T.unpack err))
@@ -734,9 +744,9 @@ dropQueueOn conn schemaName mode table = guarded `catch` lockRefusal
         PG.execute
           conn
           (textQuery ("DELETE FROM " <> migrationTable schemaName <> " WHERE filename = ANY(?)"))
-          (Only (PGArray (scriptNames <> filter ownHistory history)))
+          (Only (PGArray (ownNames <> filter ownHistory history)))
 
-    scriptNames = [T.pack name | MigrationScript name _ <- jobQueueMigrationsForTable schemaName table allTableAdmission]
+    ownNames = map scriptName (jobQueueMigrationsForTable schemaName table allTableAdmission)
     owns queue filename = (queue <> "-") `T.isPrefixOf` filename
 
     functions =
@@ -1100,7 +1110,7 @@ commentTriggerSelect =
 
 -- | The schema-level migrations, run once per schema. The optional notification and
 -- event-streaming objects are reconciled after the migrations run.
-schemaLevelMigrations :: SchemaName -> [MigrationCommand]
+schemaLevelMigrations :: SchemaName -> [MigrationScript]
 schemaLevelMigrations schemaName =
   [ script "create-cron-schedules" createCronSchedulesTableSQL
   , script "cron-schedules-add-timezone" addTimezoneColumnSQL
@@ -1119,7 +1129,7 @@ schemaLevelMigrations schemaName =
   , script "create-arbiter-concurrency" createConcurrencyTableSQL
   ]
   where
-    script name sql = MigrationScript name (encodeUtf8 (sql schemaName))
+    script name sql = MigrationScript {scriptName = name, scriptSql = sql schemaName}
 
 -- | One queue's tracked migrations, each under its own version identifier.
 -- The optional notify and event-streaming objects are reconciled after the migrations run.
@@ -1130,13 +1140,13 @@ jobQueueMigrationsForTable
   -- ^ Queue table name
   -> TableAdmission
   -- ^ Which admission trigger kinds to install
-  -> [MigrationCommand]
+  -> [MigrationScript]
 jobQueueMigrationsForTable schemaName tableName admission =
   coreMigrations <> concurrencyTriggers <> rateLimitTriggers
   where
-    prefix = T.unpack tableName <> "-"
-    script name sql = MigrationScript (prefix <> name) (encodeUtf8 (sql schemaName tableName))
-    versioned name version = name <> "-v" <> show version
+    script name sql =
+      MigrationScript {scriptName = tableName <> "-" <> name, scriptSql = sql schemaName tableName}
+    versioned name version = name <> "-v" <> showText version
 
     coreMigrations =
       [ script "create-table" createJobQueueTableSQL

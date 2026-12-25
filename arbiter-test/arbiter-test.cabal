@@ -83,7 +83,6 @@ library
     , hedgehog              >=1.4  && <1.8
     , hspec                 >=2.8  && <2.12
     , postgresql-libpq      >=0.10 && <0.12
-    , postgresql-migration  >=0.2  && <0.3
     , postgresql-simple     >=0.6  && <0.8
     , resource-pool         >=0.4  && <0.6
     , text                  >=1.2  && <2.2

@@ -24,6 +24,7 @@ import Arbiter.Core.Job.Types
   , JobStatus (..)
   , Stored
   , StoredJob
+  , archiveFor
   , attempts
   , claimSeq
   , claimedBy
@@ -1558,6 +1559,13 @@ spec connStr = do
             }
           |]
 
+    it "reads the archive retention of a job write from archiveForSeconds" $
+      ( archiveFor . unApiJobWrite
+          <$> decode @(ApiJobWrite ServantTestPayload)
+            (encode (object ["payload" .= TestMessage "archived", "archiveForSeconds" .= (86400 :: Int)]))
+      )
+        `shouldBe` Just (Just 86400)
+
     it "decodes a job object that carries only the required fields" $
       ((\job -> (suspended job, claimSeq job)) <$> decode @(JobRead ServantTestPayload) (encode minimalJob))
         `shouldBe` Just (True, 3)
@@ -1593,7 +1601,7 @@ spec connStr = do
     it "encodes one queue's entry exactly" $
       toJSON overview
         `shouldBe` [aesonQQ|
-          { "queue": "greetings"
+          { "queueName": "greetings"
           , "paused": true
           , "workersLive": 4
           , "workersPaused": 1

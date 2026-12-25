@@ -198,7 +198,7 @@ instance (ToJSON payload) => ToJSON (ApiJobWrite payload) where
       , "notVisibleUntil" .= Arb.notVisibleUntil job
       , "dedupKey" .= Arb.dedupKey job
       , "maxAttempts" .= Arb.maxAttempts job
-      , "archiveFor" .= Arb.archiveFor job
+      , "archiveForSeconds" .= Arb.archiveFor job
       , "backoff" .= Arb.backoff job
       ]
 
@@ -211,7 +211,7 @@ instance (FromJSON payload) => FromJSON (ApiJobWrite payload) where
       <*> obj .:? "notVisibleUntil"
       <*> obj .:? "dedupKey"
       <*> obj .:? "maxAttempts"
-      <*> obj .:? "archiveFor"
+      <*> obj .:? "archiveForSeconds"
       <*> obj .:? "backoff"
 
 -- | A job write from the fields the REST API accepts. A missing priority keeps the

@@ -1,3 +1,5 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 -- | postgresql-simple primitives for writing a custom
 -- 'Arbiter.Core.MonadArbiter.MonadArbiter' instance.
 --
@@ -44,6 +46,7 @@ import Arbiter.Core.MonadArbiter
   , storedBytes
   )
 import Arbiter.Core.MonadArbiter qualified as MA
+import Control.Exception (catch, throwIO)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
@@ -84,11 +87,16 @@ runSplit
   -> MA.Query a
   -> m r
 runSplit bare withParams query =
-  withConn $ \conn -> liftIO $ case MA.qParams query of
-    [] -> bare conn sql
-    params -> withParams conn sql (map someParamToAction params)
+  withConn $ \conn -> liftIO $ run conn `catch` (throwIO . withoutDetail)
   where
+    run conn = case MA.qParams query of
+      [] -> bare conn sql
+      params -> withParams conn sql (map someParamToAction params)
     sql = Query (TE.encodeUtf8 (MA.qSql query))
+
+-- | The error without the server's detail line, which can quote the row's values.
+withoutDetail :: PG.SqlError -> PG.SqlError
+withoutDetail err = err {PG.sqlErrorDetail = ""}
 
 interpretNullCol :: NullCol a -> RowParser a
 interpretNullCol (NotNull _ col) = withColField col (\from _ -> from <$> field)

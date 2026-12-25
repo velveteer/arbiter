@@ -40,7 +40,8 @@ import Arbiter.Core.SchemaTables (allSchemaTables)
 import Arbiter.Core.Sql.Query (Piece (..))
 import Arbiter.Core.SqlLiterals (quoteIdentifier, textLiteral)
 import Arbiter.Migrations
-  ( allTableAdmission
+  ( MigrationScript (scriptSql)
+  , allTableAdmission
   , jobQueueMigrationsForTable
   , schemaLevelMigrations
   )
@@ -60,7 +61,6 @@ import Data.Time (UTCTime (..), fromGregorian, picosecondsToDiffTime, secondsToD
 import Database.PostgreSQL.LibPQ qualified as LibPQ
 import Database.PostgreSQL.Simple (Connection, Only (..), SqlError (..), close, connectPostgreSQL, execute, query)
 import Database.PostgreSQL.Simple.Internal qualified as PGS
-import Database.PostgreSQL.Simple.Migration (MigrationCommand (..))
 import Database.PostgreSQL.Simple.Types (Query (..))
 
 -- | Rebuild the schema with the shipped migration scripts.
@@ -68,14 +68,10 @@ setupDDLWithConfig :: Bool -> Text -> Text -> Connection -> IO ()
 setupDDLWithConfig withNotify schemaName tableName conn = do
   execute_ conn $ "DROP SCHEMA IF EXISTS " <> quoteIdentifier schemaName <> " CASCADE"
   execute_ conn $ Schema.createSchemaSQL schemaName
-  traverse_ (runScript conn) $
+  traverse_ (execute_ conn . scriptSql) $
     schemaLevelMigrations schemaName
       <> jobQueueMigrationsForTable schemaName tableName allTableAdmission
   createNotifyObjects withNotify schemaName tableName conn
-
-runScript :: Connection -> MigrationCommand -> IO ()
-runScript conn (MigrationScript _ sql) = void $ execute conn (Query sql) ()
-runScript _ _ = pure ()
 
 -- | Truncate the queue's tables and the schema-wide tables, except rate-limit policies.
 cleanupData :: Text -> Text -> Connection -> IO ()
@@ -194,7 +190,7 @@ addQueueTable
   -> IO ()
 addQueueTable connStr schemaName tableName withNotify = withConn connStr $ \conn -> do
   disableNoticeReporting conn
-  traverse_ (runScript conn) (jobQueueMigrationsForTable schemaName tableName allTableAdmission)
+  traverse_ (execute_ conn . scriptSql) (jobQueueMigrationsForTable schemaName tableName allTableAdmission)
   createNotifyObjects withNotify schemaName tableName conn
 
 -- | Install the notification function and trigger the reconciler would.

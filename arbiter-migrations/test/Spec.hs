@@ -45,11 +45,10 @@ import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Time.Zones.All (TZLabel (..))
 import Database.PostgreSQL.Simple qualified as PG
-import Database.PostgreSQL.Simple.Migration (MigrationCommand (..))
 import Database.PostgreSQL.Simple.Notification (Notification (..), getNotification)
 import Database.PostgreSQL.Simple.Types (PGArray (..), Query (..))
 import GHC.Generics (Generic)
-import System.Environment (lookupEnv)
+import System.Environment (lookupEnv, setEnv)
 import System.FilePath ((<.>), (</>))
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, defaultMain, testGroup)
@@ -60,6 +59,7 @@ import Arbiter.Migrations
   ( MigrationConfig (..)
   , MigrationFailed (..)
   , MigrationResult (..)
+  , MigrationScript (scriptName, scriptSql)
   , allTableAdmission
   , conflictingPolicyPrefixes
   , defaultMigrationConfig
@@ -77,11 +77,14 @@ import Arbiter.Migrations
 
 main :: IO ()
 main = do
+  -- A default in the schema golden renders in the session time zone.
+  setEnv "PGTZ" "UTC"
   connStr <- getTestConnectionString
   defaultMain $
     testGroup
       "arbiter-migrations"
       [ testGroup "migration checksums" (map migrationGolden shippedMigrations)
+      , schemaGolden connStr
       , testGroup "policy conflict detection" conflictTests
       , testGroup "registry name validation" registryNameTests
       , migrationReconciliationTests connStr
@@ -549,7 +552,7 @@ migrationLockTests connStr =
               <> "; CREATE VIEW "
               <> lockSchema
               <> ".lock_probe_jobs_groups AS SELECT 1 AS blocker"
-          outcome <- try (migrate defaultMigrationConfig) :: IO (Either SomeException (MigrationResult String))
+          outcome <- try (migrate defaultMigrationConfig) :: IO (Either SomeException MigrationResult)
           assertBool "expected the run to fail" (either (const True) (/= MigrationSuccess) outcome)
           [PG.Only jobsTable] <-
             PG.query conn "SELECT to_regclass(?)::text" (PG.Only (lockSchema <> ".lock_probe_jobs"))
@@ -898,7 +901,7 @@ queueFunctionNames table =
       , suffix <- ["_insert", "_delete", "_update"]
       ]
 
-shouldRefuse :: String -> MigrationResult String -> IO ()
+shouldRefuse :: String -> MigrationResult -> IO ()
 shouldRefuse reason result =
   assertBool ("expected a refusal: " <> reason) $ case result of
     MigrationError message -> reason `isInfixOf` message
@@ -919,7 +922,7 @@ appliedTwice conn =
   fmap (fmap PG.fromOnly . listToMaybe) $
     PG.query_ conn (sql ("SELECT count(*) - count(DISTINCT filename) FROM " <> lockSchema <> ".schema_migrations"))
 
-timedOut :: MigrationResult String -> Bool
+timedOut :: MigrationResult -> Bool
 timedOut (MigrationError message) = "Timed out waiting on the arbiter migration lock" `isInfixOf` message
 timedOut MigrationSuccess = False
 
@@ -948,7 +951,7 @@ withFreshSchema connStr schemaName action =
 sql :: Text -> Query
 sql = Query . encodeUtf8
 
-shouldMigrate :: MigrationResult String -> IO ()
+shouldMigrate :: MigrationResult -> IO ()
 shouldMigrate MigrationSuccess = pure ()
 shouldMigrate (MigrationError err) = fail ("migration failed: " <> err)
 
@@ -1131,17 +1134,64 @@ getTestConnectionString = do
   pure $
     maybe "host=localhost port=5432 user=postgres password=master dbname=postgres connect_timeout=10" BS8.pack configured
 
--- | Every shipped migration as @(name, SQL body)@, covering both the schema-level
--- migrations and the per-table migrations.
-shippedMigrations :: [(String, BS.ByteString)]
+-- | Every shipped migration, covering both the schema-level migrations and the
+-- per-table migrations.
+shippedMigrations :: [MigrationScript]
 shippedMigrations =
-  [ (name, body)
-  | MigrationScript name body <-
-      schemaLevelMigrations "arbiter"
-        <> jobQueueMigrationsForTable "arbiter" "golden_jobs" allTableAdmission
-  ]
+  schemaLevelMigrations "arbiter" <> jobQueueMigrationsForTable "arbiter" "golden_jobs" allTableAdmission
 
 -- | Pin one migration's body to @test/golden/<name>.sql@.
-migrationGolden :: (String, BS.ByteString) -> TestTree
-migrationGolden (name, body) =
-  goldenVsString name ("test" </> "golden" </> name <.> "sql") (pure (LBS.fromStrict body))
+migrationGolden :: MigrationScript -> TestTree
+migrationGolden script =
+  goldenVsString name ("test" </> "golden" </> name <.> "sql") (pure (LBS.fromStrict (encodeUtf8 (scriptSql script))))
+  where
+    name = T.unpack (scriptName script)
+
+-- | Pin the schema a fresh database gets from a full run to @test/golden/schema.txt@.
+schemaGolden :: ByteString -> TestTree
+schemaGolden connStr =
+  goldenVsString "a fresh schema" ("test" </> "golden" </> "schema.txt") $
+    withFreshSchema connStr goldenSchema $ \conn -> do
+      runMigrationsTrackedForTables connStr goldenSchema [("golden_jobs", allTableAdmission)] config noRegistrySeeds
+        >>= shouldMigrate
+      rendered <- T.unlines . map PG.fromOnly <$> PG.query conn schemaLines (PG.Only goldenSchema)
+      _ <- PG.execute_ conn (sql ("DROP SCHEMA " <> quoteIdentifier goldenSchema <> " CASCADE"))
+      pure (LBS.fromStrict (encodeUtf8 rendered))
+  where
+    config = defaultMigrationConfig {enableEventStreaming = True}
+
+goldenSchema :: Text
+goldenSchema = "arbiter_schema_golden_test"
+
+-- | One line per table, column, constraint, index, trigger and function of a schema.
+-- NOT NULL shows on its column, because only PostgreSQL 18 and later list it as a constraint.
+schemaLines :: Query
+schemaLines =
+  "WITH tables AS ( \
+  \  SELECT c.* FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+  \  WHERE n.nspname = ? AND c.relkind = 'r' \
+  \), lines AS ( \
+  \  SELECT relname::text AS owner, 0 AS section, 0 AS position, '' AS name, \
+  \    concat_ws(' ', 'TABLE', relname, CASE relpersistence WHEN 'u' THEN 'UNLOGGED' END, \
+  \      'WITH (' || array_to_string(reloptions, ', ') || ')') AS line \
+  \  FROM tables \
+  \  UNION ALL \
+  \  SELECT t.relname, 1, a.attnum, '', \
+  \    concat_ws(' ', ' ', a.attname, format_type(a.atttypid, a.atttypmod), \
+  \      CASE WHEN a.attnotnull THEN 'NOT NULL' END, 'DEFAULT ' || pg_get_expr(d.adbin, d.adrelid)) \
+  \  FROM tables t JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped \
+  \  LEFT JOIN pg_attrdef d ON d.adrelid = t.oid AND d.adnum = a.attnum \
+  \  UNION ALL \
+  \  SELECT t.relname, 2, 0, k.conname, concat_ws(' ', '  CONSTRAINT', k.conname, pg_get_constraintdef(k.oid)) \
+  \  FROM tables t JOIN pg_constraint k ON k.conrelid = t.oid AND k.contype <> 'n' \
+  \  UNION ALL \
+  \  SELECT t.relname, 3, 0, i.indexrelid::regclass::text, '  ' || pg_get_indexdef(i.indexrelid) \
+  \  FROM tables t JOIN pg_index i ON i.indrelid = t.oid \
+  \  UNION ALL \
+  \  SELECT t.relname, 4, 0, g.tgname, '  ' || pg_get_triggerdef(g.oid) \
+  \  FROM tables t JOIN pg_trigger g ON g.tgrelid = t.oid AND NOT g.tgisinternal \
+  \  UNION ALL \
+  \  SELECT '', 5, 0, p.proname, 'FUNCTION ' || p.proname \
+  \  FROM pg_proc p WHERE p.pronamespace = (SELECT DISTINCT relnamespace FROM tables) \
+  \) \
+  \SELECT line FROM lines ORDER BY section = 5, owner COLLATE \"C\", section, position, name COLLATE \"C\""

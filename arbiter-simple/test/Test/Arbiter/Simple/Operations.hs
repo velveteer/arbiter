@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE TypeFamilies #-}
 
 module Test.Arbiter.Simple.Operations (spec) where
@@ -7,14 +8,18 @@ import Arbiter.Core.DedupWindows (arbiterDedupWindowsTable)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Types
+import Arbiter.Core.MonadArbiter (executeStatement)
 import Arbiter.Core.QueueRegistry (QueueWithResult)
+import Arbiter.Core.Sql.QQ (sql)
+import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Test.Fixtures (TestPayload (..))
 import Arbiter.Test.Operations (operationsSpec)
 import Arbiter.Test.Setup (cleanupData, createSharedPool, execute_, setupOnce, withConn)
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, catch, throwIO)
+import Control.Exception (SomeException, catch, displayException, throwIO, try)
 import Control.Monad (void)
 import Data.ByteString (ByteString)
+import Data.Foldable (for_)
 import Data.Pool (withResource)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
@@ -36,6 +41,11 @@ type SimpleOpsTestRegistry = '[QueueWithResult "arbiter_simple_test" TestPayload
 testTable :: Text
 testTable = "arbiter_simple_test"
 
+-- | An insert that breaks a check constraint. The server's DETAIL line holds the row.
+failingInsert :: Text -> Query ()
+failingInsert secret =
+  [sql|INSERT INTO arbiter_simple_test.arbiter_queues (queue_name, dlq_retention_secs) VALUES (#{secret :: CText}, -1)|]
+
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createSharedPool connStr)
@@ -56,6 +66,15 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
         execute_ conn (rename (testSchema <> ".dedup_windows_aside") "arbiter_dedup_windows")
         pure (single <> batch)
       results `shouldBe` replicate 3 (Skipped (HeldByJob (primaryKey holder)))
+
+    describe "Statement errors" $ do
+      it "leaves the row and the SQL out of a failed statement's text" $ \env -> do
+        Left (failure :: SomeException) <- try . runSimpleDb env $ executeStatement (failingInsert "secret-payload")
+        for_ [show failure, displayException failure] $ \rendered -> do
+          rendered `shouldNotContain` "secret-payload"
+          rendered `shouldNotContain` "INSERT"
+          rendered `shouldContain` "violates check constraint"
+          rendered `shouldContain` "23514"
 
     describe "Transaction Participation (inTransaction)" $ do
       it "commits job insertion within user transaction" $ \env -> do

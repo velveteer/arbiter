@@ -1,0 +1,260 @@
+TABLE arbiter_concurrency UNLOGGED WITH (fillfactor=80)
+  concurrency_key text NOT NULL
+  concurrency_prefix text NOT NULL
+  in_flight integer NOT NULL DEFAULT 0
+  CONSTRAINT arbiter_concurrency_pkey PRIMARY KEY (concurrency_key)
+  CREATE UNIQUE INDEX arbiter_concurrency_pkey ON arbiter_schema_golden_test.arbiter_concurrency USING btree (concurrency_key)
+TABLE arbiter_concurrency_policies
+  prefix_id text NOT NULL
+  default_limit integer NOT NULL
+  override_limit integer
+  CONSTRAINT arbiter_concurrency_policies_default_limit_check CHECK ((default_limit > 0))
+  CONSTRAINT arbiter_concurrency_policies_override_limit_check CHECK ((override_limit >= 0))
+  CONSTRAINT arbiter_concurrency_policies_pkey PRIMARY KEY (prefix_id)
+  CREATE UNIQUE INDEX arbiter_concurrency_policies_pkey ON arbiter_schema_golden_test.arbiter_concurrency_policies USING btree (prefix_id)
+TABLE arbiter_dedup_windows
+  queue_name text NOT NULL
+  dedup_key text NOT NULL
+  expires_at timestamp with time zone NOT NULL
+  CONSTRAINT arbiter_dedup_windows_pkey PRIMARY KEY (queue_name, dedup_key)
+  CREATE UNIQUE INDEX arbiter_dedup_windows_pkey ON arbiter_schema_golden_test.arbiter_dedup_windows USING btree (queue_name, dedup_key)
+  CREATE INDEX idx_arbiter_dedup_windows_expires_at ON arbiter_schema_golden_test.arbiter_dedup_windows USING btree (expires_at)
+TABLE arbiter_gates
+  task_name text NOT NULL
+  last_run_at timestamp with time zone NOT NULL DEFAULT '1970-01-01 00:00:00+00'::timestamp with time zone
+  metadata jsonb
+  CONSTRAINT arbiter_gates_pkey PRIMARY KEY (task_name)
+  CREATE UNIQUE INDEX arbiter_gates_pkey ON arbiter_schema_golden_test.arbiter_gates USING btree (task_name)
+TABLE arbiter_queues
+  queue_name text NOT NULL
+  paused boolean NOT NULL DEFAULT false
+  paused_at timestamp with time zone
+  metadata jsonb
+  created_at timestamp with time zone NOT NULL DEFAULT now()
+  updated_at timestamp with time zone NOT NULL DEFAULT now()
+  dlq_retention_secs bigint
+  CONSTRAINT arbiter_queues_dlq_retention_secs_check CHECK ((dlq_retention_secs > 0))
+  CONSTRAINT arbiter_queues_pkey PRIMARY KEY (queue_name)
+  CREATE UNIQUE INDEX arbiter_queues_pkey ON arbiter_schema_golden_test.arbiter_queues USING btree (queue_name)
+TABLE arbiter_rate_limit_policies
+  prefix_id text NOT NULL
+  default_max_tokens double precision NOT NULL
+  default_refill_amount double precision NOT NULL
+  default_interval double precision NOT NULL
+  override_max_tokens double precision
+  override_refill_amount double precision
+  override_interval double precision
+  CONSTRAINT arbiter_rate_limit_policies_default_interval_check CHECK ((default_interval > (0)::double precision))
+  CONSTRAINT arbiter_rate_limit_policies_default_max_tokens_check CHECK ((default_max_tokens >= (0)::double precision))
+  CONSTRAINT arbiter_rate_limit_policies_default_refill_amount_check CHECK ((default_refill_amount >= (0)::double precision))
+  CONSTRAINT arbiter_rate_limit_policies_override_interval_check CHECK ((override_interval > (0)::double precision))
+  CONSTRAINT arbiter_rate_limit_policies_override_max_tokens_check CHECK ((override_max_tokens >= (0)::double precision))
+  CONSTRAINT arbiter_rate_limit_policies_override_refill_amount_check CHECK ((override_refill_amount >= (0)::double precision))
+  CONSTRAINT arbiter_rate_limit_policies_pkey PRIMARY KEY (prefix_id)
+  CREATE UNIQUE INDEX arbiter_rate_limit_policies_pkey ON arbiter_schema_golden_test.arbiter_rate_limit_policies USING btree (prefix_id)
+TABLE arbiter_rate_limits UNLOGGED WITH (fillfactor=80)
+  rate_limit_key text NOT NULL
+  policy_prefix text NOT NULL
+  tokens double precision NOT NULL
+  last_refill timestamp with time zone NOT NULL
+  CONSTRAINT arbiter_rate_limits_pkey PRIMARY KEY (rate_limit_key)
+  CREATE UNIQUE INDEX arbiter_rate_limits_pkey ON arbiter_schema_golden_test.arbiter_rate_limits USING btree (rate_limit_key)
+TABLE arbiter_workers
+  worker_id uuid NOT NULL
+  queue_name text NOT NULL
+  host_name text
+  worker_count integer
+  started_at timestamp with time zone NOT NULL DEFAULT now()
+  last_heartbeat timestamp with time zone NOT NULL DEFAULT now()
+  shutting_down boolean NOT NULL DEFAULT false
+  paused boolean NOT NULL DEFAULT false
+  stale_threshold_secs double precision NOT NULL DEFAULT 300
+  metadata jsonb
+  CONSTRAINT arbiter_workers_pkey PRIMARY KEY (worker_id)
+  CREATE UNIQUE INDEX arbiter_workers_pkey ON arbiter_schema_golden_test.arbiter_workers USING btree (worker_id)
+TABLE cron_schedules
+  name text NOT NULL
+  default_expression text NOT NULL
+  default_overlap text NOT NULL
+  override_expression text
+  override_overlap text
+  enabled boolean NOT NULL DEFAULT true
+  last_fired_at timestamp with time zone
+  last_checked_at timestamp with time zone
+  created_at timestamp with time zone NOT NULL DEFAULT now()
+  updated_at timestamp with time zone NOT NULL DEFAULT now()
+  default_timezone text
+  override_timezone text
+  queue_name text NOT NULL DEFAULT 'pre-migration'::text
+  run_requested_at timestamp with time zone
+  last_manual_run_at timestamp with time zone
+  CONSTRAINT cron_schedules_default_overlap_check CHECK ((default_overlap = ANY (ARRAY['SkipOverlap'::text, 'AllowOverlap'::text])))
+  CONSTRAINT cron_schedules_override_overlap_check CHECK (((override_overlap IS NULL) OR (override_overlap = ANY (ARRAY['SkipOverlap'::text, 'AllowOverlap'::text]))))
+  CONSTRAINT cron_schedules_pkey PRIMARY KEY (name)
+  CREATE UNIQUE INDEX cron_schedules_pkey ON arbiter_schema_golden_test.cron_schedules USING btree (name)
+TABLE golden_jobs WITH (fillfactor=100)
+  id bigint NOT NULL DEFAULT nextval('arbiter_schema_golden_test.golden_jobs_id_seq'::regclass)
+  payload jsonb NOT NULL
+  group_key text
+  inserted_at timestamp with time zone NOT NULL DEFAULT now()
+  updated_at timestamp with time zone
+  last_attempted_at timestamp with time zone
+  not_visible_until timestamp with time zone
+  attempts integer NOT NULL DEFAULT 0
+  last_error text
+  priority integer NOT NULL DEFAULT 0
+  dedup_key text
+  dedup_strategy text
+  max_attempts integer DEFAULT 10
+  parent_id bigint
+  parent_state jsonb
+  suspended boolean NOT NULL DEFAULT false
+  claimed_by uuid
+  rate_limit_key text
+  rate_limit_prefix text
+  throttled_until timestamp with time zone
+  concurrency_key text
+  concurrency_prefix text
+  rate_limit_cost double precision NOT NULL DEFAULT 1
+  cancel_requested_at timestamp with time zone
+  archive_for integer
+  traceparent text
+  tracestate text
+  claim_seq bigint NOT NULL DEFAULT 0
+  kind text
+  backoff jsonb
+  CONSTRAINT golden_jobs_pkey PRIMARY KEY (id)
+  CREATE UNIQUE INDEX golden_jobs_pkey ON arbiter_schema_golden_test.golden_jobs USING btree (id)
+  CREATE INDEX idx_golden_jobs_cancel_requested ON arbiter_schema_golden_test.golden_jobs USING btree (id) WHERE (cancel_requested_at IS NOT NULL)
+  CREATE INDEX idx_golden_jobs_concurrency ON arbiter_schema_golden_test.golden_jobs USING btree (concurrency_key) WHERE (concurrency_key IS NOT NULL)
+  CREATE UNIQUE INDEX idx_golden_jobs_dedup_key ON arbiter_schema_golden_test.golden_jobs USING btree (dedup_key) WHERE (dedup_key IS NOT NULL)
+  CREATE INDEX idx_golden_jobs_group_in_flight ON arbiter_schema_golden_test.golden_jobs USING btree (group_key, not_visible_until DESC NULLS LAST) WHERE ((group_key IS NOT NULL) AND (not_visible_until IS NOT NULL) AND (NOT suspended) AND ((attempts > 0) OR (throttled_until IS NOT NULL)))
+  CREATE INDEX idx_golden_jobs_group_key ON arbiter_schema_golden_test.golden_jobs USING btree (group_key, priority, id) WHERE (group_key IS NOT NULL)
+  CREATE INDEX idx_golden_jobs_group_retried ON arbiter_schema_golden_test.golden_jobs USING btree (group_key, attempts DESC, priority, id) WHERE ((group_key IS NOT NULL) AND (attempts > 0))
+  CREATE INDEX idx_golden_jobs_grouped_due ON arbiter_schema_golden_test.golden_jobs USING btree (group_key, not_visible_until) WHERE ((group_key IS NOT NULL) AND (not_visible_until IS NOT NULL) AND (NOT suspended))
+  CREATE INDEX idx_golden_jobs_parent_id ON arbiter_schema_golden_test.golden_jobs USING btree (parent_id) WHERE (parent_id IS NOT NULL)
+  CREATE INDEX idx_golden_jobs_throttled ON arbiter_schema_golden_test.golden_jobs USING btree (rate_limit_prefix, rate_limit_key) WHERE (throttled_until IS NOT NULL)
+  CREATE INDEX idx_golden_jobs_ungrouped_due ON arbiter_schema_golden_test.golden_jobs USING btree (not_visible_until) WHERE ((group_key IS NULL) AND (not_visible_until IS NOT NULL) AND (NOT suspended))
+  CREATE INDEX idx_golden_jobs_ungrouped_ready_ranking ON arbiter_schema_golden_test.golden_jobs USING btree (priority, id) WHERE ((group_key IS NULL) AND (not_visible_until IS NULL) AND (NOT suspended))
+  CREATE TRIGGER golden_jobs_notify_trigger AFTER INSERT ON arbiter_schema_golden_test.golden_jobs REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.notify_golden_jobs_created()
+  CREATE TRIGGER maintain_golden_jobs_groups_delete AFTER DELETE ON arbiter_schema_golden_test.golden_jobs REFERENCING OLD TABLE AS old_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.maintain_golden_jobs_groups_delete()
+  CREATE TRIGGER maintain_golden_jobs_groups_insert AFTER INSERT ON arbiter_schema_golden_test.golden_jobs REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.maintain_golden_jobs_groups_insert()
+  CREATE TRIGGER maintain_golden_jobs_groups_update AFTER UPDATE ON arbiter_schema_golden_test.golden_jobs REFERENCING OLD TABLE AS old_table NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.maintain_golden_jobs_groups_update()
+  CREATE TRIGGER maintain_golden_jobs_in_flight_delete AFTER DELETE ON arbiter_schema_golden_test.golden_jobs REFERENCING OLD TABLE AS old_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.maintain_golden_jobs_concurrency_delete()
+  CREATE TRIGGER maintain_golden_jobs_in_flight_insert AFTER INSERT ON arbiter_schema_golden_test.golden_jobs REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.maintain_golden_jobs_concurrency_insert()
+  CREATE TRIGGER maintain_golden_jobs_in_flight_update AFTER UPDATE ON arbiter_schema_golden_test.golden_jobs REFERENCING OLD TABLE AS old_table NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.maintain_golden_jobs_concurrency_update()
+  CREATE TRIGGER maintain_golden_jobs_tokens_insert AFTER INSERT ON arbiter_schema_golden_test.golden_jobs REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.ensure_golden_jobs_rate_limit_buckets_insert()
+  CREATE TRIGGER maintain_golden_jobs_tokens_update AFTER UPDATE ON arbiter_schema_golden_test.golden_jobs REFERENCING OLD TABLE AS old_table NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.ensure_golden_jobs_rate_limit_buckets_update()
+  CREATE TRIGGER notify_job_event_golden_jobs AFTER INSERT OR DELETE OR UPDATE ON arbiter_schema_golden_test.golden_jobs FOR EACH ROW EXECUTE FUNCTION arbiter_schema_golden_test.notify_job_event('golden_jobs', 'false')
+TABLE golden_jobs_archive
+  id bigint NOT NULL DEFAULT nextval('arbiter_schema_golden_test.golden_jobs_archive_id_seq'::regclass)
+  completed_at timestamp with time zone NOT NULL DEFAULT now()
+  archive_expires_at timestamp with time zone NOT NULL
+  job_id bigint NOT NULL
+  claimed_by uuid
+  archive_for integer
+  rate_limit_key text
+  rate_limit_prefix text
+  rate_limit_cost double precision
+  concurrency_key text
+  concurrency_prefix text
+  result jsonb
+  payload jsonb NOT NULL
+  group_key text
+  inserted_at timestamp with time zone NOT NULL DEFAULT now()
+  updated_at timestamp with time zone
+  last_attempted_at timestamp with time zone
+  not_visible_until timestamp with time zone
+  attempts integer NOT NULL DEFAULT 0
+  last_error text
+  priority integer NOT NULL DEFAULT 0
+  dedup_key text
+  dedup_strategy text
+  max_attempts integer
+  parent_id bigint
+  parent_state jsonb
+  suspended boolean NOT NULL DEFAULT false
+  traceparent text
+  tracestate text
+  claim_seq bigint NOT NULL DEFAULT 0
+  kind text
+  backoff jsonb
+  CONSTRAINT golden_jobs_archive_pkey PRIMARY KEY (id)
+  CREATE UNIQUE INDEX golden_jobs_archive_pkey ON arbiter_schema_golden_test.golden_jobs_archive USING btree (id)
+  CREATE INDEX idx_golden_jobs_archive_completed_at ON arbiter_schema_golden_test.golden_jobs_archive USING btree (completed_at DESC)
+  CREATE INDEX idx_golden_jobs_archive_expires_at ON arbiter_schema_golden_test.golden_jobs_archive USING btree (archive_expires_at)
+  CREATE INDEX idx_golden_jobs_archive_group_key ON arbiter_schema_golden_test.golden_jobs_archive USING btree (group_key)
+  CREATE INDEX idx_golden_jobs_archive_job_id ON arbiter_schema_golden_test.golden_jobs_archive USING btree (job_id)
+  CREATE INDEX idx_golden_jobs_archive_parent_id ON arbiter_schema_golden_test.golden_jobs_archive USING btree (parent_id) WHERE (parent_id IS NOT NULL)
+TABLE golden_jobs_dlq
+  id bigint NOT NULL DEFAULT nextval('arbiter_schema_golden_test.golden_jobs_dlq_id_seq'::regclass)
+  failed_at timestamp with time zone NOT NULL DEFAULT now()
+  job_id bigint NOT NULL
+  payload jsonb NOT NULL
+  group_key text
+  inserted_at timestamp with time zone NOT NULL DEFAULT now()
+  updated_at timestamp with time zone
+  last_attempted_at timestamp with time zone
+  not_visible_until timestamp with time zone
+  attempts integer NOT NULL DEFAULT 0
+  last_error text
+  priority integer NOT NULL DEFAULT 0
+  dedup_key text
+  dedup_strategy text
+  max_attempts integer
+  parent_id bigint
+  parent_state jsonb
+  suspended boolean NOT NULL DEFAULT false
+  claimed_by uuid
+  rate_limit_key text
+  rate_limit_prefix text
+  concurrency_key text
+  concurrency_prefix text
+  rate_limit_cost double precision NOT NULL DEFAULT 1
+  archive_for integer
+  traceparent text
+  tracestate text
+  claim_seq bigint NOT NULL DEFAULT 0
+  kind text
+  backoff jsonb
+  CONSTRAINT golden_jobs_dlq_pkey PRIMARY KEY (id)
+  CREATE UNIQUE INDEX golden_jobs_dlq_pkey ON arbiter_schema_golden_test.golden_jobs_dlq USING btree (id)
+  CREATE INDEX idx_golden_jobs_dlq_failed_at ON arbiter_schema_golden_test.golden_jobs_dlq USING btree (failed_at DESC)
+  CREATE INDEX idx_golden_jobs_dlq_group_key ON arbiter_schema_golden_test.golden_jobs_dlq USING btree (group_key)
+  CREATE INDEX idx_golden_jobs_dlq_job_id ON arbiter_schema_golden_test.golden_jobs_dlq USING btree (job_id)
+  CREATE INDEX idx_golden_jobs_dlq_parent_id ON arbiter_schema_golden_test.golden_jobs_dlq USING btree (parent_id) WHERE (parent_id IS NOT NULL)
+  CREATE TRIGGER notify_job_event_golden_jobs_dlq AFTER INSERT ON arbiter_schema_golden_test.golden_jobs_dlq FOR EACH ROW EXECUTE FUNCTION arbiter_schema_golden_test.notify_job_event('golden_jobs', 'true')
+TABLE golden_jobs_groups
+  group_key text NOT NULL
+  min_priority integer NOT NULL DEFAULT 0
+  min_id bigint NOT NULL DEFAULT 0
+  job_count integer NOT NULL DEFAULT 0
+  in_flight_until timestamp with time zone
+  ready_count integer NOT NULL DEFAULT 0
+  next_due timestamp with time zone
+  CONSTRAINT golden_jobs_groups_pkey PRIMARY KEY (group_key)
+  CREATE UNIQUE INDEX golden_jobs_groups_pkey ON arbiter_schema_golden_test.golden_jobs_groups USING btree (group_key)
+  CREATE INDEX idx_golden_jobs_groups_emptied ON arbiter_schema_golden_test.golden_jobs_groups USING btree (group_key) WHERE (job_count = 0)
+  CREATE INDEX idx_golden_jobs_groups_next_due ON arbiter_schema_golden_test.golden_jobs_groups USING btree (next_due) WHERE (next_due IS NOT NULL)
+  CREATE INDEX idx_golden_jobs_groups_ranking ON arbiter_schema_golden_test.golden_jobs_groups USING btree (min_priority, min_id) WHERE ((ready_count > 0) AND (in_flight_until IS NULL))
+TABLE golden_jobs_results
+  parent_id bigint NOT NULL
+  child_id bigint NOT NULL
+  result jsonb NOT NULL
+  CONSTRAINT golden_jobs_results_parent_id_fkey FOREIGN KEY (parent_id) REFERENCES arbiter_schema_golden_test.golden_jobs(id) ON DELETE CASCADE
+  CONSTRAINT golden_jobs_results_pkey PRIMARY KEY (parent_id, child_id)
+  CREATE UNIQUE INDEX golden_jobs_results_pkey ON arbiter_schema_golden_test.golden_jobs_results USING btree (parent_id, child_id)
+TABLE schema_migrations
+  filename character varying(512) NOT NULL
+  checksum character varying(32) NOT NULL
+  executed_at timestamp without time zone NOT NULL DEFAULT now()
+FUNCTION ensure_golden_jobs_rate_limit_buckets_insert
+FUNCTION ensure_golden_jobs_rate_limit_buckets_update
+FUNCTION maintain_golden_jobs_concurrency_delete
+FUNCTION maintain_golden_jobs_concurrency_insert
+FUNCTION maintain_golden_jobs_concurrency_update
+FUNCTION maintain_golden_jobs_groups_delete
+FUNCTION maintain_golden_jobs_groups_insert
+FUNCTION maintain_golden_jobs_groups_update
+FUNCTION notify_golden_jobs_created
+FUNCTION notify_job_event
