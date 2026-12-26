@@ -51,7 +51,7 @@ newtype SizingCronPayload = SizingCronPayload Text
   deriving anyclass (FromJSON, ToJSON)
 
 instance QueuePayload SizingCronPayload where
-  cronSchedules = [schedule "sizing-nightly" "0 3 * * *" (\_kind _tick -> defaultJob (SizingCronPayload "nightly"))]
+  cronSchedules = [schedule "sizing-nightly" "0 3 * * *" (\_ -> defaultJob (SizingCronPayload "nightly"))]
 
 type SizingCronRegistry = '[Queue "arbiter_worker_sizing_test" SizingCronPayload]
 

@@ -171,7 +171,7 @@ fireCronTick cronLog schemaName queueName cron effectiveOv currentTick tick = do
       NoBackfill -> pure True
       Backfill _ -> Ops.tryAcquireCronLeader schemaName queueName (name cron)
     if haveLeader
-      then TickHandled <$> insertCronJob schemaName cron effectiveOv (tickKindFor currentTick tick) tick
+      then TickHandled <$> insertCronJob schemaName cron effectiveOv Tick {kind = tickKindFor currentTick tick, time = tick}
       else pure TickNoLeader
   let outcome = fromRight TickFailed result
   case outcome of
@@ -251,18 +251,18 @@ resolveAndParse cron mRow
       | Just tzName <- zone, isNothing (resolveTZ tzName) = InvalidTimezone tzName
       | otherwise = Effective overlapPolicy sched zone
 
--- | Fire the gate for @tick@, insert its job if the gate opened, and advance
--- the watermark to @tick@. Returns whether this call fired the gate.
+-- | Fire the gate for the tick, insert its job if the gate opened, and advance
+-- the watermark to its minute. Returns whether this call fired the gate.
 insertCronJob
   :: (QueueOperation m payload)
-  => SchemaName -> CronJob payload -> OverlapPolicy -> TickKind -> UTCTime -> m Bool
-insertCronJob schemaName cron effectiveOv kind tick = do
+  => SchemaName -> CronJob payload -> OverlapPolicy -> Tick -> m Bool
+insertCronJob schemaName cron effectiveOv tick@Tick {time = minute} = do
   -- Gate first. Another pool may have fired this minute.
-  fired <- Ops.tryFireCronGate schemaName (name cron) tick
+  fired <- Ops.tryFireCronGate schemaName (name cron) minute
   when fired $ do
-    let tickKey = IgnoreDuplicate (mkDedupKeyFromParts (name cron) effectiveOv tick)
-    void . HL.insertJob . withScheduleKey cron effectiveOv (Just tickKey) $ builder cron kind tick
-  void $ Ops.touchCronChecked schemaName [name cron] tick
+    let tickKey = IgnoreDuplicate (mkDedupKeyFromParts (name cron) effectiveOv minute)
+    void . HL.insertJob . withScheduleKey cron effectiveOv (Just tickKey) $ builder cron tick
+  void $ Ops.touchCronChecked schemaName [name cron] minute
   pure fired
 
 data RunNowOutcome payload = Fired | RunSkipped (SkipReason payload) | NotRequested
@@ -297,7 +297,8 @@ processRunRequests cronLog schemaName jobs now = do
         Right (RunSkipped reason) ->
           logCron cronLog Warning $ cronLabel cron <> " run-now skipped, " <> skipText reason
     fireClaimed cron row = do
-      result <- HL.insertJob . withScheduleKey cron (CS.effectiveOverlap row) Nothing $ builder cron Manual tick
+      result <-
+        HL.insertJob . withScheduleKey cron (CS.effectiveOverlap row) Nothing $ builder cron Tick {kind = Manual, time = tick}
       case result of
         Skipped reason -> pure (RunSkipped reason)
         _ -> do

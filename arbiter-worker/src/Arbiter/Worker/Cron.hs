@@ -3,6 +3,7 @@ module Arbiter.Worker.Cron
   ( -- * Builders
     QueuePayload (..)
   , OverlapPolicy (..)
+  , Tick (..)
   , TickKind (..)
 
     -- * Schedule updates
@@ -54,6 +55,7 @@ import Arbiter.Worker.Cron.Types
   ( BackfillPolicy (..)
   , CronJob (..)
   , OverlapPolicy (..)
+  , Tick (..)
   , TickKind (..)
   , cronJob
   , cronJobInTimezone

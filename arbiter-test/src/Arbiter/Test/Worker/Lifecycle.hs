@@ -403,7 +403,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         ranRef <- newIORef False
         let handler :: JobRead payload -> m ()
             handler _job = liftIO $ writeIORef ranRef True
-            idleCron = either error id (cronJob "shutdown-idle" "0 3 1 1 *" AllowOverlap (\_ _ -> defaultJob (mkSimple "cron")))
+            idleCron = either error id (cronJob "shutdown-idle" "0 3 1 1 *" AllowOverlap (\_ -> defaultJob (mkSimple "cron")))
             queueTable = Schema.jobQueueTable schema table
         void $ runM env $ HL.insertJob (defaultJob (mkSimple "claimed-at-shutdown"))
 
@@ -438,7 +438,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         ranRef <- newIORef []
         let handler :: JobRead payload -> m ()
             handler job = liftIO $ atomicModifyIORef' ranRef (\seen -> (payload job : seen, ()))
-            requested = either error id (cronJob "cron-off" "0 3 1 1 *" AllowOverlap (\_ _ -> defaultJob (mkSimple "cron")))
+            requested = either error id (cronJob "cron-off" "0 3 1 1 *" AllowOverlap (\_ -> defaultJob (mkSimple "cron")))
             runUntil cronOn done = do
               config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
               let cfg = config {cronEnabled = cronOn, pollInterval = 0.1}

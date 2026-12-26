@@ -7,6 +7,7 @@ module Arbiter.Worker.Cron.Types
   , CronJob (name, cronExpression, overlap, backfill, timezone, initiallyEnabled, builder)
   , OverlapPolicy (..)
   , BackfillPolicy (..)
+  , Tick (..)
   , TickKind (..)
   , cronJob
   , cronJobInTimezone
@@ -26,6 +27,7 @@ import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Cron
   ( Cron
   , CronDeclaration (..)
+  , Tick (..)
   , TickKind (..)
   , cronBuilder
   , cronDeclaration
@@ -127,8 +129,8 @@ data CronJob payload = CronJob
   -- The @override_timezone@ DB column wins if set.
   , initiallyEnabled :: Bool
   -- ^ Default: 'True'. 'False' registers the schedule disabled.
-  , builder :: TickKind -> UTCTime -> JobWrite payload
-  -- ^ Build a job for the given tick time and 'TickKind'.
+  , builder :: Tick -> JobWrite payload
+  -- ^ Build a job for the given tick.
   }
   deriving stock (Generic)
 
@@ -138,7 +140,7 @@ data CronJob payload = CronJob
 --
 -- @
 -- cronJob "nightly-report" "0 3 * * *" SkipOverlap
---   (\\_kind _tick -> defaultJob (GenerateReport "nightly"))
+--   (\\_ -> defaultJob (GenerateReport "nightly"))
 -- @
 cronJob
   :: Text
@@ -147,8 +149,8 @@ cronJob
   -- ^ Cron expression (5-field: minute hour day-of-month month day-of-week)
   -> OverlapPolicy
   -- ^ Overlap policy
-  -> (TickKind -> UTCTime -> JobWrite payload)
-  -- ^ Job builder. Receives the tick kind and the tick time.
+  -> (Tick -> JobWrite payload)
+  -- ^ Job builder
   -> Either String (CronJob payload)
 cronJob cronName expr overlapPolicy build =
   CronJob
@@ -173,7 +175,7 @@ cronJobInTimezone
   -- ^ Cron expression (5-field)
   -> OverlapPolicy
   -- ^ Overlap policy
-  -> (TickKind -> UTCTime -> JobWrite payload)
+  -> (Tick -> JobWrite payload)
   -- ^ Job builder
   -> Either String (CronJob payload)
 cronJobInTimezone cronName tzName expr overlapPolicy build =

@@ -63,6 +63,7 @@ module Arbiter.Worker
     -- * Cron
   , QueuePayload (..)
   , OverlapPolicy (..)
+  , Tick (..)
   , TickKind (..)
   , validateCronScheduleUpdate
   , updateCronScheduleChecked
@@ -103,6 +104,7 @@ import Arbiter.Worker.Config
   )
 import Arbiter.Worker.Cron.Types
   ( OverlapPolicy (..)
+  , Tick (..)
   , TickKind (..)
   , updateCronScheduleChecked
   , validateCronScheduleUpdate

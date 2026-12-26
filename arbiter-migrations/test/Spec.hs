@@ -145,10 +145,10 @@ newtype CronPayload = CronPayload Int
 
 instance QueuePayload CronPayload where
   cronSchedules =
-    [ schedule "nightly" "0 3 * * *" (\_ _ -> defaultJob (CronPayload 1))
+    [ schedule "nightly" "0 3 * * *" (\_ -> defaultJob (CronPayload 1))
         & setTimezone America__Chicago
         & setBackfill 600
-    , schedule "paused" "0 4 * * *" (\_ _ -> defaultJob (CronPayload 2))
+    , schedule "paused" "0 4 * * *" (\_ -> defaultJob (CronPayload 2))
         & setOverlap AllowOverlap
         & startDisabled
     ]
@@ -158,7 +158,7 @@ newtype ChangedCronPayload = ChangedCronPayload Int
   deriving anyclass (FromJSON, ToJSON)
 
 instance QueuePayload ChangedCronPayload where
-  cronSchedules = [schedule "nightly" "30 3 * * *" (\_ _ -> defaultJob (ChangedCronPayload 1))]
+  cronSchedules = [schedule "nightly" "30 3 * * *" (\_ -> defaultJob (ChangedCronPayload 1))]
 
 newtype DuplicateCronPayload = DuplicateCronPayload Int
   deriving stock (Eq, Generic, Show)
@@ -166,8 +166,8 @@ newtype DuplicateCronPayload = DuplicateCronPayload Int
 
 instance QueuePayload DuplicateCronPayload where
   cronSchedules =
-    [ schedule "nightly" "0 3 * * *" (\_ _ -> defaultJob (DuplicateCronPayload 1))
-    , schedule "nightly" "0 4 * * *" (\_ _ -> defaultJob (DuplicateCronPayload 2))
+    [ schedule "nightly" "0 3 * * *" (\_ -> defaultJob (DuplicateCronPayload 1))
+    , schedule "nightly" "0 4 * * *" (\_ -> defaultJob (DuplicateCronPayload 2))
     ]
 
 type CronMigrationRegistry = '[Queue "migration_reconciliation_q" CronPayload]

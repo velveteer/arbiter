@@ -1,5 +1,6 @@
 {-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedLists #-}
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Main (main) where
@@ -158,7 +159,7 @@ emailTier mail = case emailDomain mail of
 instance Arb.QueuePayload DemoPayload where
   jobKinds = Arb.constructorKinds
   cronSchedules =
-    [ Arb.schedule "demo-ticker" "* * * * *" (\_ tickTime -> Arb.defaultJob (TestMessage $ "tick:" <> Enum.showText tickTime))
+    [ Arb.schedule "demo-ticker" "* * * * *" (\tick -> Arb.defaultJob (TestMessage $ "tick:" <> Enum.showText tick.time))
         & Arb.setOverlap Arb.AllowOverlap
     ]
 
@@ -172,7 +173,7 @@ instance Arb.QueuePayload EmailPayload where
     External -> RL.limitBy (RL.tokenBucket "email-external" externalEmailTokens emailRefillPeriod) emailKeySuffix
     System -> RL.globalLimit (RL.tokenBucket "email-system" systemEmailTokens emailRefillPeriod) "digests"
   concurrencyFor = Conc.concurrencyBy (Conc.concurrencyPolicy "email-domain" emailDomainInFlight) emailKeySuffix
-  cronSchedules = [Arb.schedule "email-digest" "*/2 * * * *" (\_ _ -> Arb.defaultJob (SendEmail "scheduled-digest"))]
+  cronSchedules = [Arb.schedule "email-digest" "*/2 * * * *" (\_ -> Arb.defaultJob (SendEmail "scheduled-digest"))]
 
 -- | Notifications share one global bucket.
 instance Arb.QueuePayload NotificationPayload where
@@ -182,7 +183,7 @@ instance Arb.QueuePayload NotificationPayload where
     [ Arb.schedule
         "notif-broadcast"
         "*/3 * * * *"
-        (\_ tickTime -> Arb.defaultJob (PushNotification $ "broadcast:" <> Enum.showText tickTime))
+        (\tick -> Arb.defaultJob (PushNotification $ "broadcast:" <> Enum.showText tick.time))
         & Arb.setOverlap Arb.AllowOverlap
     ]
 

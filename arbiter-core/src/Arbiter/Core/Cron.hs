@@ -5,13 +5,13 @@
 
 -- | Cron schedules. A payload type declares its queue's schedules in its
 -- 'Arbiter.Core.QueuePayload.QueuePayload' instance. Migrations write the schedule rows,
--- and a worker for the queue runs them.
+-- and a worker for the queue runs them. With @OverloadedRecordDot@:
 --
 -- @
 -- instance QueuePayload ReportPayload where
 --   cronSchedules =
---     [ schedule "nightly-report" "0 3 * * *" (\_kind tick -> defaultJob (GenerateReport tick))
---     , schedule "market-open" "30 9 * * 1-5" (\_kind tick -> defaultJob (OpeningBell tick))
+--     [ schedule "nightly-report" "0 3 * * *" (\tick -> defaultJob (GenerateReport tick.time))
+--     , schedule "market-open" "30 9 * * 1-5" (\tick -> defaultJob (OpeningBell tick.time))
 --         & setTimezone America__New_York
 --     ]
 -- @
@@ -22,6 +22,7 @@ module Arbiter.Core.Cron
   , cronBuilder
   , schedule
   , CronExpression
+  , Tick (..)
   , TickKind (..)
 
     -- * Settings
@@ -49,6 +50,15 @@ import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 import Arbiter.Core.Cron.Spec (CronDeclaration (..), OverlapPolicy (..))
 import Arbiter.Core.Job.Types.Internal (JobWrite)
 
+-- | The scheduler minute that a job is built for.
+data Tick = Tick
+  { kind :: TickKind
+  -- ^ Why the scheduler builds the job.
+  , time :: UTCTime
+  -- ^ The minute, in UTC.
+  }
+  deriving stock (Eq, Generic, Show)
+
 -- | Why the scheduler builds a job.
 data TickKind
   = -- | The current scheduler minute.
@@ -64,8 +74,8 @@ data Cron payload = Cron
   { cronDeclaration :: CronDeclaration
   -- ^ The name, expression and settings. The migration writes all of them except the
   -- backfill window, which the worker reads from here.
-  , cronBuilder :: TickKind -> UTCTime -> JobWrite payload
-  -- ^ The job for a tick. Receives the tick kind and the tick time.
+  , cronBuilder :: Tick -> JobWrite payload
+  -- ^ The job for a tick.
   }
 
 -- | A schedule in UTC that skips a tick while the last job is pending or running,
@@ -78,7 +88,7 @@ schedule
   -- ^ Schedule name, unique in the schema
   -> forall (expression :: Symbol)
   ->(CronExpression expression)
-  => (TickKind -> UTCTime -> JobWrite payload)
+  => (Tick -> JobWrite payload)
   -- ^ The job for a tick
   -> Cron payload
 schedule name expression build =
@@ -101,7 +111,7 @@ schedule name expression build =
 --
 -- @
 -- daily :: forall expression -> (CronExpression expression) => Text -> Cron ReportPayload
--- daily expression name = schedule name expression (\_kind tick -> defaultJob (Report tick))
+-- daily expression name = schedule name expression (\tick -> defaultJob (Report tick.time))
 -- @
 type family CronExpression (expression :: Symbol) :: Constraint where
   CronExpression expression =

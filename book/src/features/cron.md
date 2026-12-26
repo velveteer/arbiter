@@ -13,21 +13,21 @@ data ReportPayload
 
 instance Arb.QueuePayload ReportPayload where
   cronSchedules =
-    [ Arb.schedule "health-check" "*/5 * * * *" (\_kind tick -> Arb.defaultJob (RunHealthCheck tick))
+    [ Arb.schedule "health-check" "*/5 * * * *" (\tick -> Arb.defaultJob (RunHealthCheck tick.time))
     , Arb.schedule "nightly-report" "0 3 * * *" nightlyReport
         & Arb.setOverlap Arb.AllowOverlap
         -- catch up on the last day of missed ticks after downtime
         & Arb.setBackfill Time.nominalDay
       -- 09:30 New York time, Mon-Fri
-    , Arb.schedule "market-open" "30 9 * * 1-5" (\_kind tick -> Arb.defaultJob (OpeningBell tick))
+    , Arb.schedule "market-open" "30 9 * * 1-5" (\tick -> Arb.defaultJob (OpeningBell tick.time))
         & Arb.setTimezone America__New_York
-    , Arb.schedule "weekly-audit" "0 6 * * 1" (\_kind tick -> Arb.defaultJob (Audit tick))
+    , Arb.schedule "weekly-audit" "0 6 * * 1" (\tick -> Arb.defaultJob (Audit tick.time))
         & Arb.startDisabled
     ]
     where
-      nightlyReport kind tick =
-        Arb.defaultJob (GenerateReport tick)
-          & Arb.setPriority (if kind == Arb.Replayed then 10 else 0)
+      nightlyReport tick =
+        Arb.defaultJob (GenerateReport tick.time)
+          & Arb.setPriority (if tick.kind == Arb.Replayed then 10 else 0)
 ```
 
 | Setting | Default |

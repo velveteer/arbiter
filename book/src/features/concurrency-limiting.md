@@ -45,7 +45,7 @@ data VendorJob = RefreshSeats
   deriving (FromJSON, ToJSON) via (Generically VendorJob)
 
 instance QueuePayload VendorJob where
-  cronSchedules = [Arb.schedule "refresh-vendor-seats" "*/5 * * * *" (\_ _ -> Arb.defaultJob RefreshSeats)]
+  cronSchedules = [Arb.schedule "refresh-vendor-seats" "*/5 * * * *" (\_ -> Arb.defaultJob RefreshSeats)]
 
 refreshSeats :: Arb.JobHandler (ArbS.SimpleDb AppRegistry IO) VendorJob ()
 refreshSeats _conn _job = do

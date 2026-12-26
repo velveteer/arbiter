@@ -46,15 +46,15 @@ spec = do
   -- Pure unit tests (no DB needed)
   describe "cronJob smart constructor" $ do
     it "accepts a valid 5-field cron expression" $ do
-      let result = cronJob "test" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (SimpleTask "x"))
+      let result = cronJob "test" "0 3 * * *" SkipOverlap (\_ -> defaultJob (SimpleTask "x"))
       isRight result `shouldBe` True
 
     it "rejects an invalid cron expression" $ do
-      let result = cronJob "test" "bad cron" SkipOverlap (\_ _ -> defaultJob (SimpleTask "x"))
+      let result = cronJob "test" "bad cron" SkipOverlap (\_ -> defaultJob (SimpleTask "x"))
       isLeft result `shouldBe` True
 
     it "accepts every-minute expression" $ do
-      let result = cronJob "test" "* * * * *" AllowOverlap (\_ _ -> defaultJob (SimpleTask "x"))
+      let result = cronJob "test" "* * * * *" AllowOverlap (\_ -> defaultJob (SimpleTask "x"))
       isRight result `shouldBe` True
 
   describe "truncateToMinute" $ do
@@ -82,12 +82,12 @@ spec = do
 
   describe "mkDedupKeyFromParts" $ do
     it "SkipOverlap produces arbiter_cron:<name> (no time)" $ do
-      let Right cron = cronJob "nightly" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (SimpleTask "x"))
+      let Right cron = cronJob "nightly" "0 3 * * *" SkipOverlap (\_ -> defaultJob (SimpleTask "x"))
           tick = mkTime 2025 6 15 3 0 0
       mkDedupKeyFromParts (name cron) (overlap cron) tick `shouldBe` "arbiter_cron:nightly"
 
     it "AllowOverlap produces arbiter_cron:<name>:<utc minute>" $ do
-      let Right cron = cronJob "nightly" "0 3 * * *" AllowOverlap (\_ _ -> defaultJob (SimpleTask "x"))
+      let Right cron = cronJob "nightly" "0 3 * * *" AllowOverlap (\_ -> defaultJob (SimpleTask "x"))
           tick = mkTime 2025 6 15 3 0 0
       mkDedupKeyFromParts (name cron) (overlap cron) tick `shouldBe` "arbiter_cron:nightly:2025-06-15T03:00"
 
@@ -99,7 +99,7 @@ spec = do
               "Made/Up_Zone"
               "0 3 * * *"
               SkipOverlap
-              (\_ _ -> defaultJob (SimpleTask "x"))
+              (\_ -> defaultJob (SimpleTask "x"))
       isLeft result `shouldBe` True
 
     it "cronJobInTimezone accepts a real Olson name and sets the field" $ do
@@ -109,7 +109,7 @@ spec = do
               "America/New_York"
               "0 3 * * *"
               SkipOverlap
-              (\_ _ -> defaultJob (SimpleTask "x"))
+              (\_ -> defaultJob (SimpleTask "x"))
       case result of
         Right cron -> timezone cron `shouldBe` Just "America/New_York"
         Left err -> expectationFailure $ "Expected Right, got: " <> err

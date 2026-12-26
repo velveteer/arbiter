@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns -Wno-x-partial #-}
@@ -18,6 +19,7 @@ import Arbiter.Worker.Cron
   ( BackfillPolicy (..)
   , CronJob (..)
   , OverlapPolicy (..)
+  , Tick (..)
   , TickKind (..)
   , cronJob
   , cronJobInTimezone
@@ -90,7 +92,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "every-min"
                 "* * * * *"
                 AllowOverlap
-                (\_ _ -> defaultJob (mkSimple "cron-fired"))
+                (\_ -> defaultJob (mkSimple "cron-fired"))
             tick = mkTime 2025 6 15 12 0 0
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -108,7 +110,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "nightly"
                 "0 3 * * *"
                 SkipOverlap
-                (\_ _ -> defaultJob (mkSimple "should-not-fire"))
+                (\_ -> defaultJob (mkSimple "should-not-fire"))
             tick = mkTime 2025 6 15 12 0 0 -- 12:00
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -123,7 +125,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "every-min"
                 "* * * * *"
                 SkipOverlap
-                (\_ _ -> defaultJob (mkSimple "skip-test"))
+                (\_ -> defaultJob (mkSimple "skip-test"))
             tick1 = mkTime 2025 6 15 12 0 0
             tick2 = mkTime 2025 6 15 12 1 0
         runM env $ do
@@ -141,7 +143,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "every-min"
                 "* * * * *"
                 AllowOverlap
-                (\_ _ -> defaultJob (mkSimple "overlap-test"))
+                (\_ -> defaultJob (mkSimple "overlap-test"))
             tick1 = mkTime 2025 6 15 12 0 0
             tick2 = mkTime 2025 6 15 12 1 0
         runM env $ do
@@ -159,7 +161,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "own-key"
                 "* * * * *"
                 AllowOverlap
-                (\_ _ -> setDedupKey sharedKey (defaultJob (mkSimple "from-cron")))
+                (\_ -> setDedupKey sharedKey (defaultJob (mkSimple "from-cron")))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           void $ HL.insertJob (setDedupKey sharedKey (defaultJob (mkSimple "from-app")))
@@ -174,7 +176,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "skip-own-key"
                 "* * * * *"
                 SkipOverlap
-                (\_ tick -> setDedupKey (Just (IgnoreDuplicate (formatMinute tick))) (defaultJob (mkSimple "skip")))
+                (\tick -> setDedupKey (Just (IgnoreDuplicate (formatMinute tick.time))) (defaultJob (mkSimple "skip")))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)
@@ -189,13 +191,13 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "always"
                 "* * * * *"
                 AllowOverlap
-                (\_ _ -> defaultJob (mkSimple "always-fires"))
+                (\_ -> defaultJob (mkSimple "always-fires"))
             Right cjNever =
               cronJob
                 "nightly"
                 "0 3 * * *"
                 AllowOverlap
-                (\_ _ -> defaultJob (mkSimple "should-not-fire"))
+                (\_ -> defaultJob (mkSimple "should-not-fire"))
             tick = mkTime 2025 6 15 12 0 0 -- 12:00
         runM env $ do
           initCronSchedules silentLogConfig table [cjAlways, cjNever]
@@ -211,7 +213,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "time-check"
                 "* * * * *"
                 AllowOverlap
-                (\_ tickAt -> defaultJob (mkSimple (formatMinute tickAt)))
+                (\cronTick -> defaultJob (mkSimple (formatMinute cronTick.time)))
             tick = mkTime 2025 6 15 14 30 0
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -227,14 +229,14 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "good-1"
                 "* * * * *"
                 AllowOverlap
-                (\_ _ -> defaultJob (mkSimple "ok"))
+                (\_ -> defaultJob (mkSimple "ok"))
             Right bad =
               cronJob
                 "bad-1"
                 "* * * * *"
                 AllowOverlap
-                (\_ _ -> errorWithoutStackTrace "intentional builder failure")
-            recovered = bad {builder = \_ _ -> defaultJob (mkSimple "recovered")}
+                (\_ -> errorWithoutStackTrace "intentional builder failure")
+            recovered = bad {builder = \_ -> defaultJob (mkSimple "recovered")}
             tick = mkTime 2025 6 15 12 0 0
         runM env $ do
           initCronSchedules silentLogConfig table [good, bad]
@@ -261,10 +263,10 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         let failedTick = mkTime 2025 6 15 12 0 0
             currentTick = mkTime 2025 6 15 12 2 0
             Right base =
-              cronJob "partial-backfill" "* * * * *" AllowOverlap $ \_ tick ->
-                if tick == failedTick
+              cronJob "partial-backfill" "* * * * *" AllowOverlap $ \tick ->
+                if tick.time == failedTick
                   then errorWithoutStackTrace "persistent builder failure"
-                  else defaultJob (mkSimple (formatMinute tick))
+                  else defaultJob (mkSimple (formatMinute tick.time))
             cron = base {backfill = Backfill 600}
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -285,12 +287,12 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
             failedTick = mkTime 2025 6 15 12 1 0
             nextTick = mkTime 2025 6 15 12 2 0
             Right base =
-              cronJob "retry-newest" "* * * * *" AllowOverlap $ \_ tick ->
-                if tick == failedTick
+              cronJob "retry-newest" "* * * * *" AllowOverlap $ \tick ->
+                if tick.time == failedTick
                   then errorWithoutStackTrace "transient builder failure"
-                  else defaultJob (mkSimple (formatMinute tick))
+                  else defaultJob (mkSimple (formatMinute tick.time))
             cron = base {backfill = Backfill 600}
-            recovered = cron {builder = \_ tick -> defaultJob (mkSimple (formatMinute tick))}
+            recovered = cron {builder = \tick -> defaultJob (mkSimple (formatMinute tick.time))}
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           void $ Ops.touchCronChecked schema [name cron] lastChecked
@@ -309,10 +311,10 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         let failedTick = mkTime 2025 6 15 12 0 0
             currentTick = mkTime 2025 6 15 12 2 0
             Right base =
-              cronJob "skip-failed" "* * * * *" SkipOverlap $ \_ tick ->
-                if tick == failedTick
+              cronJob "skip-failed" "* * * * *" SkipOverlap $ \tick ->
+                if tick.time == failedTick
                   then errorWithoutStackTrace "persistent builder failure"
-                  else defaultJob (mkSimple (formatMinute tick))
+                  else defaultJob (mkSimple (formatMinute tick.time))
             cron = base {backfill = Backfill 600}
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -327,7 +329,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
       it "retains the backfill watermark while another pool holds the leader lock" $ \env -> do
         let lastChecked = mkTime 2025 6 15 11 59 0
             currentTick = mkTime 2025 6 15 12 1 0
-            Right base = cronJob "contended-backfill" "* * * * *" AllowOverlap (\_ tick -> defaultJob (mkSimple (formatMinute tick)))
+            Right base = cronJob "contended-backfill" "* * * * *" AllowOverlap (\tick -> defaultJob (mkSimple (formatMinute tick.time)))
             cron = base {backfill = Backfill 600}
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -358,7 +360,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "run-nightly"
                 "0 3 * * *"
                 AllowOverlap
-                (\_ _ -> defaultJob (mkSimple "manual"))
+                (\_ -> defaultJob (mkSimple "manual"))
             now = mkTime 2025 6 15 12 30 0
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -379,8 +381,8 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "run-atomic"
                 "0 3 * * *"
                 AllowOverlap
-                (\_ _ -> errorWithoutStackTrace "intentional builder failure")
-            Right working = cronJob "run-atomic" "0 3 * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "manual"))
+                (\_ -> errorWithoutStackTrace "intentional builder failure")
+            Right working = cronJob "run-atomic" "0 3 * * *" AllowOverlap (\_ -> defaultJob (mkSimple "manual"))
             now = mkTime 2025 6 15 12 30 0
         runM env $ do
           initCronSchedules silentLogConfig table [failing]
@@ -398,7 +400,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         CS.runRequestedAt firedRow `shouldBe` Nothing
 
       it "records the manual run at the tick without advancing the gate" $ \env -> do
-        let Right cron = cronJob "run-gate" "0 3 * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "gate"))
+        let Right cron = cronJob "run-gate" "0 3 * * *" AllowOverlap (\_ -> defaultJob (mkSimple "gate"))
             now = mkTime 2025 6 15 12 30 45
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -410,7 +412,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         CS.lastFiredAt row `shouldBe` Nothing
 
       it "leaves last_manual_run_at alone when the run is skipped" $ \env -> do
-        let Right cron = cronJob "run-skipmark" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (mkSimple "skip"))
+        let Right cron = cronJob "run-skipmark" "0 3 * * *" SkipOverlap (\_ -> defaultJob (mkSimple "skip"))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           _ <- Ops.requestCronRun schema "run-skipmark"
@@ -422,7 +424,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         CS.lastManualRunAt row `shouldBe` Just (mkTime 2025 6 15 12 30 0)
 
       it "expires a request no pool claimed in time" $ \env -> do
-        let Right cron = cronJob "run-expire" "0 3 * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "expire"))
+        let Right cron = cronJob "run-expire" "0 3 * * *" AllowOverlap (\_ -> defaultJob (mkSimple "expire"))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           void $ Ops.requestCronRun schema "run-expire"
@@ -452,7 +454,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "run-own-key"
                 "0 3 * * *"
                 AllowOverlap
-                (\_ _ -> setDedupKey sharedKey (defaultJob (mkSimple "from-cron")))
+                (\_ -> setDedupKey sharedKey (defaultJob (mkSimple "from-cron")))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           void $ HL.insertJob (setDedupKey sharedKey (defaultJob (mkSimple "from-app")))
@@ -468,7 +470,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "run-backfill"
                 "0 * * * *"
                 AllowOverlap
-                (\_ tickAt -> defaultJob (mkSimple (formatMinute tickAt)))
+                (\tick -> defaultJob (mkSimple (formatMinute tick.time)))
             cron = base {backfill = Backfill 86400}
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -489,7 +491,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "run-skipbf"
                 "0 * * * *"
                 SkipOverlap
-                (\_ tickAt -> defaultJob (mkSimple (formatMinute tickAt)))
+                (\tick -> defaultJob (mkSimple (formatMinute tick.time)))
             cron = base {backfill = Backfill 86400}
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -502,7 +504,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         map payload jobs `shouldBe` [mkSimple "2025-06-15T12:30"]
 
       it "does nothing without a pending request" $ \env -> do
-        let Right cron = cronJob "run-none" "0 3 * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "nope"))
+        let Right cron = cronJob "run-none" "0 3 * * *" AllowOverlap (\_ -> defaultJob (mkSimple "nope"))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 0)
@@ -516,17 +518,17 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "run-tick"
                 "0 3 * * *"
                 AllowOverlap
-                (\kind tickAt -> defaultJob (mkSimple (T.pack (show (kind, tickAt)))))
+                (\tick -> defaultJob (mkSimple (T.pack (show tick))))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           _ <- Ops.requestCronRun schema "run-tick"
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 45)
 
         jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
-        map payload jobs `shouldBe` [mkSimple (T.pack (show (Manual, mkTime 2025 6 15 12 30 0)))]
+        map payload jobs `shouldBe` [mkSimple (T.pack (show Tick {kind = Manual, time = mkTime 2025 6 15 12 30 0}))]
 
       it "refuses a second request while one is still pending" $ \env -> do
-        let Right cron = cronJob "run-coalesce" "0 3 * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "once"))
+        let Right cron = cronJob "run-coalesce" "0 3 * * *" AllowOverlap (\_ -> defaultJob (mkSimple "once"))
         outcomes <- runM env $ do
           initCronSchedules silentLogConfig table [cron]
           first <- Ops.requestCronRun schema "run-coalesce"
@@ -535,7 +537,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         outcomes `shouldBe` (Ops.RunReqStamped, Ops.RunReqPending)
 
       it "accepts a fresh request once the pending one is claimed" $ \env -> do
-        let Right cron = cronJob "run-again" "0 3 * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "again"))
+        let Right cron = cronJob "run-again" "0 3 * * *" AllowOverlap (\_ -> defaultJob (mkSimple "again"))
         outcome <- runM env $ do
           initCronSchedules silentLogConfig table [cron]
           _ <- Ops.requestCronRun schema "run-again"
@@ -544,7 +546,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         outcome `shouldBe` Ops.RunReqStamped
 
       it "claims a request exactly once across pools" $ \env -> do
-        let Right cron = cronJob "run-once" "0 3 * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "once"))
+        let Right cron = cronJob "run-once" "0 3 * * *" AllowOverlap (\_ -> defaultJob (mkSimple "once"))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           void $ Ops.requestCronRun schema "run-once"
@@ -555,7 +557,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         fmap CS.name lost `shouldBe` Nothing
 
       it "SkipOverlap: a request is skipped while a job is already active" $ \env -> do
-        let Right cron = cronJob "run-skip" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (mkSimple "skip"))
+        let Right cron = cronJob "run-skip" "0 3 * * *" SkipOverlap (\_ -> defaultJob (mkSimple "skip"))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           _ <- Ops.requestCronRun schema "run-skip"
@@ -567,7 +569,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         length jobs `shouldBe` 1
 
       it "disabling a schedule drops its pending request" $ \env -> do
-        let Right cron = cronJob "run-off" "0 3 * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "nope"))
+        let Right cron = cronJob "run-off" "0 3 * * *" AllowOverlap (\_ -> defaultJob (mkSimple "nope"))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           _ <- Ops.requestCronRun schema "run-off"
@@ -590,7 +592,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
 
     describe "runCronScheduler" $
       it "writes no schedule row" $ \env -> do
-        let Right cron = cronJob "scheduler-no-row" "0 3 1 1 *" AllowOverlap (\_ _ -> defaultJob (mkSimple "x"))
+        let Right cron = cronJob "scheduler-no-row" "0 3 1 1 *" AllowOverlap (\_ -> defaultJob (mkSimple "x"))
         stateVar <- newTVarIO ShuttingDown
         runNowVar <- newTVarIO False
         runM env $ runCronScheduler silentLogConfig stateVar runNowVar schema table [cron]
@@ -599,8 +601,8 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
 
     describe "initCronSchedules" $ do
       it "upserts rows" $ \env -> do
-        let Right cj1 = cronJob "test-a" "0 3 * * *" SkipOverlap (\_ _ -> defaultJob (mkSimple "a"))
-            Right cj2 = cronJob "test-b" "*/5 * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "b"))
+        let Right cj1 = cronJob "test-a" "0 3 * * *" SkipOverlap (\_ -> defaultJob (mkSimple "a"))
+            Right cj2 = cronJob "test-b" "*/5 * * * *" AllowOverlap (\_ -> defaultJob (mkSimple "b"))
         -- Phase 1: Insert
         runM env $ initCronSchedules silentLogConfig table [cj1, cj2]
         rows <- runM env $ Ops.listCronSchedules schema Nothing
@@ -609,14 +611,14 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         map CS.defaultExpression rows `shouldBe` ["0 3 * * *", "*/5 * * * *"]
 
         -- Phase 2: Re-upsert with a modified expression. The row is updated in place.
-        let Right cj1' = cronJob "test-a" "*/10 * * * *" SkipOverlap (\_ _ -> defaultJob (mkSimple "a"))
+        let Right cj1' = cronJob "test-a" "*/10 * * * *" SkipOverlap (\_ -> defaultJob (mkSimple "a"))
         runM env $ initCronSchedules silentLogConfig table [cj1', cj2]
         rows2 <- runM env $ Ops.listCronSchedules schema Nothing
         length rows2 `shouldBe` 2
         map CS.defaultExpression rows2 `shouldBe` ["*/10 * * * *", "*/5 * * * *"]
 
       it "skips disabled schedules" $ \env -> do
-        let Right cron = cronJob "disabled-test" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "should-skip"))
+        let Right cron = cronJob "disabled-test" "* * * * *" AllowOverlap (\_ -> defaultJob (mkSimple "should-skip"))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           _ <-
@@ -636,7 +638,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
 
       it "uses DB expression override over default" $ \env -> do
         -- Create a schedule that fires every minute
-        let Right cron = cronJob "override-test" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "override"))
+        let Right cron = cronJob "override-test" "* * * * *" AllowOverlap (\_ -> defaultJob (mkSimple "override"))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           _ <-
@@ -656,7 +658,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         length jobs `shouldBe` 0
 
       it "updates last_fired_at on successful fire" $ \env -> do
-        let Right cron = cronJob "fire-test" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "fire"))
+        let Right cron = cronJob "fire-test" "* * * * *" AllowOverlap (\_ -> defaultJob (mkSimple "fire"))
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)
@@ -676,7 +678,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "catchup-backfill"
                 "* * * * *"
                 AllowOverlap
-                (\_ tickAt -> defaultJob (mkSimple (formatMinute tickAt)))
+                (\tick -> defaultJob (mkSimple (formatMinute tick.time)))
             cron = base {backfill = Backfill 600}
         runM env $ initCronSchedules silentLogConfig table [cron]
 
@@ -702,7 +704,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "catchup-nobackfill"
                 "* * * * *"
                 AllowOverlap
-                (\_ _ -> defaultJob (mkSimple "no-replay"))
+                (\_ -> defaultJob (mkSimple "no-replay"))
         runM env $ initCronSchedules silentLogConfig table [cron]
 
         withConn connStr $ \conn ->
@@ -726,7 +728,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "fresh"
                 "* * * * *"
                 AllowOverlap
-                (\_ _ -> defaultJob (mkSimple "fresh"))
+                (\_ -> defaultJob (mkSimple "fresh"))
             cron = base {backfill = Backfill 3600}
         runM env $ initCronSchedules silentLogConfig table [cron]
 
@@ -739,7 +741,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
       it "sets last_checked_at to currentTick" $ \env -> do
         -- Under slow processing the watermark equals the 'now' passed in.
         let Right cron =
-              cronJob "watermark" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "x"))
+              cronJob "watermark" "* * * * *" AllowOverlap (\_ -> defaultJob (mkSimple "x"))
             currentTickPast = mkTime 2025 6 15 12 0 0
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -753,7 +755,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
       it "does not advance last_checked_at backwards" $ \env -> do
         -- Concurrent pools can have skewed clocks.
         let Right cron =
-              cronJob "monotonic" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "x"))
+              cronJob "monotonic" "* * * * *" AllowOverlap (\_ -> defaultJob (mkSimple "x"))
             later = mkTime 2025 6 15 12 5 0
             earlier = mkTime 2025 6 15 12 0 0
         runM env $ do
@@ -775,7 +777,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "no-duplicate"
                 "* * * * *"
                 AllowOverlap
-                (\_ _ -> defaultJob (mkSimple "once"))
+                (\_ -> defaultJob (mkSimple "once"))
             tick = mkTime 2025 6 15 12 0 0
         runM env $ do
           initCronSchedules silentLogConfig table [cron]
@@ -797,7 +799,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 "America/New_York"
                 "30 1 * * *"
                 AllowOverlap
-                (\_ _ -> defaultJob (mkSimple "once"))
+                (\_ -> defaultJob (mkSimple "once"))
             firstPass = mkTime 2025 11 2 5 30 0
             secondPass = mkTime 2025 11 2 6 30 0
         runM env $ do
@@ -815,7 +817,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
       it "gate prevents double-fire when last_fired_at already covers the minute" $ \env -> do
         -- Simulates a fast pool that already fired and acked 12:00. The gate
         -- blocks a slow pool retrying the same minute.
-        let Right cron = cronJob "skew-race" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "skew"))
+        let Right cron = cronJob "skew-race" "* * * * *" AllowOverlap (\_ -> defaultJob (mkSimple "skew"))
             tick = mkTime 2025 6 15 12 0 0
         runM env $ initCronSchedules silentLogConfig table [cron]
         withConn connStr $ \conn ->
@@ -829,7 +831,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         length jobs `shouldBe` 0
 
       it "gate lets the next minute through after firing the previous one" $ \env -> do
-        let Right cron = cronJob "skew-advance" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "advance"))
+        let Right cron = cronJob "skew-advance" "* * * * *" AllowOverlap (\_ -> defaultJob (mkSimple "advance"))
             tickPrev = mkTime 2025 6 15 12 0 0
             tickNext = mkTime 2025 6 15 12 1 0
         runM env $ initCronSchedules silentLogConfig table [cron]
@@ -845,7 +847,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
 
     describe "cron concurrency primitives" $ do
       it "touchCronChecked advances last_checked_at monotonically and matches by name" $ \env -> do
-        let Right cron = cronJob "touch-test" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "x"))
+        let Right cron = cronJob "touch-test" "* * * * *" AllowOverlap (\_ -> defaultJob (mkSimple "x"))
             tEarly = mkTime 2025 6 15 12 0 0
             tLate = mkTime 2025 6 15 12 5 0
         runM env $ initCronSchedules silentLogConfig table [cron]
@@ -866,7 +868,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         nMiss `shouldBe` 0
 
       it "tryFireCronGate fires once per minute floor" $ \env -> do
-        let Right cron = cronJob "gate-test" "* * * * *" AllowOverlap (\_ _ -> defaultJob (mkSimple "x"))
+        let Right cron = cronJob "gate-test" "* * * * *" AllowOverlap (\_ -> defaultJob (mkSimple "x"))
             minuteZero = mkTime 2025 6 15 12 0 0
             minuteOne = mkTime 2025 6 15 12 1 0
         runM env $ initCronSchedules silentLogConfig table [cron]
