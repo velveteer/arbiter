@@ -14,6 +14,28 @@ A PostgreSQL job queue for Haskell applications.
 
 </div>
 
+## Why Arbiter
+
+If your data is in PostgreSQL, your jobs can be there too. A job commits in the same
+transaction as the change that caused it, so you never have one without the other:
+
+```haskell
+PG.withTransaction conn $ do
+  _ <- PG.execute conn insertOrder order
+  ArbS.inTransaction AppRegistry conn "arbiter" $
+    Arb.insertJob (Arb.defaultJob (ChargeCard orderId))
+```
+
+This works with `postgresql-simple`, `hasql` and `orville`. A handler can complete its job
+in the same transaction as its own writes.
+
+You also get rate limits, concurrency limits, cron, job trees, ordered groups and an
+[admin UI](https://demo.arbiterq.dev/), with no other service to run. The compiler checks
+that each payload has a queue and that each handler returns the correct result type.
+
+One PostgreSQL server runs [tens of thousands of jobs per second](https://arbiterq.dev/docs/backends/index.html#benchmarks).
+Programs in other languages can use the same queues through the [REST API](https://arbiterq.dev/docs/rest-api.html).
+
 ## Installation
 
 Add the repository to your project. Replace `arbiter-simple` with
@@ -78,10 +100,9 @@ type AppRegistry = '[ Queue "email_queue" EmailPayload ]
 
 ```haskell
 import Arbiter.Migrations qualified as Mig
-import Data.Proxy (Proxy (..))
 
 -- Throws Mig.MigrationFailed on failure
-Mig.runMigrationsForRegistryOrThrow (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig
+Mig.runMigrationsForRegistryOrThrow AppRegistry connStr "arbiter" Mig.defaultMigrationConfig
 ```
 
 **Producer** - enqueues only, no worker configuration:
@@ -91,7 +112,7 @@ import Arbiter.Core qualified as Arb
 import Arbiter.Simple qualified as ArbS
 import Control.Monad (void)
 
-ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" Arb.defaultPoolConfig $ \runDb ->
+ArbS.withSimpleDb AppRegistry connStr "arbiter" Arb.defaultPoolConfig $ \runDb ->
   runDb $ void $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
 ```
 
@@ -105,7 +126,7 @@ main :: IO ()
 main = do
   -- One pool of five worker threads. The returned outcome settles each job.
   config <- Worker.workerConfig 5 processEmail
-  Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") config
+  Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr "arbiter") config
 
 type App = ArbS.SimpleDb AppRegistry IO
 
@@ -114,4 +135,31 @@ processEmail job = case Arb.payload job of
   SendWelcome recipient name -> do
     liftIO $ sendEmail recipient ("Welcome, " <> name)
     pure Worker.done
+```
+
+## Limits and Schedules
+
+A payload type declares its own rate limits, concurrency limits and cron schedules:
+
+```haskell
+import Arbiter.Concurrency
+import Arbiter.Core
+import Arbiter.RateLimit
+
+data SyncPayload
+  = SyncStore Text
+  | SyncAll
+  deriving stock (Generic)
+  deriving (ToJSON, FromJSON) via (Generically SyncPayload)
+
+instance QueuePayload SyncPayload where
+  -- 100 jobs per second, burst 100, shared by all workers
+  rateLimitFor = globalLimit (tokenBucket "vendor" 100 1) "api"
+  -- 2 syncs at a time for each store
+  concurrencyFor = concurrencyBy (concurrencyPolicy "store-sync" 2) store
+    where
+      store (SyncStore key) = key
+      store SyncAll = "all"
+  -- A bad cron expression does not compile
+  cronSchedules = [schedule "nightly" "0 3 * * *" (\_ -> defaultJob SyncAll)]
 ```
