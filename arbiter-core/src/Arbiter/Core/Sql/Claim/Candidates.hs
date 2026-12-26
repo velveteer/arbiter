@@ -23,6 +23,8 @@ module Arbiter.Core.Sql.Claim.Candidates
   , roomColumns
   , readyScan
   , dueScan
+  , readyGroups
+  , dueGroups
   ) where
 
 import Data.Text (Text)
@@ -45,10 +47,10 @@ import Arbiter.Core.SqlLiterals (attemptsLeftSQL)
 -- | Find the groups with ready or due work and the head of each, its first row in claim
 -- order. Reserves the groups but takes no row locks. Emits @group_candidates@, one row per group this claim can try.
 groupCtes :: ClaimShape -> [Cte]
-groupCtes shape@ClaimShape {slotBudget} =
+groupCtes shape@ClaimShape {groups, slotBudget} =
   [ xidEpoch
-  , cte "ready_groups" (groupSource shape "ready_count > 0 AND in_flight_until IS NULL" "min_priority ASC, min_id ASC")
-  , cte "due_groups" (groupSource shape "next_due <= NOW()" "next_due ASC")
+  , cte "ready_groups" (groupSource shape (readyGroups groups))
+  , cte "due_groups" (groupSource shape (dueGroups groups))
   , cte
       "group_candidates"
       [text|
@@ -63,10 +65,10 @@ groupCtes shape@ClaimShape {slotBudget} =
       |]
   ]
 
--- | The groups that match @found@, in @order@, that this claim reserved. The filters sit
+-- | The groups of @ordered@ that this claim reserved, in its order. The filters sit
 -- below the limit, so a skipped group takes none of it, and the limit stops the scan early.
-groupSource :: ClaimShape -> Text -> Text -> Text
-groupSource shape@ClaimShape {groups, slotBudget} found order =
+groupSource :: ClaimShape -> Text -> Text
+groupSource shape@ClaimShape {groups, slotBudget} ordered =
   [text|
     SELECT free_group.group_key, free_group.in_flight_until, free_group.min_priority,
            free_group.min_id, free_group.head_priority, free_group.head_id
@@ -77,7 +79,7 @@ groupSource shape@ClaimShape {groups, slotBudget} found order =
     LIMIT ${slotBudget}
   |]
   where
-    free = freeGroups shape (orderedGroups groups found order)
+    free = freeGroups shape ordered
     reserved = reservePred groups "group_key" "hashtext" "free_group"
 
 -- | The groups of @ordered@ that this claim can take, each with its head row.
@@ -129,6 +131,20 @@ freeGroups shape@ClaimShape {admission, jobs} ordered =
         (["xmin", "xmax"] <> mwhen (isGated admission) roomColumns)
         "1"
 
+-- | The groups with a ready job and no live lease, in priority order.
+readyGroups :: Text -> Text
+readyGroups groups =
+  orderedGroups
+    groups
+    "ordered.ready_count > 0 AND ordered.in_flight_until IS NULL"
+    "ordered.min_priority ASC, ordered.min_id ASC"
+
+-- | The groups with a due job, in priority order, longest due first within a priority.
+dueGroups :: Text -> Text
+dueGroups groups =
+  byParkedPriority groups "min_priority" "parked.next_due IS NOT NULL" $
+    orderedGroups groups "ordered.min_priority = level.priority AND ordered.next_due <= NOW()" "ordered.next_due ASC"
+
 -- | The group summaries that match @found@, in @order@, with no other checks. So a plan that
 -- sorts does not first run the other filters for each group.
 orderedGroups :: Text -> Text -> Text -> Text
@@ -141,6 +157,44 @@ orderedGroups groups found order =
     ORDER BY ${order}
     ${indexOrder}
   |]
+
+-- | Run @scan@ once for each priority that has a parked row, most urgent first. @scan@ reads
+-- one priority, @level.priority@. An index on the priority and then the due time serves each
+-- step, and an outer limit stops the walk early. Parked rows that are not due yet cost only the
+-- step for their priority.
+byParkedPriority
+  :: Text
+  -> Text
+  -- ^ Priority column
+  -> Text
+  -- ^ Whether a row of alias @parked@ has a due time, as in the index
+  -> Text
+  -> Text
+byParkedPriority tbl priority isParked scan =
+  [text|
+    SELECT due.*
+    FROM (
+      WITH RECURSIVE levels AS (
+        SELECT (${first}) AS priority
+        UNION ALL
+        SELECT (${next}) FROM levels level WHERE level.priority IS NOT NULL
+      )
+      SELECT levels.priority FROM levels WHERE levels.priority IS NOT NULL
+    ) level
+    CROSS JOIN LATERAL (
+      ${scan}
+    ) due
+  |]
+  where
+    first = lowest ""
+    next = lowest ("AND parked." <> priority <> " > level.priority")
+    lowest above =
+      [text|
+        SELECT parked.${priority} FROM ${tbl} parked
+        WHERE ${isParked} ${above}
+        ORDER BY parked.${priority} ASC
+        LIMIT 1
+      |]
 
 -- | A limit of NULL, which is no limit. The planner cannot see its value, and then expects to
 -- read only the first rows. That favors an index in order over a sort of every row, also with
@@ -259,9 +313,27 @@ freeJobFilter shape = "AND NOT " <> busyPred "job" <> " " <> roomFilter shape "j
 readyScan :: Text -> Text -> Text -> Text
 readyScan tbl extra = ungroupedScan tbl extra "job.not_visible_until IS NULL" "job.priority ASC, job.id ASC"
 
--- | The ungrouped jobs whose hidden time has passed, longest due first.
+-- | The ungrouped jobs whose hidden time has passed, in priority order, longest due first
+-- within a priority.
 dueScan :: Text -> Text -> Text -> Text
-dueScan tbl extra = ungroupedScan tbl extra "job.not_visible_until <= NOW()" "job.not_visible_until ASC"
+dueScan tbl extra limit =
+  [text|
+    ${walk}
+    LIMIT ${limit}
+  |]
+  where
+    walk =
+      byParkedPriority
+        tbl
+        "priority"
+        "parked.group_key IS NULL AND parked.not_visible_until IS NOT NULL AND NOT parked.suspended"
+        ( ungroupedScan
+            tbl
+            extra
+            "job.priority = level.priority AND job.not_visible_until <= NOW()"
+            "job.not_visible_until ASC"
+            limit
+        )
 
 -- | One ungrouped pool in its index order, over alias @job@. The inner scan has only the
 -- filters of the index, so that the planner does not expect too few rows from it.

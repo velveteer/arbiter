@@ -29,6 +29,7 @@ module Arbiter.Core.Job.Schema
     -- * Index creation SQL
   , indexSQL
   , migrateUngroupedReadySplitIndexesSQL
+  , migrateUngroupedDueRankingSQL
   , createDLQGroupKeyIndexSQL
   , createDLQFailedAtIndexSQL
   , createDLQParentIdIndexSQL
@@ -537,6 +538,19 @@ migrateUngroupedReadySplitIndexesSQL schemaName tableName =
     [ "DROP INDEX IF EXISTS " <> qualifiedName schemaName (queueIndexName tableName "ungrouped_ranking") <> ";"
     , createJobQueueUngroupedReadyRankingIndexSQL schemaName tableName
     , createJobQueueUngroupedDueIndexSQL schemaName tableName
+    ]
+
+-- | Replace the ungrouped due-finder with one that ranks by priority first. The claim
+-- range-scans one priority at a time, by @not_visible_until <= NOW()@.
+migrateUngroupedDueRankingSQL :: SchemaName -> TableName -> Text
+migrateUngroupedDueRankingSQL schemaName tableName =
+  T.unlines
+    [ "DROP INDEX IF EXISTS " <> qualifiedName schemaName (queueIndexName tableName "ungrouped_due") <> ";"
+    , indexSQL
+        (queueIndexName tableName "ungrouped_due_ranking")
+        (jobQueueTable schemaName tableName)
+        "priority ASC, not_visible_until ASC"
+        (Just "group_key IS NULL AND not_visible_until IS NOT NULL AND NOT suspended")
     ]
 
 -- | Index on DLQ @group_key@, for per-group failure listings.

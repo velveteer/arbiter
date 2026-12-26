@@ -13,6 +13,7 @@ module Arbiter.Core.Sql.RateLimit
   , resetRateLimitBucketsSQL
   , wakeThrottledJobsSQL
   , wakeThrottledJobsForKeySQL
+  , refillTimeExpr
   , refilledExpr
   , refilledBucketTokens
   , rateLimitPoliciesSQL
@@ -49,6 +50,7 @@ addRateLimitTokensSQL :: SchemaName -> Text -> Text -> Double -> Query ()
 addRateLimitTokensSQL schemaName prefix key amount =
   let buckets = arbiterRateLimitsTable schemaName
       policies = arbiterRateLimitPoliciesTable schemaName
+      refillTime = refillTimeExpr "bucket"
       refilled =
         refilledExpr
           (effectivePolicyCol "policy" "max_tokens")
@@ -59,7 +61,7 @@ addRateLimitTokensSQL schemaName prefix key amount =
    in [sql|
         WITH input AS (SELECT #{amount :: CFloat8}::float8 AS amount)
         UPDATE ${buckets} bucket
-        SET tokens = GREATEST(0, ${refilled}), last_refill = NOW()
+        SET tokens = GREATEST(0, ${refilled}), last_refill = ${refillTime}
         FROM ${policies} policy, input
         WHERE policy.prefix_id = #{prefix :: CText} AND bucket.rate_limit_key = #{key :: CText}
       |]
@@ -99,9 +101,10 @@ resetRateLimitBucketsSQL schemaName prefix =
   let buckets = arbiterRateLimitsTable schemaName
       policies = arbiterRateLimitPoliciesTable schemaName
       effMax = effectivePolicyCol "policy" "max_tokens"
+      refillTime = refillTimeExpr "bucket"
    in [sql|
         UPDATE ${buckets} bucket
-        SET tokens = ${effMax}, last_refill = NOW()
+        SET tokens = ${effMax}, last_refill = ${refillTime}
         FROM ${policies} policy
         WHERE policy.prefix_id = bucket.policy_prefix AND bucket.policy_prefix = #{prefix :: CText}
       |]
@@ -138,11 +141,17 @@ wakeThrottledBody schemaName tableName prefix keyFrag =
           AND ${throttledPredicateSQL} AND NOT suspended
       |]
 
--- | Tokens accrued since @lastRefill@ at @refill@ per @interval@ seconds. Arguments
--- are SQL expressions.
+-- | The refill time to store with a bucket's new token count, for the bucket at an alias.
+-- @NOW()@ is the start of the transaction, and another transaction can have refilled the bucket
+-- after that. The time never moves back, because the bucket would accrue the same tokens again.
+refillTimeExpr :: Text -> Text
+refillTimeExpr alias = "GREATEST(" <> alias <> ".last_refill, NOW())"
+
+-- | Tokens accrued since @lastRefill@ at @refill@ per @interval@ seconds, and 0 for a time after
+-- @NOW()@. Arguments are SQL expressions.
 accruedTokensExpr :: Text -> Text -> Text -> Text
 accruedTokensExpr lastRefill refill interval =
-  [text|COALESCE(EXTRACT(EPOCH FROM (NOW() - ${lastRefill})) / NULLIF(${interval}, 0) * ${refill}, 0)|]
+  [text|COALESCE(GREATEST(EXTRACT(EPOCH FROM (NOW() - ${lastRefill})), 0) / NULLIF(${interval}, 0) * ${refill}, 0)|]
 
 -- | A bucket's lazily-refilled token count, capped at @maxTokens@. Arguments are SQL
 -- expressions.

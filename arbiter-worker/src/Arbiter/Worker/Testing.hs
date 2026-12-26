@@ -99,10 +99,11 @@ drainQueue poolConfig = do
         handoff <- newHandoff guard
         runBatch (effectsFor jobs) guard mode handoff jobs
       drain = do
-        (batches, rejected) <- Ops.claimJobsBatchedCached statements oneBatch
-        traverse_ (throwParsing . snd) rejected
+        Ops.Claimed {claimedJobs = batches, rejectedRows, unseededKeys} <- Ops.claimJobsBatchedCached statements oneBatch
+        traverse_ (throwParsing . snd) rejectedRows
         traverse_ runJobs batches
-        unless (null batches) drain
+        Ops.seedUnseededKeys unseededKeys
+        unless (null batches && null unseededKeys) drain
   withAsync (runHeartbeatGuard guard) (const drain)
   reverse <$> readIORef settledRef
   where

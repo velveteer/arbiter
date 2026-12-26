@@ -13,12 +13,12 @@ processCharge job = do
     Left (CardDeclined reason) -> Worker.DeadLetter ("declined: " <> reason)
     Right receipt -> Worker.Done receipt
 
--- transactionalWorkerConfig: throw, with throwRetryable, throwRetryableAfter or throwPermanent
+-- transactionalWorkerConfig: throw, with throwRetry, throwRetryAfter or throwDeadLetter
 processExport conn job = do
   -- Upstream not ready: try again in a minute without spending an attempt.
-  -- For a grouped job, throwRetryableAfter keeps the group's order.
+  -- For a grouped job, throwRetryAfter keeps the group's order.
   ready <- liftIO $ upstreamReady (Arb.payload job)
-  unless ready (Arb.throwNackAfter 60)
+  unless ready (Arb.throwReleaseAfter 60)
   runExport conn job
 
 -- batchedWorkerConfig: settle each job. A throw fails every job that is not settled.

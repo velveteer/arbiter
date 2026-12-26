@@ -5,7 +5,7 @@ module Main (main) where
 
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Concurrency.Spec (concurrencyBy, concurrencyPolicy)
-import Arbiter.Core.Exceptions (throwRetryable)
+import Arbiter.Core.Exceptions (throwRetry)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
@@ -328,7 +328,7 @@ isFlakyFirst job = case payload job of
 -- | Single-job handler body. Fails flaky-first jobs into backoff and acks the rest.
 flakyGate :: (MonadIO m) => m () -> JobRead BenchPayload -> m ()
 flakyGate onAck job
-  | isFlakyFirst job = throwRetryable "bench-induced backoff"
+  | isFlakyFirst job = throwRetry "bench-induced backoff"
   | otherwise = onAck
 
 -- | Batched handler body. Retries the flaky-first jobs, acks the rest, and returns

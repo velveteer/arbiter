@@ -54,7 +54,7 @@ handler _conn job = case Arb.payload job of
   -- Returns the value for the level above
   AggregateSection name -> do
     (results, dlqFailures) <- Worker.mergedChildResults job
-    unless (null dlqFailures) $ Arb.throwPermanent (name <> ": has failed children")
+    unless (null dlqFailures) $ Arb.throwDeadLetter (name <> ": has failed children")
     pure results
   Aggregate -> do
     (results, _) <- Worker.mergedChildResults job
@@ -67,8 +67,8 @@ Worker.CancelTree "upstream gone"     -- deletes the root and every descendant
 Worker.CancelBranch "section bad"     -- deletes the job's parent and its descendants
 
 -- With transactionalWorkerConfig, throw:
-Arb.throwTreeCancel "upstream gone"
-Arb.throwBranchCancel "section bad"
+Arb.throwCancelTree "upstream gone"
+Arb.throwCancelBranch "section bad"
 ```
 
 ## Spawning Children at Runtime

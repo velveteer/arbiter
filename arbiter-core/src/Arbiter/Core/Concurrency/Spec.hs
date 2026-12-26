@@ -43,7 +43,7 @@ data ConcurrencyKey = ConcurrencyKey
   { ckPrefix :: Text
   -- ^ The policy prefix.
   , ckSuffix :: Text
-  -- ^ The per-key suffix, such as a tenant id.
+  -- ^ The per-key suffix, such as a recipient domain.
   }
   deriving stock (Eq, Show)
 
@@ -93,7 +93,7 @@ type ConcurrencyFor payload = Selector ConcurrencyPolicy payload (Maybe Concurre
 noConcurrency :: ConcurrencyFor payload
 noConcurrency = selectNone
 
--- | Cap by a fixed policy, keyed by a per-job suffix, such as a tenant id.
+-- | Cap by a fixed policy, keyed by a per-job suffix, such as a recipient domain.
 concurrencyBy :: ConcurrencyPolicy -> (payload -> Text) -> ConcurrencyFor payload
 concurrencyBy = selectBy toConcurrencyKey
 

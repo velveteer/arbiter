@@ -149,8 +149,8 @@ concurrencyLimitSpec runM = do
       claimAs env = runM env (HL.claimNextVisibleJobsAs 100 60 wid) :: IO [JobRead CLPayload]
       rowOf env held = runM env (HL.getJobById (primaryKey held)) :: IO (Maybe (JobRead CLPayload))
       ackAll env jobs = runM env (traverse_ HL.ackJob jobs)
-      retryAll env jobs = runM env (traverse_ (HL.updateJobForRetry 60 "boom") jobs)
-      nackAll env jobs = runM env (traverse_ HL.nackJob jobs)
+      retryAll env jobs = runM env (traverse_ (HL.retryJobAfter 60 "boom") jobs)
+      releaseAll env jobs = runM env (traverse_ HL.releaseJobAfterLease jobs)
       overridePolicy env lim =
         void
           ( runM env (Admin.updateConcurrencyPolicyOverrides "declpolicy" ConcurrencyPolicyUpdate {patchLimit = Just lim})
@@ -306,12 +306,12 @@ concurrencyLimitSpec runM = do
     refilled <- claimAs env
     length refilled `shouldBe` 2
 
-  it "frees a slot on nack" $ \env -> do
+  it "frees a slot on release" $ \env -> do
     seed env 3
-    enqueue env (replicate 5 (job "freenack" "a"))
+    enqueue env (replicate 5 (job "freerelease" "a"))
     claimed <- claimAs env
     length claimed `shouldBe` 3
-    nackAll env (take 2 claimed)
+    releaseAll env (take 2 claimed)
     refilled <- claimAs env
     length refilled `shouldBe` 2
 

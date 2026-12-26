@@ -6,14 +6,14 @@
 module Test.Arbiter.Worker.BatchSim (spec) where
 
 import Arbiter.Core.Exceptions
-  ( BranchCancelException (..)
+  ( JobCancelBranchException (..)
+  , JobCancelTreeException (..)
+  , JobDeadLetterException (..)
   , JobException (..)
   , JobForceCancelled (..)
   , JobGoneException (..)
-  , JobNackException (..)
-  , JobPermanentException (..)
-  , JobRetryableException (..)
-  , TreeCancelException (..)
+  , JobReleaseException (..)
+  , JobRetryException (..)
   )
 import Arbiter.Core.HighLevel (SetVisibilityResult (..))
 import Arbiter.Core.Operations (cancelTokenBump)
@@ -204,7 +204,7 @@ retryRow job now rows = case Map.lookup (jobId job) rows of
         (True, Map.insert (jobId job) row {rowHolder = Nothing, rowLease = Just (addTime retryPark now)} rows)
   _ -> (False, rows)
 
--- | Nack: release the claim and hand back the attempt when the token matches and a claim is held.
+-- | Release the claim and hand back the attempt when the token matches and a claim is held.
 releaseRow :: Job -> Statement Bool
 releaseRow job _ rows = case Map.lookup (jobId job) rows of
   Just row
@@ -214,7 +214,7 @@ releaseRow job _ rows = case Map.lookup (jobId job) rows of
         (True, Map.insert (jobId job) row {rowHolder = Nothing, rowAttempts = handedBack job row} rows)
   _ -> (False, rows)
 
--- | The attempt count a nack leaves behind.
+-- | The attempt count a release leaves behind.
 handedBack :: Job -> Row -> Int
 handedBack job row = min (max (jobAttempt job - 1) (max (rowAttempts row - 1) 0)) (rowAttempts row)
 
@@ -437,7 +437,7 @@ data Step
   = AckOne Int
   | AckMany [Int]
   | FailOne FailureKind Int
-  | NackOne Int
+  | ReleaseOne Int
   | SpawnOne Int
   | Sleep DiffTime
   | Throw Thrown
@@ -451,7 +451,7 @@ data Thrown
   | ThrowBranchCancel
   | ThrowGone Int
   | ThrowGoneAll
-  | ThrowNack
+  | ThrowRelease
   | ThrowOther
   deriving stock (Eq, Show)
 
@@ -515,7 +515,7 @@ genPlan = do
       AckOne index -> Just [index]
       AckMany indexes -> Just indexes
       FailOne _ index -> Just [index]
-      NackOne index -> Just [index]
+      ReleaseOne index -> Just [index]
       SpawnOne index -> Just [index]
       _ -> Nothing
     genSingle = frequency [(2, Right <$> elements [0.5, 2]), (1, Left <$> genThrown 1)]
@@ -529,7 +529,7 @@ genPlan = do
               <$> elements [RetryFailure, RetryAfterFailure 30, PermanentFailure, TreeCancelFailure, BranchCancelFailure]
               <*> choose (1, count)
           )
-        , (1, NackOne <$> choose (1, count))
+        , (1, ReleaseOne <$> choose (1, count))
         , (2, SpawnOne <$> choose (1, count))
         , (3, Sleep <$> elements [0.005, 0.5, 1, 2.5])
         ]
@@ -540,7 +540,7 @@ genPlan = do
         , (1, pure ThrowTreeCancel)
         , (1, pure ThrowBranchCancel)
         , (1, ThrowGone <$> choose (1, count))
-        , (1, pure ThrowNack)
+        , (1, pure ThrowRelease)
         , (1, pure ThrowOther)
         ]
     genReply = frequency [(6, pure Extends), (2, pure Refuses), (1, pure Hangs)]
@@ -551,13 +551,13 @@ genPlan = do
 
 thrownException :: NonEmpty Job -> Thrown -> SomeException
 thrownException jobs = \case
-  ThrowRetryable -> toException (Retryable (JobRetryableException "transient" Nothing))
-  ThrowPermanent -> toException (Permanent (JobPermanentException "permanent"))
-  ThrowTreeCancel -> toException (TreeCancel (TreeCancelException "cancel the tree"))
-  ThrowBranchCancel -> toException (BranchCancel (BranchCancelException "cancel the branch"))
+  ThrowRetryable -> toException (JobRetry (JobRetryException "transient" Nothing))
+  ThrowPermanent -> toException (JobDeadLetter (JobDeadLetterException "permanent"))
+  ThrowTreeCancel -> toException (JobCancelTree (JobCancelTreeException "cancel the tree"))
+  ThrowBranchCancel -> toException (JobCancelBranch (JobCancelBranchException "cancel the branch"))
   ThrowGone index -> toException (JobGoneException handlerGone [jobId (toList jobs !! (index - 1))])
   ThrowGoneAll -> toException (JobGoneException handlerGone (map jobId (toList jobs)))
-  ThrowNack -> toException (JobNackException Nothing)
+  ThrowRelease -> toException (JobReleaseException Nothing)
   ThrowOther -> toException (userError "handler crashed")
 
 -- | Run a plan: claim the rows, run the batch as the pool does, let the actors
@@ -640,7 +640,7 @@ modeFor rows recorder jobs plan = case planSingle plan of
     AckOne index -> callbackAck callbacks () (pick batch index) Nothing
     AckMany indexes -> callbackAckAll callbacks () [(pick batch index, Nothing) | index <- indexes]
     FailOne kind index -> callbackFail callbacks () ("failed", kind) (pick batch index)
-    NackOne index -> callbackNack callbacks () Nothing (pick batch index)
+    ReleaseOne index -> callbackRelease callbacks () Nothing (pick batch index)
     SpawnOne index -> callbackSpawn callbacks () (pick batch index) ()
     Sleep delay -> threadDelay delay
     Throw thrown -> throwIO (thrownException batch thrown)
@@ -747,7 +747,7 @@ judgePlan (plan, events, table) =
             not threw || heldExplained
         , counterexample ("job " <> show job <> " was released and also reported") $
             not (landed job Released) || threw || null reports
-        , counterexample ("job " <> show job <> " was nacked but kept its attempt") $
+        , counterexample ("job " <> show job <> " was released but kept its attempt") $
             not (landed job Released) || moved job || maybe True ((== 0) . rowAttempts) (row job)
         , counterexample ("job " <> show job <> " spawned children but kept its attempt") $
             not (landed job Spawned) || moved job || maybe True ((== 0) . rowAttempts) (row job)
@@ -802,7 +802,7 @@ spawnThenForceCancel = Plan 2 Nothing [Sleep 1, Sleep 0.5, SpawnOne 1] [(1.5 - r
 -- | Later callbacks cannot overwrite a job the handler already finalized.
 repeatedCallbacksAfter :: Step -> Plan
 repeatedCallbacksAfter first =
-  Plan 1 Nothing [first, AckOne 1, AckMany [1], FailOne RetryFailure 1, NackOne 1, SpawnOne 1] [] [Extends] Nothing
+  Plan 1 Nothing [first, AckOne 1, AckMany [1], FailOne RetryFailure 1, ReleaseOne 1, SpawnOne 1] [] [Extends] Nothing
 
 -- | The warnings a job's ignored callbacks log.
 ignoredCallbackLogs :: [Text]
@@ -888,16 +888,18 @@ spec = describe "Batch simulation" $ do
             === concat [[(j, Nothing), (j, Just (UnavailableK leaseExpiredReason))] | j <- [2, 1]]
       )
       expiredOnArrivalScenario
-  for_ [("acks", AckOne 1), ("spawns children", SpawnOne 1), ("fails", FailOne RetryFailure 1), ("is nacked", NackOne 1)] $ \(label, first) ->
-    it ("ignores every callback after a job " <> label) $
-      exploreScenario
-        ( \result@(_, events, _) ->
-            conjoin
-              [ judgePlan result
-              , [message | Logged _ message _ <- events, message `elem` ignoredCallbackLogs] === ignoredCallbackLogs
-              ]
-        )
-        (runPlan (repeatedCallbacksAfter first))
+  for_
+    [("acks", AckOne 1), ("spawns children", SpawnOne 1), ("fails", FailOne RetryFailure 1), ("is released", ReleaseOne 1)]
+    $ \(label, first) ->
+      it ("ignores every callback after a job " <> label) $
+        exploreScenario
+          ( \result@(_, events, _) ->
+              conjoin
+                [ judgePlan result
+                , [message | Logged _ message _ <- events, message `elem` ignoredCallbackLogs] === ignoredCallbackLogs
+                ]
+          )
+          (runPlan (repeatedCallbacksAfter first))
   it "preserves an acked sibling named by a stale gone signal" $
     exploreScenario
       ( \result@(_, events, _) ->

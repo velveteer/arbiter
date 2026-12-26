@@ -15,7 +15,7 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive (ArchiveJob, archivePrimaryKey)
 import Arbiter.Core.Job.DLQ (DLQJob (..), dlqPrimaryKey)
 import Arbiter.Core.Job.Id (ArchiveId (..), DLQId (..), JobId (..))
-import Arbiter.Core.Job.Insert (InsertResult (..), insertedJob)
+import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..), insertedJob)
 import Arbiter.Core.Job.Kind (constructorKinds)
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.Job.Types
@@ -51,6 +51,8 @@ import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (QueueSpec (QueueWithResult))
 import Arbiter.Core.Queues qualified as Q
+import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTable)
+import Arbiter.Core.RateLimit.Stats (RateLimitBucketView (rateLimitKey))
 import Arbiter.Core.Worker qualified as W
 import Arbiter.Simple (createSimpleEnvWithPool, runSimpleDb)
 import Arbiter.Test.Ids (jobKey, storedPayload)
@@ -101,25 +103,28 @@ import Arbiter.Servant.Types
   , BatchDeleteResponse (..)
   , BatchInsertRequest (..)
   , BatchInsertResponse (..)
+  , BatchInsertResult (..)
   , BatchRetryResponse (..)
   , ClaimResponse (ClaimResponse)
   , DLQResponse
   , FailRequest (..)
   , GroupSummary (..)
   , GroupsResponse
+  , InsertOutcome (..)
+  , InsertResponse (..)
   , JobLease (..)
   , JobResponse (..)
   , JobsResponse (..)
   , KindsResponse (..)
   , MaintenanceResponse (..)
-  , NackRequest (nrRetryAfter)
   , Page (..)
+  , ReleaseRequest (rrRetryAfter)
   , StatsResponse (..)
   , WorkersResponse (..)
   , toAckRequest
   , toExtendRequest
   , toFailRequest
-  , toNackRequest
+  , toReleaseRequest
   )
 
 -- | Clock slack for a server-stamped time.
@@ -150,8 +155,8 @@ poolWorkerId = UUID.fromWords 0xa1b2c3d4 0xe5f60718 0x293a4b5c 0x6d7e8f90
 ackPath :: JobRead ServantTestPayload -> ByteString
 ackPath = jobVerbPath "ack"
 
-nackPath :: JobRead ServantTestPayload -> ByteString
-nackPath = jobVerbPath "nack"
+releasePath :: JobRead ServantTestPayload -> ByteString
+releasePath = jobVerbPath "release"
 
 failPath :: JobRead ServantTestPayload -> ByteString
 failPath = jobVerbPath "fail"
@@ -342,8 +347,8 @@ spec connStr = do
 
       -- Verify POST response contains the inserted job
       liftIO $ do
-        body :: JobResponse (JobRead ServantTestPayload) <- decodeBody postResp
-        let returnedJob = job body
+        body :: InsertResponse ServantTestPayload <- decodeBody postResp
+        let returnedJob = irJob body
         payload returnedJob `shouldBe` TestMessage "test message"
         groupKey returnedJob `shouldBe` Just "group1"
         dedupKey returnedJob `shouldBe` Just (IgnoreDuplicate "test-dedup-1")
@@ -374,8 +379,8 @@ spec connStr = do
           )
 
       liftIO $ do
-        body :: JobResponse (JobRead ServantTestPayload) <- decodeBody postResp
-        let returnedJob = job body
+        body :: InsertResponse ServantTestPayload <- decodeBody postResp
+        let returnedJob = irJob body
         payload returnedJob `shouldBe` TestMessage "delayed"
         notVisibleUntil returnedJob `shouldBe` Just futureTime
 
@@ -393,9 +398,9 @@ spec connStr = do
               )
           insertedId name = do
             resp <- insertNamed name
-            body :: JobResponse (JobRead ServantTestPayload) <- liftIO (decodeBody resp)
-            liftIO $ dedupKey (job body) `shouldBe` Just (IgnoreWithin 3600 "window-key")
-            pure (primaryKey (job body))
+            body :: InsertResponse ServantTestPayload <- liftIO (decodeBody resp)
+            liftIO $ dedupKey (irJob body) `shouldBe` Just (IgnoreWithin 3600 "window-key")
+            pure (primaryKey (irJob body))
       firstId <- insertedId "first"
       queuedId <- insertedId "second"
       liftIO $ queuedId `shouldBe` firstId
@@ -417,8 +422,8 @@ spec connStr = do
               }|]
           )
       firstId <- liftIO $ do
-        body :: JobResponse (JobRead ServantTestPayload) <- decodeBody firstResp
-        let returnedJob = job body
+        body :: InsertResponse ServantTestPayload <- decodeBody firstResp
+        let returnedJob = irJob body
         payload returnedJob `shouldBe` TestMessage "first"
         pure (primaryKey returnedJob)
 
@@ -436,8 +441,9 @@ spec connStr = do
               }|]
           )
       liftIO $ do
-        body :: JobResponse (JobRead ServantTestPayload) <- decodeBody dupResp
-        let returnedJob = job body
+        body :: InsertResponse ServantTestPayload <- decodeBody dupResp
+        let returnedJob = irJob body
+        irOutcome body `shouldBe` JobSkipped
         primaryKey returnedJob `shouldBe` firstId
         payload returnedJob `shouldBe` TestMessage "first"
 
@@ -457,8 +463,8 @@ spec connStr = do
 
       liftIO $ do
         body :: BatchInsertResponse ServantTestPayload <- decodeBody postResp
-        insertedCount body `shouldBe` 3
-        length (inserted body) `shouldBe` 3
+        map birOutcome (results body) `shouldBe` replicate 3 JobInserted
+        map (fmap payload . birJob) (results body) `shouldBe` map (Just . TestMessage) ["batch 1", "batch 2", "batch 3"]
 
       -- Verify jobs exist in the queue
       resp <- get "/api/queues/arbiter_servant_test/jobs"
@@ -476,41 +482,36 @@ spec connStr = do
 
       liftIO $ do
         body :: BatchInsertResponse ServantTestPayload <- decodeBody postResp
-        insertedCount body `shouldBe` 0
-        inserted body `shouldBe` []
+        results body `shouldBe` []
 
-    it "POST /api/queues/arbiter_servant_test/jobs/batch skips duplicates with ignore strategy" $ do
-      -- Insert a job with dedup key
-      _ <-
-        request
-          "POST"
-          "/api/queues/arbiter_servant_test/jobs"
-          [("Content-Type", "application/json")]
-          ( encode
-              [aesonQQ|{
-                "payload": {"tag": "TestMessage", "contents": "existing"},
-                "dedupKey": {"key": "batch-dedup", "strategy": "ignore"}
-              }|]
-          )
-
-      -- Batch insert with the same dedup key skips the duplicate
+    it "POST /api/queues/arbiter_servant_test/jobs/batch reports what each job's dedup key did, in order" $ do
+      (holderId, windowEnds) <- liftIO . runSimpleDb mkEnv $ do
+        Inserted holder <- HL.insertJob (setDedupKey (Just (IgnoreDuplicate "batch-held")) (defaultJob (TestMessage "holder")))
+        void $ HL.insertJob (setDedupKey (Just (ReplaceDuplicate "batch-replaced")) (defaultJob (TestMessage "old")))
+        let windowed = setDedupKey (Just (IgnoreWithin 3600 "batch-window")) (defaultJob (TestMessage "windowed"))
+        Inserted gone <- HL.insertJob windowed
+        void $ HL.cancelJob @ServantTestPayload (primaryKey gone)
+        Skipped (HeldByWindow ends) <- HL.insertJob windowed
+        pure (primaryKey holder, ends)
       postResp <-
-        request
-          "POST"
-          "/api/queues/arbiter_servant_test/jobs/batch"
-          [("Content-Type", "application/json")]
-          ( encode $
-              BatchInsertRequest
-                [ ApiJobWrite
-                    (defaultJob (TestMessage "new job"))
-                , ApiJobWrite
-                    (setDedupKey (Just (IgnoreDuplicate "batch-dedup")) $ defaultJob (TestMessage "duplicate"))
+        postJson "/api/queues/arbiter_servant_test/jobs/batch" . encode $
+          BatchInsertRequest
+            [ ApiJobWrite (setDedupKey (Just key) (defaultJob (TestMessage name)))
+            | (key, name) <-
+                [ (IgnoreDuplicate "batch-held", "held")
+                , (IgnoreWithin 3600 "batch-window", "in the window")
+                , (ReplaceDuplicate "batch-replaced", "new")
+                , (IgnoreDuplicate "batch-free", "fresh")
                 ]
-          )
-
+            ]
       liftIO $ do
         body :: BatchInsertResponse ServantTestPayload <- decodeBody postResp
-        insertedCount body `shouldBe` 1
+        [(birOutcome result, payload <$> birJob result, birHolderId result, birWindowEnds result) | result <- results body]
+          `shouldBe` [ (JobSkipped, Nothing, Just holderId, Nothing)
+                     , (JobSkipped, Nothing, Nothing, Just windowEnds)
+                     , (JobReplaced, Just (TestMessage "new"), Nothing, Nothing)
+                     , (JobInserted, Just (TestMessage "fresh"), Nothing, Nothing)
+                     ]
 
     it "GET /api/queues/arbiter_servant_test/jobs/:id returns job details" $ do
       -- Insert a job
@@ -700,7 +701,7 @@ spec connStr = do
         -- backoff: insert, claim, then fail into retry backoff
         Inserted backoffJob <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "backoff-job"))
         claimedB <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs 1 60 :: IO [JobRead ServantTestPayload]
-        _ <- runSimpleDb mkEnv $ HL.updateJobForRetry 60 "boom" (head claimedB)
+        _ <- runSimpleDb mkEnv $ HL.retryJobAfter 60 "boom" (head claimedB)
         -- ready
         _ <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "ready-job"))
         -- scheduled: future visibility with zero attempts
@@ -1010,6 +1011,12 @@ spec connStr = do
       retention [aesonQQ|{ "dlqRetentionSeconds": null }|] `shouldRespondWith` 204
       storedRetention >>= liftIO . (`shouldBe` Just Nothing)
       retention [aesonQQ|{ "dlqRetentionSeconds": 0 }|] `shouldRespondWith` 400
+      request
+        "PUT"
+        "/api/queues/arbiter_servant_test/dlq-retention"
+        [("Content-Type", "application/json")]
+        "{\"dlqRetentionSeconds\":1e999}"
+        `shouldRespondWith` 400
 
     it "POST /api/queues/arbiter_servant_test/dlq/:id/retry moves job back to main queue" $ do
       -- Insert a job, then move it to DLQ
@@ -1727,30 +1734,30 @@ spec connStr = do
           runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
         fmap primaryKey still `shouldBe` Just (primaryKey job)
 
-    it "POST /:id/nack hands the job back without spending an attempt" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "nack me"))
+    it "POST /:id/release hands the job back without spending an attempt" $ do
+      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "release me"))
       claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
       let job = head claimed
 
-      postJson (nackPath job) (leaseBody job) `shouldRespondWith` 204
+      postJson (releasePath job) (leaseBody job) `shouldRespondWith` 204
 
       liftIO $ do
         Just back :: Maybe (StoredJob ServantTestPayload) <-
           runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
         attempts back `shouldBe` attempts job - 1
 
-    it "POST /:id/nack hides the job for the delay it names" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "nack me later"))
+    it "POST /:id/release hides the job for the delay it names" $ do
+      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "release me later"))
       claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
       let job = head claimed
-      nackedAt <- liftIO getCurrentTime
-      postJson (nackPath job) (encode (toNackRequest (jobLease job)) {nrRetryAfter = Just 600}) `shouldRespondWith` 204
+      releasedAt <- liftIO getCurrentTime
+      postJson (releasePath job) (encode (toReleaseRequest (jobLease job)) {rrRetryAfter = Just 600}) `shouldRespondWith` 204
 
       liftIO $ do
         Just back :: Maybe (StoredJob ServantTestPayload) <-
           runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
         attempts back `shouldBe` attempts job - 1
-        notVisibleUntil back `shouldSatisfy` maybe False (>= addUTCTime (600 - clockSlack) nackedAt)
+        notVisibleUntil back `shouldSatisfy` maybe False (>= addUTCTime (600 - clockSlack) releasedAt)
 
     let claimOne write = do
           liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob write
@@ -1857,6 +1864,24 @@ spec connStr = do
 
       extend 120 `shouldRespondWith` jsonMatch [aesonQQ|{"leaseSeconds": 120}|]
       extend 7200 `shouldRespondWith` jsonMatch [aesonQQ|{"leaseSeconds": 3600}|]
+
+    for_ ["null", "1e999", "\"-inf\""] $ \seconds ->
+      it ("POST /:id/extend refuses a lease of " <> show seconds <> " seconds") $ do
+        job <- claimOne (defaultJob (TestMessage "extend forever"))
+        let lease = jobLease job
+            body =
+              "{\"claimSeq\":"
+                <> encode (jlClaimSeq lease)
+                <> ",\"claimedBy\":"
+                <> encode (jlClaimedBy lease)
+                <> ",\"leaseSeconds\":"
+                <> seconds
+                <> "}"
+        postJson (jobVerbPath "extend" job) body `shouldRespondWith` 400
+        liftIO $ do
+          Just held :: Maybe (StoredJob ServantTestPayload) <-
+            runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
+          notVisibleUntil held `shouldBe` notVisibleUntil job
 
     it "POST /maintenance runs a pass" $ do
       response <- post "/api/maintenance" ""
@@ -2248,15 +2273,32 @@ spec connStr = do
       it "POST /rate-limits/:prefix/buckets/:key/tokens wakes the key's throttled jobs" $ do
         liftIO $ do
           void
-            ( runSimpleDb pacedEnv (mapMaybe insertedJob <$> HL.insertJobsBatch (replicate 5 (defaultJob (RLPayload "tenant" 1))))
+            ( runSimpleDb pacedEnv (mapMaybe insertedJob <$> HL.insertJobsBatch (replicate 5 (defaultJob (RLPayload "topup" 1))))
                 :: IO [JobRead RLPayload]
             )
           admitted <- runSimpleDb pacedEnv (HL.claimNextVisibleJobs 100 60) :: IO [JobRead RLPayload]
           length admitted `shouldBe` 3
-        grant "rl:tenant" 2 `shouldRespondWith` jsonMatch [aesonQQ|{"woken": 2}|]
+        grant "rl:topup" 2 `shouldRespondWith` jsonMatch [aesonQQ|{"woken": 2}|]
         liftIO $ do
           woken <- runSimpleDb pacedEnv (HL.claimNextVisibleJobs 100 60) :: IO [JobRead RLPayload]
           length woken `shouldBe` 2
+
+      it "POST /queues/:queue/claim seeds a missing bucket when it claims no job" $ do
+        let enqueue suffix =
+              void (runSimpleDb pacedEnv (HL.insertJob (defaultJob (RLPayload suffix 1))) :: IO (InsertResult RLPayload))
+            claimCount =
+              length . maybe [] (\(ClaimResponse claimed) -> claimed :: [JobRead RLPayload]) . decode . simpleBody
+                <$> postJson "/api/queues/arbiter_ratelimit_test/claim" "{\"maxJobs\":5,\"leaseSeconds\":30}"
+            bucketKeys = map rateLimitKey <$> runSimpleDb pacedEnv (Admin.listRateLimitBuckets "rl" 100 0)
+        liftIO $ do
+          enqueue "missing"
+          void . withResource sharedPool $ \conn ->
+            PG.execute_ conn (fromString (T.unpack ("DELETE FROM " <> arbiterRateLimitsTable pacedSchema)))
+          enqueue "free"
+        claimCount >>= liftIO . (`shouldBe` 1)
+        liftIO (bucketKeys `shouldReturn` ["rl:free"])
+        claimCount >>= liftIO . (`shouldBe` 0)
+        claimCount >>= liftIO . (`shouldBe` 1)
 
       it "POST /rate-limits/:prefix/buckets/:key/tokens refuses an unknown prefix and a key outside it" $ do
         postJson "/api/rate-limits/nope/buckets/nope:x/tokens" (encode (object ["tokens" .= (1 :: Double)]))
@@ -2271,8 +2313,10 @@ spec connStr = do
         get "/api/concurrency/nope/keys" `shouldRespondWith` 404
 
       it "POST /rate-limits/:prefix/buckets/:key/tokens refuses an amount that is not positive" $ do
-        grant "rl:tenant" 0 `shouldRespondWith` 400
-        grant "rl:tenant" (-5) `shouldRespondWith` 400
+        grant "rl:topup" 0 `shouldRespondWith` 400
+        grant "rl:topup" (-5) `shouldRespondWith` 400
+        for_ ["null", "1e999"] $ \amount ->
+          postJson "/api/rate-limits/rl/buckets/rl:free/tokens" ("{\"tokens\":" <> amount <> "}") `shouldRespondWith` 400
 
       it "POST /rate-limits/prune deletes full buckets idle past the given age" $ do
         -- A top-up seeds an absent bucket at full.
@@ -2280,6 +2324,12 @@ spec connStr = do
         post "/api/rate-limits/prune" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 0}|]
         post "/api/rate-limits/prune?idle=0" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 1}|]
         post "/api/rate-limits/prune?idle=-1" "" `shouldRespondWith` 400
+        post "/api/rate-limits/prune?idle=Infinity" "" `shouldRespondWith` 400
+
+      it "PATCH /rate-limits/:prefix refuses an infinite override" $
+        for_ ["overrideMaxTokens", "overrideRefillAmount", "overrideIntervalSeconds"] $ \field ->
+          request "PATCH" "/api/rate-limits/rl" [("Content-Type", "application/json")] ("{\"" <> field <> "\":1e999}")
+            `shouldRespondWith` 400
 
       it "POST /concurrency/prune reports the rows it deleted" $
         post "/api/concurrency/prune" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 0}|]

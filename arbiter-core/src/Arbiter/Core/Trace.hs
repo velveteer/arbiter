@@ -87,7 +87,7 @@ import UnliftIO.Async (AsyncCancelled (..))
 import Arbiter.Core.Exceptions
   ( JobForceCancelled (..)
   , JobGoneException (..)
-  , JobNackException (..)
+  , JobReleaseException (..)
   )
 import Arbiter.Core.Job.Schema (TableName)
 import Arbiter.Core.Job.Types (Job, JobRead, JobWrite, QueuePayload, TraceContext (..), kindOf)
@@ -134,11 +134,11 @@ instrumentationScope = "arbiter"
 arbiterTracerOptions :: TracerOptions
 arbiterTracerOptions = tracerOptions {tracerExceptionHandlerOptions = [routineControlFlow]}
 
--- | Record control-flow exceptions for nacks, reclaims, and job cancellations
+-- | Record control-flow exceptions for releases, reclaims, and job cancellations
 -- without an error status. Ignore worker cancellation exceptions.
 routineControlFlow :: ExceptionHandler
 routineControlFlow exception
-  | Just (JobNackException _) <- fromException exception = recorded
+  | Just (JobReleaseException _) <- fromException exception = recorded
   | Just (JobGoneException _ _) <- fromException exception = recorded
   | Just (JobForceCancelled _ _) <- fromException exception = recorded
   | Just AsyncCancelled <- fromException exception = Just (ExceptionResponse IgnoredException mempty)

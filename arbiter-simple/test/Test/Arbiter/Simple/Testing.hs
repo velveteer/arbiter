@@ -6,7 +6,7 @@
 module Test.Arbiter.Simple.Testing (spec) where
 
 import Arbiter.Core.Admin qualified as Admin
-import Arbiter.Core.Exceptions (throwPermanent)
+import Arbiter.Core.Exceptions (throwDeadLetter)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.Schema (jobQueueTable)
@@ -100,11 +100,11 @@ runTask job = case payload job of
   FailOnce -> pure (Retry "try again")
   FailLater -> pure (RetryAfter 90 "busy")
   Reject -> pure (DeadLetter "bad input")
-  ThrowReject -> throwPermanent "threw"
+  ThrowReject -> throwDeadLetter "threw"
   GiveBack -> pure (ReleaseAfter nominalDay)
   EnqueueMore -> Done "enqueued" <$ HL.insertJob (defaultJob (Finish "more"))
   CommitWrite -> pure (Commit ("written" <$ write))
-  CommitThrow -> pure (Commit (write *> throwPermanent "write failed"))
+  CommitThrow -> pure (Commit (write *> throwDeadLetter "write failed"))
   SpawnOne task
     | isRollup job -> pure (Done "child finished")
     | otherwise -> pure (Spawn (defaultJob task :| []))
@@ -112,7 +112,7 @@ runTask job = case payload job of
   StopBranch -> pure (CancelBranch "stop")
   SpawnStolen -> Spawn (child :| []) <$ moveClaim job
   CommitSql -> pure (Commit ("logged" <$ writeLog))
-  CommitSqlThrow -> pure (Commit (writeLog *> throwPermanent "log failed"))
+  CommitSqlThrow -> pure (Commit (writeLog *> throwDeadLetter "log failed"))
   CommitRefused -> pure (Commit ("refused" <$ (writeLog *> writeLog)))
   CommitStolen -> Commit ("stolen" <$ write) <$ moveClaim job
   where

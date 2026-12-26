@@ -57,6 +57,7 @@ import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.FromField (FromField (..), ResultError (..), returnError, typeOid)
 import Database.PostgreSQL.Simple.FromRow (RowParser, field)
 import Database.PostgreSQL.Simple.ToField (Action (..), ToField (..), toField)
+import Database.PostgreSQL.Simple.Transaction (IsolationLevel (ReadCommitted), withTransactionLevel)
 import Database.PostgreSQL.Simple.TypeInfo.Static qualified as TI
 import Database.PostgreSQL.Simple.Types (PGArray (..), Query (..))
 import UnliftIO (MonadUnliftIO)
@@ -102,13 +103,14 @@ interpretNullCol :: NullCol a -> RowParser a
 interpretNullCol (NotNull _ col) = withColField col (\from _ -> from <$> field)
 interpretNullCol (Nullable _ col) = withColField col (\from _ -> fmap from <$> field)
 
--- | Transaction bracket. Nests via savepoints.
+-- | Transaction bracket at @READ COMMITTED@, whatever the session's default. Nests via
+-- savepoints.
 simpleWithDbTransaction
   :: (HasPoolState Connection m, MonadUnliftIO m)
   => m a
   -> m a
 simpleWithDbTransaction =
-  withSavepointTransaction (\conn sql -> void (PG.execute_ conn (Query sql))) PG.withTransaction
+  withSavepointTransaction (\conn sql -> void (PG.execute_ conn (Query sql))) (withTransactionLevel ReadCommitted)
 
 -- | Run a handler on the pinned connection, or on a borrowed pool connection when none is pinned.
 simpleRunHandlerWithConnection

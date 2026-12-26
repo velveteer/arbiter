@@ -19,11 +19,11 @@ module Arbiter.Core.HighLevel
   , ackJobWith
   , ackJobsBatch
   , ackJobsBatchWith
-  , updateJobForRetry
-  , nackJob
-  , nackJobAfter
-  , nackJobsBatch
-  , nackJobsBatchAfter
+  , retryJobAfter
+  , releaseJobAfterLease
+  , releaseJobAfter
+  , releaseJobsBatchAfterLease
+  , releaseJobsBatchAfter
   , setVisibilityTimeout
   , setVisibilityTimeoutBatch
   , SetVisibilityResult (..)
@@ -269,7 +269,7 @@ ackJobsBatchWith pairs =
 
 -- | Park a failed job for its retry backoff. Returns 0 for a job another worker holds or
 -- a suspended job.
-updateJobForRetry
+retryJobAfter
   :: forall payload m
    . (MonadArbiter m)
   => NominalDiffTime
@@ -278,54 +278,54 @@ updateJobForRetry
   -- ^ An error message to store with the job.
   -> JobRead payload
   -> m Int64
-updateJobForRetry delay errorMsg job =
+retryJobAfter delay errorMsg job =
   onJob job $ \schemaName tableName -> Ops.updateJobForRetry schemaName tableName delay errorMsg job
 
--- | Soft-nack a job. It is reprocessed once its visibility timeout lapses. No failure
+-- | Release a job. It is reprocessed once its visibility timeout lapses. No failure
 -- is recorded and no attempt is consumed. Returns 0 for a job another worker holds, a
 -- suspended job, or a released claim.
-nackJob
+releaseJobAfterLease
   :: forall payload m
    . (MonadArbiter m)
   => JobRead payload
   -> m Int64
-nackJob job = onJob job $ \schemaName tableName -> Ops.nackJob schemaName tableName Nothing job
+releaseJobAfterLease job = onJob job $ \schemaName tableName -> Ops.releaseJob schemaName tableName Nothing job
 
--- | 'nackJob' that reprocesses the job after a delay instead of at the lease's end.
-nackJobAfter
+-- | 'releaseJobAfterLease' that reprocesses the job after a delay instead of at the lease's end.
+releaseJobAfter
   :: forall payload m
    . (MonadArbiter m)
   => NominalDiffTime
   -- ^ The delay before the job is visible again, rounded up to whole seconds.
   -> JobRead payload
   -> m Int64
-nackJobAfter delay job = onJob job $ \schemaName tableName -> Ops.nackJob schemaName tableName (Just delay) job
+releaseJobAfter delay job = onJob job $ \schemaName tableName -> Ops.releaseJob schemaName tableName (Just delay) job
 
--- | 'nackJob' over a batch from one queue in one statement, returning the ids nacked.
+-- | 'releaseJobAfterLease' over a batch from one queue in one statement, returning the ids released.
 -- Jobs another worker holds, suspended jobs and released claims are absent.
-nackJobsBatch
+releaseJobsBatchAfterLease
   :: forall payload m
    . (MonadArbiter m)
   => [JobRead payload]
   -> m [JobId payload]
-nackJobsBatch jobs =
+releaseJobsBatchAfterLease jobs =
   onJobs id [] jobs $ \schemaName tableName ->
-    map JobId <$> Ops.nackJobsBatch schemaName tableName Nothing jobs
+    map JobId <$> Ops.releaseJobsBatch schemaName tableName Nothing jobs
 
--- | 'nackJobsBatch' that reprocesses the jobs after a delay instead of at the lease's end.
-nackJobsBatchAfter
+-- | 'releaseJobsBatchAfterLease' that reprocesses the jobs after a delay instead of at the lease's end.
+releaseJobsBatchAfter
   :: forall payload m
    . (MonadArbiter m)
   => NominalDiffTime
   -- ^ The delay before the jobs are visible again, rounded up to whole seconds.
   -> [JobRead payload]
   -> m [JobId payload]
-nackJobsBatchAfter delay jobs =
-  onJobs id [] jobs $ \schemaName tableName -> map JobId <$> Ops.nackJobsBatch schemaName tableName (Just delay) jobs
+releaseJobsBatchAfter delay jobs =
+  onJobs id [] jobs $ \schemaName tableName -> map JobId <$> Ops.releaseJobsBatch schemaName tableName (Just delay) jobs
 
 -- | Extend a job's visibility timeout by hand, for a long-running job. Matches the claim
 -- token only. A timeout shorter than the time left shortens the lease, and one at or below
--- 0 clears it. A job the caller released (nack, retry) can be extended until it is visible
+-- 0 clears it. A job the caller gave back (release, retry) can be extended until it is visible
 -- again. Returns 0 for a job that is gone, reclaimed or suspended. An extension also
 -- returns 0 for a force-cancelled job, a cleared lease, and a lapsed lease whose group has
 -- another claim running or that a later claim in its group voided. For a grouped job it
@@ -708,7 +708,7 @@ insertJobTree tree = onQueue @payload $ \schemaName tableName -> JT.insertJobTre
 -- same transaction: the worker acks it after a transactional handler, a batched handler
 -- acks it through its callbacks, and any other caller acks it with 'ackJob'. Throws
 -- 'Arbiter.Core.Exceptions.JobGoneException' when the claim is gone, and
--- 'Arbiter.Core.Exceptions.JobScopedFailure' with 'Arbiter.Core.Exceptions.Retryable'
+-- 'Arbiter.Core.Exceptions.JobScopedFailure' with 'Arbiter.Core.Exceptions.JobRetry'
 -- on a dedup conflict or a second spawn in the same round. A retry cannot pass an open
 -- 'Arbiter.Core.Job.Dedup.IgnoreWithin' window, so do not spawn a child again inside one.
 spawnChildren

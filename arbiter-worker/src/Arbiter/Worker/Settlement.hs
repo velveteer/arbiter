@@ -44,6 +44,7 @@ import Data.Time (UTCTime)
 import UnliftIO (MonadUnliftIO, UnliftIO (..), askUnliftIO)
 
 import Arbiter.Worker.Batch
+import Arbiter.Worker.BatchCallbacks (BatchCallbacks (..))
 import Arbiter.Worker.Config
 import Arbiter.Worker.Heartbeat.Guard (reclaimedReason)
 import Arbiter.Worker.Logger
@@ -98,7 +99,7 @@ poolEffects config statements consumeSpan = do
                 $ Ops.deleteCancelledJobs schemaName queue
                 $ Ops.HeldBy (workerId config) gone
           , effectRelease = \(UnliftIO runIn) delay released ->
-              runIn (Set.fromList . map Job.unJobId <$> maybe Arb.nackJobsBatch Arb.nackJobsBatchAfter delay released)
+              runIn (Set.fromList . map Job.unJobId <$> maybe Arb.releaseJobsBatchAfterLease Arb.releaseJobsBatchAfter delay released)
           , effectSpawn = \(UnliftIO runIn) job kids ->
               runIn $ withDbTransaction $ do
                 void $ Arb.spawnChildren job kids
@@ -198,8 +199,8 @@ batchCallbacks callbacks =
     , deadLetterAll = failAllAs PermanentFailure
     , cancelBranch = failAs BranchCancelFailure
     , cancelTree = failAs TreeCancelFailure
-    , releaseAfterLease = \job -> here (\ctx -> callbackNack callbacks ctx Nothing job)
-    , releaseAfter = \job delay -> here (\ctx -> callbackNack callbacks ctx (Just delay) job)
+    , releaseAfterLease = \job -> here (\ctx -> callbackRelease callbacks ctx Nothing job)
+    , releaseAfter = \job delay -> here (\ctx -> callbackRelease callbacks ctx (Just delay) job)
     , spawn = \job children -> here (\ctx -> callbackSpawn callbacks ctx job children)
     }
   where
@@ -337,7 +338,7 @@ handleJobFailure locks (errorMsg, failureKind) job
         RetryAfterFailure after -> pure after
         _ -> liftIO (Job.jobRetryDelay job)
       wrote "no longer available for retry" (Retrying delay)
-        <$> whenHeld 0 (Arb.updateJobForRetry delay errorMsg job)
+        <$> whenHeld 0 (Arb.retryJobAfter delay errorMsg job)
   where
     target = cancelTarget failureKind job
     whenHeld :: forall a. a -> m a -> m a

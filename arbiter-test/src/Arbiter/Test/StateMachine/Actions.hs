@@ -371,7 +371,7 @@ onJob env op jid = do
       OpSuspend -> HL.suspendJob @SMPayload (JobId jid)
       OpResume -> HL.resumeJob @SMPayload (JobId jid)
       OpPromote -> HL.promoteJob @SMPayload (JobId jid)
-      OpRetry backoff -> leased (HL.updateJobForRetry backoff "sm retry")
+      OpRetry backoff -> leased (HL.retryJobAfter backoff "sm retry")
       OpExtend -> leased (HL.setVisibilityTimeout 90)
       OpRelease -> leased (HL.setVisibilityTimeout 0)
       OpToDLQ -> fetched (HL.moveToDLQ "sm dlq")
@@ -449,7 +449,7 @@ isLeased job = do
 mkRetry :: forall sm. (ArbiterC sm) => Int64 -> NominalDiffTime -> sm ()
 mkRetry jid backoff =
   fetchJob @sm jid
-    >>= traverse_ (\job -> isLeased job >>= \live -> when live (void (HL.updateJobForRetry backoff "sm retry" job)))
+    >>= traverse_ (\job -> isLeased job >>= \live -> when live (void (HL.retryJobAfter backoff "sm retry" job)))
 
 -- ---------------------------------------------------------------------------
 -- Fixtures and engine helpers
@@ -711,7 +711,7 @@ claimAck
   , claimToDLQ
     :: forall sm. (ArbiterC sm) => sm ()
 claimAck = claimThen @sm (void . HL.ackJob)
-claimRetry = claimThen @sm (void . HL.updateJobForRetry 30 "conc retry")
+claimRetry = claimThen @sm (void . HL.retryJobAfter 30 "conc retry")
 claimCancel = claimThen @sm (void . HL.cancelJob @SMPayload . primaryKey)
 -- Force-cancel while still leased flags the job in place. It stays present and keeps blocking its group head.
 claimForceCancel = claimThen @sm (void . HL.forceCancelJob @SMPayload . primaryKey)

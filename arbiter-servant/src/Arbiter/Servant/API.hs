@@ -155,20 +155,20 @@ data JobsAPI payload result mode = JobsAPI
       :: mode
         :- Summary "Enqueue a job"
           :> Description
-               "A duplicate of an ignore or within dedup key returns the job that exists. A duplicate of a replace dedup key replaces the job in the queue."
+               "The outcome says what the server did. A duplicate of an ignore or within dedup key is skipped, and returns the job that exists. A duplicate of a replace dedup key replaces the job in the queue."
           :> Throws
                409
                "A replace dedup key matched a job that is in flight, flagged for cancel, under another parent, or has children."
           :> Throws 409 "An ignore dedup key matched a job that was deleted before the server could read it."
           :> Throws 409 "The window of a within dedup key is open, and its job is no longer in the queue."
           :> ReqBody '[JSON] (ApiJobWrite payload)
-          :> Post '[JSON] (JobResponse (JobRead payload))
+          :> Post '[JSON] (InsertResponse payload)
   -- ^ @POST \/queues\/:queue\/jobs@
   , insertJobsBatch
       :: mode
         :- Summary "Enqueue many jobs"
           :> Description
-               "Returns the jobs inserted or replaced. The response omits a job that an ignore or within dedup key skips, and a job that a replace dedup key cannot replace."
+               "Returns one result for each job, in the order of the request. A dedup key skips a job when another job or an open window holds the key. The result then has the id of that job or the end of that window. With neither, the holder was deleted before the server could read it, and another insert can succeed."
           :> "batch"
           :> ReqBody '[JSON] (BatchInsertRequest payload)
           :> Post '[JSON] (BatchInsertResponse payload)
@@ -192,7 +192,7 @@ data JobsAPI payload result mode = JobsAPI
       :: mode
         :- Summary "Cancel a job and interrupt its handlers"
           :> Description
-               "Deletes the jobs in the tree that are not in flight. A job in flight receives a cancel flag and cannot be claimed again. A worker pool stops its handler. An HTTP claimant with a live lease receives 409 on its next ack, nack or extend, until the reaper deletes the job. Then it receives 404. A claimant whose lease expired before the force-cancel receives 404."
+               "Deletes the jobs in the tree that are not in flight. A job in flight receives a cancel flag and cannot be claimed again. A worker pool stops its handler. An HTTP claimant with a live lease receives 409 on its next ack, release or extend, until the reaper deletes the job. Then it receives 404. A claimant whose lease expired before the force-cancel receives 404."
           :> Capture "id" Int64
           :> "force-cancel"
           :> PostNoContent
@@ -208,17 +208,17 @@ data JobsAPI payload result mode = JobsAPI
           :> ReqBody '[JSON] (AckRequest result)
           :> PostNoContent
   -- ^ @POST \/queues\/:queue\/jobs\/:id\/ack@
-  , nackClaimedJob
+  , releaseClaimedJob
       :: mode
         :- Summary "Return a held job"
           :> Description
                "Restores the attempt that the claim used. The job becomes claimable when its lease expires, or after retryAfterSeconds."
           :> Throws 409 LeaseRefusal
           :> Capture "id" Int64
-          :> "nack"
-          :> ReqBody '[JSON] NackRequest
+          :> "release"
+          :> ReqBody '[JSON] ReleaseRequest
           :> PostNoContent
-  -- ^ @POST \/queues\/:queue\/jobs\/:id\/nack@
+  -- ^ @POST \/queues\/:queue\/jobs\/:id\/release@
   , failClaimedJob
       :: mode
         :- Summary "Fail a held job"
@@ -452,7 +452,7 @@ data TableAPI payload result mode = TableAPI
       :: mode
         :- Summary "Claim jobs"
           :> Description
-               "Leases up to maxJobs visible jobs for leaseSeconds. Each job carries the claimSeq and claimedBy that ack, nack and extend need. The server does not renew the lease. A paused queue returns no jobs."
+               "Leases up to maxJobs visible jobs for leaseSeconds. Each job carries the claimSeq and claimedBy that ack, release and extend need. The server does not renew the lease. A paused queue returns no jobs."
           :> "claim"
           :> ReqBody '[JSON] ClaimRequest
           :> Post '[JSON] (ClaimResponse payload)

@@ -11,10 +11,12 @@ module Arbiter.Core.Operations.Results
   , ChildResultsRaw (..)
   , readChildResultsRaw
   , mergeRawChildResults
+  , encodeChildResults
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Monad (foldM, join)
-import Data.Aeson (Value)
+import Data.Aeson (FromJSON (..), ToJSON (..), ToJSONKey, Value, object, withObject, (.:), (.=))
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -149,4 +151,19 @@ mergeRawChildResults :: ChildResultsRaw -> Map Int64 (Either Text Value)
 mergeRawChildResults raw =
   Map.map Left (rawChildErrors raw)
     `Map.union` Map.map Right (rawResults raw)
-    `Map.union` foldMap decodeOrEmpty (rawSnapshot raw)
+    `Map.union` Map.map childOutcome (foldMap decodeOrEmpty (rawSnapshot raw))
+
+-- | A child's entry in a @parent_state@ snapshot: @{"result": value}@, or @{"error": message}@
+-- for a child in the DLQ.
+newtype ChildOutcome = ChildOutcome {childOutcome :: Either Text Value}
+
+instance ToJSON ChildOutcome where
+  toJSON (ChildOutcome outcome) = object [either ("error" .=) ("result" .=) outcome]
+
+instance FromJSON ChildOutcome where
+  parseJSON = withObject "ChildOutcome" $ \obj ->
+    ChildOutcome <$> (Left <$> obj .: "error" <|> Right <$> obj .: "result")
+
+-- | Encode merged child results as a @parent_state@ snapshot, which 'mergeRawChildResults' reads.
+encodeChildResults :: (ToJSONKey key) => Map key (Either Text Value) -> Value
+encodeChildResults = toJSON . Map.map ChildOutcome

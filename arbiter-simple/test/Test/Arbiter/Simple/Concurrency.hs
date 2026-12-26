@@ -12,8 +12,10 @@ import Arbiter.Test.Concurrency
   , drainAll
   , holViolations
   , installHolDetector
+  , isolationSpec
   , raceConditionSpec
   , removeHolDetector
+  , serializableByDefault
   )
 import Arbiter.Test.Fixtures (TestPayload (..))
 import Arbiter.Test.Poll (bumpRef)
@@ -68,6 +70,9 @@ spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createPoolOf concurrencyPoolSize connStr)
   sharedEnv <- runIO (createSimpleEnvWithPool (Proxy @SimpleConcurrencyTestRegistry) sharedPool testSchema)
+  strictPool <- runIO (createPoolOf 1 (serializableByDefault connStr))
+  strictEnv <- runIO (createSimpleEnvWithPool (Proxy @SimpleConcurrencyTestRegistry) strictPool testSchema)
+  isolationSpec (runSimpleDb strictEnv)
   around (\action -> withResource sharedPool (cleanupData testSchema testTable) >> action sharedEnv) $ do
     concurrencySpec @TestPayload TestMessage runSimpleDb
     raceConditionSpec @TestPayload TestMessage runSimpleDb

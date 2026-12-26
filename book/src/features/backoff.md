@@ -21,7 +21,7 @@ pure (Worker.RetryAfter 30 "busy")       -- wait 30 seconds
 pure (Worker.DeadLetter "no such user")  -- no wait, and the job's group continues
 
 -- transactionalWorkerConfig
-Arb.throwRetryableAfter 30 "busy"
+Arb.throwRetryAfter 30 "busy"
 
 -- Batched: a throw fails every job that is not settled, so fail one job with its callback
 Worker.retryAfter cbs job 30 "busy"

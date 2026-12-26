@@ -24,6 +24,7 @@ module Arbiter.Core.Operations
   , ChildResultsRaw (..)
   , readChildResultsRaw
   , mergeRawChildResults
+  , encodeChildResults
 
     -- * Claiming
   , claimNextVisibleJobs
@@ -38,6 +39,8 @@ module Arbiter.Core.Operations
   , hasClaimableWork
   , RejectedRow
   , deadLetterRejected
+  , Claimed (..)
+  , seedUnseededKeys
 
     -- * Row decoding
   , typedRow
@@ -67,7 +70,7 @@ module Arbiter.Core.Operations
   , reconcileConcurrencyCountsIfStale
   , reconcileAndPruneConcurrency
 
-    -- * Ack, nack and visibility
+    -- * Ack, release and visibility
   , ackJob
   , ackJobStoring
   , statementsAck
@@ -83,8 +86,8 @@ module Arbiter.Core.Operations
   , setVisibilityTimeoutBatch
   , VisibilityUpdateInfo (..)
   , updateJobForRetry
-  , nackJob
-  , nackJobsBatch
+  , releaseJob
+  , releaseJobsBatch
 
     -- * Parent and tree locks
   , lockJobsAndParents

@@ -12,9 +12,6 @@ module Arbiter.Core.RateLimit.Schema
   , arbiterRateLimitsTable
   , arbiterRateLimitsTableName
 
-    -- * SQL fragments
-  , bucketSeedInsert
-
     -- * DDL
   , createRateLimitPoliciesTableSQL
   , createRateLimitsTableSQL
@@ -157,8 +154,8 @@ createRateLimitBucketTriggerFunctionsSQL schemaName tableName =
 rateLimitBucketTriggerFunctionsVersion :: Int
 rateLimitBucketTriggerFunctionsVersion = 4
 
--- | The seed INSERT shared by the trigger functions and the claim's @rl_seed@ CTE,
--- parameterized over the source rows (aliased @n@) and key filter.
+-- | The seed INSERT of the trigger functions, parameterized over the source rows (aliased @n@)
+-- and key filter.
 bucketSeedInsert :: Text -> Text -> Text -> Text -> Text
 bucketSeedInsert buckets policies source match =
   let effMax = effectivePolicyCol "p" "max_tokens"

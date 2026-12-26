@@ -32,7 +32,7 @@ import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Health qualified as Health
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Dedup (isReplaceDuplicate)
-import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..), insertedJob)
+import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.Job.Types (JobStatus, QueuePayload, isRollup, kindsFor)
 import Arbiter.Core.Job.Types qualified as Job
@@ -98,7 +98,7 @@ import Data.Int (Int64)
 import Data.Kind (Type)
 import Data.List (genericLength)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Ord (clamp)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -114,7 +114,7 @@ import Network.Wai.Handler.Warp (Port, defaultSettings, runSettings, setPort)
 import Servant
 import Servant.Server.Generic (AsServerT)
 import System.Timeout (timeout)
-import UnliftIO.Exception (handleAny, tryAny)
+import UnliftIO.Exception (SomeException, handleAny, tryAny)
 
 import Arbiter.Servant.API
   ( ArbiterAPI
@@ -169,7 +169,7 @@ data ArbiterServerConfig m = ArbiterServerConfig
   -- ^ Where the server logs.
   -- Default: 'defaultLogConfig'.
   , deadLetterGates :: FailureGates
-  -- ^ Per-queue failure gates for dead-letter reports.
+  -- ^ Failure gates for the reports of dead-letter moves and bucket seeds, per queue.
   }
 
 -- | Run a statement on the backend.
@@ -329,7 +329,7 @@ jobsServer table config =
     , suspendJob = suspendJobHandler table config
     , resumeJob = resumeJobHandler table config
     , ackClaimedJob = ackClaimedJobHandler @result table config
-    , nackClaimedJob = nackClaimedJobHandler table config
+    , releaseClaimedJob = releaseClaimedJobHandler table config
     , failClaimedJob = failClaimedJobHandler table config
     , extendClaimedJob = extendClaimedJobHandler table config
     }
@@ -404,22 +404,22 @@ insertJobHandler
   => Text
   -> ArbiterServerConfig m
   -> ApiJobWrite payload
-  -> Handler (JobResponse (Job.JobRead payload))
+  -> Handler (InsertResponse payload)
 insertJobHandler tableName config (ApiJobWrite jobWrite) = do
   let schemaName = serverSchema config
   found <- runDb config $ withPublishSpan tableName [jobWrite] $ do
     result <- Ops.insertJob schemaName tableName jobWrite
     case result of
-      Inserted fresh -> pure (Right fresh)
-      Replaced fresh -> pure (Right fresh)
+      Inserted fresh -> pure (Right (InsertResponse JobInserted fresh))
+      Replaced fresh -> pure (Right (InsertResponse JobReplaced fresh))
       Skipped (HeldByJob holder)
         | isReplaceDuplicate (Job.dedupKey jobWrite) -> pure (Left blocked)
         | otherwise ->
-            maybe (Left vanished) Right
+            maybe (Left vanished) (Right . InsertResponse JobSkipped)
               <$> (Ops.getJobById schemaName tableName (Job.unJobId holder) >>= traverse Ops.typedRow)
       Skipped (HeldByWindow _) -> pure (Left windowOpen)
       Skipped HolderGone -> pure (Left vanished)
-  either throwError (\fresh -> pure JobResponse {job = fresh}) found
+  either throwError pure found
   where
     windowOpen = conflict "The window of the dedup key is open, and its job is no longer in the queue"
     vanished = conflict "Duplicate job was deleted before it could be read"
@@ -439,12 +439,11 @@ insertJobsBatchHandler tableName config (BatchInsertRequest apiWrites) = do
   let schemaName = serverSchema config
       writes = map unApiJobWrite apiWrites
 
-  inserted <-
-    fmap (mapMaybe insertedJob)
-      . runDb config
+  results <-
+    runDb config
       . withPublishSpan tableName writes
       $ Ops.insertJobsBatch schemaName tableName writes
-  pure $ BatchInsertResponse {inserted = inserted, insertedCount = length inserted}
+  pure $ BatchInsertResponse {results = map toBatchInsertResult results}
 
 -- | Fetch a job by id.
 getJobHandler
@@ -887,21 +886,20 @@ claimJobsHandler tableName config req = liftIO $ do
     if any Queues.paused mQueue
       then pure []
       else do
-        (jobs, rejected) <-
+        Ops.Claimed {claimedJobs = jobs, rejectedRows, unseededKeys} <-
           Ops.claimJobsCached
             (Ops.mkJobStatements @payload schemaName tableName Ops.singleJobBatchSize Ops.noStagedCapacities leaseSecs claimant)
             wanted
-        traverse_ deadLetter rejected
+        traverse_ deadLetter rejectedRows
+        -- A seed can wait for another transaction while the lease of a claimed job runs.
+        when (null jobs && not (null unseededKeys)) . void $
+          reported ("Seed rate-limit buckets for " <> tableName) (Ops.seedUnseededKeys unseededKeys)
         pure jobs
   pure ClaimResponse {jobs = claimed}
   where
-    deadLetter rejected =
-      tryReportedOn
-        (serverLogConfig config)
-        Error
-        (deadLetterGates config)
-        ("Dead-letter undecodable job in " <> tableName)
-        (Ops.deadLetterRejected rejected)
+    deadLetter = reported ("Dead-letter undecodable job in " <> tableName) . Ops.deadLetterRejected
+    reported :: Text -> m a -> m (Either SomeException a)
+    reported = tryReportedOn (serverLogConfig config) Error (deadLetterGates config)
 
 -- | Complete a job that the caller holds. Store an optional result in the
 -- parent rollup or archive entry, as worker @ackWith@ does.
@@ -919,19 +917,19 @@ ackClaimedJobHandler tableName config jobId req =
 
 -- | Restore the attempt used by a claim. The job becomes available when its
 -- lease expires, or after the delay in the request.
-nackClaimedJobHandler
+releaseClaimedJobHandler
   :: forall m
    . (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
-  -> NackRequest
+  -> ReleaseRequest
   -> Handler NoContent
-nackClaimedJobHandler tableName config jobId req =
-  withHeldJob tableName config jobId (nrLease req) $ \schemaName job ->
-    landed NoContent <$> Ops.nackJob schemaName tableName delay job
+releaseClaimedJobHandler tableName config jobId req =
+  withHeldJob tableName config jobId (rrLease req) $ \schemaName job ->
+    landed NoContent <$> Ops.releaseJob schemaName tableName delay job
   where
-    delay = realToFrac . clamp retryAfterSecondsRange <$> nrRetryAfter req
+    delay = realToFrac . clamp retryAfterSecondsRange <$> rrRetryAfter req
 
 -- | Record a held job's failure. Retry it, or move it to the DLQ when it is permanent
 -- or out of attempts.
@@ -1442,6 +1440,7 @@ updateRateLimitPolicyHandler config prefix upd@(RateLimitPolicyUpdate mMax mRefi
         | any (< 0) (join mMax) = Just "override max tokens must be >= 0"
         | any (< 0) (join mRefill) = Just "override refill amount must be >= 0"
         | any (<= 0) (join mInterval) = Just "override interval must be > 0"
+        | any (any isInfinite . join) [mMax, mRefill, mInterval] = Just "an override must be finite"
         | otherwise = Nothing
   traverse_ (throwError . badRequest) invalid
   -- An all-absent patch reads the view without rewriting the row.

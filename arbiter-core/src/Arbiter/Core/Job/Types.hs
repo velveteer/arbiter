@@ -124,14 +124,14 @@ import Data.Aeson
   , (.=)
   )
 import Data.Aeson.Encoding (Series)
-import Data.Aeson.Types (Pair)
+import Data.Aeson.Types (Pair, Parser)
 import Data.Bifunctor qualified as Bi
 import Data.ByteString.Lazy qualified as BL
 import Data.Int (Int32, Int64)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Time (NominalDiffTime, UTCTime)
+import Data.Time (NominalDiffTime, UTCTime, nominalDay)
 import GHC.Generics (Generic)
 import UnliftIO (MonadUnliftIO, withRunInIO)
 
@@ -168,6 +168,7 @@ import Arbiter.Core.Job.Types.Internal
   , primaryKey
   , priority
   , queueName
+  , retentionSeconds
   , storedBytes
   , suspended
   , traceContext
@@ -221,9 +222,9 @@ jobMaxAttempts job = fromMaybe defaultMaxAttempts (maxAttempts job)
 jobRetryDelay :: JobRead payload -> IO NominalDiffTime
 jobRetryDelay job = Backoff.retryDelay (fromMaybe defaultBackoff (backoff job)) (attempts job)
 
--- | 24h in seconds, a convenience value for 'setArchiveFor'.
-dayRetention :: Int32
-dayRetention = 86400
+-- | One day, a convenience value for 'setArchiveFor'.
+dayRetention :: NominalDiffTime
+dayRetention = nominalDay
 
 -- | A rollup finalizer is any job whose 'parentState' snapshot is present
 -- (an empty object from its insert or spawn, the merged child results before a DLQ move).
@@ -267,7 +268,7 @@ instance (FromJSON payload) => FromJSON (Job payload (JobId queue) Text UTCTime 
       <*> obj .: "suspended"
       <*> obj .:? "claimedBy"
       <*> obj .: "claimSeq"
-      <*> obj .:? "archiveForSeconds"
+      <*> (fmap fromIntegral <$> (obj .:? "archiveForSeconds" :: Parser (Maybe Int32)))
       <*> obj .:? "backoff"
       <*> (PayloadKeys <$> obj .:? "kind" <*> obj .:? "rateLimit" <*> obj .:? "concurrency")
 
@@ -306,7 +307,7 @@ jobReadFields job =
   , "suspended" .= suspended job
   , "claimedBy" .= claimedBy job
   , "claimSeq" .= claimSeq job
-  , "archiveForSeconds" .= archiveFor job
+  , "archiveForSeconds" .= fmap retentionSeconds (archiveFor job)
   , "backoff" .= backoff job
   , "kind" .= jobKind (payloadKeys job)
   , "rateLimit" .= jobRateLimitKey (payloadKeys job)
@@ -375,8 +376,9 @@ setMaxAttempts value job = job {maxAttempts = value}
 setTraceContext :: Maybe TraceContext -> JobWrite payload -> JobWrite payload
 setTraceContext value job = job {traceContext = value}
 
--- | Set the archive retention, in seconds.
-setArchiveFor :: Maybe Int32 -> JobWrite payload -> JobWrite payload
+-- | Set how long the archive keeps the completed job, rounded up to whole seconds. 'Nothing'
+-- and a retention that is not positive archive nothing.
+setArchiveFor :: Maybe NominalDiffTime -> JobWrite payload -> JobWrite payload
 setArchiveFor value job = job {archiveFor = value}
 
 -- | Set the retry backoff. 'Nothing' takes 'defaultBackoff'.

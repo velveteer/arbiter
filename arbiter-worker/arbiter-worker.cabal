@@ -57,6 +57,7 @@ library
     Arbiter.Worker.WorkQueue
 
   other-modules:
+    Arbiter.Worker.BatchCallbacks
     Arbiter.Worker.ChannelHandlers
     Arbiter.Worker.Cron.Scheduler
     Arbiter.Worker.Cron.Types

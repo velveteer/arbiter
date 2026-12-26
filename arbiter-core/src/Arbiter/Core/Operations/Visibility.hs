@@ -1,13 +1,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Lease extension, retry and nack.
+-- | Lease extension, retry and release.
 module Arbiter.Core.Operations.Visibility
   ( setVisibilityTimeout
   , VisibilityUpdateInfo (..)
   , setVisibilityTimeoutBatch
   , updateJobForRetry
-  , nackJob
-  , nackJobsBatch
+  , releaseJob
+  , releaseJobsBatch
   ) where
 
 import Data.Int (Int64)
@@ -111,11 +111,11 @@ updateJobForRetry schemaName tableName backoff errorMsg job =
         (claimSeq job)
     )
 
--- | Soft-nack a job. Hands back the attempt the claim consumed and records no failure.
+-- | Release a job. Hands back the attempt the claim consumed and records no failure.
 -- A delay parks the job for that long, rounded up to whole seconds. Without one, it
 -- is reprocessed once its lease lapses. Returns 0 for a job another worker holds, a
 -- suspended job, or a released claim.
-nackJob
+releaseJob
   :: forall m payload
    . (MonadArbiter m)
   => SchemaName
@@ -124,13 +124,13 @@ nackJob
   -- ^ Delay in seconds
   -> JobRead payload
   -> m Int64
-nackJob schemaName tableName delay job =
+releaseJob schemaName tableName delay job =
   MA.executeStatement
-    (Tmpl.nackJobSQL schemaName tableName (ceiling <$> delay) (unJobId (primaryKey job)) (claimSeq job) (attempts job))
+    (Tmpl.releaseJobSQL schemaName tableName (ceiling <$> delay) (unJobId (primaryKey job)) (claimSeq job) (attempts job))
 
--- | 'nackJob' over a batch in one statement, returning the ids nacked. Jobs another
+-- | 'releaseJob' over a batch in one statement, returning the ids released. Jobs another
 -- worker holds, suspended jobs and released claims are absent.
-nackJobsBatch
+releaseJobsBatch
   :: forall m payload
    . (MonadArbiter m)
   => SchemaName
@@ -139,10 +139,10 @@ nackJobsBatch
   -- ^ Delay in seconds
   -> [JobRead payload]
   -> m [Int64]
-nackJobsBatch _ _ _ [] = pure []
-nackJobsBatch schemaName tableName delay jobs =
+releaseJobsBatch _ _ _ [] = pure []
+releaseJobsBatch schemaName tableName delay jobs =
   MA.executeQuery
-    ( Tmpl.nackJobsBatchSQL
+    ( Tmpl.releaseJobsBatchSQL
         schemaName
         tableName
         (ceiling <$> delay)

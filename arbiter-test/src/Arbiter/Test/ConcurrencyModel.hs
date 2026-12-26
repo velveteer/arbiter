@@ -215,7 +215,7 @@ step run withConn schema (model, overrides, held) operation = do
       done (Map.insert prefix rest held)
     ORetry prefix count -> do
       let (toRetry, rest) = splitAt count (Map.findWithDefault [] prefix held)
-      evalIO (run (traverse_ (HL.updateJobForRetry 0 "model retry") toRetry))
+      evalIO (run (traverse_ (HL.retryJobAfter 0 "model retry") toRetry))
       done (Map.insert prefix rest held)
     OOverride prefix newLimit -> do
       let update = ConcurrencyPolicyUpdate {patchLimit = Just (fromIntegral <$> newLimit)}
@@ -306,7 +306,7 @@ prop_groupedDrain run withConn schema = withTests 40 $ property $ do
       round_ =
         run
           ( do
-              claimed <- fst <$> Ops.claimJobsBatchedCached statements maxBatches
+              claimed <- Ops.claimedJobs <$> Ops.claimJobsBatchedCached statements maxBatches
               let got = concatMap NE.toList (claimed :: [NE.NonEmpty (JobRead CLPayload)])
               traverse_ HL.ackJob got
               pure (length got)

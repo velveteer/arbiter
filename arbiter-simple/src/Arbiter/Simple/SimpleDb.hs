@@ -117,6 +117,7 @@ runSimpleDb :: SimpleEnv registry -> SimpleDb registry m a -> m a
 runSimpleDb env = runDb env . unSimpleDb
 
 -- | Run a 'SimpleDb' action on one connection pinned as the caller's open transaction.
+-- The transaction must be @READ COMMITTED@, the PostgreSQL default.
 --
 -- @
 -- import Arbiter.Core qualified as Arb

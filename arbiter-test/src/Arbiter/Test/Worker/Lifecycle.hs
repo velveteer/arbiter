@@ -10,7 +10,7 @@ module Arbiter.Test.Worker.Lifecycle
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Codec (Col (..), pval)
 import Arbiter.Core.CronSchedule qualified as CS
-import Arbiter.Core.Exceptions (throwBranchCancel, throwRetryable, throwTreeCancel)
+import Arbiter.Core.Exceptions (throwCancelBranch, throwCancelTree, throwRetry)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
@@ -244,7 +244,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         let handler :: JobRead payload -> m ()
             handler job = do
               recordOp schema (jobKey job)
-              throwRetryable "Simulated failure"
+              throwRetry "Simulated failure"
 
         void
           $ runM env
@@ -290,7 +290,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               recordOp schema (jobKey job)
               -- Manual commit violates the worker transaction boundary.
               runCommand "COMMIT"
-              throwRetryable "Simulated failure after commit"
+              throwRetry "Simulated failure after commit"
 
         void
           $ runM env
@@ -620,7 +620,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               let stolen = filter ((== mkSimple "tc-stolen") . payload) (toList jobs)
               liftIO $ traverse_ (reclaimJob connStr schema table . jobKey) stolen
               ackAll cbs stolen
-              throwTreeCancel "cancel the batch's trees"
+              throwCancelTree "cancel the batch's trees"
         let jobs =
               [ setGroupKey (Just "tc") $ defaultJob (mkSimple "tc-other")
               , setGroupKey (Just "tc") $ defaultJob (mkSimple "tc-stolen")
@@ -861,7 +861,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               | payload job == mkSimple "dlq-reducer" = do
                   attempt <- liftIO $ atomicModifyIORef' attemptRef $ \count -> (count + 1, count + 1)
                   if attempt == 1
-                    then throwRetryable "Intentional failure on first attempt"
+                    then throwRetry "Intentional failure on first attempt"
                     else do
                       (merged, _dlq) <- mergedChildResults job
                       liftIO $ atomicModifyIORef' finalResultRef $ \_ -> (fromMaybe [] merged, ())
@@ -914,11 +914,11 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
         let handler job
               | payload job == mkSimple "recover-child-ok" = pure (Just ["alpha"])
-              | payload job == mkSimple "recover-child-fail" = throwRetryable "Permanent child failure"
+              | payload job == mkSimple "recover-child-fail" = throwRetry "Permanent child failure"
               | payload job == mkSimple "recover-reducer" = do
                   attempt <- liftIO $ atomicModifyIORef' attemptRef $ \count -> (count + 1, count + 1)
                   if attempt == 1
-                    then throwRetryable "Reducer fails first time"
+                    then throwRetry "Reducer fails first time"
                     else do
                       (merged, _dlq) <- mergedChildResults job
                       liftIO $ atomicModifyIORef' finalResultRef $ \_ -> (fromMaybe [] merged, ())
@@ -1630,7 +1630,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                 else do
                   Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "branch-lock-order"))
                   pure (primaryKey job, primaryKey job)
-            let handler _jobs _callbacks = throwBranchCancel "cancel branch"
+            let handler _jobs _callbacks = throwCancelBranch "cancel branch"
             base :: WorkerConfig m payload <- batchedWorkerConfig 1 1 handler
             let config = base {pollInterval = 0.05, logConfig = silentLogConfig}
             withConn connStr $ \conn -> do
@@ -1670,9 +1670,9 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                   result `shouldSatisfy` isRight
                   waitUntil 5_000 $ isNothing <$> runM env (HL.getJobById @payload jid)
 
-      it "deletes a nacked job outright on force-cancel" $ \env -> do
-        -- A nack releases the claim, so the force-cancel deletes the row outright.
-        nackedRef <- newIORef False
+      it "deletes a released job outright on force-cancel" $ \env -> do
+        -- A release clears the claim, so the force-cancel deletes the row outright.
+        releasedRef <- newIORef False
         let jobs =
               [ setGroupKey (Just "fcn") $ defaultJob (mkSimple "fcn-1")
               , setGroupKey (Just "fcn") $ defaultJob (mkSimple "fcn-2")
@@ -1681,14 +1681,14 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         let firstId = primaryKey (head inserted)
             batchHandler batch cbs = do
               traverse_ (\job -> when (primaryKey job == firstId) (releaseAfterLease cbs job)) batch
-              liftIO $ writeIORef nackedRef True
+              liftIO $ writeIORef releasedRef True
               liftIO $ threadDelay stuckHandlerMicros
 
         baseConfig :: WorkerConfig m payload <- batchedWorkerConfig 1 10 batchHandler
         let config = baseConfig {pollInterval = 0.1, jobHeartbeatInterval = 0.3, visibilityTimeout = 60}
 
         withLinkedAsync (runM env $ runWorkerPool config) $ \_ -> do
-          waitUntil 5_000 $ readIORef nackedRef
+          waitUntil 5_000 $ readIORef releasedRef
 
           runM env (Ops.forceCancelJob schema table (unJobId firstId)) `shouldReturn` 1
 
@@ -1699,8 +1699,8 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           dlqJobs <- runM env (Admin.listDLQJobs 10 0) :: IO [DLQ.DLQJob payload]
           dlqJobs `shouldBe` []
 
-      it "refuses a stale worker's ack after a reclaim and nack restored attempts" $ \env -> do
-        -- A nack restores the attempt it consumed. The attempts value repeats across claims.
+      it "refuses a stale worker's ack after a reclaim and release restored attempts" $ \env -> do
+        -- A release restores the attempt it consumed. The attempts value repeats across claims.
         staleWorker <- UUID.nextRandom
         holdingWorker <- UUID.nextRandom
         Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "aba"))
@@ -1712,9 +1712,9 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
         [held] <- runM env (HL.claimNextVisibleJobsAs 1 60 holdingWorker) :: IO [JobRead payload]
         primaryKey held `shouldBe` jid
-        runM env (HL.nackJob held) `shouldReturn` 1
+        runM env (HL.releaseJobAfterLease held) `shouldReturn` 1
 
-        -- The nack put attempts back to what the stale worker recorded. An
+        -- The release put attempts back to what the stale worker recorded. An
         -- attempts-keyed predicate would match here.
         reread <- runM env $ HL.getJobById @payload jid
         fmap attempts reread `shouldBe` Just (attempts stale)
@@ -1722,7 +1722,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         -- Every finalize the stale worker can still issue matches no row.
         runM env (HL.setVisibilityTimeoutBatch 60 [stale])
           `shouldReturn` [HL.JobReclaimed jid (claimSeq stale) (claimSeq held)]
-        runM env (HL.nackJob stale) `shouldReturn` 0
+        runM env (HL.releaseJobAfterLease stale) `shouldReturn` 0
         runM env (HL.ackJob stale) `shouldReturn` 0
         runM env (HL.getJobById @payload jid) >>= (`shouldSatisfy` isJust)
 

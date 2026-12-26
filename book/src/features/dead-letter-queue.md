@@ -4,7 +4,7 @@
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Job.DLQ qualified as DLQ
 
--- A job lands here after its last attempt, a DeadLetter or a throwPermanent. Log what failed.
+-- A job lands here after its last attempt, a DeadLetter or a throwDeadLetter. Log what failed.
 entries <- Admin.listDLQJobs @OrderPayload 50 0  -- limit, offset
 for_ entries $ \entry -> do
   let job = DLQ.jobSnapshot entry

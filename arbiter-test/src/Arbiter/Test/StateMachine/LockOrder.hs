@@ -129,8 +129,8 @@ lockOrderSpec run schema table withConn reset = do
       table
       withConn
       reset
-  it "a batch nack locks its rows descending" $
-    withinSecs 30 (descendingSettleLockOrder @sm (void . HL.nackJobsBatch) run schema table withConn reset)
+  it "a batch release locks its rows descending" $
+    withinSecs 30 (descendingSettleLockOrder @sm (void . HL.releaseJobsBatchAfterLease) run schema table withConn reset)
   it "a batch ack locks its rows descending" $
     withinSecs 30 (descendingSettleLockOrder @sm (void . HL.ackJobsBatch) run schema table withConn reset)
   it "a batch dead-letter move locks its rows descending" $
@@ -807,7 +807,7 @@ claimLockOrder size lockCase run schema table withConn reset = do
     waitingClaim =
       let gates = ClaimAdmission {admitRateLimited = True, admitConcurrent = True}
           claim = claimJobsBatchedSQL schema table gates size 2 60 UUID.nil
-          decode = jobRowCodec table :: MA.RowCodec (Job.StoredJob SMPayload)
+          decode = jobRowCodec table <* col "unseeded" CBool :: MA.RowCodec (Job.StoredJob SMPayload)
        in map primaryKey <$> MA.executeQuery (rows decode (waitingOnLocks claim))
 
 -- | The jobs that each claim of 'claimsSideBySide' and 'claimAfterWrite' asks for.

@@ -60,7 +60,7 @@ import Arbiter.Servant.Types.Internal
   , ClaimRequest (..)
   , ExtendRequest (..)
   , FailRequest (..)
-  , NackRequest (..)
+  , ReleaseRequest (..)
   )
 import Control.Applicative ((<|>))
 import Data.Aeson (ToJSON (..), Value (Null))
@@ -361,7 +361,7 @@ apiDescription :: Text
 apiDescription =
   "The Arbiter job queue over HTTP. Each registered queue has its own section, and a \
   \service in any language can use all three sides of it: enqueue jobs, run them by \
-  \claiming a lease and acking, nacking or extending it, and operate the queue itself. \
+  \claiming a lease and acking, releasing or extending it, and operate the queue itself. \
   \The schema-wide sections cover queues, cron, workers, rate limits, concurrency, \
   \maintenance, events and health.\n\nThe document is derived from the server's own route \
   \types. Every payload and result below is the queue's real schema. The server ships \
@@ -610,7 +610,7 @@ jobFields =
     <*> prop @Bool "suspended"
     <*> opt @UUID "claimedBy"
     <*> prop @Int64 "claimSeq"
-    <*> opt @Int32 "archiveForSeconds"
+    <*> (fmap fromIntegral <$> opt @Int32 "archiveForSeconds")
     <*> opt @RetryBackoff "backoff"
     <*> ( PayloadKeys
             <$> opt @Text "kind"
@@ -666,10 +666,10 @@ instance (ToSchema payload) => ToSchema (Archive.ArchiveJob payload) where
         <*> prop @(JobRead payload) "jobSnapshot"
         <*> opt @Value "result"
 
-instance ToSchema NackRequest where
+instance ToSchema ReleaseRequest where
   declareNamedSchema _ =
-    objectSchema "NackRequest" leaseRequired $
-      NackRequest <$> leaseFields <*> optWithin retryAfterSecondsRange Nothing (opt @Double "retryAfterSeconds")
+    objectSchema "ReleaseRequest" leaseRequired $
+      ReleaseRequest <$> leaseFields <*> optWithin retryAfterSecondsRange Nothing (opt @Double "retryAfterSeconds")
 
 -- | Ack request with an optional queue result.
 instance (ToSchema result) => ToSchema (AckRequest result) where
@@ -937,6 +937,25 @@ instance (ToSchema payload) => ToSchema (JobResponse (ApiJobWithStatus payload))
 
 instance (ToSchema payload) => ToSchema (BatchInsertRequest payload) where
   declareNamedSchema = carrying @payload . renamed "BatchInsertRequest"
+
+instance ToSchema InsertOutcome where
+  declareNamedSchema = pure . NamedSchema (Just "InsertOutcome") . enumSchema insertOutcomeToText
+
+instance (ToSchema payload) => ToSchema (InsertResponse payload) where
+  declareNamedSchema _ =
+    carrying @payload
+      $ closedSchema "InsertResponse"
+      $ InsertResponse @payload <$> prop @InsertOutcome "outcome" <*> prop @(JobRead payload) "job"
+
+instance (ToSchema payload) => ToSchema (BatchInsertResult payload) where
+  declareNamedSchema _ =
+    carrying @payload
+      $ closedSchema "BatchInsertResult"
+      $ BatchInsertResult @payload
+        <$> prop @InsertOutcome "outcome"
+        <*> opt @(JobRead payload) "job"
+        <*> (fmap JobId <$> opt @Int64 "holderId")
+        <*> opt @UTCTime "windowEnds"
 
 instance (ToSchema payload) => ToSchema (BatchInsertResponse payload) where
   declareNamedSchema = carrying @payload . renamed "BatchInsertResponse"

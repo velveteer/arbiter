@@ -83,13 +83,14 @@ hasqlExecuteStatement query = withConn $ \conn ->
 runStatement :: Hasql.Connection -> S.Statement () r -> IO r
 runStatement conn stmt = Hasql.use conn (Session.statement () stmt) >>= orThrowHasql
 
--- | Transaction bracket. Nests via savepoints.
+-- | Transaction bracket at @READ COMMITTED@, whatever the session's default. Nests via
+-- savepoints.
 hasqlWithDbTransaction :: (HasPoolState Hasql.Connection m, MonadUnliftIO m) => m a -> m a
 hasqlWithDbTransaction = withSavepointTransaction runSQL beginCommitOrRollback
 
 beginCommitOrRollback :: Hasql.Connection -> IO a -> IO a
 beginCommitOrRollback conn action = mask $ \restore -> do
-  runSQL conn "BEGIN"
+  runSQL conn "BEGIN ISOLATION LEVEL READ COMMITTED"
   result <- restore action `onException` rollbackSafely
   runSQL conn "COMMIT"
   pure result

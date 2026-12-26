@@ -7,6 +7,7 @@ module Arbiter.Core.Sql.Claim.Admission
   ( gateCtes
   , admittedCtes
   , rateSpendCtes
+  , unseededRows
   , clampedCost
   ) where
 
@@ -15,11 +16,10 @@ import Data.Text qualified as T
 import NeatInterpolation (text)
 
 import Arbiter.Core.Admission (effectivePolicyCol)
-import Arbiter.Core.RateLimit.Schema (bucketSeedInsert)
 import Arbiter.Core.Sql.Claim.Shape (ClaimAdmission (..), ClaimShape (..), isGated)
 import Arbiter.Core.Sql.Cte (Cte, cte, materialized)
 import Arbiter.Core.Sql.Query (mwhen)
-import Arbiter.Core.Sql.RateLimit (defaultThrottleWaitSeconds, refilledExpr)
+import Arbiter.Core.Sql.RateLimit (defaultThrottleWaitSeconds, refillTimeExpr, refilledExpr)
 import Arbiter.Core.SqlLiterals (doubleLiteral)
 
 -- * Gates
@@ -121,15 +121,11 @@ concurrencyGate ClaimShape {admission, keyCounts, concPolicies}
 -- | Admits a row while its bucket holds enough tokens for its cost. A row with no key, or
 -- with a key under no policy, needs no tokens.
 rateLimitGate :: ClaimShape -> Gate
-rateLimitGate shape@ClaimShape {admission, buckets, ratePolicies}
+rateLimitGate shape@ClaimShape {admission, ratePolicies}
   | not (admitRateLimited admission) = openGate "0::float8" "'0'::jsonb"
   | otherwise =
       Gate
-        { -- Seed a bucket for each candidate key without one. This claim does not see it.
-          gateSetup =
-            [ cte "rl_seed" (bucketSeedInsert buckets ratePolicies "locked n" "n.rate_limit_key IS NOT NULL")
-            , materialized "buckets_locked" (lockedBuckets shape)
-            ]
+        { gateSetup = [materialized "buckets_locked" (lockedBuckets shape)]
         , gateColumns =
             [text|,
               (bucket.rate_limit_key IS NOT NULL) AS bucket_held,
@@ -178,6 +174,17 @@ lockedBuckets ClaimShape {admission, buckets, ratePolicies} =
         ORDER BY stored_bucket.rate_limit_key ASC
         FOR UPDATE OF stored_bucket SKIP LOCKED
       |]
+
+-- | The ids of the judged rows whose key has a policy but no bucket. The claim refuses them and
+-- does not create the bucket. That insert waits for an open transaction that inserted the same
+-- key, and the claim holds locks that the transaction can wait for.
+unseededRows :: ClaimShape -> Text
+unseededRows ClaimShape {buckets} =
+  [text|
+    SELECT judged.id FROM judged
+    WHERE NOT judged.bucket_held AND NOT judged.rl_unpoliced
+      AND NOT EXISTS (SELECT 1 FROM ${buckets} bucket WHERE bucket.rate_limit_key = judged.rate_limit_key)
+  |]
 
 -- | The cost of the job row @alias@, floored at 0 and capped at @maxExpr@.
 clampedCost :: Text -> Text -> Text
@@ -346,7 +353,7 @@ rateSpendCtes ClaimShape {admission, buckets} =
         "rl_spent"
         [text|
           UPDATE ${buckets} stored_bucket
-          SET tokens = spend.available - spend.admitted_cost, last_refill = NOW()
+          SET tokens = spend.available - spend.admitted_cost, last_refill = ${refillTime}
           FROM rl_spend_agg spend
           WHERE stored_bucket.rate_limit_key = spend.rate_limit_key AND spend.admitted_cost > 0
           RETURNING stored_bucket.rate_limit_key
@@ -377,6 +384,7 @@ rateSpendCtes ClaimShape {admission, buckets} =
     jitterShare = doubleLiteral deferJitterShare
     maxJitter = doubleLiteral maxDeferJitterSeconds
     fallback = doubleLiteral defaultThrottleWaitSeconds
+    refillTime = refillTimeExpr "stored_bucket"
     -- A stale-leased job on a count row this claim does not hold stays visible for a
     -- later cycle.
     countRowHeld =

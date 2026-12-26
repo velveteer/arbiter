@@ -11,12 +11,13 @@ module Arbiter.Servant.Types.Internal
   , JobLease (..)
   , AckRequest (..)
   , toAckRequest
-  , NackRequest (..)
-  , toNackRequest
+  , ReleaseRequest (..)
+  , toReleaseRequest
   , ExtendRequest (..)
   , toExtendRequest
   , FailRequest (..)
   , toFailRequest
+  , finite
   ) where
 
 import Data.Aeson
@@ -30,7 +31,7 @@ import Data.Aeson
   , (.:?)
   , (.=)
   )
-import Data.Aeson.Types (Pair)
+import Data.Aeson.Types (Pair, Parser)
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.UUID.Types (UUID)
@@ -88,25 +89,31 @@ instance (ToJSON result) => ToJSON (AckRequest result) where
   toJSON req = object (jobLeasePairs (arLease req) <> foldMap (\stored -> ["result" .= stored]) (arResult req))
 
 -- | A lease and an optional delay before the job is claimable again.
-data NackRequest = NackRequest
-  { nrLease :: JobLease
+data ReleaseRequest = ReleaseRequest
+  { rrLease :: JobLease
   -- ^ The lease. Its fields are flattened into the object.
-  , nrRetryAfter :: Maybe Double
+  , rrRetryAfter :: Maybe Double
   -- ^ Delay in seconds, in place of the lease's end. Clamped to 'Arbiter.Servant.Types.retryAfterSecondsRange'.
   }
   deriving stock (Eq, Show)
 
 -- | Give the job back. It is claimable when its lease ends.
-toNackRequest :: JobLease -> NackRequest
-toNackRequest lease = NackRequest {nrLease = lease, nrRetryAfter = Nothing}
+toReleaseRequest :: JobLease -> ReleaseRequest
+toReleaseRequest lease = ReleaseRequest {rrLease = lease, rrRetryAfter = Nothing}
 
-instance FromJSON NackRequest where
-  parseJSON = withObject "NackRequest" $ \obj ->
-    NackRequest <$> parseJSON (Object obj) <*> obj .:? "retryAfterSeconds"
+instance FromJSON ReleaseRequest where
+  parseJSON = withObject "ReleaseRequest" $ \obj ->
+    ReleaseRequest <$> parseJSON (Object obj) <*> obj .:? "retryAfterSeconds"
 
-instance ToJSON NackRequest where
+instance ToJSON ReleaseRequest where
   toJSON req =
-    object (jobLeasePairs (nrLease req) <> foldMap (\delay -> ["retryAfterSeconds" .= delay]) (nrRetryAfter req))
+    object (jobLeasePairs (rrLease req) <> foldMap (\delay -> ["retryAfterSeconds" .= delay]) (rrRetryAfter req))
+
+-- | A number that is not infinite or NaN. Aeson reads @null@ as NaN for a required 'Double'.
+finite :: String -> Double -> Parser Double
+finite name value
+  | isNaN value || isInfinite value = fail (name <> " must be a finite number")
+  | otherwise = pure value
 
 -- | A lease plus the window to hide the job for, counted from now.
 data ExtendRequest = ExtendRequest
@@ -123,7 +130,7 @@ toExtendRequest lease seconds = ExtendRequest {erLease = lease, erSeconds = seco
 
 instance FromJSON ExtendRequest where
   parseJSON = withObject "ExtendRequest" $ \obj ->
-    ExtendRequest <$> parseJSON (Object obj) <*> obj .: "leaseSeconds"
+    ExtendRequest <$> parseJSON (Object obj) <*> (obj .: "leaseSeconds" >>= finite "leaseSeconds")
 
 instance ToJSON ExtendRequest where
   toJSON req = object (jobLeasePairs (erLease req) <> ["leaseSeconds" .= erSeconds req])

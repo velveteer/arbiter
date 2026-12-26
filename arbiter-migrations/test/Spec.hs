@@ -584,6 +584,35 @@ migrationLockTests connStr =
           stubGroupsInsert conn "arbiter-trigger-functions:v0"
           migrate defaultMigrationConfig >>= shouldMigrate
           groupsInsertBody conn >>= assertBool "expected the current function body" . T.isInfixOf "group_key"
+    , testCase "names an edited migration and applies nothing" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          void . PG.execute_ conn . sql $
+            "DELETE FROM " <> lockSchema <> ".schema_migrations WHERE filename = 'lock_probe_jobs-create-table'"
+          void . PG.execute_ conn . sql $
+            "UPDATE "
+              <> lockSchema
+              <> ".schema_migrations SET checksum = 'edited' WHERE filename = 'lock_probe_jobs-add-kind-column'"
+          migrate defaultMigrationConfig
+            >>= shouldRefuse "This run applied nothing. Checksum mismatch: lock_probe_jobs-add-kind-column"
+          reapplied <-
+            PG.query_ conn . sql $
+              "SELECT filename FROM " <> lockSchema <> ".schema_migrations WHERE filename = 'lock_probe_jobs-create-table'"
+              :: IO [PG.Only Text]
+          reapplied @?= []
+    , testCase "returns a failed statement as a MigrationError" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          void . PG.execute_ conn . sql $ "CREATE SCHEMA " <> lockSchema
+          void . PG.execute_ conn . sql $ "CREATE VIEW " <> lockSchema <> ".lock_probe_jobs AS SELECT 1 AS id"
+          migrate defaultMigrationConfig >>= shouldRefuse "dedup_key"
+    , testCase "returns a refused connection as a MigrationError" $
+        runMigrationsTrackedForTables
+          "host=localhost port=1"
+          lockSchema
+          [("lock_probe_jobs", allTableAdmission)]
+          defaultMigrationConfig
+          noRegistrySeeds
+          >>= shouldRefuse "connection"
     , testCase "keeps a newer trigger function" $
         withFreshSchema connStr lockSchema $ \conn -> do
           migrate defaultMigrationConfig >>= shouldMigrate

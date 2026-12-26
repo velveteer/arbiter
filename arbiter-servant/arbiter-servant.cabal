@@ -5,7 +5,7 @@ synopsis:        Servant REST API for Arbiter
 description:
   REST API for Arbiter, a PostgreSQL job queue for Haskell.
 
-  Serves a typed queue registry over HTTP. Remote consumers claim, ack, nack,
+  Serves a typed queue registry over HTTP. Remote consumers claim, ack, release,
   and extend jobs. A Server-Sent Events stream sends live updates. Ships no
   authentication of its own. It exposes a WAI @Application@. Wrap it in your own
   middleware or put it behind a gateway.

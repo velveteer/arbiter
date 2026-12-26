@@ -14,6 +14,11 @@ module Arbiter.Servant.Types
   , DLQRetentionRequest (..)
   , BatchInsertRequest (..)
   , BatchInsertResponse (..)
+  , BatchInsertResult (..)
+  , toBatchInsertResult
+  , InsertResponse (..)
+  , InsertOutcome (..)
+  , insertOutcomeToText
 
     -- * DLQ and archive
   , PayloadEdit (..)
@@ -46,8 +51,8 @@ module Arbiter.Servant.Types
   , JobLease (..)
   , AckRequest (arLease, arResult)
   , toAckRequest
-  , NackRequest (nrLease, nrRetryAfter)
-  , toNackRequest
+  , ReleaseRequest (rrLease, rrRetryAfter)
+  , toReleaseRequest
   , ExtendRequest (erLease, erSeconds)
   , toExtendRequest
   , ExtendResponse (..)
@@ -125,8 +130,10 @@ import Arbiter.Core.Enum (enumFromText)
 import Arbiter.Core.Health (PgDbHealth (..))
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
+import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Types (JobId, JobRead, JobStatus, JobWrite, Stored, StoredJob, jobReadPairs, jobReadSeries)
 import Arbiter.Core.Job.Types qualified as Arb
+import Arbiter.Core.Job.Types.Internal (retentionSeconds)
 import Arbiter.Core.Operations (GroupSummary (..), QueueOverview (..), QueueStats (..))
 import Arbiter.Core.Queues (QueueRow (..))
 import Arbiter.Core.RateLimit.Stats
@@ -198,7 +205,7 @@ instance (ToJSON payload) => ToJSON (ApiJobWrite payload) where
       , "notVisibleUntil" .= Arb.notVisibleUntil job
       , "dedupKey" .= Arb.dedupKey job
       , "maxAttempts" .= Arb.maxAttempts job
-      , "archiveForSeconds" .= Arb.archiveFor job
+      , "archiveForSeconds" .= fmap retentionSeconds (Arb.archiveFor job)
       , "backoff" .= Arb.backoff job
       ]
 
@@ -228,13 +235,13 @@ mkApiJobWrite
   -> Maybe Int32
   -- ^ Max attempts
   -> Maybe Int32
-  -- ^ Archive retention
+  -- ^ Archive retention in seconds
   -> Maybe RetryBackoff
   -> ApiJobWrite payload
 mkApiJobWrite payload group priority visibleAt dedup attempts retention backoff =
   ApiJobWrite
     . Arb.setBackoff backoff
-    . Arb.setArchiveFor retention
+    . Arb.setArchiveFor (fromIntegral <$> retention)
     . Arb.setMaxAttempts attempts
     . Arb.setDedupKey dedup
     . Arb.setNotVisibleUntil visibleAt
@@ -451,7 +458,8 @@ newtype DLQRetentionRequest = DLQRetentionRequest
   deriving stock (Eq, Show)
 
 instance FromJSON DLQRetentionRequest where
-  parseJSON = withObject "DLQRetentionRequest" $ \obj -> DLQRetentionRequest <$> obj .: "dlqRetentionSeconds"
+  parseJSON = withObject "DLQRetentionRequest" $ \obj ->
+    DLQRetentionRequest <$> (obj .: "dlqRetentionSeconds" >>= traverse (finite "dlqRetentionSeconds"))
 
 instance ToJSON DLQRetentionRequest where
   toJSON request = object ["dlqRetentionSeconds" .= dlqRetentionSeconds request]
@@ -463,7 +471,7 @@ newtype AddTokensRequest = AddTokensRequest
   deriving stock (Eq, Show)
 
 instance FromJSON AddTokensRequest where
-  parseJSON = withObject "AddTokensRequest" $ \obj -> AddTokensRequest <$> obj .: "tokens"
+  parseJSON = withObject "AddTokensRequest" $ \obj -> AddTokensRequest <$> (obj .: "tokens" >>= finite "tokens")
 
 instance ToJSON AddTokensRequest where
   toJSON request = object ["tokens" .= addedTokens request]
@@ -526,10 +534,86 @@ newtype BatchInsertRequest payload = BatchInsertRequest
   deriving stock (Eq, Generic, Show)
   deriving (FromJSON, ToJSON) via Generically (BatchInsertRequest payload)
 
+-- | What an insert did with a job.
+data InsertOutcome
+  = -- | The job is new in the queue.
+    JobInserted
+  | -- | The job took the place of the queued job with its replace dedup key.
+    JobReplaced
+  | -- | The dedup key refused the job.
+    JobSkipped
+  deriving stock (Bounded, Enum, Eq, Show)
+
+-- | An insert outcome's wire name.
+insertOutcomeToText :: InsertOutcome -> Text
+insertOutcomeToText = \case
+  JobInserted -> "inserted"
+  JobReplaced -> "replaced"
+  JobSkipped -> "skipped"
+
+instance ToJSON InsertOutcome where
+  toJSON = toJSON . insertOutcomeToText
+
+instance FromJSON InsertOutcome where
+  parseJSON =
+    withText "InsertOutcome" $
+      either (fail . unpack) pure . enumFromText "insert outcome" insertOutcomeToText
+
+-- | Response body for a job insert.
+data InsertResponse payload = InsertResponse
+  { irOutcome :: InsertOutcome
+  , irJob :: JobRead payload
+  -- ^ The job in the queue. A skipped insert gives the job that holds the dedup key.
+  }
+  deriving stock (Eq, Show)
+
+instance (ToJSON payload) => ToJSON (InsertResponse payload) where
+  toJSON response = object ["outcome" .= irOutcome response, "job" .= irJob response]
+
+instance (FromJSON payload) => FromJSON (InsertResponse payload) where
+  parseJSON = withObject "InsertResponse" $ \obj -> InsertResponse <$> obj .: "outcome" <*> obj .: "job"
+
+-- | The outcome of one job of a batch insert.
+data BatchInsertResult payload = BatchInsertResult
+  { birOutcome :: InsertOutcome
+  , birJob :: Maybe (JobRead payload)
+  -- ^ The job an insert or a replace wrote.
+  , birHolderId :: Maybe (JobId payload)
+  -- ^ The job that holds the dedup key of a skipped job.
+  , birWindowEnds :: Maybe UTCTime
+  -- ^ When the window of a skipped job's within dedup key ends, if no queued job holds the key.
+  }
+  deriving stock (Eq, Show)
+
+-- | One result of a batch insert, as the REST API reports it. A skipped job with no holder and
+-- no window lost its key's holder before the server could read it.
+toBatchInsertResult :: InsertResult payload -> BatchInsertResult payload
+toBatchInsertResult = \case
+  Inserted fresh -> none {birOutcome = JobInserted, birJob = Just fresh}
+  Replaced fresh -> none {birOutcome = JobReplaced, birJob = Just fresh}
+  Skipped (HeldByJob holder) -> none {birHolderId = Just holder}
+  Skipped (HeldByWindow ends) -> none {birWindowEnds = Just ends}
+  Skipped HolderGone -> none
+  where
+    none = BatchInsertResult {birOutcome = JobSkipped, birJob = Nothing, birHolderId = Nothing, birWindowEnds = Nothing}
+
+instance (ToJSON payload) => ToJSON (BatchInsertResult payload) where
+  toJSON result =
+    object
+      [ "outcome" .= birOutcome result
+      , "job" .= birJob result
+      , "holderId" .= birHolderId result
+      , "windowEnds" .= birWindowEnds result
+      ]
+
+instance (FromJSON payload) => FromJSON (BatchInsertResult payload) where
+  parseJSON = withObject "BatchInsertResult" $ \obj ->
+    BatchInsertResult <$> obj .: "outcome" <*> obj .:? "job" <*> obj .:? "holderId" <*> obj .:? "windowEnds"
+
 -- | Response body for batch job insert.
-data BatchInsertResponse payload = BatchInsertResponse
-  { inserted :: [JobRead payload]
-  , insertedCount :: Int
+newtype BatchInsertResponse payload = BatchInsertResponse
+  { results :: [BatchInsertResult payload]
+  -- ^ One result for each job, in the order of the request.
   }
   deriving stock (Eq, Generic, Show)
   deriving (FromJSON, ToJSON) via Generically (BatchInsertResponse payload)

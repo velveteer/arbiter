@@ -58,6 +58,7 @@ import Data.Text.Lazy qualified as TL
 import Data.Text.Lazy.Encoding qualified as TLE
 import Database.PostgreSQL.LibPQ qualified as LibPQ
 import Orville.PostgreSQL qualified as O
+import Orville.PostgreSQL.Expr qualified as Expr
 import Orville.PostgreSQL.Marshall.FieldDefinition qualified as FieldDef
 import Orville.PostgreSQL.Marshall.SqlMarshaller qualified as O
 import Orville.PostgreSQL.Raw.Connection qualified as Conn
@@ -105,9 +106,12 @@ withoutStatement err =
   where
     firstLine = BS8.takeWhile (/= '\n')
 
--- | Transaction bracket. Nests via savepoints.
+-- | Transaction bracket at @READ COMMITTED@, whatever the session's default or the Orville
+-- state. Nests via savepoints.
 orvilleWithDbTransaction :: (O.MonadOrville m) => m a -> m a
-orvilleWithDbTransaction = O.withTransaction
+orvilleWithDbTransaction = O.localOrvilleState (O.setBeginTransactionExpr beginReadCommitted) . O.withTransaction
+  where
+    beginReadCommitted = Expr.beginTransaction (Just (Expr.isolationLevel Expr.readCommitted))
 
 -- | Run a handler. Orville manages its own connection.
 orvilleRunHandlerWithConnection :: (job -> m result) -> job -> m result

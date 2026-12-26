@@ -54,14 +54,16 @@ import Data.UUID.Types (UUID)
 import NeatInterpolation (text)
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueGroupsTable, jobQueueTable)
-import Arbiter.Core.Sql.Claim.Admission (admittedCtes, gateCtes, rateSpendCtes)
+import Arbiter.Core.Sql.Claim.Admission (admittedCtes, gateCtes, rateSpendCtes, unseededRows)
 import Arbiter.Core.Sql.Claim.Candidates
   ( concHeadroomPred
+  , dueGroups
   , dueScan
   , groupCtes
   , groupHeadBatch
   , lockCtes
   , rateLimitHeadroomPred
+  , readyGroups
   , readyScan
   , roomColumns
   , rowCtes
@@ -78,16 +80,26 @@ import Arbiter.Core.SqlLiterals (doubleLiteral)
 -- | The batched claim, which at batch size 1 is the single-job claim. Takes
 -- any unsuspended, uncancelled, visible job within its attempt budget, rollup children
 -- and woken rollup parents included. Each gate's CTEs render from the 'ClaimAdmission' flags.
--- The caller attaches the row decoder.
+-- The caller attaches the row decoder. Under rate limiting, a row with @unseeded@ is a job that
+-- the claim did not take because its key has no bucket.
 claimJobsBatchedSQL :: SchemaName -> TableName -> ClaimAdmission -> Int -> Int -> NominalDiffTime -> UUID -> Query ()
 claimJobsBatchedSQL schemaName tableName gates size maxBatches timeoutSeconds claimant =
   [sql|
     ${stages}
-    SELECT ${jobReadColumns} FROM claimed${admittedOnly} ORDER BY priority ASC, id ASC
+    SELECT ${jobReadColumns}${notUnseeded} FROM claimed${admittedOnly}
+    ${unseeded}
+    ORDER BY priority ASC, id ASC
   |]
   where
     shape = claimShape schemaName tableName gates size maxBatches
     admittedOnly = admittedOnlyFilter gates
+    notUnseeded, unseeded :: Text
+    notUnseeded = mwhen (admitRateLimited gates) ", FALSE AS unseeded"
+    unseeded =
+      mwhen (admitRateLimited gates) $
+        let table = jobs shape
+            ids = unseededRows shape
+         in [text|UNION ALL SELECT ${jobReadColumns}, TRUE FROM ${table} job WHERE job.id = ANY(ARRAY(${ids}))|]
     -- The judging walk of a gated claim is recursive.
     with
       | isGated gates = withRecursiveCtes
@@ -202,12 +214,14 @@ claimableWorkSQL :: SchemaName -> TableName -> Query Bool
 claimableWorkSQL schemaName tableName =
   let tbl = jobQueueTable schemaName tableName
       groupsTbl = jobQueueGroupsTable schemaName tableName
+      groupReady = readyGroups groupsTbl
+      groupDue = dueGroups groupsTbl
       ready = readyScan tbl "" "1"
       due = dueScan tbl "" "1"
    in [sql|
         SELECT (
-          EXISTS (SELECT 1 FROM ${groupsTbl} WHERE ready_count > 0 AND in_flight_until IS NULL)
-          OR EXISTS (SELECT 1 FROM ${groupsTbl} WHERE next_due <= NOW())
+          EXISTS (${groupReady})
+          OR EXISTS (${groupDue})
           OR EXISTS (${ready})
           OR EXISTS (${due})
         ) AS @{claimable :: CBool}

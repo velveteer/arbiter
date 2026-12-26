@@ -6,7 +6,7 @@ import Arbiter.Core.Job.Archive qualified as Archive
 
 -- An acked job is deleted. Keep invoices a week to audit or re-send.
 invoice = Arb.defaultJob (SendInvoice orderId)
-  & Arb.setArchiveFor (Just (Arb.dayRetention * 7))  -- seconds
+  & Arb.setArchiveFor (Just (Arb.dayRetention * 7))
 
 -- Re-send archived invoices as fresh jobs
 entries <- Admin.listArchiveJobs @InvoicePayload 50 0  -- limit, offset

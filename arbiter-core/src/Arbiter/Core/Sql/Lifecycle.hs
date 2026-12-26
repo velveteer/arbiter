@@ -11,8 +11,8 @@ module Arbiter.Core.Sql.Lifecycle
   , setVisibilityTimeoutSQL
   , setVisibilityTimeoutBatchSQL
   , updateJobForRetrySQL
-  , nackJobSQL
-  , nackJobsBatchSQL
+  , releaseJobSQL
+  , releaseJobsBatchSQL
   , promoteJobSQL
   , rescheduleJobSQL
   ) where
@@ -282,11 +282,11 @@ updateJobForRetrySQL schemaName tableName backoff errorMsg jobId cseq =
           AND claimed_by IS NOT NULL
       |]
 
--- | Soft nack. Releases the claim and hands back the attempt it consumed, recording no
+-- | Releases the claim and hands back the attempt it consumed, recording no
 -- failure. A delay in seconds parks the job for that long. Without one,
 -- @not_visible_until@ stands.
-nackJobSQL :: SchemaName -> TableName -> Maybe Int64 -> Int64 -> Int64 -> Int32 -> Query ()
-nackJobSQL schemaName tableName delay jobId cseq att =
+releaseJobSQL :: SchemaName -> TableName -> Maybe Int64 -> Int64 -> Int64 -> Int32 -> Query ()
+releaseJobSQL schemaName tableName delay jobId cseq att =
   let tbl = jobQueueTable schemaName tableName
    in [sql|
         UPDATE ${tbl}
@@ -298,10 +298,10 @@ nackJobSQL schemaName tableName delay jobId cseq att =
           AND claimed_by IS NOT NULL
       |]
 
--- | 'nackJobSQL' over @unnest@ed @(id, claim_seq, attempts)@ arrays. Locks rows in
--- descending id order. Returns the ids nacked.
-nackJobsBatchSQL :: SchemaName -> TableName -> Maybe Int64 -> [Int64] -> [Int64] -> [Int32] -> Query Int64
-nackJobsBatchSQL schemaName tableName delay ids cseqs atts =
+-- | 'releaseJobSQL' over @unnest@ed @(id, claim_seq, attempts)@ arrays. Locks rows in
+-- descending id order. Returns the ids released.
+releaseJobsBatchSQL :: SchemaName -> TableName -> Maybe Int64 -> [Int64] -> [Int64] -> [Int32] -> Query Int64
+releaseJobsBatchSQL schemaName tableName delay ids cseqs atts =
   let tbl = jobQueueTable schemaName tableName
       locked = lockedByIdsCte tbl ids
    in [sql|

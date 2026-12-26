@@ -134,7 +134,7 @@ TABLE golden_jobs WITH (fillfactor=100)
   CREATE INDEX idx_golden_jobs_grouped_due ON arbiter_schema_golden_test.golden_jobs USING btree (group_key, not_visible_until) WHERE ((group_key IS NOT NULL) AND (not_visible_until IS NOT NULL) AND (NOT suspended))
   CREATE INDEX idx_golden_jobs_parent_id ON arbiter_schema_golden_test.golden_jobs USING btree (parent_id) WHERE (parent_id IS NOT NULL)
   CREATE INDEX idx_golden_jobs_throttled ON arbiter_schema_golden_test.golden_jobs USING btree (rate_limit_prefix, rate_limit_key) WHERE (throttled_until IS NOT NULL)
-  CREATE INDEX idx_golden_jobs_ungrouped_due ON arbiter_schema_golden_test.golden_jobs USING btree (not_visible_until) WHERE ((group_key IS NULL) AND (not_visible_until IS NOT NULL) AND (NOT suspended))
+  CREATE INDEX idx_golden_jobs_ungrouped_due_ranking ON arbiter_schema_golden_test.golden_jobs USING btree (priority, not_visible_until) WHERE ((group_key IS NULL) AND (not_visible_until IS NOT NULL) AND (NOT suspended))
   CREATE INDEX idx_golden_jobs_ungrouped_ready_ranking ON arbiter_schema_golden_test.golden_jobs USING btree (priority, id) WHERE ((group_key IS NULL) AND (not_visible_until IS NULL) AND (NOT suspended))
   CREATE TRIGGER golden_jobs_notify_trigger AFTER INSERT ON arbiter_schema_golden_test.golden_jobs REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.notify_golden_jobs_created()
   CREATE TRIGGER maintain_golden_jobs_groups_delete AFTER DELETE ON arbiter_schema_golden_test.golden_jobs REFERENCING OLD TABLE AS old_table FOR EACH STATEMENT EXECUTE FUNCTION arbiter_schema_golden_test.maintain_golden_jobs_groups_delete()
@@ -234,8 +234,8 @@ TABLE golden_jobs_groups
   next_due timestamp with time zone
   CONSTRAINT golden_jobs_groups_pkey PRIMARY KEY (group_key)
   CREATE UNIQUE INDEX golden_jobs_groups_pkey ON arbiter_schema_golden_test.golden_jobs_groups USING btree (group_key)
+  CREATE INDEX idx_golden_jobs_groups_due_ranking ON arbiter_schema_golden_test.golden_jobs_groups USING btree (min_priority, next_due) WHERE (next_due IS NOT NULL)
   CREATE INDEX idx_golden_jobs_groups_emptied ON arbiter_schema_golden_test.golden_jobs_groups USING btree (group_key) WHERE (job_count = 0)
-  CREATE INDEX idx_golden_jobs_groups_next_due ON arbiter_schema_golden_test.golden_jobs_groups USING btree (next_due) WHERE (next_due IS NOT NULL)
   CREATE INDEX idx_golden_jobs_groups_ranking ON arbiter_schema_golden_test.golden_jobs_groups USING btree (min_priority, min_id) WHERE ((ready_count > 0) AND (in_flight_until IS NULL))
 TABLE golden_jobs_results
   parent_id bigint NOT NULL

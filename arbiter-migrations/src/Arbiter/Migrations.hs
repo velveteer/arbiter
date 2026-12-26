@@ -119,6 +119,7 @@ import Arbiter.Core.Job.Schema
   , jobQueueDLQTable
   , jobQueueTable
   , legacyEventStreamingTriggers
+  , migrateUngroupedDueRankingSQL
   , migrateUngroupedReadySplitIndexesSQL
   , notifyAdoptedObjectComment
   , notifyFunctionName
@@ -142,6 +143,7 @@ import Arbiter.Core.Job.Schema.Groups
   , createJobQueueGroupedDueIndexSQL
   , groupsTriggerBase
   , groupsTriggerFunctionsVersion
+  , migrateGroupsDueRankingSQL
   , migrateGroupsReadyRankingSQL
   )
 import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..), RegistryTables (..))
@@ -189,7 +191,7 @@ import Data.Proxy (Proxy (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import Data.Text.Encoding (decodeUtf8, decodeUtf8Lenient, encodeUtf8)
 import Data.Time (NominalDiffTime)
 import Database.PostgreSQL.LibPQ qualified as LibPQ
 import Database.PostgreSQL.Simple (Only (..), close, connectPostgreSQL, execute_, query, query_)
@@ -250,7 +252,8 @@ defaultMigrationConfig =
 
 -- | Migrate every queue in a registry into one schema. The schema itself is created
 -- first, outside migration tracking. Names that fail 'validateRegistryNames' return
--- 'MigrationError' before the connection opens.
+-- 'MigrationError' before the connection opens. A database failure also returns it. A migration
+-- that changed after it was applied stops the run before it applies a script.
 --
 -- @
 -- type AppRegistry =
@@ -430,7 +433,7 @@ validateRegistryNames schemaName tables
 -- schedules, then reconcile durability and triggers on the same connection. The table list must be the schema's
 -- whole queue set. An omitted queue loses its notify and event-streaming objects.
 -- Names that fail 'validateRegistryNames' return 'MigrationError' before the
--- connection opens.
+-- connection opens. A database failure also returns 'MigrationError'.
 runMigrationsTrackedForTables
   :: ByteString
   -- ^ Database connection string
@@ -446,7 +449,7 @@ runMigrationsTrackedForTables
 runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
   case validateRegistryNames schemaName tables >> traverse_ validateRetired (retiredQueues config) >> validateCron of
     Left err -> pure (MigrationError (T.unpack err))
-    Right () -> bracket (connectPostgreSQL connStr) close $ \conn ->
+    Right () -> reportFailures . bracket (connectPostgreSQL connStr) close $ \conn ->
       withMigrationLock conn schemaName (migrationLockTimeout config) $
         migrateSchema conn schemaName tableAdmissions config seeds
   where
@@ -458,6 +461,16 @@ runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
     validateRetired table
       | table `elem` tables = Left ("Arbiter queue is both registered and retired: " <> table)
       | otherwise = validateRegistryNames schemaName [table]
+
+-- | Return a synchronous exception, such as a refused connection or a failed statement, as
+-- 'MigrationError'.
+reportFailures :: IO MigrationResult -> IO MigrationResult
+reportFailures = fmap (either (MigrationError . T.unpack . describe) id) . tryAny
+  where
+    describe failure = case fromException failure of
+      Just sqlError ->
+        decodeUtf8Lenient (PG.sqlErrorMsg sqlError) <> " (SQLSTATE " <> decodeUtf8Lenient (PG.sqlState sqlError) <> ")"
+      Nothing -> displayEx failure
 
 -- | Hold the schema's session-level migration lock for the run. Replicas that migrate at
 -- the same time run one after another. A session lock spans the reconciles, which run
@@ -530,13 +543,18 @@ migrateSchema conn schemaName tableAdmissions config seeds = do
 
   withDDLLockTimeout conn (ddlLockTimeout config) $ do
     void (PGM.runMigrations conn options [PGM.MigrationInitialization])
-    migrationResult <- PGM.runMigrations conn options (map command migrations)
-    case migrationResult of
-      -- A reconcile throws on a conflicting prefix or a failed ALTER. Async exceptions propagate.
+    applied <- Set.fromList . map PGM.schemaMigrationName <$> PGM.getMigrations' conn (PGM.optTableName options)
+    let alreadyApplied = filter ((`Set.member` applied) . encodeUtf8 . scriptName) migrations
+    unchanged <- PGM.runMigrations conn options (map (PGM.MigrationValidation . command) alreadyApplied)
+    case unchanged of
+      PGM.MigrationError err -> pure (MigrationError (editedMigration <> err))
       PGM.MigrationSuccess ->
-        either (MigrationError . T.unpack . displayEx) (const MigrationSuccess) <$> tryAny reconcile
-      PGM.MigrationError err -> pure (MigrationError err)
+        PGM.runMigrations conn options (map command migrations) >>= \case
+          PGM.MigrationSuccess -> MigrationSuccess <$ reconcile
+          PGM.MigrationError err -> pure (MigrationError err)
   where
+    editedMigration =
+      "A migration changed after it was applied to schema " <> T.unpack schemaName <> ". This run applied nothing. "
     reconcile = do
       PG.withTransaction conn $ traverse_ (uncurry (reconcileTriggerFunctions conn schemaName)) tableAdmissions
       registerQueues conn schemaName (map fst tableAdmissions)
@@ -643,10 +661,9 @@ runDrop :: ByteString -> SchemaName -> MigrationConfig -> DropMode -> TableName 
 runDrop connStr schemaName config mode table =
   case validateRegistryNames schemaName [table] of
     Left err -> pure (MigrationError (T.unpack err))
-    Right () -> bracket (connectPostgreSQL connStr) close $ \conn ->
+    Right () -> reportFailures . bracket (connectPostgreSQL connStr) close $ \conn ->
       withMigrationLock conn schemaName (migrationLockTimeout config) $
-        either (MigrationError . T.unpack . displayEx) (maybe MigrationSuccess (MigrationError . T.unpack))
-          <$> tryAny (dropQueueOn conn schemaName mode table)
+        maybe MigrationSuccess (MigrationError . T.unpack) <$> dropQueueOn conn schemaName mode table
 
 -- | The schema's @arbiter_queues@ names that the registry does not declare, in name
 -- order. Candidates for 'retiredQueues'.
@@ -1189,6 +1206,8 @@ jobQueueMigrationsForTable schemaName tableName admission =
       , script "create-groups-triggers" createGroupsTriggersSQL
       , script "add-kind-column" addKindColumnSQL
       , script "add-backoff-column" addBackoffColumnSQL
+      , script "migrate-ungrouped-due-ranking" migrateUngroupedDueRankingSQL
+      , script "migrate-groups-due-ranking" migrateGroupsDueRankingSQL
       ]
     concurrencyTriggers
       | tableConcurrency admission =

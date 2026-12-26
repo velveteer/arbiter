@@ -24,17 +24,17 @@ module Arbiter.Worker.Batch
   ) where
 
 import Arbiter.Core.Exceptions
-  ( BranchCancelException (..)
+  ( JobCancelBranchException (..)
+  , JobCancelTreeException (..)
+  , JobDeadLetterException (..)
   , JobDeadlineExceeded (..)
   , JobException (..)
   , JobForceCancelled (..)
   , JobGoneException (..)
-  , JobNackException (..)
-  , JobPermanentException (..)
-  , JobRetryableException (..)
+  , JobReleaseException (..)
+  , JobRetryException (..)
   , JobScopedFailure (..)
   , ParsingException (..)
-  , TreeCancelException (..)
   , displayEx
   , namedJobIds
   )
@@ -160,7 +160,7 @@ data Callbacks n ctx job kids stored = Callbacks
   -- ^ Write one job's failure.
   , callbackFailAll :: ctx -> Failure -> [job] -> n ()
   -- ^ Write the same failure for every job, in one transaction.
-  , callbackNack :: ctx -> Maybe NominalDiffTime -> job -> n ()
+  , callbackRelease :: ctx -> Maybe NominalDiffTime -> job -> n ()
   -- ^ Release one job for reprocessing, after the delay when there is one.
   , callbackSpawn :: ctx -> job -> kids -> n ()
   -- ^ Attach children to one job and suspend it.
@@ -339,7 +339,7 @@ runBatch effects guard mode handoff jobs = do
 -- Settling
 --
 -- Settle: commit a statement, record what it accounted for, then fire its hooks.
--- Report: fire hooks only. Release: hand back the attempt, the nack. Finalize:
+-- Report: fire hooks only. Release: hand back the attempt. Finalize:
 -- the force-cancel path.
 -- ---------------------------------------------------------------------------
 
@@ -451,7 +451,7 @@ callbacks base jobs startTime =
         failJob run jobs startTime failure job
     , callbackFailAll = \ctx failure targets -> within ctx $ \run ->
         dropHandled base id targets >>= failJobsTogether run startTime failure
-    , callbackNack = \ctx delay job -> unlessHandled "release" job $ within ctx $ \run -> releaseJobs run delay [job]
+    , callbackRelease = \ctx delay job -> unlessHandled "release" job $ within ctx $ \run -> releaseJobs run delay [job]
     , callbackSpawn = \ctx job kids -> unlessHandled "spawn" job $ within ctx $ \run ->
         settle run (finalized [job]) (effect effectSpawn run job kids) $ \at () ->
           reportSuccess at startTime job
@@ -545,7 +545,7 @@ finalizeForceCancelled
   -> [Int64]
   -- ^ The jobs the cancel named.
   -> [Int64]
-  -- ^ Jobs the same signal found unavailable. Reported without a nack.
+  -- ^ Jobs the same signal found unavailable. Reported without a release.
   -> n ()
 finalizeForceCancelled run jobs cancelledIds goneIds = do
   finishDeferred handoff
@@ -625,7 +625,7 @@ reportGoneJobs run reason jobs = do
         if hasIdIn handoff cancelled job then Cancelled job forceCancelledReason else Unavailable job reason
 
 -- | Interpret a finished batch. Warn when the handler left jobs unfinalized. Skip
--- retry for gone or nacked jobs. Fail the rest.
+-- retry for gone or released jobs. Fail the rest.
 reportBatchOutcome
   :: (MonadMask n, MonadSTM n)
   => Run n ctx job kids stored
@@ -661,11 +661,11 @@ reportBatchOutcome run jobs startTime endTime outcome = do
               failJobs failure theirs
               releaseOrWarn run interruptedSiblingWarning Nothing siblings
             else failJobs failure unhandled
-      | Just (JobNackException delay) <- fromException exc -> do
+      | Just (JobReleaseException delay) <- fromException exc -> do
           -- Hand back the attempt the claim consumed for every job the handler
           -- left unfinalized.
-          releaseOrWarn run "Handing back a nacked batch's attempt failed" delay unhandled
-          logAt run Info (toList jobs) "Job(s) nacked, will be reprocessed"
+          releaseOrWarn run "Handing back a released batch's attempt failed" delay unhandled
+          logAt run Info (toList jobs) "Job(s) released, will be reprocessed"
       | otherwise -> do
           -- Fail the jobs the handler did not finalize, in a separate transaction.
           let failure@(reason, _) = classifyException exc
@@ -692,10 +692,10 @@ reportBatchOutcome run jobs startTime endTime outcome = do
 classifyException :: SomeException -> Failure
 classifyException exception
   | Just decision <- jobDecision exception = case decision of
-      Retryable (JobRetryableException msg delay) -> (msg, maybe RetryFailure RetryAfterFailure delay)
-      Permanent (JobPermanentException msg) -> (msg, PermanentFailure)
-      TreeCancel (TreeCancelException msg) -> (msg, TreeCancelFailure)
-      BranchCancel (BranchCancelException msg) -> (msg, BranchCancelFailure)
+      JobRetry (JobRetryException msg delay) -> (msg, maybe RetryFailure RetryAfterFailure delay)
+      JobDeadLetter (JobDeadLetterException msg) -> (msg, PermanentFailure)
+      JobCancelTree (JobCancelTreeException msg) -> (msg, TreeCancelFailure)
+      JobCancelBranch (JobCancelBranchException msg) -> (msg, BranchCancelFailure)
   | Just (ParsingException msg) <- fromException exception = (msg, PermanentFailure)
   | Just (JobDeadlineExceeded msg) <- fromException exception = (msg, RetryFailure)
   | otherwise = (displayEx exception, RetryFailure)
@@ -705,10 +705,10 @@ jobDecision :: SomeException -> Maybe JobException
 jobDecision exception =
   asum
     [ fromException exception
-    , Retryable <$> fromException exception
-    , Permanent <$> fromException exception
-    , TreeCancel <$> fromException exception
-    , BranchCancel <$> fromException exception
+    , JobRetry <$> fromException exception
+    , JobDeadLetter <$> fromException exception
+    , JobCancelTree <$> fromException exception
+    , JobCancelBranch <$> fromException exception
     ]
 
 -- | Whether a failure deletes a job tree or updates the job claim.

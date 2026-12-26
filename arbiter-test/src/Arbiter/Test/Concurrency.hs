@@ -6,6 +6,8 @@
 module Arbiter.Test.Concurrency
   ( concurrencySpec
   , raceConditionSpec
+  , isolationSpec
+  , serializableByDefault
   , drainAll
   , findDuplicates
   , installHolDetector
@@ -25,6 +27,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Monad (replicateM, replicateM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
+import Data.ByteString (ByteString)
 import Data.Foldable (for_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
@@ -66,6 +69,21 @@ pastOneSecondLeaseMicros = 1_200_000
 -- | How long a claimer holds a job before the ack.
 holdBeforeAckMicros :: Int
 holdBeforeAckMicros = 50_000
+
+-- | A connection string whose sessions start transactions as @SERIALIZABLE@ by default.
+serializableByDefault :: ByteString -> ByteString
+serializableByDefault = (<> " options='-c default_transaction_isolation=serializable'")
+
+-- | The isolation of 'withDbTransaction'. @run@ uses connections from 'serializableByDefault'.
+isolationSpec :: (MonadArbiter m) => (forall a. m a -> IO a) -> Spec
+isolationSpec run =
+  describe "Transaction isolation" $
+    it "is READ COMMITTED when the session's default is stricter" $ do
+      let level setting = rawRows (col "level" CText) ("SELECT current_setting('" <> setting <> "') AS level")
+      run (executeQuery (level "default_transaction_isolation")) `shouldReturn` ["serializable"]
+      run (withDbTransaction (executeQuery (level "transaction_isolation"))) `shouldReturn` ["read committed"]
+      run (withDbTransaction (withDbTransaction (executeQuery (level "transaction_isolation"))))
+        `shouldReturn` ["read committed"]
 
 -- | Claim and ack jobs in a loop until no more are available.
 -- Backs off with 10ms delay between empty claim attempts, gives up

@@ -8,7 +8,7 @@ instance Arb.MonadArbiter AppM where
   getSchema = asks appSchema
   executeQuery = ArbO.orvilleExecuteQuery
   executeStatement = ArbO.orvilleExecuteStatement
-  withDbTransaction = ArbO.orvilleWithDbTransaction -- nested calls must be savepoints
+  withDbTransaction = ArbO.orvilleWithDbTransaction -- READ COMMITTED, and nested calls must be savepoints
   runHandlerWithConnection = ArbO.orvilleRunHandlerWithConnection
   getListener = asks appListener -- Nothing polls
 ```

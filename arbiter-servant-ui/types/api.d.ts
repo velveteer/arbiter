@@ -331,7 +331,7 @@ export interface paths {
         put?: never;
         /**
          * Claim jobs
-         * @description Leases up to maxJobs visible jobs for leaseSeconds. Each job carries the claimSeq and claimedBy that ack, nack and extend need. The server does not renew the lease. A paused queue returns no jobs.
+         * @description Leases up to maxJobs visible jobs for leaseSeconds. Each job carries the claimSeq and claimedBy that ack, release and extend need. The server does not renew the lease. A paused queue returns no jobs.
          */
         post: operations["queuePostClaim"];
         delete?: never;
@@ -532,7 +532,7 @@ export interface paths {
         put?: never;
         /**
          * Enqueue a job
-         * @description A duplicate of an ignore or within dedup key returns the job that exists. A duplicate of a replace dedup key replaces the job in the queue.
+         * @description The outcome says what the server did. A duplicate of an ignore or within dedup key is skipped, and returns the job that exists. A duplicate of a replace dedup key replaces the job in the queue.
          */
         post: operations["queuePostJobs"];
         delete?: never;
@@ -552,7 +552,7 @@ export interface paths {
         put?: never;
         /**
          * Enqueue many jobs
-         * @description Returns the jobs inserted or replaced. The response omits a job that an ignore or within dedup key skips, and a job that a replace dedup key cannot replace.
+         * @description Returns one result for each job, in the order of the request. A dedup key skips a job when another job or an open window holds the key. The result then has the id of that job or the end of that window. With neither, the holder was deleted before the server could read it, and another insert can succeed.
          */
         post: operations["queuePostJobsBatch"];
         delete?: never;
@@ -656,7 +656,7 @@ export interface paths {
         put?: never;
         /**
          * Cancel a job and interrupt its handlers
-         * @description Deletes the jobs in the tree that are not in flight. A job in flight receives a cancel flag and cannot be claimed again. A worker pool stops its handler. An HTTP claimant with a live lease receives 409 on its next ack, nack or extend, until the reaper deletes the job. Then it receives 404. A claimant whose lease expired before the force-cancel receives 404.
+         * @description Deletes the jobs in the tree that are not in flight. A job in flight receives a cancel flag and cannot be claimed again. A worker pool stops its handler. An HTTP claimant with a live lease receives 409 on its next ack, release or extend, until the reaper deletes the job. Then it receives 404. A claimant whose lease expired before the force-cancel receives 404.
          */
         post: operations["queuePostJobsByIdForceCancel"];
         delete?: never;
@@ -679,26 +679,6 @@ export interface paths {
          * @description A rollup takes its descendants with it. A job in flight is moved too. Its handler continues, and its ack finds no job.
          */
         post: operations["queuePostJobsByIdMoveToDlq"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/queues/queue/jobs/{id}/nack": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Return a held job
-         * @description Restores the attempt that the claim used. The job becomes claimable when its lease expires, or after retryAfterSeconds.
-         */
-        post: operations["queuePostJobsByIdNack"];
         delete?: never;
         options?: never;
         head?: never;
@@ -736,6 +716,26 @@ export interface paths {
         put?: never;
         /** Make a job visible now */
         post: operations["queuePostJobsByIdPromote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/queues/queue/jobs/{id}/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Return a held job
+         * @description Restores the attempt that the claim used. The job becomes claimable when its lease expires, or after retryAfterSeconds.
+         */
+        post: operations["queuePostJobsByIdRelease"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1116,8 +1116,14 @@ export interface components {
             jobs: components["schemas"]["JobWrite_AnyJson"][];
         };
         BatchInsertResponse_AnyJson: {
-            inserted: components["schemas"]["Job_AnyJson"][];
-            insertedCount: number;
+            results: components["schemas"]["BatchInsertResult_AnyJson"][];
+        };
+        BatchInsertResult_AnyJson: {
+            /** Format: int64 */
+            holderId: number | null;
+            job: components["schemas"]["Job_AnyJson"] | (never | null);
+            outcome: components["schemas"]["InsertOutcome"];
+            windowEnds: components["schemas"]["UTCTime"] | (never | null);
         };
         BatchRetryRequest: {
             ids: number[];
@@ -1304,6 +1310,12 @@ export interface components {
         };
         /** @enum {string} */
         HealthStatus: "ok" | "down";
+        /** @enum {string} */
+        InsertOutcome: "inserted" | "replaced" | "skipped";
+        InsertResponse_AnyJson: {
+            job: components["schemas"]["Job_AnyJson"];
+            outcome: components["schemas"]["InsertOutcome"];
+        };
         JobResponse_AnyJson: {
             job: components["schemas"]["Job_AnyJson"];
         };
@@ -1420,16 +1432,6 @@ export interface components {
             ops: {
                 [key: string]: number;
             };
-        };
-        NackRequest: {
-            /** Format: int64 */
-            claimSeq: number;
-            claimedBy: components["schemas"]["UUID"];
-            /**
-             * Format: double
-             * @description Clamped to 0 to 31536000.
-             */
-            retryAfterSeconds?: number | null;
         };
         /** @enum {string} */
         OverlapPolicy: "skip" | "allow";
@@ -1572,6 +1574,16 @@ export interface components {
         RateLimitResetResponse: {
             /** Format: int64 */
             reset: number;
+        };
+        ReleaseRequest: {
+            /** Format: int64 */
+            claimSeq: number;
+            claimedBy: components["schemas"]["UUID"];
+            /**
+             * Format: double
+             * @description Clamped to 0 to 31536000.
+             */
+            retryAfterSeconds?: number | null;
         };
         RescheduleRequest: {
             runAt: components["schemas"]["UTCTime"];
@@ -2494,7 +2506,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json;charset=utf-8": components["schemas"]["JobResponse_AnyJson"];
+                    "application/json;charset=utf-8": components["schemas"]["InsertResponse_AnyJson"];
                 };
             };
             /** @description Invalid `body` */
@@ -2792,50 +2804,6 @@ export interface operations {
             };
         };
     };
-    queuePostJobsByIdNack: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json;charset=utf-8": components["schemas"]["NackRequest"];
-            };
-        };
-        responses: {
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Invalid `body` */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description `id` not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description This lease does not hold the job, a registered worker holds it, the job is suspended, or the job was force-cancelled. */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
     queuePostJobsByIdPauseChildren: {
         parameters: {
             query?: never;
@@ -2887,6 +2855,50 @@ export interface operations {
                 content?: never;
             };
             /** @description The job is already visible, suspended, in flight, or flagged for cancel. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    queuePostJobsByIdRelease: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json;charset=utf-8": components["schemas"]["ReleaseRequest"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid `body` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `id` not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description This lease does not hold the job, a registered worker holds it, the job is suspended, or the job was force-cancelled. */
             409: {
                 headers: {
                     [name: string]: unknown;

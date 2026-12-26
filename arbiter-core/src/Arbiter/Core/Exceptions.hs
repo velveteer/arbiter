@@ -3,16 +3,16 @@
 -- | Exceptions thrown by job handlers and by the worker engine.
 --
 -- 'JobException' selects retry, DLQ, or tree\/branch cancellation.
--- 'JobNackException' requests reprocessing without a recorded failure.
+-- 'JobReleaseException' requests reprocessing without a recorded failure.
 -- Engine signals use separate exception types.
 module Arbiter.Core.Exceptions
   ( -- * User-facing job decisions
     JobException (..)
-  , JobRetryableException (..)
-  , JobPermanentException (..)
-  , TreeCancelException (..)
-  , BranchCancelException (..)
-  , JobNackException (..)
+  , JobRetryException (..)
+  , JobDeadLetterException (..)
+  , JobCancelTreeException (..)
+  , JobCancelBranchException (..)
+  , JobReleaseException (..)
 
     -- * Engine-internal signals
   , ParsingException (..)
@@ -23,13 +23,13 @@ module Arbiter.Core.Exceptions
   , JobDeadlineExceeded (..)
 
     -- * Helpers
-  , throwRetryable
-  , throwRetryableAfter
-  , throwPermanent
-  , throwTreeCancel
-  , throwBranchCancel
-  , throwNack
-  , throwNackAfter
+  , throwRetry
+  , throwRetryAfter
+  , throwDeadLetter
+  , throwCancelTree
+  , throwCancelBranch
+  , throwReleaseAfterLease
+  , throwReleaseAfter
 
     -- * Internal
 
@@ -60,64 +60,64 @@ import Arbiter.Core.Enum (showText)
 -- dead-letters or cancels the job.
 data JobException
   = -- | Retries the job after its delay, or with backoff.
-    Retryable JobRetryableException
+    JobRetry JobRetryException
   | -- | Moves the job to the DLQ.
-    Permanent JobPermanentException
+    JobDeadLetter JobDeadLetterException
   | -- | Deletes the entire job tree from root to leaves.
-    TreeCancel TreeCancelException
+    JobCancelTree JobCancelTreeException
   | -- | Cancels the parent and every descendant. A job with no parent cancels only
     -- itself and its descendants.
-    BranchCancel BranchCancelException
+    JobCancelBranch JobCancelBranchException
   deriving stock (Show)
 
 instance Exception JobException where
   backtraceDesired _ = False
   displayException = \case
-    Retryable inner -> displayException inner
-    Permanent inner -> displayException inner
-    TreeCancel inner -> displayException inner
-    BranchCancel inner -> displayException inner
+    JobRetry inner -> displayException inner
+    JobDeadLetter inner -> displayException inner
+    JobCancelTree inner -> displayException inner
+    JobCancelBranch inner -> displayException inner
 
 -- | Transient failure. The job is retried after the delay in seconds, or with the
 -- job's backoff when there is none.
-data JobRetryableException = JobRetryableException Text (Maybe NominalDiffTime)
+data JobRetryException = JobRetryException Text (Maybe NominalDiffTime)
   deriving stock (Eq, Generic, Show)
 
-instance Exception JobRetryableException where
-  displayException (JobRetryableException msg _) = T.unpack msg
+instance Exception JobRetryException where
+  displayException (JobRetryException msg _) = T.unpack msg
 
 -- | Permanent failure. The job goes straight to the DLQ.
-newtype JobPermanentException = JobPermanentException Text
+newtype JobDeadLetterException = JobDeadLetterException Text
   deriving stock (Eq, Generic, Show)
 
-instance Exception JobPermanentException where
-  displayException (JobPermanentException msg) = T.unpack msg
+instance Exception JobDeadLetterException where
+  displayException (JobDeadLetterException msg) = T.unpack msg
 
 -- | Cancel the whole job tree, root to leaves.
-newtype TreeCancelException = TreeCancelException Text
+newtype JobCancelTreeException = JobCancelTreeException Text
   deriving stock (Eq, Generic, Show)
 
-instance Exception TreeCancelException where
-  displayException (TreeCancelException msg) = T.unpack msg
+instance Exception JobCancelTreeException where
+  displayException (JobCancelTreeException msg) = T.unpack msg
 
 -- | Cancel the parent and every descendant. A job with no parent cancels only itself
 -- and its descendants. A grandparent above is resumed.
-newtype BranchCancelException = BranchCancelException Text
+newtype JobCancelBranchException = JobCancelBranchException Text
   deriving stock (Eq, Generic, Show)
 
-instance Exception BranchCancelException where
-  displayException (BranchCancelException msg) = T.unpack msg
+instance Exception JobCancelBranchException where
+  displayException (JobCancelBranchException msg) = T.unpack msg
 
--- | Reprocess the job later without recording a failure (a soft nack). The
+-- | Reprocess the job later without recording a failure. The
 -- worker skips retry\/DLQ, hands back the attempt the claim consumed, and leaves
 -- the job to become visible again after the delay in seconds, or when its lease
 -- lapses when there is none.
-newtype JobNackException = JobNackException (Maybe NominalDiffTime)
+newtype JobReleaseException = JobReleaseException (Maybe NominalDiffTime)
   deriving stock (Eq, Generic, Show)
 
-instance Exception JobNackException where
+instance Exception JobReleaseException where
   backtraceDesired _ = False
-  displayException (JobNackException _) = "job nacked for reprocessing"
+  displayException (JobReleaseException _) = "job released for reprocessing"
 
 -- | Row decoding failure (engine-internal). Classified as a permanent failure
 -- by the worker.
@@ -178,36 +178,36 @@ instance Exception JobDeadlineExceeded where
   displayException (JobDeadlineExceeded msg) = T.unpack msg
 
 -- | Fail the job and let it retry.
-throwRetryable :: (MonadIO m) => Text -> m a
-throwRetryable msg = UE.throwIO (Retryable (JobRetryableException msg Nothing))
+throwRetry :: (MonadIO m) => Text -> m a
+throwRetry msg = UE.throwIO (JobRetry (JobRetryException msg Nothing))
 
 -- | Fail the job and retry it after a delay in seconds, in place of the job's backoff.
 -- The failure uses an attempt.
-throwRetryableAfter :: (MonadIO m) => NominalDiffTime -> Text -> m a
-throwRetryableAfter delay msg = UE.throwIO (Retryable (JobRetryableException msg (Just delay)))
+throwRetryAfter :: (MonadIO m) => NominalDiffTime -> Text -> m a
+throwRetryAfter delay msg = UE.throwIO (JobRetry (JobRetryException msg (Just delay)))
 
 -- | Fail the job straight to the DLQ.
-throwPermanent :: (MonadIO m) => Text -> m a
-throwPermanent msg = UE.throwIO (Permanent (JobPermanentException msg))
+throwDeadLetter :: (MonadIO m) => Text -> m a
+throwDeadLetter msg = UE.throwIO (JobDeadLetter (JobDeadLetterException msg))
 
 -- | Cancel the whole job tree.
-throwTreeCancel :: (MonadIO m) => Text -> m a
-throwTreeCancel msg = UE.throwIO (TreeCancel (TreeCancelException msg))
+throwCancelTree :: (MonadIO m) => Text -> m a
+throwCancelTree msg = UE.throwIO (JobCancelTree (JobCancelTreeException msg))
 
 -- | Cancel the parent and every descendant. A job with no parent cancels only itself
 -- and its descendants.
-throwBranchCancel :: (MonadIO m) => Text -> m a
-throwBranchCancel msg = UE.throwIO (BranchCancel (BranchCancelException msg))
+throwCancelBranch :: (MonadIO m) => Text -> m a
+throwCancelBranch msg = UE.throwIO (JobCancelBranch (JobCancelBranchException msg))
 
 -- | Return the job to the queue without consuming an attempt.
-throwNack :: (MonadIO m) => m a
-throwNack = UE.throwIO (JobNackException Nothing)
+throwReleaseAfterLease :: (MonadIO m) => m a
+throwReleaseAfterLease = UE.throwIO (JobReleaseException Nothing)
 
 -- | Return the job to the queue without consuming an attempt, visible again after a
 -- delay in seconds. With no failed attempt, the job does not hold its group while it waits.
--- 'throwRetryableAfter' holds the group.
-throwNackAfter :: (MonadIO m) => NominalDiffTime -> m a
-throwNackAfter delay = UE.throwIO (JobNackException (Just delay))
+-- 'throwRetryAfter' holds the group.
+throwReleaseAfter :: (MonadIO m) => NominalDiffTime -> m a
+throwReleaseAfter delay = UE.throwIO (JobReleaseException (Just delay))
 
 -- | Fail on an undecodable payload.
 throwParsing :: (MonadIO m) => Text -> m a

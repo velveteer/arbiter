@@ -1,8 +1,11 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE OverloadedStrings #-}
 
 -- | Claims, the statements a pool stages for them, and rows whose payload the type rejects.
 module Arbiter.Core.Operations.Claim
-  ( RejectedRow
+  ( Claimed (..)
+  , RejectedRow
+  , seedUnseededKeys
   , deadLetterRejected
   , claimNextVisibleJobs
   , claimNextVisibleJobsAs
@@ -17,24 +20,28 @@ module Arbiter.Core.Operations.Claim
   , noStagedCapacities
   ) where
 
+import Control.Monad (void, when)
 import Data.Aeson (Value)
 import Data.Bifunctor (first)
 import Data.Coerce (coerce)
 import Data.Either (partitionEithers)
 import Data.Foldable (toList, traverse_)
+import Data.Functor (($>))
 import Data.Int (Int64)
 import Data.IntMap qualified as IntMap
-import Data.List (unfoldr)
+import Data.List (partition, unfoldr)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
+import Data.Maybe (mapMaybe)
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
-import Data.Tuple (swap)
 import Data.UUID.Types (UUID)
 import Data.UUID.Types qualified as UUID
 import UnliftIO (tryAny)
 
-import Arbiter.Core.Codec (jobRowCodec)
+import Arbiter.Core.Codec (Col (CBool), col, jobRowCodec)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types (JobRead, StoredJob, groupKey)
 import Arbiter.Core.Job.Types qualified as JT
@@ -42,9 +49,11 @@ import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Ack (AckStatements (..), mkAckStatements)
 import Arbiter.Core.Operations.DLQ (moveToDLQ)
+import Arbiter.Core.Operations.RateLimit (seedRateLimitBucket)
 import Arbiter.Core.Operations.Rows (decodeRow)
 import Arbiter.Core.Operations.Tree (TreeLocks (..))
 import Arbiter.Core.QueuePayload (QueuePayload (..))
+import Arbiter.Core.RateLimit.Spec (RateLimitKey)
 import Arbiter.Core.Selector (usesAnyPolicy)
 import Arbiter.Core.Sql.Claim qualified as Claim
 import Arbiter.Core.Sql.Query qualified as Q
@@ -52,16 +61,37 @@ import Arbiter.Core.Sql.Query qualified as Q
 -- | A claimed row its payload type rejected, with the decode error.
 type RejectedRow payload = (StoredJob payload, Text)
 
--- | Split the rows a claim holds into decoded jobs and rejected rows. The caller
--- dead-letters the rejected rows with 'deadLetterRejected'.
-decodeClaimed
-  :: forall payload
-   . (QueuePayload payload)
-  => [StoredJob Value]
-  -> ([JobRead payload], [RejectedRow payload])
-decodeClaimed = swap . partitionEithers . map (decodeOne . coerce)
+-- | What one claim returned.
+data Claimed payload jobs = Claimed
+  { claimedJobs :: jobs
+  , rejectedRows :: [RejectedRow payload]
+  -- ^ Claimed rows to dead-letter with 'deadLetterRejected'.
+  , unseededKeys :: Set RateLimitKey
+  -- ^ Keys with no bucket, to seed with 'seedUnseededKeys'. Their jobs were not claimed.
+  }
+  deriving stock (Functor)
+
+-- | A row of the claim statement, and whether it is a job left behind because its rate-limit
+-- key has no bucket.
+type ClaimRow = (StoredJob Value, Bool)
+
+-- | Split the rows of a claim into decoded jobs, rejected rows and unseeded keys.
+decodeClaimed :: forall payload. (QueuePayload payload) => [ClaimRow] -> Claimed payload [JobRead payload]
+decodeClaimed found = Claimed {claimedJobs, rejectedRows, unseededKeys}
   where
+    (unseeded, held) = partition snd found
+    (rejectedRows, claimedJobs) = partitionEithers (map (decodeOne . coerce . fst) held)
+    unseededKeys = Set.fromList (mapMaybe (JT.jobRateLimitKey . JT.payloadKeys . fst) unseeded)
     decodeOne row = first (row,) (decodeRow row)
+
+-- | Give each key a full bucket, one transaction or savepoint per key. A key waits for an open
+-- transaction that inserted the same key, and a claimed job's lease runs during the wait. Run
+-- this when no claimed job waits for it. In a caller's transaction it can deadlock with the
+-- transaction it waits for.
+seedUnseededKeys :: (MonadArbiter m) => Set RateLimitKey -> m ()
+seedUnseededKeys keys = do
+  schemaName <- MA.getSchema
+  traverse_ (MA.withDbTransaction . seedRateLimitBucket schemaName) keys
 
 -- | Move a rejected row to the DLQ with its decode error.
 -- Returns the number of rows moved. Zero means the claim was voided first.
@@ -108,16 +138,16 @@ claimNextVisibleJobsAs schemaName tableName maxJobs timeout workerId =
   claimJobsCached
     (mkJobStatements @payload schemaName tableName singleJobBatchSize noStagedCapacities timeout workerId)
     maxJobs
-    >>= deadLetterRest
+    >>= settleRest
 
--- | 'claimNextVisibleJobsAs' over a pool's staged statements. Returns the rejected rows
--- for 'deadLetterRejected'.
+-- | 'claimNextVisibleJobsAs' over a pool's staged statements. The caller settles the rest of
+-- the 'Claimed'.
 claimJobsCached
   :: forall m payload
    . (MonadArbiter m, QueuePayload payload)
   => JobStatements
   -> Int
-  -> m ([JobRead payload], [RejectedRow payload])
+  -> m (Claimed payload [JobRead payload])
 claimJobsCached statements maxJobs =
   decodeClaimed <$> MA.executeQueryPrepared (claimFor statements maxJobs)
 
@@ -126,10 +156,14 @@ claimJobsCached statements maxJobs =
 hasClaimableWork :: (MonadArbiter m) => JobStatements -> m Bool
 hasClaimableWork statements = or <$> MA.executeQueryPrepared (claimableWork statements)
 
--- | Dead-letter a claim's rejected rows and keep the decoded jobs. A row whose move
--- fails stays claimed until its visibility timeout, so the next claim retries it.
-deadLetterRest :: (MonadArbiter m) => (a, [RejectedRow payload]) -> m a
-deadLetterRest (jobs, rejected) = jobs <$ traverse_ (tryAny . deadLetterRejected) rejected
+-- | Dead-letter a claim's rejected rows and keep the decoded jobs. A row whose move fails stays
+-- claimed until its visibility timeout, so the next claim retries it. A claim with no jobs also
+-- seeds its unseeded keys. A later claim returns a key that is still unseeded.
+settleRest :: (MonadArbiter m) => Claimed payload [job] -> m [job]
+settleRest claimed = do
+  traverse_ (tryAny . deadLetterRejected) (rejectedRows claimed)
+  when (null (claimedJobs claimed)) . void $ tryAny (seedUnseededKeys (unseededKeys claimed))
+  pure (claimedJobs claimed)
 
 -- | 'claimNextVisibleJobs' claiming at most @maxBatches@ batches of up to @batchSize@ jobs.
 -- Each batch is one group, or ungrouped jobs batched together. Stamps the anonymous claimant.
@@ -146,7 +180,7 @@ claimNextVisibleJobsBatched schemaName tableName batchSize maxBatches timeout =
   claimJobsBatchedCached
     (mkJobStatements @payload schemaName tableName batchSize noStagedCapacities timeout anonymousClaimant)
     maxBatches
-    >>= deadLetterRest
+    >>= settleRest
 
 -- | 'claimNextVisibleJobsBatched' over a pool's staged statements.
 claimJobsBatchedCached
@@ -154,13 +188,13 @@ claimJobsBatchedCached
    . (MonadArbiter m, QueuePayload payload)
   => JobStatements
   -> Int
-  -> m ([NonEmpty (JobRead payload)], [RejectedRow payload])
+  -> m (Claimed payload [NonEmpty (JobRead payload)])
 claimJobsBatchedCached statements maxBatches
-  | claimBatchSize statements < 1 = pure ([], [])
-  | maxBatches < 1 = pure ([], [])
-  | otherwise = do
-      (jobs, rejected) <- decodeClaimed <$> MA.executeQueryPrepared (claimFor statements maxBatches)
-      pure (concatMap (chunksOfNE (claimBatchSize statements)) (NE.groupAllWith groupKey jobs), rejected)
+  | claimBatchSize statements < 1 = pure (decodeClaimed [] $> [])
+  | maxBatches < 1 = pure (decodeClaimed [] $> [])
+  | otherwise = fmap batches . decodeClaimed <$> MA.executeQueryPrepared (claimFor statements maxBatches)
+  where
+    batches = concatMap (chunksOfNE (claimBatchSize statements)) . NE.groupAllWith groupKey
 
 -- | Split a NonEmpty list into chunks of at most @size@ elements.
 chunksOfNE :: Int -> NonEmpty a -> [NonEmpty a]
@@ -172,7 +206,7 @@ chunksOfNE size = unfoldr (fmap split . NE.nonEmpty) . toList
 data JobStatements = JobStatements
   { claimBatchSize :: Int
   -- ^ Jobs per claim batch.
-  , claimFor :: Int -> Q.Query (StoredJob Value)
+  , claimFor :: Int -> Q.Query ClaimRow
   -- ^ The claim at a capacity, with this pool's claimant bound.
   , claimableWork :: Q.Query Bool
   -- ^ Whether the queue holds work a claim could take.
@@ -204,7 +238,10 @@ mkJobStatements schemaName tableName batchSize poolSize timeout workerId =
     }
   where
     admission = claimAdmissionFor @payload
-    codec = jobRowCodec tableName
+    unseeded
+      | Claim.admitRateLimited admission = col "unseeded" CBool
+      | otherwise = pure False
+    codec = (,) <$> jobRowCodec tableName <*> unseeded
     renderClaim capacity =
       Q.rows codec (Claim.claimJobsBatchedSQL schemaName tableName admission batchSize capacity timeout workerId)
     claims = IntMap.fromList [(capacity, renderClaim capacity) | capacity <- [1 .. poolSize]]

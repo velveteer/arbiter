@@ -14,6 +14,7 @@
 -- @
 --
 -- Queries run on the base monad's connection and join its open transaction.
+-- That transaction must be @READ COMMITTED@, the PostgreSQL default.
 module Arbiter.Orville.OrvilleDb
   ( -- * Database monad
     OrvilleDb (..)

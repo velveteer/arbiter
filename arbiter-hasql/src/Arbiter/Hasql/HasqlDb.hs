@@ -157,6 +157,7 @@ runHasqlDb :: HasqlEnv registry -> HasqlDb registry m a -> m a
 runHasqlDb env = runDb env . unHasqlDb
 
 -- | Run a 'HasqlDb' action on one connection pinned as the caller's open transaction.
+-- The transaction must be @READ COMMITTED@, the PostgreSQL default.
 --
 -- @
 -- import Arbiter.Core qualified as Arb

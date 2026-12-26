@@ -84,7 +84,9 @@ class (MonadUnliftIO m) => MonadArbiter m where
   -- decoder is ignored.
   executeStatement :: Query a -> m Int64
 
-  -- | Run an action in a transaction. Nesting creates savepoints.
+  -- | Run an action in a transaction. Nesting creates savepoints. The transaction must be
+  -- @READ COMMITTED@, whatever the session's default. At a stricter level, two acks that run
+  -- together can both miss the other and leave their parent job suspended.
   withDbTransaction :: m a -> m a
 
   -- | Run a job handler in the backend's handler shape.

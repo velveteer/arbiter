@@ -461,16 +461,16 @@ seedQueues = do
     Arb.insertJob
       (Arb.setGroupKey (Just "integrations") $ Arb.setMaxAttempts (Just 5) $ Arb.defaultJob (TestMessage "flaky-webhook"))
   [flaky1] <- Arb.claimNextVisibleJobs @DemoPayload seedClaimCount seedClaimLease
-  void $ Arb.updateJobForRetry 0 "connection reset by upstream" flaky1
+  void $ Arb.retryJobAfter 0 "connection reset by upstream" flaky1
   [flaky2] <- Arb.claimNextVisibleJobs @DemoPayload seedClaimCount seedClaimLease
-  void $ Arb.updateJobForRetry seedRetryBackoff "connection reset by upstream" flaky2
+  void $ Arb.retryJobAfter seedRetryBackoff "connection reset by upstream" flaky2
 
   void $
     Arb.insertJob
       (Arb.setGroupKey (Just "ingest") $ Arb.setMaxAttempts (Just 5) $ Arb.defaultJob (TestMessage "corrupt-record"))
   replicateM_ 4 $ do
     [failed] <- Arb.claimNextVisibleJobs @DemoPayload seedClaimCount seedClaimLease
-    void $ Arb.updateJobForRetry 0 "unparseable payload" failed
+    void $ Arb.retryJobAfter 0 "unparseable payload" failed
   [doomed] <- Arb.claimNextVisibleJobs @DemoPayload seedClaimCount seedClaimLease
   void $ Arb.moveToDLQ "unparseable payload after 5 attempts" doomed
 
@@ -500,7 +500,7 @@ seedQueues = do
   -- email_queue: a few ready, one scheduled, one bounced to the DLQ
   void $ Arb.insertJob (Arb.setMaxAttempts (Just 2) $ Arb.defaultJob (SendEmail "nobody@invalid.test"))
   [rejected] <- Arb.claimNextVisibleJobs @EmailPayload seedClaimCount seedClaimLease
-  void $ Arb.updateJobForRetry 0 "recipient rejected (550)" rejected
+  void $ Arb.retryJobAfter 0 "recipient rejected (550)" rejected
   traverse_
     (void . Arb.insertJob . Arb.defaultJob . SendEmail)
     (["welcome@acme.test", "receipt@acme.test", "reset@acme.test"] :: [Text])
@@ -684,7 +684,7 @@ notifyArchiveEvery :: Int
 notifyArchiveEvery = 9
 
 -- | How long pulse jobs stay in the archive.
-archiveRetention :: Int32
+archiveRetention :: NominalDiffTime
 archiveRetention = 3600
 
 defaultPort :: Int

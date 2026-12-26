@@ -9,8 +9,7 @@ import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.Job.Types (JobRead)
 import Arbiter.Core.Listen (Notification)
 import Arbiter.Core.Operations qualified as Ops
-import Control.Monad (when)
-import Data.Bifunctor (first)
+import Control.Monad (unless, void, when)
 import Data.Foldable (for_, traverse_)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (fromMaybe)
@@ -44,6 +43,7 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
   claimGate <- newFailureGate
   deadLetterGate <- newFailureGate
   probeGate <- newFailureGate
+  seedGate <- newFailureGate
   retryDelay <- STM.newTVarIO Nothing
   let
     getFreeWorkers :: STM.STM (Maybe Int)
@@ -53,7 +53,7 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
 
     claimAndEnqueue :: Int -> m ()
     claimAndEnqueue freeWorkers = do
-      let claimSingles = first (map (:| [])) <$> Ops.claimJobsCached statements freeWorkers
+      let claimSingles = fmap (map (:| [])) <$> Ops.claimJobsCached statements freeWorkers
       eJobs <- tryReported (logConfig config) Error claimGate "Dispatcher claim" $
         case handlerMode config of
           SingleJobMode _ -> claimSingles
@@ -61,9 +61,11 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
           BatchedJobsMode _ _ -> Ops.claimJobsBatchedCached statements freeWorkers
       case eJobs of
         Left _ -> STM.atomically (STM.writeTVar retryDelay Nothing)
-        Right (jobs, rejected) -> do
+        Right Ops.Claimed {claimedJobs = jobs, rejectedRows = rejected, unseededKeys} -> do
           pushWork workQueue jobs
           traverse_ deadLetter rejected
+          unless (null unseededKeys) . void $
+            tryReported (logConfig config) Error seedGate "Dispatcher rate-limit bucket seed" (Ops.seedUnseededKeys unseededKeys)
           if null jobs && null rejected
             then retrySoonIfClaimable
             else STM.atomically (STM.writeTVar retryDelay Nothing)

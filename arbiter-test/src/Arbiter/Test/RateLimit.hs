@@ -12,6 +12,7 @@ module Arbiter.Test.RateLimit
   ) where
 
 import Arbiter.Core.Admin qualified as Admin
+import Arbiter.Core.Codec (Col (CText), col)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Insert (InsertResult (..))
@@ -32,7 +33,7 @@ import Arbiter.Core.Job.Types
   , setDedupKey
   , setPriority
   )
-import Arbiter.Core.MonadArbiter (HasRegistry, getSchema)
+import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
 import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (Queue)
 import Arbiter.Core.QueueRegistry.Seeds (registryRateLimitPolicies)
@@ -58,6 +59,7 @@ import Arbiter.Core.RateLimit.Stats
   , RateLimitPolicyView (..)
   )
 import Arbiter.Core.Selector (runSelector)
+import Control.Concurrent (threadDelay)
 import Control.Exception (finally)
 import Control.Monad (foldM_, void, when)
 import Data.Aeson (FromJSON, ToJSON)
@@ -73,15 +75,18 @@ import Hedgehog (Gen, assert, check, evalIO, forAll, property, withTests, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Test.Hspec
-import UnliftIO.Async (mapConcurrently)
+import UnliftIO (liftIO)
+import UnliftIO.Async (mapConcurrently, wait, withAsync)
+import UnliftIO.MVar (newEmptyMVar, putMVar, takeMVar)
+import UnliftIO.Timeout (timeout)
 
 import Arbiter.Test.Ids (storedPayload)
-import Arbiter.Test.Setup (drainWith, execStatement, execute_, withConn)
+import Arbiter.Test.Setup (drainWith, execQuery, execStatement, execute_, withConn)
 
--- | A payload keyed by tenant, with a per-job token cost.
+-- | A payload with its rate-limit key suffix and a per-job token cost.
 data RLPayload = RLPayload
-  { rlTenant :: Text
-  -- ^ Rate-limit key on the @rl@ bucket.
+  { rlSuffix :: Text
+  -- ^ Suffix of the key under the @rl@ policy.
   , rlCost :: Double
   -- ^ Tokens the job spends when claimed.
   }
@@ -99,7 +104,7 @@ rlKey :: Text -> RateLimitKey
 rlKey suffix = RateLimitKey {rlkPrefix = "rl", rlkSuffix = suffix}
 
 instance QueuePayload RLPayload where
-  rateLimitFor = limitBy rlPolicy rlTenant
+  rateLimitFor = limitBy rlPolicy rlSuffix
   rateLimitCost = rlCost
 
 -- | Table name for 'RLReg', shared across backends.
@@ -112,13 +117,13 @@ setupRateLimitPolicy connStr schema = withConn connStr $ \conn ->
   traverse_ (execute_ conn . upsertRateLimitPolicyRowSQL schema) (Set.toList (registryRateLimitPolicies @RLReg))
 
 job :: Text -> JobWrite RLPayload
-job tenant = defaultJob (RLPayload tenant 1)
+job suffix = defaultJob (RLPayload suffix 1)
 
 costJob :: Text -> Double -> JobWrite RLPayload
-costJob tenant cost = defaultJob (RLPayload tenant cost)
+costJob suffix cost = defaultJob (RLPayload suffix cost)
 
 groupedJob :: Text -> Text -> JobWrite RLPayload
-groupedJob groupKey tenant = defaultGroupedJob groupKey (RLPayload tenant 1)
+groupedJob groupKey suffix = defaultGroupedJob groupKey (RLPayload suffix 1)
 
 -- | The rate-limit suite, run against any backend.
 -- Build the schema with 'Arbiter.Test.Setup.setupOnce' and empty it before each test with 'Arbiter.Test.Setup.cleanupData'.
@@ -136,6 +141,17 @@ rateLimitSpec runM = do
       deleteBuckets env = runM env $ do
         schema <- getSchema
         void $ execStatement ("DELETE FROM " <> arbiterRateLimitsTable schema) []
+      -- Run an action while an open transaction holds the new bucket of a key.
+      whileSeeding :: env -> Text -> IO a -> IO a
+      whileSeeding env suffix action = do
+        seeded <- newEmptyMVar
+        release <- newEmptyMVar
+        let holder = runM env . withDbTransaction $ do
+              void (HL.insertJob (job suffix))
+              liftIO (putMVar seeded () >> takeMVar release)
+        withAsync holder $ \holding -> do
+          takeMVar seeded
+          action `finally` (putMVar release () >> wait holding)
       -- Clear the queue and keep the buckets.
       deleteJobs env = runM env $ do
         schema <- getSchema
@@ -247,7 +263,7 @@ rateLimitSpec runM = do
       )
       $ \env ->
         withoutRefill env 3600 $ do
-          let work name tenant = if grouped then groupedJob name tenant else job tenant
+          let work name suffix = if grouped then groupedJob name suffix else job suffix
           enqueue env (replicate 3 (job "drained"))
           length <$> claim env `shouldReturn` 3
           enqueue env [work ("drained-" <> tshow index) "drained" | index <- [1 .. 12]]
@@ -262,7 +278,66 @@ rateLimitSpec runM = do
                 )
                 []
           claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead RLPayload]
-          map (rlTenant . payload) claimed `shouldBe` ["behind"]
+          map (rlSuffix . payload) claimed `shouldBe` ["behind"]
+
+  it "does not move a bucket's refill time back in a transaction that began before it" $ \env -> do
+    enqueue env (replicate 3 (job "late"))
+    length <$> claim env `shouldReturn` 3
+    -- The bucket as another transaction left it after this one began.
+    runM env $ do
+      schema <- getSchema
+      void $
+        execStatement
+          ("UPDATE " <> arbiterRateLimitsTable schema <> " SET tokens = 0, last_refill = NOW() + interval '1 hour'")
+          []
+    let refillTimes = map lastRefill <$> runM env (Admin.listRateLimitBuckets "rl" 100 0)
+    stored <- refillTimes
+    void $ runM env (HL.addRateLimitTokens (rlKey "late") (-1000))
+    refillTimes `shouldReturn` stored
+
+  it "holds no job lock while it waits for a bucket that an open transaction seeds" $ \env -> do
+    enqueue env [groupedJob "shared" "seeding"]
+    deleteBuckets env
+    seeded <- newEmptyMVar
+    release <- newEmptyMVar
+    let holder = runM env . withDbTransaction $ do
+          void (HL.insertJob (job "seeding"))
+          liftIO (putMVar seeded () >> takeMVar release)
+          -- This insert needs the summary of the group that the claim chose.
+          void (HL.insertJob (groupedJob "shared" "seeding"))
+    withAsync holder $ \holding -> do
+      takeMVar seeded
+      withAsync (claim env) $ \claiming -> do
+        threadDelay 300_000
+        putMVar release ()
+        wait holding
+        length <$> wait claiming `shouldReturn` 0
+    length <$> claim env `shouldReturn` 2
+
+  it "returns claimed jobs while an open transaction seeds the bucket of another job" $ \env -> do
+    enqueue env [job "held"]
+    deleteBuckets env
+    enqueue env [job "free"]
+    whileSeeding env "held" $ do
+      claimed <- timeout 3_000_000 (claim env)
+      map (rlSuffix . payload) <$> claimed `shouldBe` Just ["free"]
+
+  it "keeps the caller's transaction usable when a seed fails" $ \env -> do
+    enqueue env [job "held"]
+    deleteBuckets env
+    whileSeeding env "held" . runM env . withDbTransaction $ do
+      void (execQuery "SELECT set_config('lock_timeout', '200ms', TRUE) AS setting" [] (col "setting" CText))
+      claimed <- HL.claimNextVisibleJobs 100 60
+      liftIO (map (rlSuffix . payload) claimed `shouldBe` [])
+      void (HL.insertJob (job "after"))
+
+  it "seeds a missing bucket in the first claim with no other jobs" $ \env -> do
+    enqueue env [job "unseeded"]
+    deleteBuckets env
+    enqueue env [job "seeded"]
+    map (rlSuffix . payload) <$> claim env `shouldReturn` ["seeded"]
+    claim env >>= (`shouldSatisfy` null)
+    map (rlSuffix . payload) <$> claim env `shouldReturn` ["unseeded"]
 
   it "claims a skipped job once its key has a token" $ \env ->
     withoutRefill env 3600 $ do
@@ -352,7 +427,7 @@ rateLimitSpec runM = do
     fastForward env 3
     resumed <- claim env
     case resumed of
-      [resumedJob] -> rlTenant (payload resumedJob) `shouldBe` "mk-head"
+      [resumedJob] -> rlSuffix (payload resumedJob) `shouldBe` "mk-head"
       _ -> expectationFailure ("expected exactly the head, got " <> show (length resumed))
 
   it "does not spend a grouped job's attempt when throttled" $ \env -> do
@@ -369,14 +444,14 @@ rateLimitSpec runM = do
     resumed <- claim env
     case resumed of
       [resumedJob] -> do
-        rlTenant (payload resumedJob) `shouldBe` "gb"
+        rlSuffix (payload resumedJob) `shouldBe` "gb"
         attempts resumedJob `shouldBe` 1
       _ -> expectationFailure ("expected exactly the resumed head, got " <> show (length resumed))
 
   it "preserves group order in batched mode across mixed keys" $ \env -> do
     enqueue env [groupedJob "bgroup" "bk-head", groupedJob "bgroup" "bk-sib"]
     batches <- runM env (HL.claimNextVisibleJobsBatched 5 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
-    map (rlTenant . payload) (concatMap NE.toList batches) `shouldBe` ["bk-head", "bk-sib"]
+    map (rlSuffix . payload) (concatMap NE.toList batches) `shouldBe` ["bk-head", "bk-sib"]
 
   it "stalls a throttled grouped head over a fresh-key sibling in batched mode" $ \env -> do
     withoutRefill env 2 $ do
@@ -389,7 +464,7 @@ rateLimitSpec runM = do
       concatMap NE.toList stalled `shouldSatisfy` null
     fastForward env 3
     resumed <- runM env (HL.claimNextVisibleJobsBatched 5 100 60)
-    map (rlTenant . payload) (concatMap NE.toList resumed) `shouldBe` ["bh-head", "bh-sib"]
+    map (rlSuffix . payload) (concatMap NE.toList resumed) `shouldBe` ["bh-head", "bh-sib"]
 
   it "re-seeds a missing bucket before admitting" $ \env -> do
     -- A policied key whose bucket was pruned is limited again.
@@ -409,11 +484,11 @@ rateLimitSpec runM = do
       enqueue env [groupedJob "ovgrp" "ov", groupedJob "ovgrp" "ov", groupedJob "ovgrp" "ov-free"]
       batches <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
       let granted = concatMap NE.toList batches
-      map (rlTenant . payload) granted `shouldBe` ["ov"]
+      map (rlSuffix . payload) granted `shouldBe` ["ov"]
       _ <- runM env (HL.ackJobsBatch granted)
       -- The fresh-key sibling is never handed out ahead of the throttled head.
       overtaken <- claim env
-      map (rlTenant . payload) overtaken `shouldSatisfy` notElem "ov-free"
+      map (rlSuffix . payload) overtaken `shouldSatisfy` notElem "ov-free"
 
   it "keeps a throttled survivor stalled when a sibling is dedup-moved to another group" $ \env ->
     withoutRefill env 3600 $ do
@@ -428,7 +503,7 @@ rateLimitSpec runM = do
       length (concatMap NE.toList batches) `shouldBe` 0
       enqueue env [setDedupKey (Just (ReplaceDuplicate "mover-key")) $ groupedJob "othergrp" "ov"]
       overtaken <- claim env
-      map (rlTenant . payload) overtaken `shouldSatisfy` notElem "ov-free"
+      map (rlSuffix . payload) overtaken `shouldSatisfy` notElem "ov-free"
 
   it "defers the over-budget jobs with a future wake" $ \env -> do
     withoutRefill env 2 $ do
@@ -596,7 +671,7 @@ rateLimitSpec runM = do
       [claimedJob] -> do
         _ <- runM env (HL.moveToDLQ "boom" claimedJob)
         dlqs <- runM env (Admin.listDLQJobs 10 0) :: IO [DLQ.DLQJob RLPayload]
-        case find ((== "dlqkey") . rlTenant . storedPayload . DLQ.jobSnapshot) dlqs of
+        case find ((== "dlqkey") . rlSuffix . storedPayload . DLQ.jobSnapshot) dlqs of
           Just dlqJob -> do
             retried <- runM env (Admin.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob)) :: IO (Maybe (JobRead RLPayload))
             (jobRateLimitKey . payloadKeys <$> retried) `shouldBe` Just (Just (rlKey "dlqkey"))
@@ -633,16 +708,16 @@ rateLimitSpec runM = do
 
   it "never over-admits across many keys under concurrent claiming" $ \env -> do
     -- A zero refill freezes the buckets. The per-key drain is exact.
-    let tenants = [tshow index | index <- [1 .. 12]]
+    let suffixes = [tshow index | index <- [1 .. 12]]
     flip finally (clearOverride env) $ do
       setOverride env 3 0
       deleteBuckets env
-      enqueue env (concat [replicate 8 (job tenant) | tenant <- tenants])
+      enqueue env (concat [replicate 8 (job suffix) | suffix <- suffixes])
       burst <- concat <$> mapConcurrently (const (claim env)) [1 .. 8 :: Int]
       rest <- drainWith (claim env)
       let admitted = burst <> rest
-          perTenant tenant = length (filter ((== tenant) . rlTenant . payload) admitted)
-      map perTenant tenants `shouldBe` replicate (length tenants) 3
+          perSuffix suffix = length (filter ((== suffix) . rlSuffix . payload) admitted)
+      map perSuffix suffixes `shouldBe` replicate (length suffixes) 3
 
   it "reports policy and bucket stats through the management plane" $ \env -> do
     enqueue env (replicate 2 (job "stat"))
@@ -693,10 +768,10 @@ rateLimitSpec runM = do
   it "gate admission matches the reference token-bucket model over random ops" $ \env -> do
     -- A zero refill override makes token math integral. Each consume enqueues and
     -- claims one cost-job, checked against the pure model.
-    let modelTenant = "model"
-        modelKey = rlKey modelTenant
+    let modelSuffix = "model"
+        modelKey = rlKey modelSuffix
         consume cost = do
-          enqueue env [costJob modelTenant (fromIntegral cost)]
+          enqueue env [costJob modelSuffix (fromIntegral cost)]
           claimed <- claim env
           deleteJobs env
           pure (not (null claimed))

@@ -30,6 +30,7 @@ module Arbiter.Core.Job.Types.Internal
   , claimedBy
   , claimSeq
   , archiveFor
+  , retentionSeconds
   , backoff
   , payloadKeys
   ) where
@@ -43,7 +44,7 @@ import Data.Int (Int32, Int64)
 import Data.Kind (Type)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
-import Data.Time (UTCTime)
+import Data.Time (NominalDiffTime, UTCTime)
 import Data.UUID.Types (UUID)
 
 import Arbiter.Core.Backoff (RetryBackoff)
@@ -88,7 +89,7 @@ data JobRecord payload key q insertedAt adm = Job
   , suspended :: Bool
   , claimedBy :: Maybe UUID
   , claimSeq :: Int64
-  , archiveFor :: Maybe Int32
+  , archiveFor :: Maybe NominalDiffTime
   , backoff :: Maybe RetryBackoff
   , payloadKeys :: adm
   }
@@ -179,9 +180,15 @@ claimedBy Job {claimedBy = value} = value
 claimSeq :: Job payload (JobId queue) q insertedAt adm -> Int64
 claimSeq Job {claimSeq = value} = value
 
--- | Completed-job archive retention in seconds.
-archiveFor :: Job payload key q insertedAt adm -> Maybe Int32
+-- | How long the archive keeps the completed job.
+archiveFor :: Job payload key q insertedAt adm -> Maybe NominalDiffTime
 archiveFor Job {archiveFor = value} = value
+
+-- | An archive retention as it is stored: whole seconds, rounded up, within the column's range.
+retentionSeconds :: NominalDiffTime -> Int32
+retentionSeconds = fromInteger . max (bound minBound) . min (bound maxBound) . ceiling
+  where
+    bound = toInteger :: Int32 -> Integer
 
 -- | Retry backoff. 'Nothing' takes 'Arbiter.Core.Backoff.defaultBackoff'.
 backoff :: Job payload key q insertedAt adm -> Maybe RetryBackoff

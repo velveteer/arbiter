@@ -53,9 +53,9 @@ data RateLimitKey = RateLimitKey
   { rlkPrefix :: Text
   -- ^ The policy prefix.
   , rlkSuffix :: Text
-  -- ^ The per-key suffix, such as a tenant id.
+  -- ^ The per-key suffix, such as a recipient domain.
   }
-  deriving stock (Eq, Show)
+  deriving stock (Eq, Ord, Show)
 
 -- | A rate-limit key from its prefix and suffix.
 toRateLimitKey :: Text -> Text -> RateLimitKey
@@ -113,7 +113,7 @@ type RateLimitFor payload = Selector RateLimitPolicy payload (Maybe RateLimitKey
 noLimit :: RateLimitFor payload
 noLimit = selectNone
 
--- | Limit by a fixed policy, keyed by a per-job suffix, such as a tenant id.
+-- | Limit by a fixed policy, keyed by a per-job suffix, such as a recipient domain.
 limitBy :: RateLimitPolicy -> (payload -> Text) -> RateLimitFor payload
 limitBy = selectBy toRateLimitKey
 

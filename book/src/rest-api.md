@@ -40,6 +40,19 @@ curl -X POST http://localhost:8080/arbiter/api/queues/email_queue/jobs/batch \
 
 Only `payload` is required.
 
+```json
+// POST jobs
+{"outcome": "inserted", "job": {"id": 7, ...}}
+
+// POST jobs/batch, in request order
+{"results": [
+  {"outcome": "inserted", "job": {"id": 7, ...}, "holderId": null, "windowEnds": null},
+  {"outcome": "replaced", "job": {"id": 4, ...}, "holderId": null, "windowEnds": null},
+  {"outcome": "skipped", "job": null, "holderId": 3, "windowEnds": null},
+  {"outcome": "skipped", "job": null, "holderId": null, "windowEnds": "2027-01-15T09:00:00Z"}
+]}
+```
+
 `backoff` is one of these, with times in seconds and an optional `jitter` of `equal`
 (default), `full` or `none`:
 
@@ -116,7 +129,7 @@ POST /arbiter/api/queues/image_queue/jobs/41/fail
 {"claimSeq": 7, "claimedBy": "0f5e...c31", "error": "corrupt image", "retryable": false}
 
 # Give it back without spending the attempt
-POST /arbiter/api/queues/image_queue/jobs/41/nack
+POST /arbiter/api/queues/image_queue/jobs/41/release
 {"claimSeq": 7, "claimedBy": "0f5e...c31"}
 
 # The same, claimable again after a set delay
@@ -154,7 +167,7 @@ Per queue, under `/arbiter/api/queues/:queue/`:
 | `POST` | `jobs/:id/move-to-dlq` | Dead-letter it |
 | `POST` | `claim` | Lease visible jobs |
 | `POST` | `jobs/:id/ack` | Complete a leased job |
-| `POST` | `jobs/:id/nack` | Give a leased job back |
+| `POST` | `jobs/:id/release` | Give a leased job back |
 | `POST` | `jobs/:id/fail` | Record a failure and retry, or dead-letter |
 | `POST` | `jobs/:id/extend` | Extend a lease |
 | `POST` | `jobs/:id/suspend` | Suspend |

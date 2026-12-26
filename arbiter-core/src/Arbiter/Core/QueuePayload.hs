@@ -37,11 +37,17 @@ class (FromJSON payload, ToJSON payload) => QueuePayload payload where
   --
   -- A job stores its key when it is written. The migration writes each policy's row, and a
   -- policy with no row limits nothing.
+  --
+  -- A claim steps over each job of a key that has no tokens, until it has enough other jobs.
+  -- With no other work it reads all of them, about 10 ms for 10,000 ungrouped jobs.
   rateLimitFor :: RateLimitFor payload
   rateLimitFor = noLimit
 
   -- | How many tokens this job spends, clamped to the bucket's range. Defaults to 1.
   -- A job stores its cost when it is written.
+  --
+  -- A key does not save tokens for a job that costs more than it has. A steady flow of cheaper
+  -- jobs on the key can keep that job waiting at any priority. Give such jobs their own policy.
   rateLimitCost :: payload -> Double
   rateLimitCost _ = defaultRateLimitCost
 

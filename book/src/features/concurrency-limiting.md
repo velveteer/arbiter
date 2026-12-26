@@ -3,16 +3,16 @@
 ```haskell
 import Arbiter.Concurrency
 
--- At most 2 syncs per tenant at once, across every queue in the registry
+-- At most 2 syncs per store at once, across every queue in the registry
 syncPolicy :: ConcurrencyPolicy
-syncPolicy = concurrencyPolicy "tenant-sync" 2
+syncPolicy = concurrencyPolicy "store-sync" 2
 
-data SyncPayload = SyncPayload {tenantOf :: Text}
+data SyncPayload = SyncPayload {storeId :: Text}
   deriving stock (Generic)
   deriving (FromJSON, ToJSON) via (Generically SyncPayload)
 
 instance QueuePayload SyncPayload where
-  concurrencyFor = concurrencyBy syncPolicy tenantOf
+  concurrencyFor = concurrencyBy syncPolicy storeId
   -- or globalConcurrency, chooseWhen, concurrencyByCase
 
 -- The vendor reports new capacity. In a transactional handler this commits with the ack.

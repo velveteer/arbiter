@@ -24,10 +24,10 @@ import Arbiter.Servant.Types
   , GroupsResponse
   , JobLease (..)
   , JobsResponse (..)
-  , NackRequest (nrRetryAfter)
   , Page (..)
+  , ReleaseRequest (rrRetryAfter)
   , toFailRequest
-  , toNackRequest
+  , toReleaseRequest
   )
 import Data.Aeson (Object, ToJSON, Value (Array, Object, String), toJSON)
 import Data.Aeson.Key (fromText, toText)
@@ -120,9 +120,9 @@ main =
               keyDrift
                 (toFailRequest JobLease {jlClaimSeq = 1, jlClaimedBy = UUID.nil} "x") {frRetryAfter = Just 1}
                 @?= ([], [])
-          , testCase "NackRequest" $
+          , testCase "ReleaseRequest" $
               keyDrift
-                (toNackRequest JobLease {jlClaimSeq = 1, jlClaimedBy = UUID.nil}) {nrRetryAfter = Just 1}
+                (toReleaseRequest JobLease {jlClaimSeq = 1, jlClaimedBy = UUID.nil}) {rrRetryAfter = Just 1}
                 @?= ([], [])
           , testCase "FailResponse" $ keyDrift (JobRetried 1) @?= ([], [])
           , testCase "ExtendResponse" $ keyDrift ExtendResponse {leaseSeconds = 1} @?= ([], [])

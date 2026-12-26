@@ -270,7 +270,7 @@ starvationGuard run reset = do
   traverse_ (\index -> ins (grp "boff-" index) (grp "boff-" index <> "-head")) crowders
   replicateM_ (length crowders) $ do
     jobs <- claim1
-    run (traverse_ (void . HL.updateJobForRetry 3600 "boom") jobs)
+    run (traverse_ (void . HL.retryJobAfter 3600 "boom") jobs)
   traverse_ (\index -> ins (grp "boff-" index) (grp "boff-" index <> "-succ")) crowders
   ins "productive-g" "productive"
   behindBackoff <- claim1

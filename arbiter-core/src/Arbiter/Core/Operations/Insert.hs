@@ -31,7 +31,7 @@ import Arbiter.Core.Codec (JobWriteSource (..), jobCodec)
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions
   ( JobException (..)
-  , JobRetryableException (..)
+  , JobRetryException (..)
   , throwInternal
   , throwJobGoneIds
   , throwScopedFailure
@@ -313,7 +313,7 @@ spawnChildren schemaName tableName job children = withDbTransaction $ do
     groups = Set.fromList (catMaybes (groupKey job : map JT.groupKey (toList children)))
 
     scopedRetry :: forall a. Text -> m a
-    scopedRetry msg = throwScopedFailure (Retryable (JobRetryableException msg Nothing)) [jobId]
+    scopedRetry msg = throwScopedFailure (JobRetry (JobRetryException msg Nothing)) [jobId]
 
     refuseSpawn :: m ()
     refuseSpawn = do

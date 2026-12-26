@@ -22,9 +22,9 @@ data JobStatus
     Ready
   | -- | Claimed by a worker, with the lease still running.
     InFlight
-  | -- | Unclaimed with an attempt used, waiting out a delay. A nacked retry is here.
+  | -- | Unclaimed with an attempt used, waiting out a delay. A released retry is here.
     Backoff
-  | -- | No attempt used, delayed to a future time. A nacked first attempt is here.
+  | -- | No attempt used, delayed to a future time. A released first attempt is here.
     Scheduled
   | -- | Not claimable until resumed, such as a rollup finalizer with children.
     Suspended

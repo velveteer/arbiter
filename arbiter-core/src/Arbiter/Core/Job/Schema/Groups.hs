@@ -17,6 +17,7 @@ module Arbiter.Core.Job.Schema.Groups
     -- * Groups table SQL
   , createGroupsTableSQL
   , migrateGroupsReadyRankingSQL
+  , migrateGroupsDueRankingSQL
   , createGroupsEmptiedIndexSQL
 
     -- * Summary column definitions
@@ -139,6 +140,18 @@ migrateGroupsReadyRankingSQL schemaName tableName =
             <> groupsTbl
             <> " (next_due ASC) WHERE next_due IS NOT NULL;"
         ]
+
+-- | Replace the @next_due@ due-finder with one that ranks by priority first.
+migrateGroupsDueRankingSQL :: SchemaName -> TableName -> Text
+migrateGroupsDueRankingSQL schemaName tableName =
+  T.unlines
+    [ "DROP INDEX IF EXISTS " <> qualifiedName schemaName (queueIndexName tableName "groups_next_due") <> ";"
+    , indexSQL
+        (queueIndexName tableName "groups_due_ranking")
+        (jobQueueGroupsTable schemaName tableName)
+        "min_priority ASC, next_due ASC"
+        (Just "next_due IS NOT NULL")
+    ]
 
 -- | Index over the summary rows the maintenance triggers emptied in place.
 createGroupsEmptiedIndexSQL :: SchemaName -> TableName -> Text

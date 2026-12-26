@@ -30,7 +30,7 @@ import Arbiter.Core.Codec
   , workerRowWithHealthCodec
   , writeColumnNames
   )
-import Arbiter.Core.Exceptions (displayEx, throwInternal, throwNack)
+import Arbiter.Core.Exceptions (displayEx, throwInternal, throwReleaseAfterLease)
 import Arbiter.Core.Job.Dedup (DedupKey (..), dedupFromParts, dedupParts)
 import Arbiter.Core.Job.Kind (Kinds (..), constructorKinds)
 import Arbiter.Core.Job.Status (JobStatus (Ready), jobStatusFromText)
@@ -105,7 +105,7 @@ allFilters =
   , FilterPayloadText "term"
   , FilterErrorText "boom"
   , FilterRateLimitPrefix "smtp"
-  , FilterConcurrencyPrefix "tenant"
+  , FilterConcurrencyPrefix "region"
   , FilterInsertedAfter epoch
   , FilterInsertedBefore epoch
   , FilterCompletedAfter epoch
@@ -222,7 +222,7 @@ main = hspec $ do
       either displayEx (const "") caught `shouldBe` "arbiter listener: consumeInput failed"
 
     it "collects no backtrace for a control-flow exception" $ do
-      caught <- try throwNack :: IO (Either SomeException ())
+      caught <- try throwReleaseAfterLease :: IO (Either SomeException ())
       either (displayExceptionContext . someExceptionContext) (const "") caught
         `shouldSatisfy` (not . isInfixOf "backtrace")
 
@@ -349,9 +349,10 @@ main = hspec $ do
       rendered `shouldSatisfy` T.isInfixOf "admitted AS ( SELECT id FROM judged WHERE conc_admit AND rl_admit )"
       rendered `shouldSatisfy` (not . T.isInfixOf "JOIN judged ")
 
-    it "range-scans the ungrouped due branch without a redundant null test" $ do
+    it "range-scans the ungrouped due branch by priority, without a redundant null test" $ do
       let rendered = squished (claimSQL noGates)
-      rendered `shouldSatisfy` T.isInfixOf "AND NOT job.suspended AND job.not_visible_until <= NOW()"
+      rendered
+        `shouldSatisfy` T.isInfixOf "AND NOT job.suspended AND job.priority = level.priority AND job.not_visible_until <= NOW()"
       rendered `shouldSatisfy` (not . T.isInfixOf "AND job.not_visible_until IS NOT NULL AND job.not_visible_until <= NOW()")
 
     it "probes the count table per candidate, never hashing it per claim" $ do

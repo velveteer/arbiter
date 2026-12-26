@@ -71,7 +71,7 @@ class (Ord p) => AdmissionPolicy p where
 selectNone :: Selector p payload (Maybe key)
 selectNone = pure Nothing
 
--- | Restrict by a fixed policy, keyed by a per-job suffix, such as a tenant id.
+-- | Restrict by a fixed policy, keyed by a per-job suffix, such as a recipient domain.
 selectBy
   :: (AdmissionPolicy p)
   => (Text -> Text -> key)

@@ -96,7 +96,7 @@ import Arbiter.Core.Job.Types
   , toTraceContext
   )
 import Arbiter.Core.Job.Types qualified as JT
-import Arbiter.Core.Job.Types.Internal (JobRecord (Job))
+import Arbiter.Core.Job.Types.Internal (JobRecord (Job), retentionSeconds)
 import Arbiter.Core.Json (decodeOrEmpty)
 import Arbiter.Core.Queues (QueueRow (..))
 import Arbiter.Core.RateLimit.Spec (toRateLimitKey)
@@ -313,7 +313,7 @@ jobCodecWith idColumn queueName =
     <*> lmap sourceSuspended (rw "suspended" CBool)
     <*> ro (ncol "claimed_by" CUuid)
     <*> ro (col "claim_seq" CInt8)
-    <*> lmap (JT.archiveFor . sourceJob) (rwN "archive_for" CInt4)
+    <*> (fmap fromIntegral <$> lmap (fmap retentionSeconds . JT.archiveFor . sourceJob) (rwN "archive_for" CInt4))
     <*> backoffCodec
     <*> lmap (\source -> (sourceEncoded source, sourceColumns source)) payloadWriteCodec
 

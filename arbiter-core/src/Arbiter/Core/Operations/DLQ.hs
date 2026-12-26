@@ -24,7 +24,7 @@ module Arbiter.Core.Operations.DLQ
   ) where
 
 import Control.Monad (unless, void, when)
-import Data.Aeson (ToJSON (..), Value)
+import Data.Aeson (Value)
 import Data.Foldable (for_)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
@@ -39,7 +39,12 @@ import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types (Job, JobId (..), JobRead, QueuePayload, StoredJob, claimSeq, parentId, primaryKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter, countOr0, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
-import Arbiter.Core.Operations.Results (mergeRawChildResults, persistParentState, readChildResultsRaw)
+import Arbiter.Core.Operations.Results
+  ( encodeChildResults
+  , mergeRawChildResults
+  , persistParentState
+  , readChildResultsRaw
+  )
 import Arbiter.Core.Operations.Rows (payloadEdit, queryOne)
 import Arbiter.Core.Operations.Sweep (sweepQueues)
 import Arbiter.Core.Operations.Tree
@@ -187,7 +192,7 @@ snapshotTreeRollups schemaName tableName parentJobId = do
     merged <- mergeRawChildResults <$> readChildResultsRaw schemaName tableName rid
     unless (Map.null merged)
       $ void
-      $ persistParentState schemaName tableName rid (toJSON merged)
+      $ persistParentState schemaName tableName rid (encodeChildResults merged)
 
 -- | 'moveToDLQ' over a batch, each job under its own error message. Jobs another worker
 -- reclaimed are skipped. Returns the ids moved, without the children that move with a parent.

@@ -142,7 +142,7 @@ newtype Metered = Metered Text
 
 instance QueuePayload Metered where
   jobKinds = constructorKinds
-  rateLimitFor = limitBy meteredPolicy (\(Metered tenant) -> tenant)
+  rateLimitFor = limitBy meteredPolicy (\(Metered suffix) -> suffix)
   rateLimitCost = const 1
 
 meteredPolicy :: RateLimitPolicy
