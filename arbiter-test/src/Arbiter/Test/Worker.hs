@@ -264,7 +264,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       release <- newEmptyMVar
       let holder = runM env . withDbTransaction $ do
             schemaName <- getSchema
-            let tbl = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
+            let tbl = Schema.jobQueueTable schemaName (HL.queueTable (type payload) m)
             void $
               execQuery ("SELECT id FROM " <> tbl <> " WHERE id = ? FOR UPDATE") [pval CInt8 (jobKey inserted)] (col "id" CInt8)
             liftIO (putMVar held () >> takeMVar release)
@@ -372,9 +372,9 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
 
       withAsync (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
         waitUntil 10_000 $ do
-          inGa <- runM env $ Admin.listArchiveJobsByGroup @payload "ga" 100 0
+          inGa <- runM env $ Admin.listArchiveJobsByGroup (type payload) "ga" 100 0
           pure (length inGa == 2)
-        inGa <- runM env $ Admin.listArchiveJobsByGroup @payload "ga" 100 0
+        inGa <- runM env $ Admin.listArchiveJobsByGroup (type payload) "ga" 100 0
         map (payload . Archive.jobSnapshot) inGa `shouldMatchList` [mkSimple "g-a", mkSimple "g-b"]
 
     it "does not archive a job whose archiveFor is Nothing" $ \env -> do
@@ -697,7 +697,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
           threadDelay leaseOutlastMicros
           reclaimed <-
             runM env $
-              HL.claimNextVisibleJobs @payload workerCnt 3
+              HL.claimNextVisibleJobs (type payload) workerCnt 3
           length reclaimed `shouldBe` 0
 
     it "completing a job acks it and fires onJobSuccess" $ \env -> do
@@ -712,9 +712,9 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       let manualConfig = config {pollInterval = 0.1, observabilityHooks = hooks}
 
       withAsync (runM env $ runWorkerPool manualConfig) $ \_ ->
-        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
 
-      runM env (Admin.countJobs @payload) `shouldReturn` 0
+      runM env (Admin.countJobs (type payload)) `shouldReturn` 0
       successes <- readIORef successRef
       length successes `shouldBe` 1
 
@@ -732,7 +732,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       let manualConfig = config {pollInterval = 0.1, observabilityHooks = hooks}
 
       withAsync (runM env $ runWorkerPool manualConfig) $ \_ -> do
-        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
         threadDelay afterDrainMicros
 
       successes <- readIORef successRef
@@ -752,7 +752,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       let manualConfig = config {pollInterval = 0.1, observabilityHooks = hooks}
 
       withAsync (runM env $ runWorkerPool manualConfig) $ \_ -> do
-        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
         threadDelay afterDrainMicros
 
       readIORef retryRef `shouldReturn` []
@@ -769,7 +769,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 3 handler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.1}) $ \_ ->
-        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
 
       arch <- archived env
       let resultFor name = Archive.archivedResult =<< find ((== mkSimple name) . payload . Archive.jobSnapshot) arch
@@ -787,7 +787,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 3 handler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.1}) $ \_ ->
-        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
 
       arch <- archived env
       length arch `shouldBe` 3
@@ -802,7 +802,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 3 (\jobs cbs -> ackAll cbs (toList jobs))
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.1}) $ \_ ->
-        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
 
       arch <- archived env
       map (payload . Archive.jobSnapshot) arch `shouldBe` [mkSimple "pw-kept"]
@@ -819,7 +819,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
 
       Just row <- archivedNamed env "one-a"
       void $ runM env $ Admin.reEnqueueFromArchive @payload (Archive.archivePrimaryKey row)
-      queued <- runM env $ Admin.listJobs @payload 100 0
+      queued <- runM env $ Admin.listJobs (type payload) 100 0
       map payload queued `shouldBe` [mkSimple "one-a"]
 
     it "bulk-purges only the named archive rows" $ \env -> do
@@ -1348,7 +1348,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         waitUntil 10_000 $ readIORef processedRef
         processed <- readIORef processedRef
         processed `shouldBe` True
-        remainingJobs <- runM env (HL.claimNextVisibleJobs 10 60) :: IO [JobRead payload]
+        remainingJobs <- runM env (HL.claimNextVisibleJobs (type payload) 10 60)
         length remainingJobs `shouldBe` 0
 
     it "ackAll bulk-acks the batch and fires onJobSuccess for each" $ \env -> do
@@ -1372,7 +1372,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         waitUntil 10_000 $ (== 3) . length <$> readIORef successRef
         successes <- readIORef successRef
         length successes `shouldBe` 3
-        runM env (Admin.countJobs @payload) `shouldReturn` 0
+        runM env (Admin.countJobs (type payload)) `shouldReturn` 0
 
     it "deadLetter callback DLQs one job while the rest complete" $ \env -> do
       successRef <- newIORef ([] :: [payload])
@@ -1436,7 +1436,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05, observabilityHooks = hooks}) $ \_ ->
-        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       dlq <- dlqAll env
       map (storedPayload . DLQ.jobSnapshot) dlq `shouldMatchList` [mkSimple "fpa-bad1", mkSimple "fpa-bad2"]
       readIORef failureRef >>= (`shouldMatchList` [mkSimple "fpa-bad1", mkSimple "fpa-bad2"])
@@ -1635,7 +1635,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         )
         $ \_ -> do
           waitUntil 15_000 $ readIORef ackedRef
-          remaining <- runM env $ Admin.listJobs @payload 100 0
+          remaining <- runM env $ Admin.listJobs (type payload) 100 0
           Just victim <- pure (find ((== mkSimple "fca-cancelled") . payload) remaining)
           void $ runM env (HL.forceCancelJob @payload (primaryKey victim))
           waitUntil 15_000 $ (== 1) . length <$> readIORef cancelledRef
@@ -1686,7 +1686,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         )
         $ \_ -> do
           waitUntil 15_000 $ readIORef failedRef
-          remaining <- runM env $ Admin.listJobs @payload 100 0
+          remaining <- runM env $ Admin.listJobs (type payload) 100 0
           Just victim <- pure (find ((== mkSimple "fcr-cancelled") . payload) remaining)
           void $ runM env (HL.forceCancelJob @payload (primaryKey victim))
           waitUntil 15_000 $ (== 1) . length <$> readIORef cancelledRef
@@ -1708,7 +1708,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
             -- Lapse the lease and let the next claim take the token. The release then
             -- matches no row.
             traverse_ (void . HL.setVisibilityTimeout 0) (toList jobs)
-            void (HL.claimNextVisibleJobs @payload 10 60)
+            void (HL.claimNextVisibleJobs (type payload) 10 60)
             traverse_ (releaseAfterLease cbs) (toList jobs)
       let jobs = [setGroupKey (Just "nkg") $ defaultJob (mkSimple "nk-gone")]
       runM env $ traverse_ HL.insertJob jobs
@@ -1738,7 +1738,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
           -- The steal skips retry. The job reprocesses and the second pass acks
           -- it. It never lands in the DLQ.
           waitUntil 15_000 $ (>= 2) <$> readIORef callsRef
-          waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+          waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
           dlq <- dlqAll env
           filter (== mkSimple "stolen-job") (map (storedPayload . DLQ.jobSnapshot) dlq) `shouldBe` []
 
@@ -1759,7 +1759,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         (runM env $ runWorkerPool config {pollInterval = 0.1, visibilityTimeout = 2, jobHeartbeatInterval = 1})
         $ \_ -> do
           waitUntil 15_000 $ (>= 2) <$> readIORef callsRef
-          waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+          waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
 
     it "reprocesses a rolled-back bulk ack and reports each savepoint release" $ \env -> do
       callsRef <- newIORef (0 :: Int)
@@ -1794,7 +1794,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         )
         $ \_ -> do
           waitUntil 15_000 $ (>= 2) <$> readIORef callsRef
-          waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+          waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
           waitUntil 5_000 $ (>= 4) <$> readIORef successesRef
 
       arch <- archived env
@@ -1885,7 +1885,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         waitUntil 10_000 $ readIORef processedRef
 
       readIORef processedRef >>= (`shouldBe` True)
-      runM env (Admin.countJobs @payload) `shouldReturn` 1
+      runM env (Admin.countJobs (type payload)) `shouldReturn` 1
 
     it "ungrouped jobs are batched together (not as singletons)" $ \env -> do
       batchSizesRef <- newIORef []
@@ -1953,7 +1953,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       rounds <- readIORef roundsRef
       length rounds `shouldBe` 4
       length (filter id rounds) `shouldBe` 1
@@ -1980,7 +1980,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       readIORef seenRef `shouldReturn` Just 1
 
     it "a finalizer round that spawns again unfolds a recursion" $ \env -> do
@@ -2000,7 +2000,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       seen <- readIORef seenRef
       seen `shouldBe` ["sp3-3", "sp3-2", "sp3-1", "sp3-0", "sp3-1", "sp3-2", "sp3-3"]
 
@@ -2020,9 +2020,9 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ -> do
-        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
         runM env $ void $ HL.insertJob (inGroup (defaultJob (mkSimple "sp5-after")))
-        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
 
     it "a release after a spawn hands back nothing further" $ \env -> do
       seenRef <- newIORef (Nothing :: Maybe Int32)
@@ -2048,7 +2048,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       readIORef seenRef `shouldReturn` Just 1
 
     it "a spawned child in the DLQ still wakes the finalizer" $ \env -> do
@@ -2087,7 +2087,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       dlq <- dlqAll env
       map (storedPayload . DLQ.jobSnapshot) dlq
         `shouldMatchList` [mkSimple "sp16-root", mkSimple "sp16-child"]
@@ -2107,7 +2107,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       readIORef roundsRef `shouldReturn` 1
       dlq <- dlqAll env
       map (storedPayload . DLQ.jobSnapshot) dlq `shouldBe` []
@@ -2127,7 +2127,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       readIORef roundsRef `shouldReturn` 1
 
     it "a dedup conflict on one child commits nothing and spares its batch siblings" $ \env -> do
@@ -2157,14 +2157,14 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
 
       let settled = do
             dlq <- dlqAll env
-            jobs <- runM env (Admin.listJobs 10 0) :: IO [JobRead payload]
+            jobs <- runM env (Admin.listJobs (type payload) 10 0)
             pure (not (null dlq) && all (isNothing . claimedBy) [job | job <- jobs, payload job == mkSimple "sp12-sib"])
       dlq <-
         withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ -> do
           waitUntil 20_000 settled
           dlqAll env
       map (storedPayload . DLQ.jobSnapshot) dlq `shouldBe` [mkSimple "sp12-spawner"]
-      remaining <- runM env (Admin.listJobs 10 0) :: IO [JobRead payload]
+      remaining <- runM env (Admin.listJobs (type payload) 10 0)
       let byName name = [job | job <- remaining, payload job == mkSimple name]
       map attempts (byName "sp12-sib") `shouldBe` [0]
       byName "sp12-c1" `shouldBe` []
@@ -2193,7 +2193,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       readIORef sizesRef `shouldReturn` [1, 1]
       rounds <- readIORef roundKindsRef
       rounds `shouldBe` [[Left "c1 gave up"], [Right (Just ["c2 done"])]]
@@ -2218,7 +2218,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       readIORef cancelledRef `shouldReturn` Just 0
 
     it "a replace-dedup insert does not move a child out of its tree" $ \env -> do
@@ -2233,7 +2233,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       stillMine <- runM env (HL.getJobById @payload childId)
       fmap parentId stillMine `shouldSatisfy` maybe False isJust
       for_ (stillMine >>= parentId) $ \rootId -> runM env $ void $ HL.cancelJobCascade @payload rootId
-      runM env (Admin.countJobs @payload) `shouldReturn` 0
+      runM env (Admin.countJobs (type payload)) `shouldReturn` 0
 
     it "a bulk ack after a spawn stores no result" $ \env -> do
       seenRef <- newIORef (Nothing :: Maybe [Either Text (ResultOf m payload)])
@@ -2259,13 +2259,13 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       readIORef seenRef `shouldReturn` Just []
 
     it "a DLQ move racing a spawn commit takes the new children with it" $ \env -> do
       spawnHeld <- newEmptyMVar
       runM env $ void $ HL.insertJob (setMaxAttempts (Just 5) (defaultJob (mkSimple "sp18-root")))
-      claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+      claimed <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
       let job = head claimed
       concurrently_
         ( runM env $ withDbTransaction $ do
@@ -2279,12 +2279,12 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       dlq <- dlqAll env
       map (storedPayload . DLQ.jobSnapshot) dlq
         `shouldMatchList` [mkSimple "sp18-root", mkSimple "sp18-child"]
-      runM env (Admin.countJobs @payload) `shouldReturn` 0
+      runM env (Admin.countJobs (type payload)) `shouldReturn` 0
       runM env $ void $ Admin.deleteDLQJobsBatch @payload (map DLQ.dlqPrimaryKey dlq)
 
     it "refuses a spawn on a job this worker no longer holds" $ \env -> do
       runM env $ void $ HL.insertJob (setMaxAttempts (Just 5) (defaultJob (mkSimple "sp19-root")))
-      claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+      claimed <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
       let job = head claimed
       runM env $ withDbTransaction $ do
         void $ HL.spawnChildren job (defaultJob (mkSimple "sp19-child") :| [])
@@ -2296,7 +2296,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         Just (Left (JobGoneException _ ids)) -> ids `shouldBe` [jobKey job]
         _ -> expectationFailure "a spawn on a suspended job was not refused as gone"
       runM env $ void $ HL.cancelJobCascade @payload (primaryKey job)
-      runM env (Admin.countJobs @payload) `shouldReturn` 0
+      runM env (Admin.countJobs (type payload)) `shouldReturn` 0
 
     it "a scoped failure naming no job of the batch fails the batch" $ \env -> do
       let stranger = 0
@@ -2327,14 +2327,14 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       config <- mkBatchedConfig 1 10 batchHandler
 
       withAsync (runM env $ runWorkerPool config {pollInterval = 0.05}) $ \_ ->
-        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs @payload)
+        waitUntil 20_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
       readIORef childrenRef `shouldReturn` 1
       dlq <- dlqAll env
       map (storedPayload . DLQ.jobSnapshot) dlq `shouldBe` []
 
     it "refuses a second spawn on a job whose round is uncommitted" $ \env -> do
       runM env $ void $ HL.insertJob (setMaxAttempts (Just 5) (defaultJob (mkSimple "sp22-root")))
-      claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+      claimed <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
       let job = head claimed
       again <-
         try $ runM env $ withDbTransaction $ do
@@ -2343,9 +2343,9 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       case again of
         Left (JobScopedFailure (JobRetry _) ids) -> ids `shouldBe` [jobKey job]
         _ -> expectationFailure "a second spawn before the ack was not refused"
-      runM env (Admin.countJobs @payload) `shouldReturn` 1
+      runM env (Admin.countJobs (type payload)) `shouldReturn` 1
       runM env $ void $ HL.cancelJobCascade @payload (primaryKey job)
-      runM env (Admin.countJobs @payload) `shouldReturn` 0
+      runM env (Admin.countJobs (type payload)) `shouldReturn` 0
 
   describe "Tree and Branch Cancel" $ do
     it "throwCancelTree deletes the entire tree (not DLQ'd)" $ \env -> do
@@ -2363,7 +2363,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
         when (payload job == mkSimple "tc-leaf1") $ liftIO (throwCancelTree "abort everything")
 
       withAsync (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1}) $ \_ ->
-        waitUntil 10_000 $ null <$> runM env (Admin.listJobs @payload 100 0)
+        waitUntil 10_000 $ null <$> runM env (Admin.listJobs (type payload) 100 0)
 
       let treePayloads =
             [ mkSimple "tc-root"
@@ -2371,7 +2371,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
             , mkSimple "tc-leaf1"
             , mkSimple "tc-leaf2"
             ]
-      jobs <- runM env $ Admin.listJobs @payload 100 0
+      jobs <- runM env $ Admin.listJobs (type payload) 100 0
       traverse_ (\treePayload -> map payload jobs `shouldNotContain` [treePayload]) treePayloads
       dlqJobs <- dlqAll env
       traverse_ (\treePayload -> map (storedPayload . DLQ.jobSnapshot) dlqJobs `shouldNotContain` [treePayload]) treePayloads
@@ -2437,11 +2437,11 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
     mkConfig :: (JobRead payload -> m ()) -> IO (WorkerConfig m payload)
     mkConfig action = transactionalWorkerConfig 10 (mkHandler (\job -> action job >> pure (Nothing :: Maybe [Text])))
     archived :: env -> IO [Archive.ArchiveJob payload]
-    archived env = runM env (Admin.listArchiveJobs 100 0)
+    archived env = runM env (Admin.listArchiveJobs (type payload) 100 0)
     archivedNamed :: env -> Text -> IO (Maybe (Archive.ArchiveJob payload))
     archivedNamed env name = find ((== mkSimple name) . payload . Archive.jobSnapshot) <$> archived env
     dlqAll :: env -> IO [DLQ.DLQJob payload]
-    dlqAll env = runM env (Admin.listDLQJobs 100 0)
+    dlqAll env = runM env (Admin.listDLQJobs (type payload) 100 0)
     mkBatchedConfig
       :: Int
       -> Int

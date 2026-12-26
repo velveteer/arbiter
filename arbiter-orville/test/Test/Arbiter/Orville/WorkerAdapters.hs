@@ -68,7 +68,7 @@ adapterSchema :: Text
 adapterSchema = "arbiter_orville_adapter_test"
 
 adapterEnv :: OrvilleEnv AdapterRegistry
-adapterEnv = toOrvilleEnv adapterSchema
+adapterEnv = toOrvilleEnv AdapterRegistry adapterSchema
 
 spec :: ByteString -> Spec
 spec connStr =
@@ -93,7 +93,7 @@ spec connStr =
         map snd settled `shouldSatisfy` \case
           [Retrying _, Completed] -> True
           _ -> False
-        left <- run env (enqueuedJobs @WorkerTestPayload)
+        left <- run env (enqueuedJobs WorkerTestPayload)
         map payload left `shouldBe` [FailingTask 1, SimpleTask "write"]
 
       it "runs a handler and hooks written in the base monad" $ \env -> do
@@ -116,7 +116,7 @@ spec connStr =
         withLinkedAsync (run env $ runWorkerPool config {pollInterval = 0.05, observabilityHooks = orvilleHooks hooks}) $ \_ -> do
           waitUntil 10_000 $ (== 2) . length <$> readIORef successRef
           readIORef successRef >>= (`shouldMatchList` [SimpleTask "a", SimpleTask "b"])
-          remaining <- run env (Admin.countJobs @WorkerTestPayload)
+          remaining <- run env (Admin.countJobs WorkerTestPayload)
           remaining `shouldBe` 0
 
       it "runs a callback inside the handler's transaction" $ \env -> do

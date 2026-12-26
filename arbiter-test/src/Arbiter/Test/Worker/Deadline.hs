@@ -244,12 +244,12 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         let guardConfig = config {jobHeartbeatInterval = 0.5, visibilityTimeout = 20, logConfig = silentLogConfig}
         handedId <- insertedPlainId env
         _ <- insertedPlainId env
-        batch <- runM env (HL.claimNextVisibleJobsAs @payload 2 20 (workerId config))
+        batch <- runM env (HL.claimNextVisibleJobsAs (type payload) 2 20 (workerId config))
         (handed, kept) <- case partition ((== handedId) . jobKey) batch of
           ([job], [sibling]) -> pure (job, sibling)
           _ -> fail "expected two claimed jobs"
         releaseRow connStr schema table handedId
-        reclaimed <- runM env (HL.claimNextVisibleJobsAs @payload 1 20 (workerId config)) >>= single
+        reclaimed <- runM env (HL.claimNextVisibleJobsAs (type payload) 1 20 (workerId config)) >>= single
         guard <- runM env (newHeartbeatGuard guardConfig)
         startTime <- getCurrentTime
         withAsync (runHeartbeatGuard guard) $ \_ -> do
@@ -574,7 +574,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
     idleHandler :: JobHandler m payload ()
     idleHandler = mkHandler (\_job -> pure ())
     listDLQ :: env -> IO [DLQJob payload]
-    listDLQ env = runM env (Admin.listDLQJobs 10 0)
+    listDLQ env = runM env (Admin.listDLQJobs (type payload) 10 0)
 
 maskedSeconds :: Double
 maskedSeconds = fromIntegral maskedMicros / 1_000_000

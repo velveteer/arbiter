@@ -1,5 +1,6 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 -- | Job queue operations over the registry. A payload operation gets its table from the
 -- payload's registry entry. Operator functions are in "Arbiter.Core.Admin".
@@ -118,7 +119,7 @@ import Arbiter.Core.JobResult (EncodeJobResult, encodeJobResult)
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf)
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.QueueRegistry (RegistryTables (..), TableForPayload)
+import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload)
 import Arbiter.Core.QueueScope
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..), RateLimitPolicy (..))
 import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (..))
@@ -130,7 +131,7 @@ publishSpan
   => [JobWrite payload]
   -> m a
   -> m a
-publishSpan = withPublishSpan (queueTable @payload @m)
+publishSpan = withPublishSpan (queueTable payload m)
 
 -- | Insert a job. Returns the job with its database-generated fields, or why its dedup key
 -- refused it.
@@ -172,21 +173,23 @@ insertJobsBatch_ jobs =
 -- beside another claim. Stamps the anonymous claimant. A concurrency policy caps this path
 -- as it caps any other claim. A row whose payload fails to decode moves to the DLQ.
 claimNextVisibleJobs
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => Int
   -- ^ Maximum number of jobs to claim.
   -> NominalDiffTime
   -- ^ How long the claimed jobs should remain invisible (in seconds).
   -> m [JobRead payload]
-claimNextVisibleJobs limit timeout =
+claimNextVisibleJobs payload limit timeout =
   onQueue @payload $ \schemaName tableName ->
     Ops.claimNextVisibleJobs schemaName tableName limit timeout
 
 -- | 'claimNextVisibleJobs' under a given worker id. A row whose payload fails to decode
 -- moves to the DLQ.
 claimNextVisibleJobsAs
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => Int
   -- ^ Maximum number of jobs to claim.
@@ -195,7 +198,7 @@ claimNextVisibleJobsAs
   -> UUID
   -- ^ Worker UUID stamped on each claimed row.
   -> m [JobRead payload]
-claimNextVisibleJobsAs limit timeout workerId =
+claimNextVisibleJobsAs payload limit timeout workerId =
   onQueue @payload $ \schemaName tableName ->
     Ops.claimNextVisibleJobsAs schemaName tableName limit timeout workerId
 
@@ -203,7 +206,8 @@ claimNextVisibleJobsAs limit timeout workerId =
 -- per-group order. Stamps the anonymous claimant. A row whose payload fails to decode
 -- moves to the DLQ.
 claimNextVisibleJobsBatched
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => Int
   -- ^ Batch size: maximum number of jobs to claim per group.
@@ -213,7 +217,7 @@ claimNextVisibleJobsBatched
   -> NominalDiffTime
   -- ^ How long the claimed jobs should remain invisible (in seconds).
   -> m [NonEmpty (JobRead payload)]
-claimNextVisibleJobsBatched batchSize maxBatches timeout =
+claimNextVisibleJobsBatched payload batchSize maxBatches timeout =
   onQueue @payload $ \schemaName tableName ->
     Ops.claimNextVisibleJobsBatched schemaName tableName batchSize maxBatches timeout
 
@@ -543,12 +547,13 @@ forceCancelJob jobId =
 -- | 'forceCancelJob' on each job in a group when it starts, each tree in its own
 -- transaction. Returns the number flagged or deleted.
 forceCancelGroup
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => Text
   -- ^ Group key
   -> m Int64
-forceCancelGroup groupKey =
+forceCancelGroup payload groupKey =
   onQueue @payload $ \schemaName tableName ->
     Ops.forceCancelGroup schemaName tableName groupKey
 

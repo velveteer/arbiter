@@ -5,7 +5,6 @@ module Test.Arbiter.Hasql.RateLimit (spec) where
 import Arbiter.Test.RateLimit (RLReg, rateLimitSpec, rateLimitTable, setupRateLimitPolicy)
 import Arbiter.Test.Setup (cleanupOnce, setupOnce, sharedPoolSize)
 import Data.ByteString (ByteString)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Test.Hspec
 
@@ -19,6 +18,6 @@ spec :: ByteString -> Spec
 spec connStr =
   beforeAll (setupOnce connStr testSchema rateLimitTable False >> setupRateLimitPolicy connStr testSchema) $ do
     sharedPool <- runIO (createHasqlPool sharedPoolSize connStr)
-    mkEnv <- runIO (createHasqlEnvWithPool (Proxy @RLReg) sharedPool testSchema)
+    mkEnv <- runIO (createHasqlEnvWithPool RLReg sharedPool testSchema)
     around (\action -> cleanupOnce connStr testSchema rateLimitTable >> action mkEnv) $
       rateLimitSpec runHasqlDb

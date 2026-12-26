@@ -32,7 +32,6 @@ import Data.ByteString (ByteString)
 import Data.Either (isLeft)
 import Data.Foldable (for_)
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Generics (Generic)
@@ -134,11 +133,11 @@ spec connStr = do
               runWorkerPoolsIn
                 ( \poolCfg body -> do
                     writeIORef sizedRef (Just poolCfg)
-                    withSimpleDb (Proxy @SizingTestRegistry) connStr testSchema poolCfg body
+                    withSimpleDb SizingTestRegistry connStr testSchema poolCfg body
                 )
                 pools
         withAsync sizedWorkerRun $ \_ ->
-          withSimpleDb (Proxy @SizingTestRegistry) connStr testSchema defaultPoolConfig $ \run -> do
+          withSimpleDb SizingTestRegistry connStr testSchema defaultPoolConfig $ \run -> do
             for_ [1 :: Int .. 6] $ \jobIndex ->
               run
                 $ void

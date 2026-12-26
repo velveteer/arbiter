@@ -88,8 +88,9 @@ runOrvilleTest :: OrvilleTestEnv registry -> TestOrville registry a -> IO a
 runOrvilleTest env = flip runReaderT (testOrvilleState env) . runOrvilleDb (arbiterEnv env)
 
 -- | A handler written in 'TestOrville' against the given schema, run in its base monad
-orvilleTestHandler :: Text -> (job -> TestOrville registry result) -> job -> ReaderT O.OrvilleState IO result
-orvilleTestHandler schemaName handler = runOrvilleDb (toOrvilleEnv schemaName) . handler
+orvilleTestHandler
+  :: forall registry job result. Text -> (job -> TestOrville registry result) -> job -> ReaderT O.OrvilleState IO result
+orvilleTestHandler schemaName handler = runOrvilleDb (toOrvilleEnv registry schemaName) . handler
 
-arbiterEnv :: OrvilleTestEnv registry -> OrvilleEnv registry
-arbiterEnv env = (toOrvilleEnv (testSchema env)) {listener = testListen env}
+arbiterEnv :: forall registry. OrvilleTestEnv registry -> OrvilleEnv registry
+arbiterEnv env = (toOrvilleEnv registry (testSchema env)) {listener = testListen env}

@@ -6,7 +6,7 @@ A PostgreSQL job queue for Haskell. Jobs commit with your transactions:
 -- Enqueue with your own writes
 PG.withTransaction conn $ do
   _ <- PG.execute conn insertQuery row
-  ArbS.inTransaction @AppRegistry conn "arbiter" $
+  ArbS.inTransaction AppRegistry conn "arbiter" $
     Arb.insertJob (Arb.defaultJob payload)
 
 -- Ack with your own writes

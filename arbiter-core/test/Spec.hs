@@ -239,11 +239,11 @@ main = hspec $ do
       kindOf (SendReceipt 1) `shouldBe` Just "SendReceipt"
 
     it "collects every constructor, in declaration order" $
-      kindsFor @KindPayload `shouldBe` ["SendWelcome", "SendReceipt"]
+      kindsFor KindPayload `shouldBe` ["SendWelcome", "SendReceipt"]
 
     it "gives an empty instance no labels, limits or schedules" $ do
       kindOf (PlainPayload "x") `shouldBe` Nothing
-      kindsFor @PlainPayload `shouldBe` []
+      kindsFor (type PlainPayload) `shouldBe` []
       runSelector (PlainPayload "x") (rateLimitFor @PlainPayload) `shouldBe` Nothing
       collectPolicies (rateLimitFor @PlainPayload) `shouldBe` mempty
       rateLimitCost (PlainPayload "x") `shouldBe` 1
@@ -253,11 +253,11 @@ main = hspec $ do
 
     it "takes both the label and the set from a hand-written instance" $ do
       kindOf RenamedA `shouldBe` Just "a_lower"
-      map Just (kindsFor @RenamedPayload) `shouldBe` map kindOf [minBound .. maxBound :: RenamedPayload]
+      map Just (kindsFor RenamedPayload) `shouldBe` map kindOf [minBound .. maxBound :: RenamedPayload]
 
     it "labels an envelope by the constructor of the body it wraps" $ do
       kindOf (Envelope (SendWelcome "alice")) `shouldBe` Just "SendWelcome"
-      map Just (kindsFor @Envelope) `shouldBe` map (kindOf . Envelope) [SendWelcome "a", SendReceipt 1]
+      map Just (kindsFor (type Envelope)) `shouldBe` map (kindOf . Envelope) [SendWelcome "a", SendReceipt 1]
 
     it "writes the payload column from the encoding the caller built" $
       jsonParams (cScalar (jobCodec "jobs") sentinelSource) `shouldBe` [String "sentinel"]
@@ -393,35 +393,35 @@ main = hspec $ do
       squished (buildWhereClause MainTable []) `shouldBe` ""
 
     it "rolls up depth by label over the rows the stats query already reads" $ do
-      let rendered = squished (statsSQL (kindsFor @KindPayload))
+      let rendered = squished (statsSQL (kindsFor KindPayload))
       rendered `shouldSatisfy` T.isInfixOf "GROUP BY GROUPING SETS ((), (kind))"
       rendered `shouldSatisfy` T.isInfixOf "jsonb_object_agg"
       -- One full pass. The rest are the per-group head lookups.
       T.count "FROM \"arbiter\".\"jobs\"" rendered - T.count "job.group_key = summary.group_key" rendered `shouldBe` 1
 
     it "rolls up only the labels the payload declares" $
-      squished (statsSQL (kindsFor @KindPayload))
+      squished (statsSQL (kindsFor KindPayload))
         `shouldSatisfy` T.isInfixOf "CASE WHEN kind IN ('SendWelcome', 'SendReceipt') THEN kind END AS kind"
 
     it "counts the DLQ by label in one grouped pass" $ do
-      let rendered = squished (statsSQL (kindsFor @KindPayload))
+      let rendered = squished (statsSQL (kindsFor KindPayload))
       T.count "FROM \"arbiter\".\"jobs_dlq\"" rendered `shouldBe` 1
       rendered `shouldSatisfy` T.isInfixOf "AS dlq_count FROM \"arbiter\".\"jobs_dlq\" GROUP BY 1"
 
     it "counts every queue's DLQ from the index, without the per-label pass" $ do
-      let rendered = squished (allQueueStatsSQL "arbiter" [("jobs", kindsFor @KindPayload)])
+      let rendered = squished (allQueueStatsSQL "arbiter" [("jobs", kindsFor KindPayload)])
       rendered `shouldSatisfy` T.isInfixOf "(SELECT COUNT(*)::int8 FROM \"arbiter\".\"jobs_dlq\") AS dlq_jobs"
       rendered `shouldSatisfy` (not . T.isInfixOf "dlq_by_kind")
 
     it "rolls up nothing for a payload that declares no label" $
-      squished (statsSQL (kindsFor @PlainPayload)) `shouldSatisfy` T.isInfixOf "NULL::text AS kind"
+      squished (statsSQL (kindsFor (type PlainPayload))) `shouldSatisfy` T.isInfixOf "NULL::text AS kind"
 
     it "selects the worker columns in codec order" $
       map (last . T.words) (T.splitOn "," workerColumnList) `shouldBe` codecColumns workerRowWithHealthCodec
 
     it "selects stats columns in the decoder's own order" $ do
       let cols = codecColumns statsRowCodec
-          rendered = squished (statsSQL (kindsFor @KindPayload))
+          rendered = squished (statsSQL (kindsFor KindPayload))
           aliasAt column = T.length (fst (T.breakOn (" AS " <> column) rendered))
           positions = map aliasAt cols
       cols `shouldSatisfy` all (\column -> T.isInfixOf (" AS " <> column) rendered)

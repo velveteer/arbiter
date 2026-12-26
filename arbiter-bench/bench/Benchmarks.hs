@@ -52,7 +52,6 @@ import Data.Int (Int32, Int64)
 import Data.List (find, partition)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
-import Data.Proxy (Proxy (..))
 import Data.String (fromString)
 import Data.Tagged (Tagged (..))
 import Data.Text (Text)
@@ -635,7 +634,7 @@ runWorkerTrial runM statsConn configs totalJobs durationUs =
       (mapConcurrently_ (\config -> runM $ runWorkerPool config) configs)
       (threadDelay durationUs)
     end <- getCurrentTime
-    remaining <- runM (Admin.countJobs @BenchPayload)
+    remaining <- runM (Admin.countJobs BenchPayload)
     let processed = totalJobs - fromIntegral remaining :: Int
         elapsed = realToFrac (diffUTCTime end start) :: Double
     pure (fromIntegral processed / elapsed, processed)
@@ -780,7 +779,7 @@ setupSchema :: IO ()
 setupSchema = withBenchConn $ \conn -> do
   execute_ conn $ "DROP SCHEMA IF EXISTS " <> benchSchema <> " CASCADE"
   connStr <- getBenchConnStr
-  res <- runMigrationsForRegistry (Proxy @BenchRegistry) connStr benchSchema defaultMigrationConfig
+  res <- runMigrationsForRegistry BenchRegistry connStr benchSchema defaultMigrationConfig
   case res of
     MigrationSuccess -> pure ()
     MigrationError err -> die $ "Migration failed: " <> err
@@ -1033,11 +1032,11 @@ main = do
   benchConnStr <- getBenchConnStr
 
   let benchPoolConfig = defaultPoolConfig {poolSize = 25, poolIdleTimeout = 60, poolStripes = Just 4}
-  simpleEnv <- createSimpleEnvWithConfig (Proxy @BenchRegistry) benchConnStr benchSchema benchPoolConfig
+  simpleEnv <- createSimpleEnvWithConfig BenchRegistry benchConnStr benchSchema benchPoolConfig
 
   hasqlEnvs <-
     traverse
-      ( \(label, connect) -> (label,) <$> createHasqlEnvWithConfig (Proxy @BenchRegistry) (connect benchConnStr) benchSchema benchPoolConfig
+      ( \(label, connect) -> (label,) <$> createHasqlEnvWithConfig BenchRegistry (connect benchConnStr) benchSchema benchPoolConfig
       )
       hasqlTransports
 
@@ -1064,7 +1063,7 @@ main = do
       <> show (trialDurationUs `div` 1_000_000)
       <> "s per trial)..."
 
-  producerEnv <- createSimpleEnv (Proxy @BenchRegistry) benchConnStr benchSchema
+  producerEnv <- createSimpleEnv BenchRegistry benchConnStr benchSchema
   settleGated <- once quietBenchDb
   telemetry <- once benchTelemetry
 
@@ -1091,7 +1090,7 @@ main = do
             ]
 
       orvilleRun :: RunM OrvilleM
-      orvilleRun action = runReaderT (runOrvilleDb (toOrvilleEnv benchSchema) action) orvilleState
+      orvilleRun action = runReaderT (runOrvilleDb (toOrvilleEnv BenchRegistry benchSchema) action) orvilleState
 
   defaultMain
     $ map

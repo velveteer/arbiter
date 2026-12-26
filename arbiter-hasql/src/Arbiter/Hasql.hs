@@ -4,13 +4,12 @@
 -- import Arbiter.Core qualified as Arb
 -- import Arbiter.Hasql qualified as ArbH
 -- import Control.Monad (void)
--- import Data.Proxy (Proxy (..))
 -- import Pqi.Ffi qualified as Ffi
 --
 -- main :: IO ()
 -- main = do
 --   let connect = ArbH.toHasqlConnect Ffi.adapter connStr
---   ArbH.withHasqlDb (Proxy \@MyRegistry) connect \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
+--   ArbH.withHasqlDb MyRegistry connect \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
 --     runDb $ void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 --

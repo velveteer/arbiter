@@ -10,7 +10,7 @@ type MyAPI =
     :<|> "arbiter" :> (Servant.ArbiterAPI AppRegistry :<|> ServantUI.AdminUI)
 
 -- Over an env your app keeps for its lifetime
-env <- ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
+env <- ArbS.createSimpleEnv AppRegistry connStr "arbiter"
 config <- Servant.createArbiterServer (ArbS.runSimpleDb env)
 let server = myHandlers :<|> (Servant.arbiterServer config :<|> ServantUI.adminUIServer)
 ```
@@ -72,7 +72,7 @@ type MyApp = "arbiter" :> (Servant.ArbiterAPI AppRegistry :<|> OpenApiAPI :<|> S
 
 run 8080 $
   serve (Proxy @MyApp)
-    (Servant.arbiterServer config :<|> openApiServer @AppRegistry "1.0.0" :<|> ServantUI.adminUIServer)
+    (Servant.arbiterServer config :<|> openApiServer AppRegistry "1.0.0" :<|> ServantUI.adminUIServer)
 
 -- Payloads and results need ToSchema
 data EmailPayload = SendWelcome Text Text | SendReceipt Text Int

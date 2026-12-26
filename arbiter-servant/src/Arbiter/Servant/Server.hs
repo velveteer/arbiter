@@ -42,11 +42,12 @@ import Arbiter.Core.MonadArbiter (HasRegistry, MonadArbiter, RegistryOf, getList
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry
   ( JobPayloadRegistry
-  , RegistryTables (..)
+  , RegistryTables
   , SpecName
   , SpecPayload
   , SpecResult
   , registryQueueKinds
+  , registryTableNames
   )
 import Arbiter.Core.Queues qualified as Queues
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..))
@@ -779,7 +780,7 @@ statsServer
   -> StatsAPI (AsServerT Handler)
 statsServer tableName config =
   StatsAPI
-    { getStats = getStatsHandler tableName config (kindsFor @payload)
+    { getStats = getStatsHandler tableName config (kindsFor payload)
     }
 
 -- | Get queue statistics.
@@ -824,7 +825,7 @@ tableServer table config =
     , dlq = dlqServer @payload table config
     , archive = archiveServer @payload table config
     , stats = statsServer @payload table config
-    , listKinds = pure KindsResponse {kinds = kindsFor @payload}
+    , listKinds = pure KindsResponse {kinds = kindsFor payload}
     , listGroups = listGroupsHandler table config
     , getDetails = orNotFound config queueRowNotFound (Ops.getQueue (serverSchema config) table)
     , pauseQueue = setQueuePausedHandler config table True
@@ -1052,8 +1053,8 @@ queuesServer
   -> QueuesAPI (AsServerT Handler)
 queuesServer config =
   QueuesAPI
-    { listQueues = pure $ QueuesResponse {queues = registryTableNames (Proxy @(RegistryOf m))}
-    , getAllStats = getAllStatsHandler config (registryQueueKinds (Proxy @(RegistryOf m)))
+    { listQueues = pure $ QueuesResponse {queues = registryTableNames (RegistryOf m)}
+    , getAllStats = getAllStatsHandler config (registryQueueKinds (RegistryOf m))
     }
 
 -- | Set a queue's DLQ retention. 400 for a retention that is not positive.

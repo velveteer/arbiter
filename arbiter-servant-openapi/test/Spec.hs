@@ -55,28 +55,28 @@ main =
     testGroup
       "schemas describe the encodings"
       [ testCase "queues with unnamed payload types keep their own job schemas" $
-          payloadTypes (openApiSpec @'[Queue "a" Int, Queue "b" Text] "test") @?= ["integer", "string"]
+          payloadTypes (openApiSpec (type '[Queue "a" Int, Queue "b" Text]) "test") @?= ["integer", "string"]
       , testCase "every path has an operation" $
-          pathsWithoutOperation (openApiSpec @'[Queue "a" Int] "test") @?= []
+          pathsWithoutOperation (openApiSpec (type '[Queue "a" Int]) "test") @?= []
       , testCase "every operation has a summary" $
           [name | (name, op) <- operations twoQueues, not (KeyMap.member "summary" op)] @?= []
       , testCase "operation ids are present and unique across queues" $
           let ids = [opId | (_, op) <- operations twoQueues, Just (String opId) <- [KeyMap.lookup "operationId" op]]
            in (length ids, length (distinct ids)) @?= (length (operations twoQueues), length (operations twoQueues))
       , testCase "operation ids keep queue names that differ only in case or separator apart" $
-          let doc = openApiSpec @'[Queue "fooBar" Int, Queue "foobar" Text, Queue "foo-bar" Bool, Queue "foo_bar" Double] "test"
+          let doc = openApiSpec (type '[Queue "fooBar" Int, Queue "foobar" Text, Queue "foo-bar" Bool, Queue "foo_bar" Double]) "test"
               ids = [opId | (_, op) <- operations doc, Just (String opId) <- [KeyMap.lookup "operationId" op]]
            in length (distinct ids) @?= length (operations doc)
       , testCase "operation ids keep queue names that escape to the same hex digits apart" $
-          let doc = openApiSpec @'[Queue "-41" Int, Queue "\x2D41" Text, Queue "\tA" Bool, Queue "\x9A" Double] "test"
+          let doc = openApiSpec (type '[Queue "-41" Int, Queue "\x2D41" Text, Queue "\tA" Bool, Queue "\x9A" Double]) "test"
               ids = [opId | (_, op) <- operations doc, Just (String opId) <- [KeyMap.lookup "operationId" op]]
            in length (distinct ids) @?= length (operations doc)
       , testCase "operation ids are identifiers" $
-          let doc = openApiSpec @'[Queue "foo-bar" Int, Queue "foo.bar" Text, Queue "2fa" Bool] "test"
+          let doc = openApiSpec (type '[Queue "foo-bar" Int, Queue "foo.bar" Text, Queue "2fa" Bool]) "test"
            in [opId | (_, op) <- operations doc, Just (String opId) <- [KeyMap.lookup "operationId" op], not (identifier opId)]
                 @?= []
       , testCase "operation ids keep snake_case queue names readable" $
-          let doc = openApiSpec @'[Queue "email_queue" Int] "test"
+          let doc = openApiSpec (type '[Queue "email_queue" Int]) "test"
            in [ opId
               | (_, op) <- operations doc
               , Just (String opId) <- [KeyMap.lookup "operationId" op]
@@ -86,10 +86,10 @@ main =
                 @?= True
       , testCase "a queue named after a shared section leaves the shared ids alone" $
           let shared = sharedIds twoQueues
-           in [entry | entry@(name, _) <- sharedIds (openApiSpec @'[Queue "health" Int] "test"), name `elem` map fst shared]
+           in [entry | entry@(name, _) <- sharedIds (openApiSpec (type '[Queue "health" Int]) "test"), name `elem` map fst shared]
                 @?= shared
       , testCase "a queue named after a shared section gets its own section" $
-          let doc = openApiSpec @'[Queue "health" Int] "test"
+          let doc = openApiSpec (type '[Queue "health" Int]) "test"
               tagsUnder prefix = distinct [tag | (name, op) <- operations doc, prefix `T.isInfixOf` name, tag <- operationTags op]
            in filter (`elem` tagsUnder " /api/health") (tagsUnder "/api/queues/health/") @?= []
       , testCase "a down readiness answer declares its body" $
@@ -206,7 +206,7 @@ payloadProps _ = []
 
 -- | A document with two queues, so per-queue routes appear twice.
 twoQueues :: Value
-twoQueues = openApiSpec @'[Queue "a" Int, Queue "b" Text] "test"
+twoQueues = openApiSpec (type '[Queue "a" Int, Queue "b" Text]) "test"
 
 -- | The operation ids under the shared health section.
 sharedIds :: Value -> [(Text, Value)]

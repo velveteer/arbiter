@@ -57,7 +57,7 @@ spec connStr = beforeAll (setupOrvilleTest connStr testSchema testTable sharedPo
 
       runOrvilleTest env (O.withTransaction (void (HL.insertJob job)))
 
-      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead TestPayload]
+      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs TestPayload 1 60)
       map payload claimed `shouldBe` [TestMessage "InTx"]
 
     it "rolls back job insertion when user transaction fails" $ \env -> do
@@ -73,7 +73,7 @@ spec connStr = beforeAll (setupOrvilleTest connStr testSchema testTable sharedPo
 
       result `shouldContain` "Intentional rollback"
 
-      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead TestPayload]
+      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs TestPayload 1 60)
       claimed `shouldSatisfy` null
 
     it "commits two job inserts in one transaction" $ \env -> do
@@ -82,7 +82,7 @@ spec connStr = beforeAll (setupOrvilleTest connStr testSchema testTable sharedPo
 
       runOrvilleTest env (O.withTransaction (traverse_ HL.insertJob [job2, job1]))
 
-      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs 2 60) :: IO [JobRead TestPayload]
+      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs TestPayload 2 60)
       map payload claimed `shouldMatchList` [TestMessage "SharedTx", TestMessage "SharedTx2"]
 
     it "rolls back both job inserts when the transaction fails" $ \env -> do
@@ -99,5 +99,5 @@ spec connStr = beforeAll (setupOrvilleTest connStr testSchema testTable sharedPo
 
       result `shouldContain` "Force rollback"
 
-      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs 2 60) :: IO [JobRead TestPayload]
+      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs TestPayload 2 60)
       claimed `shouldSatisfy` null

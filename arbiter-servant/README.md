@@ -8,14 +8,12 @@ REST API for managing and monitoring Arbiter job queues, built on Servant.
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE TypeApplications #-}
 
 import Arbiter.Core (QueuePayload (..))
 import Arbiter.Servant (Queue, createArbiterServer, runArbiterAPI)
 import Arbiter.Simple (createSimpleEnv, runSimpleDb)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import GHC.Generics (Generic, Generically (..))
 
@@ -34,7 +32,7 @@ main :: IO ()
 main = do
   -- Run the Arbiter migrations first. "arbiter" is the migrated schema.
   -- Live SSE updates also need enableEventStreaming = True.
-  env <- createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
+  env <- createSimpleEnv AppRegistry connStr "arbiter"
   config <- createArbiterServer (runSimpleDb env)
   runArbiterAPI 8080 config
 ```

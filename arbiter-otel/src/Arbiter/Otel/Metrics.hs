@@ -127,7 +127,7 @@ otelHooks meterSet queue =
     secs start end = case nominalDiffTimeToSeconds (diffUTCTime end start) of
       MkFixed picos -> max 0 (fromInteger picos / 1e12)
     -- The declared labels.
-    declared = Set.fromList (kindsFor @payload)
+    declared = Set.fromList (kindsFor payload)
     labelOf job = mfilter (`Set.member` declared) (jobKind (payloadKeys job))
     -- One attribute set per label, built once per hook set.
     byLabel :: (Maybe Text -> Attributes) -> Maybe Text -> Attributes

@@ -4,13 +4,13 @@
 import Pqi.Ffi qualified as Ffi
 
 -- Keep the listener off the pool. By default it borrows one pool connection.
-env <- ArbS.useDedicatedListener connStr =<< ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
+env <- ArbS.useDedicatedListener connStr =<< ArbS.createSimpleEnv AppRegistry connStr "arbiter"
 
 let connect = ArbH.toHasqlConnect Ffi.adapter connStr
-env <- ArbH.useDedicatedListener connect =<< ArbH.createHasqlEnv (Proxy @AppRegistry) connect "arbiter"
+env <- ArbH.useDedicatedListener connect =<< ArbH.createHasqlEnv AppRegistry connect "arbiter"
 
 -- Poll only, for example behind a pooler without LISTEN support
-env <- ArbS.disableListener <$> ArbS.createSimpleEnv (Proxy @AppRegistry) connStr "arbiter"
+env <- ArbS.disableListener <$> ArbS.createSimpleEnv AppRegistry connStr "arbiter"
 ```
 
 The listener wakes workers at once for new jobs, pauses, force-cancels and cron

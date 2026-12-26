@@ -32,7 +32,7 @@ runAppM st (AppM action) = runReaderT action st
 
 ```haskell
 arbiterEnv :: ArbO.OrvilleEnv AppRegistry
-arbiterEnv = ArbO.toOrvilleEnv "arbiter" -- the schema you migrated
+arbiterEnv = ArbO.toOrvilleEnv AppRegistry "arbiter" -- the schema you migrated
 
 -- AppM with arbiter operations
 type App = ArbO.OrvilleDb AppRegistry AppM

@@ -1,4 +1,6 @@
 {-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE RequiredTypeArguments #-}
+{-# LANGUAGE TypeAbstractions #-}
 
 -- | Run a queue inside a test, with no pool and no waiting.
 --
@@ -6,7 +8,7 @@
 -- config <- Worker.workerConfig 1 processEmail
 -- runDb $ do
 --   signUp "alice\@example.com"
---   queued <- Testing.enqueuedJobs \@EmailPayload
+--   queued <- Testing.enqueuedJobs EmailPayload
 --   settled <- Testing.drainQueue config
 --   liftIO $ map payload queued \`shouldBe\` [SendWelcome "alice\@example.com"]
 --   liftIO $ map snd settled \`shouldBe\` [Testing.Completed]
@@ -62,10 +64,10 @@ data Settled
   deriving stock (Eq, Show)
 
 -- | Every job in the queue, oldest first, with scheduled and suspended jobs included.
-enqueuedJobs :: forall payload m. (QueueOperation m payload) => m [JobRead payload]
-enqueuedJobs =
+enqueuedJobs :: forall payload -> forall m. (QueueOperation m payload) => m [JobRead payload]
+enqueuedJobs payload @m =
   getSchema >>= \schemaName ->
-    Ops.listJobsFilteredOrdered schemaName (Arb.queueTable @payload @m) [] (Just Ops.JsId) (Just Ops.SortAsc) maxBound 0
+    Ops.listJobsFilteredOrdered schemaName (Arb.queueTable payload m) [] (Just Ops.JsId) (Just Ops.SortAsc) maxBound 0
       >>= traverse Ops.typedRow
 
 -- | Run the config's handler on the calling thread until a claim returns no job, and return
@@ -88,7 +90,7 @@ drainQueue poolConfig = do
   settledRef <- newIORef []
   schemaName <- getSchema
   let config = withHooks (recording settledRef <>) poolConfig
-      queueName = Arb.queueTable @payload @m
+      queueName = Arb.queueTable payload m
       batchSize = handlerBatchSize config
       statements =
         Ops.mkJobStatements @payload schemaName queueName batchSize oneBatch (visibilityTimeout config) (workerId config)

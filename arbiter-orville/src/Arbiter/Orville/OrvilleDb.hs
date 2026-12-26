@@ -1,3 +1,4 @@
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
 
 -- | A 'MonadArbiter' transformer over the application's Orville monad:
@@ -9,7 +10,7 @@
 --
 -- O.withTransaction $ do
 --   O.insertEntity ordersTable order
---   ArbO.runOrvilleDb \@MyRegistry (ArbO.toOrvilleEnv "arbiter") $
+--   ArbO.runOrvilleDb (ArbO.toOrvilleEnv MyRegistry "arbiter") $
 --     Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 -- @
 --
@@ -55,8 +56,8 @@ data OrvilleEnv (registry :: JobPayloadRegistry) = OrvilleEnv
   }
 
 -- | A poll-only env over this schema. Add a listener with 'withListener'.
-toOrvilleEnv :: SchemaName -> OrvilleEnv registry
-toOrvilleEnv schemaName = OrvilleEnv {schema = schemaName, listener = Nothing}
+toOrvilleEnv :: forall registry -> SchemaName -> OrvilleEnv registry
+toOrvilleEnv _registry schemaName = OrvilleEnv {schema = schemaName, listener = Nothing}
 
 -- | Set the env's listener. A record update of 'listener' can lose the registry type.
 withListener :: Listener -> OrvilleEnv registry -> OrvilleEnv registry

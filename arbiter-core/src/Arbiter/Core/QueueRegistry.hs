@@ -1,3 +1,5 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeData #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE UndecidableInstances #-}
@@ -26,7 +28,9 @@ module Arbiter.Core.QueueRegistry
   , AllQueuesUnique
 
     -- * Runtime utilities
-  , RegistryTables (..)
+  , RegistryTables
+  , registryTableNames
+  , registryPayloads
   , registryQueueKinds
   ) where
 
@@ -179,20 +183,14 @@ type family NotInPayloads (payload :: Type) (registry :: JobPayloadRegistry) :: 
   NotInPayloads payload (QueueWithResult _ payload _ ': _) = TypeError (DuplicatePayloadMsg payload)
   NotInPayloads payload (_ ': rest) = NotInPayloads payload rest
 
--- | A type-level registry's queue names and payload types, read at runtime.
+-- | A type-level registry whose queue names and payload types can be read at runtime.
 class (AllQueuesUnique registry) => RegistryTables (registry :: JobPayloadRegistry) where
-  -- | Every queue's table name, in registry order.
-  registryTableNames :: Proxy registry -> [Text]
-
-  -- | Each queue with a value read from its payload type, in registry order.
-  registryPayloads
-    :: Proxy registry
-    -> (forall payload. (QueuePayload payload) => Proxy payload -> a)
-    -> [(Text, a)]
+  tableNames :: [Text]
+  payloads :: (forall (payload :: Type) -> (QueuePayload payload) => a) -> [(Text, a)]
 
 instance RegistryTables '[] where
-  registryTableNames _ = []
-  registryPayloads _ _ = []
+  tableNames = []
+  payloads _ = []
 
 instance
   ( KnownSymbol (SpecName spec)
@@ -203,15 +201,23 @@ instance
   )
   => RegistryTables (spec ': rest)
   where
-  registryTableNames _ =
-    T.pack (symbolVal (Proxy @(SpecName spec))) : registryTableNames (Proxy @rest)
-  registryPayloads _ readPayload =
-    (T.pack (symbolVal (Proxy @(SpecName spec))), readPayload (Proxy @(SpecPayload spec)))
-      : registryPayloads (Proxy @rest) readPayload
+  tableNames = T.pack (symbolVal (Proxy @(SpecName spec))) : tableNames @rest
+  payloads readPayload =
+    (T.pack (symbolVal (Proxy @(SpecName spec))), readPayload (SpecPayload spec))
+      : payloads @rest readPayload
+
+-- | Every queue's table name, in registry order.
+registryTableNames :: forall registry -> (RegistryTables registry) => [Text]
+registryTableNames registry = tableNames @registry
+
+-- | Each queue with a value read from its payload type, in registry order.
+registryPayloads
+  :: forall registry
+  ->(RegistryTables registry)
+  => (forall (payload :: Type) -> (QueuePayload payload) => a)
+  -> [(Text, a)]
+registryPayloads registry readPayload = payloads @registry readPayload
 
 -- | Each queue with the labels its payload declares.
-registryQueueKinds :: (RegistryTables registry) => Proxy registry -> [(Text, [Text])]
-registryQueueKinds registry = registryPayloads registry payloadKinds
-
-payloadKinds :: forall payload. (QueuePayload payload) => Proxy payload -> [Text]
-payloadKinds _ = kindsFor @payload
+registryQueueKinds :: forall registry -> (RegistryTables registry) => [(Text, [Text])]
+registryQueueKinds registry = registryPayloads registry kindsFor

@@ -77,7 +77,6 @@ import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Pool (withResource)
-import Data.Proxy (Proxy (..))
 import Data.String (fromString)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -245,7 +244,7 @@ spec :: ByteString -> Spec
 spec connStr = do
   runIO (setupOnce connStr testSchema testTable False)
   sharedPool <- runIO (createSharedPool connStr)
-  mkEnv <- runIO (createSimpleEnvWithPool (Proxy @ServantTestRegistry) sharedPool testSchema)
+  mkEnv <- runIO (createSimpleEnvWithPool ServantTestRegistry sharedPool testSchema)
   serverConfig <- runIO (createArbiterServer (runSimpleDb mkEnv))
   let app = arbiterApp @ServantTestRegistry serverConfig
 
@@ -663,7 +662,7 @@ spec connStr = do
               (defaultGroupedJob "dlq-count-parent" (TestMessage "parent"))
               (JT.leaf (defaultJob (TestMessage "dlq-count-child")) :| [])
         -- Claim and DLQ the child
-        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs 1 60 :: IO [JobRead ServantTestPayload]
+        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs ServantTestPayload 1 60
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "child failed" (head claimed)
         pure $ primaryKey parent
 
@@ -700,7 +699,7 @@ spec connStr = do
         _ <- runSimpleDb mkEnv $ Ops.claimNextVisibleJobs @_ @ServantTestPayload testSchema testTable 1 60
         -- backoff: insert, claim, then fail into retry backoff
         Inserted backoffJob <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "backoff-job"))
-        claimedB <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs 1 60 :: IO [JobRead ServantTestPayload]
+        claimedB <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs ServantTestPayload 1 60
         _ <- runSimpleDb mkEnv $ HL.retryJobAfter 60 "boom" (head claimedB)
         -- ready
         _ <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "ready-job"))
@@ -929,7 +928,7 @@ spec connStr = do
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "err" job1
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "err" job2
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "err" job3
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 10 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 10 0)
         pure $ map dlqPrimaryKey dlqs
 
       -- Batch delete
@@ -952,7 +951,7 @@ spec connStr = do
         for_ ["br1", "br2"] $ \key -> do
           Inserted job <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob key (TestMessage ("batch retry " <> key)))
           runSimpleDb mkEnv $ HL.moveToDLQ "err" job
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 10 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 10 0)
         pure $ map dlqPrimaryKey dlqs
 
       resp <-
@@ -980,7 +979,7 @@ spec connStr = do
         retried body `shouldBe` 2
 
       liftIO $ do
-        remaining :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 10 0)
+        remaining <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 10 0)
         map (storedPayload . jobSnapshot) remaining `shouldBe` [TestMessage "rm3"]
 
     it "POST /api/queues/arbiter_servant_test/dlq/retry-matching takes either filters or all=true" $ do
@@ -1005,7 +1004,7 @@ spec connStr = do
               "/api/queues/arbiter_servant_test/dlq-retention"
               [("Content-Type", "application/json")]
               (encode (body :: Value))
-          storedRetention = liftIO (fmap Q.dlqRetention <$> runSimpleDb mkEnv (Admin.getQueue @ServantTestPayload))
+          storedRetention = liftIO (fmap Q.dlqRetention <$> runSimpleDb mkEnv (Admin.getQueue ServantTestPayload))
       retention [aesonQQ|{ "dlqRetentionSeconds": 3600 }|] `shouldRespondWith` 204
       storedRetention >>= liftIO . (`shouldBe` Just (Just 3600))
       retention [aesonQQ|{ "dlqRetentionSeconds": null }|] `shouldRespondWith` 204
@@ -1024,7 +1023,7 @@ spec connStr = do
         let jobWrite = defaultGroupedJob "group1" (TestMessage "retry me")
         Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob jobWrite
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 1 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
         pure $ dlqPrimaryKey (head dlqs)
 
       -- Retry from DLQ
@@ -1067,7 +1066,7 @@ spec connStr = do
     it "POST /api/queues/arbiter_servant_test/archive/:id/reenqueue enqueues nothing for a row its payload type rejects" $ do
       archiveId <- liftIO $ do
         Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (setArchiveFor (Just 86400) (defaultJob (TestMessage "bogus")))
-        [claimed] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobsAs @ServantTestPayload 1 60 UUID.nil
+        [claimed] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobsAs ServantTestPayload 1 60 UUID.nil
         _ <- runSimpleDb mkEnv $ HL.ackJob claimed
         corruptPayload (Schema.jobQueueArchiveTable testSchema testTable) "job_id" (jobKey jobRead)
         Just archived :: Maybe (ArchiveJob (Stored ServantTestPayload)) <-
@@ -1091,7 +1090,7 @@ spec connStr = do
         let jobWrite = defaultGroupedJob "group2" (TestMessage "delete me")
         Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob jobWrite
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 1 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
         pure $ dlqPrimaryKey (head dlqs)
 
       -- Delete from DLQ
@@ -1123,12 +1122,12 @@ spec connStr = do
               (defaultGroupedJob "orphan-parent" (TestMessage "parent"))
               (JT.leaf (defaultJob (TestMessage "orphan-child")) :| [])
         -- Claim and DLQ the child
-        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs 1 60 :: IO [JobRead ServantTestPayload]
+        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs ServantTestPayload 1 60
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "child failed" (head claimed)
         -- Cancel parent (cascade). This removes the suspended parent
         _ <- runSimpleDb mkEnv $ HL.cancelJobCascade @ServantTestPayload (primaryKey parent)
         -- Get DLQ job ID
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 1 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
         pure $ dlqPrimaryKey (head dlqs)
 
       -- Retry returns 409. The parent is gone
@@ -1158,7 +1157,7 @@ spec connStr = do
       (jobId, dlqId) <- liftIO $ do
         Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "edit-group" (TestMessage "wrong"))
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 1 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
         pure (primaryKey jobRead, dlqPrimaryKey (head dlqs))
 
       postJson
@@ -1178,7 +1177,7 @@ spec connStr = do
       (jobId, dlqId) <- liftIO $ do
         Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "as stored"))
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 1 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
         pure (primaryKey jobRead, dlqPrimaryKey (head dlqs))
 
       postJson (rowPath "dlq" (unDLQId dlqId) "retry") "" `shouldRespondWith` 204
@@ -1192,7 +1191,7 @@ spec connStr = do
       (jobId, dlqId) <- liftIO $ do
         Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "as stored"))
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 1 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
         pure (primaryKey jobRead, dlqPrimaryKey (head dlqs))
 
       post
@@ -1208,7 +1207,7 @@ spec connStr = do
       dlqId <- liftIO $ do
         Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "keep"))
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 1 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
         pure $ dlqPrimaryKey (head dlqs)
 
       postJson (rowPath "dlq" (unDLQId dlqId) "retry") (encode [aesonQQ|{"payload": {"tag": "NoSuchTag"}}|])
@@ -1226,10 +1225,10 @@ spec connStr = do
             $ JT.rollup
               (defaultGroupedJob "edit-orphan-parent" (TestMessage "parent"))
               (JT.leaf (defaultJob (TestMessage "edit-orphan-child")) :| [])
-        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs 1 60 :: IO [JobRead ServantTestPayload]
+        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs ServantTestPayload 1 60
         _ <- runSimpleDb mkEnv $ HL.moveToDLQ "child failed" (head claimed)
         _ <- runSimpleDb mkEnv $ HL.cancelJobCascade @ServantTestPayload (primaryKey parent)
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 1 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
         pure $ dlqPrimaryKey (head dlqs)
 
       postJson
@@ -1237,14 +1236,14 @@ spec connStr = do
         (encode [aesonQQ|{"payload": {"tag": "TestMessage", "contents": "edited"}}|])
         `shouldRespondWith` 409
       liftIO $ do
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv (Admin.listDLQJobs 1 0)
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
         map (storedPayload . jobSnapshot) dlqs `shouldBe` [TestMessage "edit-orphan-child"]
 
     it "GET /api/queues/arbiter_servant_test/archive searches the payload" $ do
       liftIO $ do
         for_ ["archived invoice", "archived receipt"] $ \message ->
           runSimpleDb mkEnv $ HL.insertJob (setArchiveFor (Just 86400) (defaultJob (TestMessage message)))
-        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobsAs @ServantTestPayload 2 60 UUID.nil
+        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobsAs ServantTestPayload 2 60 UUID.nil
         for_ claimed $ runSimpleDb mkEnv . HL.ackJob
       resp <- get (queuePath "archive?payload=INVOICE")
       liftIO $ do
@@ -1254,7 +1253,7 @@ spec connStr = do
     it "POST /api/queues/arbiter_servant_test/archive/:id/reenqueue with a payload enqueues it" $ do
       archiveId <- liftIO $ do
         Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (setArchiveFor (Just 86400) (defaultJob (TestMessage "ran once")))
-        [claimed] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobsAs @ServantTestPayload 1 60 UUID.nil
+        [claimed] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobsAs ServantTestPayload 1 60 UUID.nil
         _ <- runSimpleDb mkEnv $ HL.ackJob claimed
         Just archived :: Maybe (ArchiveJob (Stored ServantTestPayload)) <-
           runSimpleDb mkEnv $ Ops.getArchiveJobById testSchema testTable (jobKey jobRead)
@@ -1459,7 +1458,7 @@ spec connStr = do
           for_ ["big-1", "big-2", "big-3"] $ \message ->
             runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "big" (TestMessage message))
           void . runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "small" (TestMessage "small-1"))
-          [held] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs 1 60 :: IO [JobRead ServantTestPayload]
+          [held] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs ServantTestPayload 1 60
           pure (primaryKey held)
         groupsAt query = do
           resp <- get (queuePath ("groups" <> query))
@@ -1480,7 +1479,7 @@ spec connStr = do
       heldId <- liftIO $ do
         void . runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "hd" (TestMessage "hd-1"))
         Inserted sibling <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "hd" (TestMessage "hd-2"))
-        [held] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs 1 60 :: IO [JobRead ServantTestPayload]
+        [held] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs ServantTestPayload 1 60
         -- A visible sibling with more attempts ranks ahead of the holder in claim order.
         setColumns "attempts = 2" (jobKey sibling)
         pure (primaryKey held)
@@ -1503,7 +1502,7 @@ spec connStr = do
       nextId <- liftIO $ do
         void . runSimpleDb mkEnv $ HL.insertJob (setMaxAttempts (Just 1) (defaultGroupedJob "ex" (TestMessage "ex-1")))
         Inserted next <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "ex" (TestMessage "ex-2"))
-        [spent] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs 1 60 :: IO [JobRead ServantTestPayload]
+        [spent] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs ServantTestPayload 1 60
         -- The last attempt's lease lapses, so the row waits for the reaper.
         setColumns "not_visible_until = NOW() - INTERVAL '1 second'" (jobKey spent)
         pure (primaryKey next)
@@ -2247,7 +2246,7 @@ spec connStr = do
     (pacedEnv, pacedConfig) <- runIO $ do
       setupOnce connStr pacedSchema rateLimitTable False
       setupRateLimitPolicy connStr pacedSchema
-      pacedEnv <- createSimpleEnvWithPool (Proxy @RLReg) sharedPool pacedSchema
+      pacedEnv <- createSimpleEnvWithPool RLReg sharedPool pacedSchema
       (,) pacedEnv <$> createArbiterServer (runSimpleDb pacedEnv)
     let pacedCleanup = withResource sharedPool $ cleanupData pacedSchema rateLimitTable
 
@@ -2276,11 +2275,11 @@ spec connStr = do
             ( runSimpleDb pacedEnv (mapMaybe insertedJob <$> HL.insertJobsBatch (replicate 5 (defaultJob (RLPayload "topup" 1))))
                 :: IO [JobRead RLPayload]
             )
-          admitted <- runSimpleDb pacedEnv (HL.claimNextVisibleJobs 100 60) :: IO [JobRead RLPayload]
+          admitted <- runSimpleDb pacedEnv (HL.claimNextVisibleJobs (type RLPayload) 100 60)
           length admitted `shouldBe` 3
         grant "rl:topup" 2 `shouldRespondWith` jsonMatch [aesonQQ|{"woken": 2}|]
         liftIO $ do
-          woken <- runSimpleDb pacedEnv (HL.claimNextVisibleJobs 100 60) :: IO [JobRead RLPayload]
+          woken <- runSimpleDb pacedEnv (HL.claimNextVisibleJobs (type RLPayload) 100 60)
           length woken `shouldBe` 2
 
       it "POST /queues/:queue/claim seeds a missing bucket when it claims no job" $ do
@@ -2335,7 +2334,7 @@ spec connStr = do
         post "/api/concurrency/prune" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 0}|]
 
     missingConfig <- runIO $ do
-      missingEnv <- createSimpleEnvWithPool (Proxy @ServantTestRegistry) sharedPool missingSchema
+      missingEnv <- createSimpleEnvWithPool ServantTestRegistry sharedPool missingSchema
       createArbiterServer (runSimpleDb missingEnv)
     with (pure (arbiterApp @ServantTestRegistry missingConfig)) $
       it "POST /maintenance names the operations that raised" $ do

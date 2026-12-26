@@ -8,13 +8,12 @@
 -- @
 -- import Arbiter.Servant
 -- import Arbiter.Simple (createSimpleEnv, runSimpleDb)
--- import Data.Proxy (Proxy(..))
 --
 -- main :: IO ()
 -- main = do
 --   -- Run migrations with event streaming enabled before starting the server.
 --   -- The server runs over any backend env.
---   env <- createSimpleEnv (Proxy \@MyRegistry) connStr "arbiter"
+--   env <- createSimpleEnv MyRegistry connStr "arbiter"
 --   config <- createArbiterServer (runSimpleDb env)
 --
 --   -- Start API server on port 8080

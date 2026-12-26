@@ -1,3 +1,4 @@
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
 
 -- | The postgresql-simple database monad with a built-in 'MonadArbiter' instance:
@@ -58,7 +59,6 @@ import Control.Monad.Reader (MonadReader, asks)
 import Control.Monad.Trans.Class (MonadTrans (..))
 import Data.ByteString (ByteString)
 import Data.Pool (Pool)
-import Data.Proxy (Proxy (..))
 import Database.PostgreSQL.Simple (Connection, close, connectPostgreSQL)
 import Database.PostgreSQL.Simple.Internal (withConnection)
 import UnliftIO (MonadUnliftIO)
@@ -125,33 +125,33 @@ runSimpleDb env = runDb env . unSimpleDb
 --
 -- PG.withTransaction conn $ do
 --   PG.execute conn \"INSERT INTO orders ...\" params
---   ArbS.inTransaction \@MyRegistry conn \"arbiter\" $
+--   ArbS.inTransaction MyRegistry conn \"arbiter\" $
 --     Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 -- @
 inTransaction
-  :: forall registry m a
+  :: forall registry
+  ->forall m a
    . Connection
   -- ^ Connection with an open transaction
   -> SchemaName
   -> SimpleDb registry m a
   -> m a
-inTransaction conn schemaName = Backend.inTransaction simpleDriver conn schemaName . unSimpleDb
+inTransaction _registry conn schemaName = Backend.inTransaction simpleDriver conn schemaName . unSimpleDb
 
 -- | Create a 'SimpleEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Run worker pools
 -- with 'withSimpleDb' and @Arbiter.Worker.runWorkerPoolsIn@, which size the pool.
 -- While anything listens, the listener holds one pool slot. Close it with
 -- 'destroySimpleEnv'.
 createSimpleEnv
-  :: forall registry m
+  :: forall registry
+  ->forall m
    . (MonadIO m)
-  => Proxy registry
-  -- ^ Type-level job payload registry
-  -> ByteString
+  => ByteString
   -- ^ PostgreSQL connection string
   -> SchemaName
   -> m (SimpleEnv registry)
-createSimpleEnv proxy connStr schemaName =
-  createSimpleEnvWithConfig proxy connStr schemaName PC.defaultPoolConfig
+createSimpleEnv registry connStr schemaName =
+  createSimpleEnvWithConfig registry connStr schemaName PC.defaultPoolConfig
 
 -- | Create a 'SimpleEnv' with custom pool settings. While anything listens, the listener holds
 -- one pool slot.
@@ -162,42 +162,40 @@ createSimpleEnv proxy connStr schemaName =
 --       , poolIdleTimeout = 120
 --       , poolStripes = Just 4
 --       }
--- env <- createSimpleEnvWithConfig (Proxy \@MyRegistry) "host=localhost dbname=mydb" "arbiter" config
+-- env <- createSimpleEnvWithConfig MyRegistry "host=localhost dbname=mydb" "arbiter" config
 -- @
 createSimpleEnvWithConfig
-  :: forall registry m
+  :: forall registry
+  ->forall m
    . (MonadIO m)
-  => Proxy registry
-  -- ^ Type-level job payload registry
-  -> ByteString
+  => ByteString
   -- ^ PostgreSQL connection string
   -> SchemaName
   -> PoolConfig
   -- ^ Pool configuration
   -> m (SimpleEnv registry)
-createSimpleEnvWithConfig _proxy connStr = createEnvWithConfig simpleDriver (connectPostgreSQL connStr) close
+createSimpleEnvWithConfig _registry connStr = createEnvWithConfig simpleDriver (connectPostgreSQL connStr) close
 
 -- | Run the body with a function that runs 'SimpleDb' actions over a new pool, then
 -- close the pool's idle connections. While anything listens, the listener holds one pool
 -- slot.
 --
 -- @
--- ArbS.withSimpleDb (Proxy \@MyRegistry) connStr \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
+-- ArbS.withSimpleDb MyRegistry connStr \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
 --   runDb $ void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 withSimpleDb
-  :: forall registry m b
+  :: forall registry
+  ->forall m b
    . (MonadUnliftIO m)
-  => Proxy registry
-  -- ^ Type-level job payload registry
-  -> ByteString
+  => ByteString
   -- ^ PostgreSQL connection string
   -> SchemaName
   -> PoolConfig
   -- ^ Pool configuration
   -> ((forall a. SimpleDb registry m a -> m a) -> m b)
   -> m b
-withSimpleDb _proxy connStr schemaName config use =
+withSimpleDb _registry connStr schemaName config use =
   Backend.withEnvWithConfig
     simpleDriver
     (connectPostgreSQL connStr)
@@ -210,15 +208,14 @@ withSimpleDb _proxy connStr schemaName config use =
 -- @Arbiter.Worker.poolConfigForWorkers@. While anything listens, the
 -- listener holds one pool slot.
 createSimpleEnvWithPool
-  :: forall registry m
+  :: forall registry
+  ->forall m
    . (MonadIO m)
-  => Proxy registry
-  -- ^ Type-level job payload registry
-  -> Pool Connection
+  => Pool Connection
   -- ^ Caller's connection pool
   -> SchemaName
   -> m (SimpleEnv registry)
-createSimpleEnvWithPool _proxy = createEnvWithPool simpleDriver
+createSimpleEnvWithPool _registry = createEnvWithPool simpleDriver
 
 -- | Give the env a dedicated LISTEN connection that takes no pool slot.
 useDedicatedListener :: (MonadIO m) => ByteString -> SimpleEnv registry -> m (SimpleEnv registry)

@@ -9,7 +9,7 @@ invoice = Arb.defaultJob (SendInvoice orderId)
   & Arb.setArchiveFor (Just (Arb.dayRetention * 7))
 
 -- Re-send archived invoices as fresh jobs
-entries <- Admin.listArchiveJobs @InvoicePayload 50 0  -- limit, offset
+entries <- Admin.listArchiveJobs InvoicePayload 50 0  -- limit, offset
 for_ entries $ \entry ->
   Admin.reEnqueueFromArchive (Archive.archivePrimaryKey entry)
 ```

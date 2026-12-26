@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 -- | Versioned, tracked migrations for job queue schemas, run once in order.
 -- History lives in a @schema_migrations@ table inside the target schema.
@@ -148,7 +149,7 @@ import Arbiter.Core.Job.Schema.Groups
   , migrateGroupsReadyRankSQL
   , migrateGroupsReadyRankingSQL
   )
-import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..), RegistryTables (..))
+import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..), RegistryTables, registryTableNames)
 import Arbiter.Core.QueueRegistry.Seeds
   ( registryConcurrencyPolicies
   , registryConcurrencyTables
@@ -189,7 +190,6 @@ import Data.List (sort)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, listToMaybe)
-import Data.Proxy (Proxy (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -266,7 +266,7 @@ defaultMigrationConfig =
 -- main :: IO ()
 -- main = do
 --   result <- runMigrationsForRegistry
---               (Proxy \@AppRegistry)
+--               AppRegistry
 --               "host=localhost dbname=mydb"
 --               "arbiter"
 --               defaultMigrationConfig
@@ -274,49 +274,45 @@ defaultMigrationConfig =
 -- @
 runMigrationsForRegistry
   :: forall registry
-   . (RegistryTables registry)
-  => Proxy registry
-  -- ^ Proxy for the job payload registry
-  -> ByteString
+  ->(RegistryTables registry)
+  => ByteString
   -- ^ Database connection string
   -> SchemaName
   -- ^ Schema for the arbiter tables
   -> MigrationConfig
   -- ^ Migration options
   -> IO MigrationResult
-runMigrationsForRegistry proxy connStr schemaName config = do
-  let ccTables = Map.fromList (registryConcurrencyTables @registry)
-      rlTables = Map.fromList (registryRateLimitTables @registry)
+runMigrationsForRegistry registry connStr schemaName config = do
+  let ccTables = Map.fromList (registryConcurrencyTables registry)
+      rlTables = Map.fromList (registryRateLimitTables registry)
       admissionFor table =
         TableAdmission
           { tableConcurrency = Map.findWithDefault False table ccTables
           , tableRateLimit = Map.findWithDefault False table rlTables
           }
-      tables = [(table, admissionFor table) | table <- registryTableNames proxy]
+      tables = [(table, admissionFor table) | table <- registryTableNames registry]
       -- Policies come from each payload's 'rateLimitFor' and 'concurrencyFor' selectors.
       seeds =
         RegistrySeeds
-          { seedRateLimitPolicies = Set.toList (registryRateLimitPolicies @registry)
-          , seedConcurrencyPolicies = Set.toList (registryConcurrencyPolicies @registry)
-          , seedCronSchedules = registryCronSchedules @registry
+          { seedRateLimitPolicies = Set.toList (registryRateLimitPolicies registry)
+          , seedConcurrencyPolicies = Set.toList (registryConcurrencyPolicies registry)
+          , seedCronSchedules = registryCronSchedules registry
           }
   runMigrationsTrackedForTables connStr schemaName tables config seeds
 
 -- | 'runMigrationsForRegistry' that throws 'MigrationFailed' when a migration fails.
 runMigrationsForRegistryOrThrow
   :: forall registry
-   . (RegistryTables registry)
-  => Proxy registry
-  -- ^ Proxy for the job payload registry
-  -> ByteString
+  ->(RegistryTables registry)
+  => ByteString
   -- ^ Database connection string
   -> SchemaName
   -- ^ Schema for the arbiter tables
   -> MigrationConfig
   -- ^ Migration options
   -> IO ()
-runMigrationsForRegistryOrThrow proxy connStr schemaName config =
-  runMigrationsForRegistry proxy connStr schemaName config >>= \case
+runMigrationsForRegistryOrThrow registry connStr schemaName config =
+  runMigrationsForRegistry registry connStr schemaName config >>= \case
     MigrationSuccess -> pure ()
     MigrationError err -> throwIO (MigrationFailed err)
 
@@ -670,16 +666,16 @@ runDrop connStr schemaName config mode table =
 -- | The schema's @arbiter_queues@ names that the registry does not declare, in name
 -- order. Candidates for 'retiredQueues'.
 orphanedQueues
-  :: (RegistryTables registry)
-  => Proxy registry
-  -> ByteString
+  :: forall registry
+  ->(RegistryTables registry)
+  => ByteString
   -- ^ Database connection string
   -> SchemaName
   -- ^ Schema for the arbiter tables
   -> IO [TableName]
-orphanedQueues proxy connStr schemaName =
+orphanedQueues registry connStr schemaName =
   bracket (connectPostgreSQL connStr) close $ \conn ->
-    Set.toAscList . (`Set.difference` Set.fromList (registryTableNames proxy)) <$> recordedQueues conn schemaName
+    Set.toAscList . (`Set.difference` Set.fromList (registryTableNames registry)) <$> recordedQueues conn schemaName
 
 -- | The schema's @arbiter_queues@ names.
 recordedQueues :: PG.Connection -> SchemaName -> IO (Set.Set TableName)

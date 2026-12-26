@@ -10,7 +10,7 @@
 -- import Arbiter.Otel qualified as Otel
 --
 -- Otel.withTelemetryFromEnv $ \\tel ->
---   Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb (Proxy \@AppRegistry) connect \"arbiter\") (emailCfg, imageCfg)
+--   Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb AppRegistry connect \"arbiter\") (emailCfg, imageCfg)
 -- @
 module Arbiter.Otel
   ( -- * Setup
@@ -54,7 +54,6 @@ import Arbiter.Worker.Config (WorkerConfig (..), withHooks, withMaintenanceRepor
 import Arbiter.Worker.Logger (LogConfig, defaultLogConfig)
 import Data.Maybe (fromMaybe)
 import Data.Monoid (First (..))
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import GHC.TypeLits (KnownSymbol)
 import UnliftIO (MonadUnliftIO, withRunInIO)
@@ -98,7 +97,7 @@ withGauges
 withGauges tel baseLog action = do
   schema <- getSchema
   withRunInIO $ \runDb ->
-    withGaugeLoop tel baseLog runDb schema (registryQueueKinds (Proxy @(RegistryOf m))) $
+    withGaugeLoop tel baseLog runDb schema (registryQueueKinds (RegistryOf m)) $
       \loop -> withAsync (labelArbiterThread "gauges" Nothing >> loop) (const (runDb action))
 
 -- | 'Arbiter.Worker.runWorkerPools' with the pools instrumented and the gauges running.
@@ -151,7 +150,7 @@ instrumentConfig
   => Telemetry
   -> WorkerConfig m payload
   -> WorkerConfig m payload
-instrumentConfig tel = labelledConfig tel (Arb.queueTable @payload @m)
+instrumentConfig tel = labelledConfig tel (Arb.queueTable payload m)
 
 labelledConfig
   :: (MonadUnliftIO m, QueuePayload payload)

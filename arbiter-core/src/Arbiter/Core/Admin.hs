@@ -1,5 +1,6 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 -- | What an operator does to a queue: lists, counts, stats, the DLQ, the archive, workers,
 -- cron schedules and policy overrides. "Arbiter.Core.HighLevel" has what a producer or a
@@ -12,7 +13,7 @@
 -- @
 -- import Arbiter.Core.Admin qualified as Admin
 --
--- dead <- Admin.listDLQJobs \@EmailPayload 50 0
+-- dead <- Admin.listDLQJobs EmailPayload 50 0
 -- @
 module Arbiter.Core.Admin
   ( -- * Jobs
@@ -138,7 +139,7 @@ import Arbiter.Core.Job.Id (ArchiveId (..), DLQId (..), JobId (..))
 import Arbiter.Core.Job.Types (JobRead, kindsFor)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.QueueRegistry (RegistryTables (..))
+import Arbiter.Core.QueueRegistry (RegistryTables)
 import Arbiter.Core.QueueScope
 import Arbiter.Core.Queues (QueueRow (..))
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyUpdate (..), RateLimitPolicyView)
@@ -304,7 +305,8 @@ reconcileAndPruneConcurrency = onRegistry Ops.reconcileAndPruneConcurrency
 
 -- | List filtered jobs, newest first.
 listJobsFiltered
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => [Ops.JobFilter payload]
   -- ^ Composable filters
@@ -313,25 +315,27 @@ listJobsFiltered
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobsFiltered filters limit offset =
+listJobsFiltered payload filters limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listJobsFiltered schemaName tableName filters limit offset >>= traverse Ops.typedRow
 
 -- | Count filtered jobs.
 countJobsFiltered
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> m Int64
-countJobsFiltered filters =
+countJobsFiltered payload filters =
   onQueue @payload $ \schemaName tableName ->
     Ops.countJobsFiltered schemaName tableName filters
 
 -- | List filtered DLQ jobs, most recently failed first. Payloads stay as stored, since
 -- the DLQ holds payloads that failed to decode. Decode one with 'Arbiter.Core.Job.Types.decodeStored'.
 listDLQFiltered
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => [Ops.JobFilter payload]
   -- ^ Composable filters
@@ -340,22 +344,24 @@ listDLQFiltered
   -> Int
   -- ^ Offset
   -> m [DLQ.DLQJob payload]
-listDLQFiltered filters limit offset =
+listDLQFiltered payload filters limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listDLQFiltered schemaName tableName filters limit offset
 
 -- | Count filtered DLQ jobs.
 countDLQFiltered
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> m Int64
-countDLQFiltered filters = onQueue @payload $ \schemaName tableName -> Ops.countDLQFiltered schemaName tableName filters
+countDLQFiltered payload filters = onQueue @payload $ \schemaName tableName -> Ops.countDLQFiltered schemaName tableName filters
 
 -- | List filtered archived jobs, most recently completed first.
 listArchiveFiltered
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => [Ops.JobFilter payload]
   -- ^ Composable filters
@@ -364,31 +370,33 @@ listArchiveFiltered
   -> Int
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
-listArchiveFiltered filters limit offset = onQueue @payload $ \schemaName tableName ->
+listArchiveFiltered payload filters limit offset = onQueue @payload $ \schemaName tableName ->
   Ops.listArchiveFiltered schemaName tableName filters limit offset >>= traverse Ops.typedArchiveRow
 
 -- | Count filtered archived jobs.
 countArchiveFiltered
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> m Int64
-countArchiveFiltered filters =
+countArchiveFiltered payload filters =
   onQueue @payload $ \schemaName tableName ->
     Ops.countArchiveFiltered schemaName tableName filters
 
 -- | List DLQ jobs, most recently failed first. Payloads stay as stored, since the DLQ
 -- holds payloads that failed to decode. Decode one with 'Arbiter.Core.Job.Types.decodeStored'.
 listDLQJobs
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => Int
   -- ^ Limit
   -> Int
   -- ^ Offset
   -> m [DLQ.DLQJob payload]
-listDLQJobs limit offset =
+listDLQJobs payload limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listDLQJobs schemaName tableName limit offset
 
@@ -433,12 +441,13 @@ retryFromDLQBatch dlqIds =
 -- | 'retryFromDLQBatch' over every DLQ row the filters match when it starts, oldest
 -- first. No filters retries the whole DLQ.
 retryDLQFiltered
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => [Ops.JobFilter payload]
   -- ^ Composable filters
   -> m Int64
-retryDLQFiltered filters = onQueue @payload $ \schemaName tableName -> Ops.retryDLQFiltered schemaName tableName filters
+retryDLQFiltered payload filters = onQueue @payload $ \schemaName tableName -> Ops.retryDLQFiltered schemaName tableName filters
 
 -- | Whether a DLQ row with the given DLQ primary key exists.
 dlqJobExists
@@ -468,14 +477,15 @@ deleteDLQJobsBatch dlqIds =
 
 -- | List archived jobs, most recently completed first.
 listArchiveJobs
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => Int
   -- ^ Limit
   -> Int
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
-listArchiveJobs limit offset =
+listArchiveJobs payload limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listArchiveJobs schemaName tableName limit offset >>= traverse Ops.typedArchiveRow
 
@@ -492,7 +502,8 @@ getArchiveJobById jobId =
 
 -- | List archived jobs in a group, most recently completed first, with pagination.
 listArchiveJobsByGroup
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => Text
   -- ^ Group key
@@ -501,7 +512,7 @@ listArchiveJobsByGroup
   -> Int
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
-listArchiveJobsByGroup groupKey limit offset =
+listArchiveJobsByGroup payload groupKey limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listArchiveJobsByGroup schemaName tableName groupKey limit offset >>= traverse Ops.typedArchiveRow
 
@@ -551,20 +562,22 @@ reEnqueueFromArchiveWithPayload archiveId replacement = onQueue @payload $ \sche
 
 -- | List jobs, newest first.
 listJobs
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => Int
   -- ^ Limit
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobs limit offset =
+listJobs payload limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listJobs schemaName tableName limit offset >>= traverse Ops.typedRow
 
 -- | A page of a group's jobs, newest first.
 listJobsByGroup
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => Text
   -- ^ Group key
@@ -573,7 +586,7 @@ listJobsByGroup
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobsByGroup groupKey limit offset =
+listJobsByGroup payload groupKey limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listJobsByGroup schemaName tableName groupKey limit offset >>= traverse Ops.typedRow
 
@@ -594,26 +607,29 @@ listJobsByParent pid limit offset =
 
 -- | A queue's per-status counts and backlog ages.
 getQueueStats
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => m Ops.QueueStats
-getQueueStats = onQueue @payload $ \schemaName tableName -> Ops.getQueueStats schemaName tableName (kindsFor @payload)
+getQueueStats payload = onQueue @payload $ \schemaName tableName -> Ops.getQueueStats schemaName tableName (kindsFor payload)
 
 -- | Count every job in the queue.
 countJobs
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => m Int64
-countJobs = onQueue @payload Ops.countJobs
+countJobs payload = onQueue @payload Ops.countJobs
 
 -- | Count a group's jobs.
 countJobsByGroup
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => Text
   -- ^ Group key
   -> m Int64
-countJobsByGroup groupKey =
+countJobsByGroup payload groupKey =
   onQueue @payload $ \schemaName tableName ->
     Ops.countJobsByGroup schemaName tableName groupKey
 
@@ -630,10 +646,11 @@ countJobsByParent pid =
 
 -- | Count the queue's DLQ jobs.
 countDLQJobs
-  :: forall payload m
+  :: forall payload
+  ->forall m
    . (QueueOperation m payload)
   => m Int64
-countDLQJobs = onQueue @payload Ops.countDLQJobs
+countDLQJobs payload = onQueue @payload Ops.countDLQJobs
 
 -- | Child counts as @(total, suspended)@ per parent id, over a batch. Parents with none
 -- are absent.
@@ -689,23 +706,23 @@ sweepStaleWorkers :: (MonadArbiter m) => m Int64
 sweepStaleWorkers = onSchema Ops.sweepStaleWorkers
 
 -- | Ensure the queue's row exists.
-ensureQueue :: forall payload m. (QueueOperation m payload) => m Int64
-ensureQueue = onQueue @payload Ops.ensureQueue
+ensureQueue :: forall payload -> forall m. (QueueOperation m payload) => m Int64
+ensureQueue payload = onQueue @payload Ops.ensureQueue
 
 -- | Set the queue's pause flag and notify its workers.
-setQueuePaused :: forall payload m. (QueueOperation m payload) => Bool -> m Int64
-setQueuePaused paused = onQueue @payload $ \schemaName tableName -> Ops.setQueuePaused schemaName tableName paused
+setQueuePaused :: forall payload -> forall m. (QueueOperation m payload) => Bool -> m Int64
+setQueuePaused payload paused = onQueue @payload $ \schemaName tableName -> Ops.setQueuePaused schemaName tableName paused
 
 -- | Set the age in seconds at which the reaper purges the queue's DLQ jobs, creating
 -- the queue's row if missing. 'Nothing' keeps them. The retention must be positive.
 -- Every pool and server sharing the schema applies it.
-setQueueDLQRetention :: forall payload m. (QueueOperation m payload) => Maybe NominalDiffTime -> m ()
-setQueueDLQRetention retention =
+setQueueDLQRetention :: forall payload -> forall m. (QueueOperation m payload) => Maybe NominalDiffTime -> m ()
+setQueueDLQRetention payload retention =
   onQueue @payload $ \schemaName tableName -> Ops.setQueueDLQRetention schemaName tableName retention
 
 -- | Get the queue's row. 'Nothing' when no setting has created one.
-getQueue :: forall payload m. (QueueOperation m payload) => m (Maybe QueueRow)
-getQueue = onQueue @payload Ops.getQueue
+getQueue :: forall payload -> forall m. (QueueOperation m payload) => m (Maybe QueueRow)
+getQueue payload = onQueue @payload Ops.getQueue
 
 -- | List the queue rows, ordered by queue name.
 listQueues :: (MonadArbiter m) => m [QueueRow]

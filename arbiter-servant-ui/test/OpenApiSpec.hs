@@ -15,4 +15,4 @@ main :: IO ()
 main =
   defaultMain
     $ goldenVsString "openapi.json" "test/golden/openapi.json"
-    $ pure (encodePretty' defConfig {confCompare = compare} (openApiSpec @DashboardRegistry "test"))
+    $ pure (encodePretty' defConfig {confCompare = compare} (openApiSpec DashboardRegistry "test"))

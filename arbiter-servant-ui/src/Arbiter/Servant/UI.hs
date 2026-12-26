@@ -10,7 +10,7 @@
 -- = Quick Start
 --
 -- @
--- run port $ arbiterAppWithAdmin \@MyRegistry config
+-- run port $ arbiterAppWithAdmin config
 -- @
 --
 -- = Custom Composition

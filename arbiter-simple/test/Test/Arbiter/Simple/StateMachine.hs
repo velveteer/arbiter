@@ -9,7 +9,6 @@ import Arbiter.Test.Setup (cleanupData, createPoolOf, setupOnce, stateMachinePoo
 import Arbiter.Test.StateMachine (SMPayload, stateMachineSpec)
 import Data.ByteString (ByteString)
 import Data.Pool (withResource)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Database.PostgreSQL.Simple qualified as PG
 import Test.Hspec
@@ -27,7 +26,7 @@ type SMRegistry = '[Queue "arbiter_simple_sm_test" SMPayload]
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   pool <- runIO (createPoolOf stateMachinePoolSize connStr)
-  env <- runIO (createSimpleEnvWithPool (Proxy @SMRegistry) pool testSchema)
+  env <- runIO (createSimpleEnvWithPool SMRegistry pool testSchema)
   let run :: forall a. SimpleDb SMRegistry IO a -> IO a
       run = runSimpleDb env
       withConn :: forall a. (PG.Connection -> IO a) -> IO a

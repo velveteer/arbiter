@@ -4,11 +4,10 @@
 -- import Arbiter.Core qualified as Arb
 -- import Arbiter.Simple qualified as ArbS
 -- import Control.Monad (void)
--- import Data.Proxy (Proxy (..))
 --
 -- main :: IO ()
 -- main = do
---   ArbS.withSimpleDb (Proxy \@MyRegistry) connStr \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
+--   ArbS.withSimpleDb MyRegistry connStr \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
 --     runDb $ void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 --

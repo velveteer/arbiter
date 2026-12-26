@@ -7,7 +7,6 @@ import Arbiter.Test.ConcurrencyModel (concurrencyModelSpec)
 import Arbiter.Test.Setup (cleanupOnce, createSharedPool, setupOnce, sharedPoolSize)
 import Data.ByteString (ByteString)
 import Data.Pool (withResource)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Database.PostgreSQL.Simple qualified as PG
 import Test.Hspec
@@ -23,7 +22,7 @@ spec connStr =
   beforeAll (setupOnce connStr testSchema concurrencyTable False) $ do
     sharedPool <- runIO (createHasqlPool sharedPoolSize connStr)
     pgPool <- runIO (createSharedPool connStr)
-    mkEnv <- runIO (createHasqlEnvWithPool (Proxy @CLReg) sharedPool testSchema)
+    mkEnv <- runIO (createHasqlEnvWithPool CLReg sharedPool testSchema)
     let run :: forall a. HasqlDb CLReg IO a -> IO a
         run = runHasqlDb mkEnv
         withConn :: forall a. (PG.Connection -> IO a) -> IO a

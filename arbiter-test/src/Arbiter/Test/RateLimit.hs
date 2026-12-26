@@ -114,7 +114,7 @@ rateLimitTable = "arbiter_ratelimit_test"
 -- | Upsert the registry's reflected policy rows into a schema.
 setupRateLimitPolicy :: ByteString -> Text -> IO ()
 setupRateLimitPolicy connStr schema = withConn connStr $ \conn ->
-  traverse_ (execute_ conn . upsertRateLimitPolicyRowSQL schema) (Set.toList (registryRateLimitPolicies @RLReg))
+  traverse_ (execute_ conn . upsertRateLimitPolicyRowSQL schema) (Set.toList (registryRateLimitPolicies RLReg))
 
 job :: Text -> JobWrite RLPayload
 job suffix = defaultJob (RLPayload suffix 1)
@@ -135,7 +135,7 @@ rateLimitSpec
   -> SpecWith env
 rateLimitSpec runM = do
   let enqueue env jobs = void (runM env (HL.insertJobsBatch jobs) :: IO [InsertResult RLPayload])
-      claim env = runM env (HL.claimNextVisibleJobs 100 60) :: IO [JobRead RLPayload]
+      claim env = runM env (HL.claimNextVisibleJobs (type RLPayload) 100 60) :: IO [JobRead RLPayload]
       tshow = T.pack . show :: Int -> Text
       -- Delete every bucket, as the reaper's prune does to a full idle bucket.
       deleteBuckets env = runM env $ do
@@ -232,7 +232,7 @@ rateLimitSpec runM = do
       Inserted _refused <- runM env (HL.insertJob (setPriority 0 (defaultGroupedJob "cut" (RLPayload "drained" 1))))
       Inserted _cut <- runM env (HL.insertJob (setPriority 0 (defaultGroupedJob "cut" (RLPayload "spare" 3))))
       Inserted later <- runM env (HL.insertJob (setPriority 1 (costJob "spare" 1)))
-      claimed <- runM env (HL.claimNextVisibleJobsBatched 2 10 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
+      claimed <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 2 10 60)
       map primaryKey (concatMap NE.toList claimed) `shouldBe` [primaryKey later]
 
   it "keeps a separate bucket per key" $ \env -> do
@@ -247,7 +247,7 @@ rateLimitSpec runM = do
       length admitted `shouldBe` 3
       -- A drained key's fresh jobs are deferred at claim.
       enqueue env (replicate 3 (job "claimskip"))
-      stats <- runM env (Admin.getQueueStats @RLPayload)
+      stats <- runM env (Admin.getQueueStats (type RLPayload))
       Admin.readyJobs stats `shouldBe` 0
       Admin.blockedJobs stats `shouldBe` 3
       skipped <- claim env
@@ -277,7 +277,7 @@ rateLimitSpec runM = do
                     <> " SET not_visible_until = NOW() - interval '1 day' + id * interval '1 millisecond' WHERE claimed_by IS NULL"
                 )
                 []
-          claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead RLPayload]
+          claimed <- runM env (HL.claimNextVisibleJobs (type RLPayload) 1 60)
           map (rlSuffix . payload) claimed `shouldBe` ["behind"]
 
   it "does not move a bucket's refill time back in a transaction that began before it" $ \env -> do
@@ -327,7 +327,7 @@ rateLimitSpec runM = do
     deleteBuckets env
     whileSeeding env "held" . runM env . withDbTransaction $ do
       void (execQuery "SELECT set_config('lock_timeout', '200ms', TRUE) AS setting" [] (col "setting" CText))
-      claimed <- HL.claimNextVisibleJobs 100 60
+      claimed <- HL.claimNextVisibleJobs (type RLPayload) 100 60
       liftIO (map (rlSuffix . payload) claimed `shouldBe` [])
       void (HL.insertJob (job "after"))
 
@@ -450,7 +450,7 @@ rateLimitSpec runM = do
 
   it "preserves group order in batched mode across mixed keys" $ \env -> do
     enqueue env [groupedJob "bgroup" "bk-head", groupedJob "bgroup" "bk-sib"]
-    batches <- runM env (HL.claimNextVisibleJobsBatched 5 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
+    batches <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
     map (rlSuffix . payload) (concatMap NE.toList batches) `shouldBe` ["bk-head", "bk-sib"]
 
   it "stalls a throttled grouped head over a fresh-key sibling in batched mode" $ \env -> do
@@ -460,10 +460,10 @@ rateLimitSpec runM = do
       enqueue env (replicate 3 (job "bh-head"))
       _ <- claim env
       enqueue env [groupedJob "bgrp" "bh-head", groupedJob "bgrp" "bh-sib"]
-      stalled <- runM env (HL.claimNextVisibleJobsBatched 5 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
+      stalled <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
       concatMap NE.toList stalled `shouldSatisfy` null
     fastForward env 3
-    resumed <- runM env (HL.claimNextVisibleJobsBatched 5 100 60)
+    resumed <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
     map (rlSuffix . payload) (concatMap NE.toList resumed) `shouldBe` ["bh-head", "bh-sib"]
 
   it "re-seeds a missing bucket before admitting" $ \env -> do
@@ -482,7 +482,7 @@ rateLimitSpec runM = do
       enqueue env (replicate 2 (job "ov"))
       _ <- claim env
       enqueue env [groupedJob "ovgrp" "ov", groupedJob "ovgrp" "ov", groupedJob "ovgrp" "ov-free"]
-      batches <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
+      batches <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 2 100 60)
       let granted = concatMap NE.toList batches
       map (rlSuffix . payload) granted `shouldBe` ["ov"]
       _ <- runM env (HL.ackJobsBatch granted)
@@ -499,7 +499,7 @@ rateLimitSpec runM = do
       _ <- claim env
       let mover = setDedupKey (Just (ReplaceDuplicate "mover-key")) $ groupedJob "ovgrp" "ov"
       enqueue env [groupedJob "ovgrp" "ov", mover, groupedJob "ovgrp" "ov-free"]
-      batches <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead RLPayload)]
+      batches <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 2 100 60)
       length (concatMap NE.toList batches) `shouldBe` 0
       enqueue env [setDedupKey (Just (ReplaceDuplicate "mover-key")) $ groupedJob "othergrp" "ov"]
       overtaken <- claim env
@@ -522,7 +522,7 @@ rateLimitSpec runM = do
     withoutRefill env 3600 $ do
       enqueue env (replicate 5 (job "statuskey"))
       _ <- claim env
-      throttled <- runM env (Admin.countJobsFiltered @RLPayload [Admin.FilterStatus Throttled])
+      throttled <- runM env (Admin.countJobsFiltered (type RLPayload) [Admin.FilterStatus Throttled])
       throttled `shouldBe` 2
 
   it "names the queues that hold a policy's throttled jobs" $ \env ->
@@ -624,7 +624,7 @@ rateLimitSpec runM = do
       admitted <- claim env
       length admitted `shouldBe` 6
       void $ runM env (HL.addRateLimitTokens (rlKey "wake-a") 3)
-      runM env (Admin.countJobsFiltered @RLPayload [Admin.FilterStatus Throttled]) `shouldReturn` 2
+      runM env (Admin.countJobsFiltered (type RLPayload) [Admin.FilterStatus Throttled]) `shouldReturn` 2
 
   it "a reset refills only its own policy's buckets" $ \env -> do
     flip finally (clearOverride env) $ do
@@ -670,7 +670,7 @@ rateLimitSpec runM = do
     case claimed of
       [claimedJob] -> do
         _ <- runM env (HL.moveToDLQ "boom" claimedJob)
-        dlqs <- runM env (Admin.listDLQJobs 10 0) :: IO [DLQ.DLQJob RLPayload]
+        dlqs <- runM env (Admin.listDLQJobs (type RLPayload) 10 0)
         case find ((== "dlqkey") . rlSuffix . storedPayload . DLQ.jobSnapshot) dlqs of
           Just dlqJob -> do
             retried <- runM env (Admin.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob)) :: IO (Maybe (JobRead RLPayload))

@@ -1,5 +1,6 @@
 {-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 -- | Worker queue selection from @ARBITER_ENABLED_QUEUES@.
 module Arbiter.Worker.EnabledQueues
@@ -8,10 +9,9 @@ module Arbiter.Worker.EnabledQueues
   , WorkerPoolSelectionException (..)
   ) where
 
-import Arbiter.Core.QueueRegistry (RegistryTables (..))
+import Arbiter.Core.QueueRegistry (RegistryTables, registryTableNames)
 import Control.Exception (Exception, throwIO)
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy)
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.Environment (lookupEnv)
@@ -28,12 +28,12 @@ enabledQueuesEnvVar = "ARBITER_ENABLED_QUEUES"
 -- | Validated, comma-separated queue names from @ARBITER_ENABLED_QUEUES@.
 -- Unset or blank selects all registered queues. Unknown names, or a value that names
 -- no queues, throw 'WorkerPoolSelectionException'.
-getEnabledQueues :: (RegistryTables registry) => Proxy registry -> IO [Text]
+getEnabledQueues :: forall registry -> (RegistryTables registry) => IO [Text]
 getEnabledQueues registry =
   fromMaybe (registryTableNames registry) <$> requestedQueues registry
 
 -- | Validated names from @ARBITER_ENABLED_QUEUES@, or 'Nothing' when unset or blank.
-requestedQueues :: (RegistryTables registry) => Proxy registry -> IO (Maybe [Text])
+requestedQueues :: forall registry -> (RegistryTables registry) => IO (Maybe [Text])
 requestedQueues registry = do
   rawValue <- lookupEnv enabledQueuesEnvVar
   case T.strip . T.pack <$> rawValue of

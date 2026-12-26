@@ -13,7 +13,7 @@ data EmailPayload
 instance Arb.QueuePayload EmailPayload where
   jobKinds = Arb.constructorKinds
 -- Arb.kindOf (SendReceipt "alice@example.com" 7) == Just "SendReceipt"
--- Arb.kindsFor @EmailPayload                     == ["SendWelcome", "SendReceipt"]
+-- Arb.kindsFor EmailPayload                      == ["SendWelcome", "SendReceipt"]
 ```
 
 ## Custom Labels

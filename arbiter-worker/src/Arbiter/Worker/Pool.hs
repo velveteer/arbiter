@@ -115,7 +115,7 @@ runWorkerPoolWithCron schedules cfg = do
   throwIfInvalid config
   (`finally` resetRuntime config) $ do
     let workerCap = workerCount config
-        queueName = Arb.queueTable @payload @m
+        queueName = Arb.queueTable payload m
         cronJobs = if cronEnabled config then schedules else []
         -- Built once for the pool.
         consumeSpan = consumeSpanFor queueName (poolSpanShape config)

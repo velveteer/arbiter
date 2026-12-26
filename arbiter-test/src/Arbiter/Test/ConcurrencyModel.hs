@@ -195,7 +195,7 @@ step run withConn schema (model, overrides, held) operation = do
       evalIO (void (run (HL.insertJobsBatch (replicate count job)) :: IO [InsertResult CLPayload]))
       done held
     OClaim -> do
-      claimed <- evalIO (run (HL.claimNextVisibleJobsAs claimBatch 60 worker) :: IO [JobRead CLPayload])
+      claimed <- evalIO (run (HL.claimNextVisibleJobsAs (type CLPayload) claimBatch 60 worker) :: IO [JobRead CLPayload])
       let grouped = groupByKey claimed
           expected = claimDeltas overrides model
       -- The gate admitted exactly the model's per-key free slots.
@@ -260,13 +260,16 @@ prop_concurrent run withConn schema = withTests 30 $ property $ do
   evalIO (void (run (HL.insertJobsBatch (replicate jobCount job)) :: IO [InsertResult CLPayload]))
   results <-
     evalIO
-      (mapConcurrently (const (run (HL.claimNextVisibleJobsAs claimBatch 60 worker) :: IO [JobRead CLPayload])) [1 .. claimers])
+      ( mapConcurrently
+          (const (run (HL.claimNextVisibleJobsAs (type CLPayload) claimBatch 60 worker) :: IO [JobRead CLPayload]))
+          [1 .. claimers]
+      )
   let total = sum (map length results)
   -- A key's cap holds under contention.
   assert (total <= lim)
   -- An uncontended follow-up claim fills the key to the cap. The contended total
   -- is not deterministic.
-  more <- evalIO (run (HL.claimNextVisibleJobsAs claimBatch 60 worker) :: IO [JobRead CLPayload])
+  more <- evalIO (run (HL.claimNextVisibleJobsAs (type CLPayload) claimBatch 60 worker) :: IO [JobRead CLPayload])
   let claimed = total + length more
   claimed === lim
   evalIO (void (run Admin.reconcileConcurrencyCounts))
@@ -291,7 +294,7 @@ prop_groupedDrain run withConn schema = withTests 40 $ property $ do
   evalIO (resetState withConn schema)
   -- Pin the hot policy at its cap with a claim that is never acked.
   evalIO (void (run (HL.insertJobsBatch [defaultJob (CLPayload hotPolicy)]) :: IO [InsertResult CLPayload]))
-  pinned <- evalIO (run (HL.claimNextVisibleJobsAs claimBatch 600 worker) :: IO [JobRead CLPayload])
+  pinned <- evalIO (run (HL.claimNextVisibleJobsAs (type CLPayload) claimBatch 600 worker) :: IO [JobRead CLPayload])
   length pinned === limitOf hotPolicy
   let groupOf index = "dg" <> T.pack (show (index `div` perGroup :: Int))
       tagged = [(groupOf index, prefix) | (index, prefix) <- zip [0 :: Int ..] keys]

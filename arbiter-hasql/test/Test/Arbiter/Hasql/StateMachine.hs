@@ -9,7 +9,6 @@ import Arbiter.Test.Setup (cleanupOnce, createSharedPool, setupOnce, stateMachin
 import Arbiter.Test.StateMachine (SMPayload, stateMachineSpec)
 import Data.ByteString (ByteString)
 import Data.Pool (withResource)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Database.PostgreSQL.Simple qualified as PG
 import Test.Hspec
@@ -29,7 +28,7 @@ spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   pool <- runIO (createHasqlPool stateMachinePoolSize connStr)
   pgPool <- runIO (createSharedPool connStr)
-  env <- runIO (createHasqlEnvWithPool (Proxy @SMRegistry) pool testSchema)
+  env <- runIO (createHasqlEnvWithPool SMRegistry pool testSchema)
   let run :: forall a. HasqlDb SMRegistry IO a -> IO a
       run = runHasqlDb env
       withConn :: forall a. (PG.Connection -> IO a) -> IO a

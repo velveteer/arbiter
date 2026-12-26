@@ -1,5 +1,6 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE UndecidableInstances #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
@@ -116,23 +117,23 @@ import Servant.OpenApi (HasOpenApi, toOpenApi)
 
 -- | The document's own route, for mounting beside 'Arbiter.Servant.API.ArbiterAPI'.
 -- Mount it before @Arbiter.Servant.UI.AdminUI@. That route is a @Raw@ catch-all.
--- Give the registry by type application and the document version as an argument:
+-- Give the registry and the document version as arguments:
 --
 -- @
 -- type MyApp = ArbiterAPI MyRegistry :\<|\> OpenApiAPI :\<|\> AdminUI
--- run port $ serve (Proxy \@MyApp) (arbiterServer config :\<|\> openApiServer \@MyRegistry \"1.0.0\" :\<|\> adminUIServer)
+-- run port $ serve (Proxy \@MyApp) (arbiterServer config :\<|\> openApiServer MyRegistry \"1.0.0\" :\<|\> adminUIServer)
 -- @
 type OpenApiAPI = "openapi.json" :> Get '[JSON] Value
 
 -- | Serve the description of a registry's API at a given document version.
-openApiServer :: forall registry. (HasOpenApi (ArbiterAPI registry)) => Text -> Server OpenApiAPI
-openApiServer = pure . openApiSpec @registry
+openApiServer :: forall registry -> (HasOpenApi (ArbiterAPI registry)) => Text -> Server OpenApiAPI
+openApiServer registry = pure . openApiSpec registry
 
 -- | The description of a registry's API, from its route types. The version
 -- goes to @info.version@. The document also describes the registry's queues
 -- and payloads, so the caller owns its version.
-openApiSpec :: forall registry. (HasOpenApi (ArbiterAPI registry)) => Text -> Value
-openApiSpec docVersion = toJSON (sectioned described)
+openApiSpec :: forall registry -> (HasOpenApi (ArbiterAPI registry)) => Text -> Value
+openApiSpec registry docVersion = toJSON (sectioned described)
   where
     described =
       (toOpenApi (Proxy @(ArbiterAPI registry)))
@@ -251,18 +252,18 @@ streamOperation =
     }
 
 -- | A declared error response. Reasons for the same status join into one description.
-instance (HasOpenApi api, KnownNat status, KnownSymbol reason) => HasOpenApi (Throws' status reason 'Nothing :> api) where
-  toOpenApi _ = setResponseWith joined (statusCode @status) (pure (reasonResponse @reason)) (toOpenApi (Proxy @api))
+instance (HasOpenApi api, KnownNat code, KnownSymbol reason) => HasOpenApi (Throws' code reason 'Nothing :> api) where
+  toOpenApi _ = setResponseWith joined (statusCode @code) (pure (reasonResponse @reason)) (toOpenApi (Proxy @api))
 
 -- | A declared error response with a JSON body.
 instance
-  (HasOpenApi api, KnownNat status, KnownSymbol reason, ToSchema body)
-  => HasOpenApi (Throws' status reason ('Just body) :> api)
+  (HasOpenApi api, KnownNat code, KnownSymbol reason, ToSchema body)
+  => HasOpenApi (Throws' code reason ('Just body) :> api)
   where
   toOpenApi _ =
     setResponseWith
       joined
-      (statusCode @status)
+      (statusCode @code)
       ((\ref -> withContent @JSON ref (reasonResponse @reason)) <$> declareSchemaRef (Proxy @body))
       (toOpenApi (Proxy @api))
 

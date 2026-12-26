@@ -49,7 +49,6 @@ import Data.ByteString (ByteString)
 import Data.Foldable (for_, toList, traverse_)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (isJust)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime (..), addUTCTime, diffUTCTime, fromGregorian, getCurrentTime, nominalDay)
@@ -139,7 +138,7 @@ logged expected = do
 
 -- | Expect these payloads in the queue, oldest first.
 leaves :: [Task] -> TaskDb ()
-leaves expected = enqueuedJobs >>= liftIO . (`shouldBe` expected) . map payload
+leaves expected = enqueuedJobs Task >>= liftIO . (`shouldBe` expected) . map payload
 
 -- | A result that keeps the CPU busy for two seconds, then sets the flag. A blocking
 -- wait would be interruptible under a mask.
@@ -181,7 +180,7 @@ spec connStr =
     it "stores a Done result on the archive entry" $ withTasks $ do
       void $ HL.insertJob (setArchiveFor (Just dayRetention) (defaultJob (Finish "kept")))
       void drain
-      archived <- Admin.listArchiveJobs @Task 10 0
+      archived <- Admin.listArchiveJobs Task 10 0
       liftIO $ map Archive.archivedResult archived `shouldBe` [Just (toJSON ("kept" :: Text))]
 
     for_ settlingModes $ \(mode, configFor) ->
@@ -205,7 +204,7 @@ spec connStr =
       drained <- drain
       liftIO $ drained `shouldBe` [(CommitWrite, Completed)]
       leaves [Finish "write"]
-      archived <- Admin.listArchiveJobs @Task 10 0
+      archived <- Admin.listArchiveJobs Task 10 0
       liftIO $ map Archive.archivedResult archived `shouldBe` [Just (toJSON ("written" :: Text))]
 
     it "rolls back a Commit's writes when its action throws" $ withTasks $ do
@@ -230,7 +229,7 @@ spec connStr =
         map snd drained `shouldSatisfy` \case
           [Retrying _] -> True
           _ -> False
-      left <- enqueuedJobs @Task
+      left <- enqueuedJobs Task
       liftIO $ map (isJust . lastError) left `shouldBe` [True]
 
     it "keeps a Commit when its success hook runs SQL that fails" $ withTasks $ do
@@ -251,7 +250,7 @@ spec connStr =
       drained <- drainQueue config {logConfig = silentLogConfig, maxJobDuration = Just 0.5}
       liftIO $ [() | (_, Retrying _) <- drained] `shouldBe` [()]
       readIORef wrote >>= liftIO . (`shouldBe` True)
-      left <- enqueuedJobs @Task
+      left <- enqueuedJobs Task
       liftIO $ map (\job -> (payload job, attempts job)) left `shouldBe` [(CommitSql, 1)]
       logged 0
 
@@ -310,7 +309,7 @@ spec connStr =
       void $ HL.insertJob (defaultJob GiveBack)
       drained <- drain
       liftIO $ drained `shouldBe` []
-      left <- enqueuedJobs @Task
+      left <- enqueuedJobs Task
       liftIO $ map attempts left `shouldBe` [0]
 
     it "drains the jobs a handler enqueues" $ withTasks $ do
@@ -323,7 +322,7 @@ spec connStr =
       void $ HL.insertJob (setNotVisibleUntil (Just later) (defaultJob (Finish "later")))
       early <- drain
       liftIO $ early `shouldBe` []
-      queued <- enqueuedJobs @Task
+      queued <- enqueuedJobs Task
       liftIO $ map payload queued `shouldMatchList` [Finish "later"]
       traverse_ (HL.promoteJob @Task . primaryKey) queued
       drained <- drain
@@ -359,7 +358,7 @@ spec connStr =
     withTasks :: TaskDb a -> IO a
     withTasks body = do
       withConn connStr (cleanupData testSchema taskTable)
-      bracket (createSimpleEnv (Proxy @TaskRegistry) connStr testSchema) destroySimpleEnv (`runSimpleDb` body)
+      bracket (createSimpleEnv TaskRegistry connStr testSchema) destroySimpleEnv (`runSimpleDb` body)
 
     drain = do
       config <- workerConfig 1 runTask
