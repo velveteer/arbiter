@@ -9,10 +9,11 @@ BEGIN
   SELECT DISTINCT group_key FROM (SELECT group_key FROM new_table WHERE group_key IS NOT NULL) created ORDER BY group_key
   ON CONFLICT (group_key) DO UPDATE SET group_key = EXCLUDED.group_key WHERE FALSE;
 
-  INSERT INTO "arbiter"."golden_jobs_groups" (group_key, min_priority, min_id, job_count, ready_count, next_due)
+  INSERT INTO "arbiter"."golden_jobs_groups" (group_key, min_priority, ready_priority, ready_id, job_count, ready_count, next_due)
   SELECT group_key,
     MIN(priority) AS min_priority,
-    (MIN(ARRAY[priority::bigint, id]))[2] AS min_id,
+    MIN(priority) FILTER (WHERE not_visible_until IS NULL AND NOT suspended AND cancel_requested_at IS NULL AND attempts < COALESCE(max_attempts, 10)) AS ready_priority,
+    (MIN(ARRAY[priority::bigint, id]) FILTER (WHERE not_visible_until IS NULL AND NOT suspended AND cancel_requested_at IS NULL AND attempts < COALESCE(max_attempts, 10)))[2] AS ready_id,
     COUNT(*) AS job_count,
     COUNT(*) FILTER (WHERE not_visible_until IS NULL AND NOT suspended AND cancel_requested_at IS NULL AND attempts < COALESCE(max_attempts, 10)) AS ready_count,
     MIN(not_visible_until) FILTER (WHERE not_visible_until IS NOT NULL AND NOT suspended AND cancel_requested_at IS NULL AND attempts < COALESCE(max_attempts, 10)) AS next_due
@@ -21,10 +22,12 @@ BEGIN
   GROUP BY group_key
   ORDER BY group_key
   ON CONFLICT (group_key) DO UPDATE SET
-    min_priority = CASE WHEN "arbiter"."golden_jobs_groups".job_count = 0 OR (EXCLUDED.min_priority, EXCLUDED.min_id) < ("arbiter"."golden_jobs_groups".min_priority, "arbiter"."golden_jobs_groups".min_id) THEN EXCLUDED.min_priority
-      ELSE "arbiter"."golden_jobs_groups".min_priority END,
-    min_id = CASE WHEN "arbiter"."golden_jobs_groups".job_count = 0 OR (EXCLUDED.min_priority, EXCLUDED.min_id) < ("arbiter"."golden_jobs_groups".min_priority, "arbiter"."golden_jobs_groups".min_id) THEN EXCLUDED.min_id
-      ELSE "arbiter"."golden_jobs_groups".min_id END,
+    min_priority = CASE WHEN "arbiter"."golden_jobs_groups".job_count = 0 THEN EXCLUDED.min_priority
+      ELSE LEAST("arbiter"."golden_jobs_groups".min_priority, EXCLUDED.min_priority) END,
+    ready_priority = CASE WHEN EXCLUDED.ready_count > 0 AND ("arbiter"."golden_jobs_groups".ready_count = 0 OR (EXCLUDED.ready_priority, EXCLUDED.ready_id) < ("arbiter"."golden_jobs_groups".ready_priority, "arbiter"."golden_jobs_groups".ready_id)) THEN EXCLUDED.ready_priority
+      ELSE "arbiter"."golden_jobs_groups".ready_priority END,
+    ready_id = CASE WHEN EXCLUDED.ready_count > 0 AND ("arbiter"."golden_jobs_groups".ready_count = 0 OR (EXCLUDED.ready_priority, EXCLUDED.ready_id) < ("arbiter"."golden_jobs_groups".ready_priority, "arbiter"."golden_jobs_groups".ready_id)) THEN EXCLUDED.ready_id
+      ELSE "arbiter"."golden_jobs_groups".ready_id END,
     job_count = "arbiter"."golden_jobs_groups".job_count + EXCLUDED.job_count,
     ready_count = "arbiter"."golden_jobs_groups".ready_count + EXCLUDED.ready_count,
     next_due = LEAST(LEAST("arbiter"."golden_jobs_groups".next_due, EXCLUDED.next_due), CASE WHEN "arbiter"."golden_jobs_groups".ready_count + EXCLUDED.ready_count > 0 THEN CASE WHEN "arbiter"."golden_jobs_groups".in_flight_until > NOW() THEN "arbiter"."golden_jobs_groups".in_flight_until END END),
@@ -49,7 +52,8 @@ BEGIN
       CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.job_count + d.count_delta) END AS job_count,
       CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
       COALESCE(hp.priority, 0) AS min_priority,
-      COALESCE(hp.id, 0) AS min_id,
+      rh.priority AS ready_priority,
+      rh.id AS ready_id,
       LEAST(nd.not_visible_until, CASE WHEN CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END > 0 THEN fi.not_visible_until END) AS next_due,
       fi.not_visible_until AS in_flight_until
     FROM (
@@ -59,10 +63,15 @@ BEGIN
     ) d
     JOIN "arbiter"."golden_jobs_groups" g0 ON g0.group_key = d.group_key
     LEFT JOIN LATERAL (
-      SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+      SELECT q.priority FROM "arbiter"."golden_jobs" q
       WHERE q.group_key = d.group_key
       ORDER BY q.priority ASC, q.id ASC LIMIT 1
     ) hp ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+      WHERE q.group_key = d.group_key AND q.not_visible_until IS NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
+      ORDER BY q.priority ASC, q.id ASC LIMIT 1
+    ) rh ON TRUE
     LEFT JOIN LATERAL (
       SELECT q.not_visible_until FROM "arbiter"."golden_jobs" q
       WHERE q.group_key = d.group_key AND q.not_visible_until IS NOT NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
@@ -78,13 +87,14 @@ BEGIN
   SET job_count = t.job_count,
     ready_count = t.ready_count,
     min_priority = t.min_priority,
-    min_id = t.min_id,
+    ready_priority = t.ready_priority,
+    ready_id = t.ready_id,
     next_due = t.next_due,
     in_flight_until = t.in_flight_until
   FROM t
   WHERE g.group_key = t.group_key
-    AND (g.job_count, g.ready_count, g.min_priority, g.min_id, g.next_due, g.in_flight_until)
-        IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.min_id, t.next_due, t.in_flight_until);
+    AND (g.job_count, g.ready_count, g.min_priority, g.ready_priority, g.ready_id, g.next_due, g.in_flight_until)
+        IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.ready_priority, t.ready_id, t.next_due, t.in_flight_until);
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
@@ -130,7 +140,8 @@ BEGIN
           CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.job_count + d.count_delta) END AS job_count,
           CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
           COALESCE(hp.priority, 0) AS min_priority,
-          COALESCE(hp.id, 0) AS min_id,
+          rh.priority AS ready_priority,
+          rh.id AS ready_id,
           LEAST(nd.not_visible_until, CASE WHEN CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END > 0 THEN fi.not_visible_until END) AS next_due,
           fi.not_visible_until AS in_flight_until
         FROM (
@@ -138,10 +149,15 @@ BEGIN
         ) d
         JOIN "arbiter"."golden_jobs_groups" g0 ON g0.group_key = d.group_key
         LEFT JOIN LATERAL (
-          SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+          SELECT q.priority FROM "arbiter"."golden_jobs" q
           WHERE q.group_key = d.group_key
           ORDER BY q.priority ASC, q.id ASC LIMIT 1
         ) hp ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+          WHERE q.group_key = d.group_key AND q.not_visible_until IS NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
+          ORDER BY q.priority ASC, q.id ASC LIMIT 1
+        ) rh ON TRUE
         LEFT JOIN LATERAL (
           SELECT q.not_visible_until FROM "arbiter"."golden_jobs" q
           WHERE q.group_key = d.group_key AND q.not_visible_until IS NOT NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
@@ -157,13 +173,14 @@ BEGIN
       SET job_count = t.job_count,
         ready_count = t.ready_count,
         min_priority = t.min_priority,
-        min_id = t.min_id,
+        ready_priority = t.ready_priority,
+        ready_id = t.ready_id,
         next_due = t.next_due,
         in_flight_until = t.in_flight_until
       FROM t
       WHERE g.group_key = t.group_key
-        AND (g.job_count, g.ready_count, g.min_priority, g.min_id, g.next_due, g.in_flight_until)
-            IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.min_id, t.next_due, t.in_flight_until);
+        AND (g.job_count, g.ready_count, g.min_priority, g.ready_priority, g.ready_id, g.next_due, g.in_flight_until)
+            IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.ready_priority, t.ready_id, t.next_due, t.in_flight_until);
     END IF;
     RETURN NULL;
   END IF;
@@ -186,7 +203,8 @@ BEGIN
         CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.job_count + d.count_delta) END AS job_count,
         CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
         COALESCE(hp.priority, 0) AS min_priority,
-        COALESCE(hp.id, 0) AS min_id,
+        rh.priority AS ready_priority,
+        rh.id AS ready_id,
         LEAST(nd.not_visible_until, CASE WHEN CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END > 0 THEN fi.not_visible_until END) AS next_due,
         fi.not_visible_until AS in_flight_until
       FROM (
@@ -198,10 +216,15 @@ BEGIN
       ) d
       JOIN "arbiter"."golden_jobs_groups" g0 ON g0.group_key = d.group_key
       LEFT JOIN LATERAL (
-        SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+        SELECT q.priority FROM "arbiter"."golden_jobs" q
         WHERE q.group_key = d.group_key
         ORDER BY q.priority ASC, q.id ASC LIMIT 1
       ) hp ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+        WHERE q.group_key = d.group_key AND q.not_visible_until IS NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
+        ORDER BY q.priority ASC, q.id ASC LIMIT 1
+      ) rh ON TRUE
       LEFT JOIN LATERAL (
         SELECT q.not_visible_until FROM "arbiter"."golden_jobs" q
         WHERE q.group_key = d.group_key AND q.not_visible_until IS NOT NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
@@ -217,28 +240,32 @@ BEGIN
     SET job_count = t.job_count,
       ready_count = t.ready_count,
       min_priority = t.min_priority,
-      min_id = t.min_id,
+      ready_priority = t.ready_priority,
+      ready_id = t.ready_id,
       next_due = t.next_due,
       in_flight_until = t.in_flight_until
     FROM t
     WHERE g.group_key = t.group_key
-      AND (g.job_count, g.ready_count, g.min_priority, g.min_id, g.next_due, g.in_flight_until)
-          IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.min_id, t.next_due, t.in_flight_until);
+      AND (g.job_count, g.ready_count, g.min_priority, g.ready_priority, g.ready_id, g.next_due, g.in_flight_until)
+          IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.ready_priority, t.ready_id, t.next_due, t.in_flight_until);
 
-    INSERT INTO "arbiter"."golden_jobs_groups" (group_key, min_priority, min_id, job_count, ready_count, next_due)
+    INSERT INTO "arbiter"."golden_jobs_groups" (group_key, min_priority, ready_priority, ready_id, job_count, ready_count, next_due)
     SELECT n.group_key,
       MIN(n.priority) AS min_priority,
-      (MIN(ARRAY[n.priority::bigint, n.id]))[2] AS min_id,
+      MIN(n.priority) FILTER (WHERE n.not_visible_until IS NULL AND NOT n.suspended AND n.cancel_requested_at IS NULL AND n.attempts < COALESCE(n.max_attempts, 10)) AS ready_priority,
+      (MIN(ARRAY[n.priority::bigint, n.id]) FILTER (WHERE n.not_visible_until IS NULL AND NOT n.suspended AND n.cancel_requested_at IS NULL AND n.attempts < COALESCE(n.max_attempts, 10)))[2] AS ready_id,
       COUNT(*) AS job_count,
       COUNT(*) FILTER (WHERE n.not_visible_until IS NULL AND NOT n.suspended AND n.cancel_requested_at IS NULL AND n.attempts < COALESCE(n.max_attempts, 10)) AS ready_count,
       MIN(n.not_visible_until) FILTER (WHERE n.not_visible_until IS NOT NULL AND NOT n.suspended AND n.cancel_requested_at IS NULL AND n.attempts < COALESCE(n.max_attempts, 10)) AS next_due
     FROM new_table n JOIN old_table o ON o.id = n.id
     WHERE n.group_key IS NOT NULL AND o.group_key IS DISTINCT FROM n.group_key
     GROUP BY n.group_key ORDER BY n.group_key
-    ON CONFLICT (group_key) DO UPDATE SET min_priority = CASE WHEN "arbiter"."golden_jobs_groups".job_count = 0 OR (EXCLUDED.min_priority, EXCLUDED.min_id) < ("arbiter"."golden_jobs_groups".min_priority, "arbiter"."golden_jobs_groups".min_id) THEN EXCLUDED.min_priority
-      ELSE "arbiter"."golden_jobs_groups".min_priority END,
-    min_id = CASE WHEN "arbiter"."golden_jobs_groups".job_count = 0 OR (EXCLUDED.min_priority, EXCLUDED.min_id) < ("arbiter"."golden_jobs_groups".min_priority, "arbiter"."golden_jobs_groups".min_id) THEN EXCLUDED.min_id
-      ELSE "arbiter"."golden_jobs_groups".min_id END,
+    ON CONFLICT (group_key) DO UPDATE SET min_priority = CASE WHEN "arbiter"."golden_jobs_groups".job_count = 0 THEN EXCLUDED.min_priority
+      ELSE LEAST("arbiter"."golden_jobs_groups".min_priority, EXCLUDED.min_priority) END,
+    ready_priority = CASE WHEN EXCLUDED.ready_count > 0 AND ("arbiter"."golden_jobs_groups".ready_count = 0 OR (EXCLUDED.ready_priority, EXCLUDED.ready_id) < ("arbiter"."golden_jobs_groups".ready_priority, "arbiter"."golden_jobs_groups".ready_id)) THEN EXCLUDED.ready_priority
+      ELSE "arbiter"."golden_jobs_groups".ready_priority END,
+    ready_id = CASE WHEN EXCLUDED.ready_count > 0 AND ("arbiter"."golden_jobs_groups".ready_count = 0 OR (EXCLUDED.ready_priority, EXCLUDED.ready_id) < ("arbiter"."golden_jobs_groups".ready_priority, "arbiter"."golden_jobs_groups".ready_id)) THEN EXCLUDED.ready_id
+      ELSE "arbiter"."golden_jobs_groups".ready_id END,
     job_count = "arbiter"."golden_jobs_groups".job_count + EXCLUDED.job_count,
     ready_count = "arbiter"."golden_jobs_groups".ready_count + EXCLUDED.ready_count,
     next_due = LEAST(LEAST("arbiter"."golden_jobs_groups".next_due, EXCLUDED.next_due), CASE WHEN "arbiter"."golden_jobs_groups".ready_count + EXCLUDED.ready_count > 0 THEN CASE WHEN "arbiter"."golden_jobs_groups".in_flight_until > NOW() THEN "arbiter"."golden_jobs_groups".in_flight_until END END);
@@ -248,7 +275,8 @@ BEGIN
         CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.job_count + d.count_delta) END AS job_count,
         CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
         COALESCE(hp.priority, 0) AS min_priority,
-        COALESCE(hp.id, 0) AS min_id,
+        rh.priority AS ready_priority,
+        rh.id AS ready_id,
         LEAST(nd.not_visible_until, CASE WHEN CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END > 0 THEN fi.not_visible_until END) AS next_due,
         fi.not_visible_until AS in_flight_until
       FROM (
@@ -259,10 +287,15 @@ BEGIN
       ) d
       JOIN "arbiter"."golden_jobs_groups" g0 ON g0.group_key = d.group_key
       LEFT JOIN LATERAL (
-        SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+        SELECT q.priority FROM "arbiter"."golden_jobs" q
         WHERE q.group_key = d.group_key
         ORDER BY q.priority ASC, q.id ASC LIMIT 1
       ) hp ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+        WHERE q.group_key = d.group_key AND q.not_visible_until IS NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
+        ORDER BY q.priority ASC, q.id ASC LIMIT 1
+      ) rh ON TRUE
       LEFT JOIN LATERAL (
         SELECT q.not_visible_until FROM "arbiter"."golden_jobs" q
         WHERE q.group_key = d.group_key AND q.not_visible_until IS NOT NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
@@ -278,20 +311,22 @@ BEGIN
     SET job_count = t.job_count,
       ready_count = t.ready_count,
       min_priority = t.min_priority,
-      min_id = t.min_id,
+      ready_priority = t.ready_priority,
+      ready_id = t.ready_id,
       next_due = t.next_due,
       in_flight_until = t.in_flight_until
     FROM t
     WHERE g.group_key = t.group_key
-      AND (g.job_count, g.ready_count, g.min_priority, g.min_id, g.next_due, g.in_flight_until)
-          IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.min_id, t.next_due, t.in_flight_until);
+      AND (g.job_count, g.ready_count, g.min_priority, g.ready_priority, g.ready_id, g.next_due, g.in_flight_until)
+          IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.ready_priority, t.ready_id, t.next_due, t.in_flight_until);
   END IF;
   WITH t AS (
     SELECT g0.group_key,
       CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.job_count + d.count_delta) END AS job_count,
       CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END AS ready_count,
       COALESCE(hp.priority, 0) AS min_priority,
-      COALESCE(hp.id, 0) AS min_id,
+      rh.priority AS ready_priority,
+      rh.id AS ready_id,
       LEAST(nd.not_visible_until, CASE WHEN CASE WHEN hp.priority IS NULL THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END > 0 THEN fi.not_visible_until END) AS next_due,
       fi.not_visible_until AS in_flight_until
     FROM (
@@ -305,10 +340,15 @@ BEGIN
     ) d
     JOIN "arbiter"."golden_jobs_groups" g0 ON g0.group_key = d.group_key
     LEFT JOIN LATERAL (
-      SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+      SELECT q.priority FROM "arbiter"."golden_jobs" q
       WHERE q.group_key = d.group_key
       ORDER BY q.priority ASC, q.id ASC LIMIT 1
     ) hp ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT q.priority, q.id FROM "arbiter"."golden_jobs" q
+      WHERE q.group_key = d.group_key AND q.not_visible_until IS NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
+      ORDER BY q.priority ASC, q.id ASC LIMIT 1
+    ) rh ON TRUE
     LEFT JOIN LATERAL (
       SELECT q.not_visible_until FROM "arbiter"."golden_jobs" q
       WHERE q.group_key = d.group_key AND q.not_visible_until IS NOT NULL AND NOT q.suspended AND q.cancel_requested_at IS NULL AND q.attempts < COALESCE(q.max_attempts, 10)
@@ -324,17 +364,18 @@ BEGIN
   SET job_count = t.job_count,
     ready_count = t.ready_count,
     min_priority = t.min_priority,
-    min_id = t.min_id,
+    ready_priority = t.ready_priority,
+    ready_id = t.ready_id,
     next_due = t.next_due,
     in_flight_until = t.in_flight_until
   FROM t
   WHERE g.group_key = t.group_key
-    AND (g.job_count, g.ready_count, g.min_priority, g.min_id, g.next_due, g.in_flight_until)
-        IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.min_id, t.next_due, t.in_flight_until);
+    AND (g.job_count, g.ready_count, g.min_priority, g.ready_priority, g.ready_id, g.next_due, g.in_flight_until)
+        IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.ready_priority, t.ready_id, t.next_due, t.in_flight_until);
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
-COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_groups_insert"() IS 'arbiter-trigger-functions:v15';
-COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_groups_delete"() IS 'arbiter-trigger-functions:v15';
-COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_groups_update"() IS 'arbiter-trigger-functions:v15';
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_groups_insert"() IS 'arbiter-trigger-functions:v16';
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_groups_delete"() IS 'arbiter-trigger-functions:v16';
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_groups_update"() IS 'arbiter-trigger-functions:v16';
 

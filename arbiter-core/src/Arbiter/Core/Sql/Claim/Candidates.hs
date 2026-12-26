@@ -45,7 +45,8 @@ import Arbiter.Core.SqlLiterals (attemptsLeftSQL)
 -- * Stage one: groups
 
 -- | Find the groups with ready or due work and the head of each, its first row in claim
--- order. Reserves the groups but takes no row locks. Emits @group_candidates@, one row per group this claim can try.
+-- order. Reserves the groups but takes no row locks. Emits @group_candidates@, one row per group this claim can try, in the
+-- order of their heads.
 groupCtes :: ClaimShape -> [Cte]
 groupCtes shape@ClaimShape {groups, slotBudget} =
   [ xidEpoch
@@ -60,7 +61,7 @@ groupCtes shape@ClaimShape {groups, slotBudget} =
           UNION
           SELECT * FROM due_groups
         ) candidate
-        ORDER BY candidate.min_priority ASC, candidate.min_id ASC
+        ORDER BY candidate.head_priority ASC, candidate.head_id ASC
         LIMIT ${slotBudget}
       |]
   ]
@@ -70,8 +71,7 @@ groupCtes shape@ClaimShape {groups, slotBudget} =
 groupSource :: ClaimShape -> Text -> Text
 groupSource shape@ClaimShape {groups, slotBudget} ordered =
   [text|
-    SELECT free_group.group_key, free_group.in_flight_until, free_group.min_priority,
-           free_group.min_id, free_group.head_priority, free_group.head_id
+    SELECT free_group.group_key, free_group.in_flight_until, free_group.head_priority, free_group.head_id
     FROM (
       ${free}
     ) free_group
@@ -93,7 +93,6 @@ freeGroups :: ClaimShape -> Text -> Text
 freeGroups shape@ClaimShape {admission, jobs} ordered =
   [text|
     SELECT candidate_group.group_key, candidate_group.in_flight_until,
-           candidate_group.min_priority, candidate_group.min_id,
            candidate_group.xmax AS seen_xmax,
            head.priority AS head_priority, head.id AS head_id
     FROM (
@@ -131,15 +130,16 @@ freeGroups shape@ClaimShape {admission, jobs} ordered =
         (["xmin", "xmax"] <> mwhen (isGated admission) roomColumns)
         "1"
 
--- | The groups with a ready job and no live lease, in priority order.
+-- | The groups with a ready job and no live lease, in the order of their ready jobs.
 readyGroups :: Text -> Text
 readyGroups groups =
   orderedGroups
     groups
     "ordered.ready_count > 0 AND ordered.in_flight_until IS NULL"
-    "ordered.min_priority ASC, ordered.min_id ASC"
+    "ordered.ready_priority ASC, ordered.ready_id ASC"
 
--- | The groups with a due job, in priority order, longest due first within a priority.
+-- | The groups with a due job, by the lowest priority of all their jobs, longest due first
+-- within a priority.
 dueGroups :: Text -> Text
 dueGroups groups =
   byParkedPriority groups "min_priority" "parked.next_due IS NOT NULL" $
@@ -150,8 +150,7 @@ dueGroups groups =
 orderedGroups :: Text -> Text -> Text -> Text
 orderedGroups groups found order =
   [text|
-    SELECT ordered.group_key, ordered.in_flight_until, ordered.min_priority, ordered.min_id,
-           ordered.xmin, ordered.xmax
+    SELECT ordered.group_key, ordered.in_flight_until, ordered.xmin, ordered.xmax
     FROM ${groups} ordered
     WHERE ${found} AND ordered.job_count > 0
     ORDER BY ${order}

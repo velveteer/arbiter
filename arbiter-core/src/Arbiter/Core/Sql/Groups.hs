@@ -122,14 +122,17 @@ refreshGroupsSQL schemaName tableName keys =
         updated AS (
           UPDATE ${groupsTbl} summary
           SET min_priority = fresh.min_priority,
-              min_id = fresh.min_id,
+              ready_priority = fresh.ready_priority,
+              ready_id = fresh.ready_id,
               job_count = fresh.job_count,
               ready_count = fresh.ready_count,
               next_due = fresh.next_due,
               in_flight_until = fresh.in_flight_until
           FROM current fresh
           WHERE summary.group_key = fresh.group_key
-            AND (summary.min_priority <> fresh.min_priority OR summary.min_id <> fresh.min_id
+            AND (summary.min_priority <> fresh.min_priority
+                 OR summary.ready_priority IS DISTINCT FROM fresh.ready_priority
+                 OR summary.ready_id IS DISTINCT FROM fresh.ready_id
                  OR summary.job_count <> fresh.job_count
                  OR summary.ready_count <> fresh.ready_count
                  OR summary.next_due IS DISTINCT FROM fresh.next_due
@@ -167,8 +170,8 @@ insertMissingGroupsSQL schemaName tableName limit lower upper =
           GROUP BY group_key
         ),
         inserted AS (
-          INSERT INTO ${groupsTbl} (group_key, min_priority, min_id, job_count, ready_count, next_due, in_flight_until)
-          SELECT group_key, min_priority, min_id, job_count, ready_count, next_due, in_flight_until
+          INSERT INTO ${groupsTbl} (group_key, min_priority, ready_priority, ready_id, job_count, ready_count, next_due, in_flight_until)
+          SELECT group_key, min_priority, ready_priority, ready_id, job_count, ready_count, next_due, in_flight_until
           FROM missing
           ORDER BY group_key
           ON CONFLICT (group_key) DO NOTHING

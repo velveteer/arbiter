@@ -584,6 +584,26 @@ migrationLockTests connStr =
           stubGroupsInsert conn "arbiter-trigger-functions:v0"
           migrate defaultMigrationConfig >>= shouldMigrate
           groupsInsertBody conn >>= assertBool "expected the current function body" . T.isInfixOf "group_key"
+    , testCase "ranks the groups of an older schema by their ready jobs" $
+        withFreshSchema connStr lockSchema $ \conn -> do
+          migrate defaultMigrationConfig >>= shouldMigrate
+          traverse_
+            (PG.execute_ conn . sql)
+            [ "INSERT INTO "
+                <> lockSchema
+                <> ".lock_probe_jobs (id, payload, group_key, priority, not_visible_until) VALUES"
+                <> " (1, '{}', 'mixed', 0, NOW() + interval '1 day'), (2, '{}', 'mixed', 2, NULL), (3, '{}', 'mixed', 1, NULL),"
+                <> " (4, '{}', 'parked', 0, NOW() + interval '1 day')"
+            , "ALTER TABLE "
+                <> lockSchema
+                <> ".lock_probe_jobs_groups DROP COLUMN ready_priority, DROP COLUMN ready_id, ADD COLUMN min_id BIGINT NOT NULL DEFAULT 0"
+            , "DELETE FROM " <> lockSchema <> ".schema_migrations WHERE filename LIKE '%-ready-rank%'"
+            ]
+          migrate defaultMigrationConfig >>= shouldMigrate
+          ranks <-
+            PG.query_ conn . sql $
+              "SELECT group_key, ready_priority, ready_id FROM " <> lockSchema <> ".lock_probe_jobs_groups ORDER BY group_key"
+          ranks @?= [("mixed" :: Text, Just (1 :: Int), Just (3 :: Int64)), ("parked", Nothing, Nothing)]
     , testCase "names an edited migration and applies nothing" $
         withFreshSchema connStr lockSchema $ \conn -> do
           migrate defaultMigrationConfig >>= shouldMigrate

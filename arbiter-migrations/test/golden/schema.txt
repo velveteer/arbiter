@@ -227,16 +227,17 @@ TABLE golden_jobs_dlq
 TABLE golden_jobs_groups
   group_key text NOT NULL
   min_priority integer NOT NULL DEFAULT 0
-  min_id bigint NOT NULL DEFAULT 0
   job_count integer NOT NULL DEFAULT 0
   in_flight_until timestamp with time zone
   ready_count integer NOT NULL DEFAULT 0
   next_due timestamp with time zone
+  ready_priority integer
+  ready_id bigint
   CONSTRAINT golden_jobs_groups_pkey PRIMARY KEY (group_key)
   CREATE UNIQUE INDEX golden_jobs_groups_pkey ON arbiter_schema_golden_test.golden_jobs_groups USING btree (group_key)
   CREATE INDEX idx_golden_jobs_groups_due_ranking ON arbiter_schema_golden_test.golden_jobs_groups USING btree (min_priority, next_due) WHERE (next_due IS NOT NULL)
   CREATE INDEX idx_golden_jobs_groups_emptied ON arbiter_schema_golden_test.golden_jobs_groups USING btree (group_key) WHERE (job_count = 0)
-  CREATE INDEX idx_golden_jobs_groups_ranking ON arbiter_schema_golden_test.golden_jobs_groups USING btree (min_priority, min_id) WHERE ((ready_count > 0) AND (in_flight_until IS NULL))
+  CREATE INDEX idx_golden_jobs_groups_ranking ON arbiter_schema_golden_test.golden_jobs_groups USING btree (ready_priority, ready_id) WHERE ((ready_count > 0) AND (in_flight_until IS NULL))
 TABLE golden_jobs_results
   parent_id bigint NOT NULL
   child_id bigint NOT NULL

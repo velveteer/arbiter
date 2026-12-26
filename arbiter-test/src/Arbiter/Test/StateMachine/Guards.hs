@@ -17,6 +17,7 @@ import Arbiter.Core.Job.Types
   , JobRead
   , defaultGroupedJob
   , defaultJob
+  , groupKey
   , primaryKey
   , priority
   , setDedupKey
@@ -106,6 +107,12 @@ guardSpec run schema table withConn reset = do
     withinSecs 30 (renewalDetectorGuard @sm run schema table withConn reset)
   it "claims honor priority order" $
     withinSecs 60 (priorityOrderGuard @sm run reset)
+  it "a scheduled job does not lend its priority to ready work in its group" $
+    withinSecs 30 (scheduledRankGuard @sm run reset 1)
+  it "a scheduled job does not lend its age to ready work in its group" $
+    withinSecs 30 (scheduledRankGuard @sm run reset 0)
+  it "a scheduled job that comes due goes before less urgent ready work" $
+    withinSecs 30 (dueRankGuard @sm run reset)
   it "a freshly scheduled job becomes claimable when its delay elapses" $
     withinSecs 60 (scheduledDueGuard @sm run reset)
   it "a DLQ'd rollup tree is restored intact on retry and drains" $
@@ -551,6 +558,45 @@ priorityOrderGuard run reset = do
   run (ins (Just "pg-lo") 0)
   claimed <- run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
   map priority claimed `shouldBe` [0]
+
+-- | Deterministic guard that a group ranks by work that can run. Its oldest job is not due
+-- for an hour, and its ready job of @readyPriority@ is newer than the ready job of the other
+-- group. A claim with one slot takes the other group.
+scheduledRankGuard
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> IO ()
+  -> Int
+  -> IO ()
+scheduledRankGuard run reset readyPriority = do
+  let ins group delay prio = void (mkInsert @sm id (Just group) delay prio Nothing)
+  reset
+  run $ do
+    ins "rank-parked" (Just 3600) 0
+    ins "rank-live" Nothing 0
+    ins "rank-parked" Nothing readyPriority
+  claimed <- run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
+  map groupKey claimed `shouldBe` [Just "rank-live"]
+
+-- | Deterministic guard that a job which came due goes before less urgent ready work, in its
+-- own group and in another.
+dueRankGuard
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> IO ()
+  -> IO ()
+dueRankGuard run reset = do
+  let ins group delay prio = void (mkInsert @sm id (Just group) delay prio Nothing)
+  reset
+  run $ do
+    ins "rank-live" Nothing 1
+    ins "rank-parked" Nothing 1
+    ins "rank-parked" (Just 1) 0
+  threadDelay pastScheduleMicros
+  claimed <- run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
+  map (\job -> (groupKey job, priority job)) claimed `shouldBe` [(Just "rank-parked", 0)]
 
 -- | Deterministic guard. A freshly inserted scheduled job becomes claimable when
 -- its delay elapses, for both the grouped and ungrouped paths.

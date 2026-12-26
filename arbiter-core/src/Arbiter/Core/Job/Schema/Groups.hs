@@ -18,6 +18,8 @@ module Arbiter.Core.Job.Schema.Groups
   , createGroupsTableSQL
   , migrateGroupsReadyRankingSQL
   , migrateGroupsDueRankingSQL
+  , addGroupsReadyRankColumnsSQL
+  , migrateGroupsReadyRankSQL
   , createGroupsEmptiedIndexSQL
 
     -- * Summary column definitions
@@ -153,6 +155,45 @@ migrateGroupsDueRankingSQL schemaName tableName =
         (Just "next_due IS NOT NULL")
     ]
 
+-- | Add the rank of a group's ready jobs to the summary. It is NULL in a group with none.
+addGroupsReadyRankColumnsSQL :: SchemaName -> TableName -> Text
+addGroupsReadyRankColumnsSQL schemaName tableName =
+  T.unlines (lockOutWriters schemaName tableName : map (addColumnSQL groupsTbl) ["ready_priority INT", "ready_id BIGINT"])
+  where
+    groupsTbl = jobQueueGroupsTable schemaName tableName
+
+-- | Wait for the writers of the job table and keep out new ones until the commit. A writer
+-- locks the job table before the summary, so a change of the summary table must too.
+lockOutWriters :: SchemaName -> TableName -> Text
+lockOutWriters schemaName tableName =
+  "LOCK TABLE " <> jobQueueTable schemaName tableName <> " IN SHARE ROW EXCLUSIVE MODE;"
+
+-- | Fill the rank of each group's ready jobs, make the ranking index use it, and drop
+-- @min_id@. The trigger functions that maintain the rank must be in place.
+migrateGroupsReadyRankSQL :: SchemaName -> TableName -> Text
+migrateGroupsReadyRankSQL schemaName tableName =
+  let groupsTbl = jobQueueGroupsTable schemaName tableName
+      tbl = jobQueueTable schemaName tableName
+      ready = readyPredicate ""
+      ranking = queueIndexName tableName "groups_ranking"
+   in T.unlines
+        [ lockOutWriters schemaName tableName
+        , "UPDATE " <> groupsTbl <> " summary SET ready_priority = ranked.head[1], ready_id = ranked.head[2]"
+        , "FROM ("
+        , "  SELECT group_key, MIN(ARRAY[priority::bigint, id]) AS head"
+        , "  FROM " <> tbl
+        , "  WHERE group_key IS NOT NULL AND " <> ready
+        , "  GROUP BY group_key"
+        , ") ranked WHERE summary.group_key = ranked.group_key;"
+        , "DROP INDEX IF EXISTS " <> qualifiedName schemaName ranking <> ";"
+        , indexSQL
+            ranking
+            groupsTbl
+            "ready_priority ASC, ready_id ASC"
+            (Just "ready_count > 0 AND in_flight_until IS NULL")
+        , "ALTER TABLE " <> groupsTbl <> " DROP COLUMN IF EXISTS min_id;"
+        ]
+
 -- | Index over the summary rows the maintenance triggers emptied in place.
 createGroupsEmptiedIndexSQL :: SchemaName -> TableName -> Text
 createGroupsEmptiedIndexSQL schemaName tableName =
@@ -163,21 +204,23 @@ createGroupsEmptiedIndexSQL schemaName tableName =
     (Just "job_count = 0")
 
 -- | The @ON CONFLICT@ merge of newly grouped rows into an existing group summary.
--- The head is whichever side ranks first as a whole @(min_priority, min_id)@ pair.
+-- The ready rank is whichever side ranks first as a whole @(ready_priority, ready_id)@ pair.
 groupsMergeSet :: Text -> Text
 groupsMergeSet groupsTbl =
-  let takesHead =
-        [text|${groupsTbl}.job_count = 0 OR (EXCLUDED.min_priority, EXCLUDED.min_id) < (${groupsTbl}.min_priority, ${groupsTbl}.min_id)|]
+  let takesReady =
+        [text|EXCLUDED.ready_count > 0 AND (${groupsTbl}.ready_count = 0 OR (EXCLUDED.ready_priority, EXCLUDED.ready_id) < (${groupsTbl}.ready_priority, ${groupsTbl}.ready_id))|]
       due =
         groupDue
           [text|${groupsTbl}.ready_count + EXCLUDED.ready_count|]
           [text|LEAST(${groupsTbl}.next_due, EXCLUDED.next_due)|]
           [text|CASE WHEN ${groupsTbl}.in_flight_until > NOW() THEN ${groupsTbl}.in_flight_until END|]
    in [text|
-    min_priority = CASE WHEN ${takesHead} THEN EXCLUDED.min_priority
-      ELSE ${groupsTbl}.min_priority END,
-    min_id = CASE WHEN ${takesHead} THEN EXCLUDED.min_id
-      ELSE ${groupsTbl}.min_id END,
+    min_priority = CASE WHEN ${groupsTbl}.job_count = 0 THEN EXCLUDED.min_priority
+      ELSE LEAST(${groupsTbl}.min_priority, EXCLUDED.min_priority) END,
+    ready_priority = CASE WHEN ${takesReady} THEN EXCLUDED.ready_priority
+      ELSE ${groupsTbl}.ready_priority END,
+    ready_id = CASE WHEN ${takesReady} THEN EXCLUDED.ready_id
+      ELSE ${groupsTbl}.ready_id END,
     job_count = ${groupsTbl}.job_count + EXCLUDED.job_count,
     ready_count = ${groupsTbl}.ready_count + EXCLUDED.ready_count,
     next_due = ${due}
@@ -217,7 +260,7 @@ groupsInsertFunction funcName groupsTbl =
 
       ${lockRows}
 
-      INSERT INTO ${groupsTbl} (group_key, min_priority, min_id, job_count, ready_count, next_due)
+      INSERT INTO ${groupsTbl} (group_key, min_priority, ready_priority, ready_id, job_count, ready_count, next_due)
       SELECT group_key,
         ${aggs}
       FROM new_table
@@ -234,8 +277,8 @@ groupsInsertFunction funcName groupsTbl =
     ${dollarQuote} LANGUAGE plpgsql;
   |]
 
--- | The group summary aggregates over newly grouped job rows. @min_priority@ and @min_id@
--- rank the group. @col@ prefixes each column.
+-- | The group summary aggregates over newly grouped job rows. @col@ prefixes each
+-- column.
 groupAggregates :: Text -> Text
 groupAggregates col =
   let ranked = rankAndCounts col
@@ -258,13 +301,17 @@ groupSummary =
     ${leaseEnd} AS in_flight_until
   |]
 
--- | The summary columns that rank a group and count its jobs.
+-- | The summary columns that rank a group and count its jobs. The claim ranks ready groups by
+-- @ready_priority@ and @ready_id@, and due groups by @min_priority@. That one counts every job,
+-- because a job comes due with no write that could change a rank.
 rankAndCounts :: Text -> Text
 rankAndCounts col =
   let readyCount = readyCountAggregate col
+      ready = readyPredicate col
    in [text|
     MIN(${col}priority) AS min_priority,
-    (MIN(ARRAY[${col}priority::bigint, ${col}id]))[2] AS min_id,
+    MIN(${col}priority) FILTER (WHERE ${ready}) AS ready_priority,
+    (MIN(ARRAY[${col}priority::bigint, ${col}id]) FILTER (WHERE ${ready}))[2] AS ready_id,
     COUNT(*) AS job_count,
     ${readyCount} AS ready_count
   |]
@@ -318,13 +365,15 @@ summaryValueChanged =
     <> " OR n.cancel_requested_at IS DISTINCT FROM o.cancel_requested_at"
     <> " OR n.throttled_until IS DISTINCT FROM o.throttled_until"
 
--- | Apply a group's count deltas and replace all four extrema with indexed point
+-- | Apply a group's count deltas and replace the extrema with indexed
 -- lookups. @deltaRows@ supplies @group_key@, @count_delta@ and @ready_delta@. Each
--- lookup reads one index entry and stops. A group whose summary comes out unchanged
+-- lookup stops at its first match. The lookup of the ready rank reads past the hidden jobs that
+-- come before it. A group whose summary comes out unchanged
 -- keeps its row.
 groupsSnapshotUpdate :: Text -> Text -> Text -> Text
 groupsSnapshotUpdate groupsTbl tbl deltaRows =
   let scheduled = scheduledPredicate "q."
+      ready = readyPredicate "q."
       inFlight = inFlightPredicate "q."
       emptied = "hp.priority IS NULL"
       readyCount = [text|CASE WHEN ${emptied} THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END|]
@@ -335,7 +384,8 @@ groupsSnapshotUpdate groupsTbl tbl deltaRows =
         CASE WHEN ${emptied} THEN 0 ELSE GREATEST(0, g0.job_count + d.count_delta) END AS job_count,
         ${readyCount} AS ready_count,
         COALESCE(hp.priority, 0) AS min_priority,
-        COALESCE(hp.id, 0) AS min_id,
+        rh.priority AS ready_priority,
+        rh.id AS ready_id,
         ${due} AS next_due,
         fi.not_visible_until AS in_flight_until
       FROM (
@@ -343,10 +393,15 @@ groupsSnapshotUpdate groupsTbl tbl deltaRows =
       ) d
       JOIN ${groupsTbl} g0 ON g0.group_key = d.group_key
       LEFT JOIN LATERAL (
-        SELECT q.priority, q.id FROM ${tbl} q
+        SELECT q.priority FROM ${tbl} q
         WHERE q.group_key = d.group_key
         ORDER BY q.priority ASC, q.id ASC LIMIT 1
       ) hp ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT q.priority, q.id FROM ${tbl} q
+        WHERE q.group_key = d.group_key AND ${ready}
+        ORDER BY q.priority ASC, q.id ASC LIMIT 1
+      ) rh ON TRUE
       LEFT JOIN LATERAL (
         SELECT q.not_visible_until FROM ${tbl} q
         WHERE q.group_key = d.group_key AND ${scheduled}
@@ -362,13 +417,14 @@ groupsSnapshotUpdate groupsTbl tbl deltaRows =
     SET job_count = t.job_count,
       ready_count = t.ready_count,
       min_priority = t.min_priority,
-      min_id = t.min_id,
+      ready_priority = t.ready_priority,
+      ready_id = t.ready_id,
       next_due = t.next_due,
       in_flight_until = t.in_flight_until
     FROM t
     WHERE g.group_key = t.group_key
-      AND (g.job_count, g.ready_count, g.min_priority, g.min_id, g.next_due, g.in_flight_until)
-          IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.min_id, t.next_due, t.in_flight_until);
+      AND (g.job_count, g.ready_count, g.min_priority, g.ready_priority, g.ready_id, g.next_due, g.in_flight_until)
+          IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.ready_priority, t.ready_id, t.next_due, t.in_flight_until);
   |]
 
 -- | Removed rows leave their group summary.
@@ -534,7 +590,7 @@ groupsUpdateFunction funcName groupsTbl tbl =
       ) THEN
         ${departureUpdate}
 
-        INSERT INTO ${groupsTbl} (group_key, min_priority, min_id, job_count, ready_count, next_due)
+        INSERT INTO ${groupsTbl} (group_key, min_priority, ready_priority, ready_id, job_count, ready_count, next_due)
         SELECT n.group_key,
           ${aggsN}
         FROM new_table n JOIN old_table o ON o.id = n.id
@@ -568,7 +624,7 @@ createGroupsTriggerFunctionsSQL schemaName tableName =
 -- | The version stamped on the functions 'createGroupsTriggerFunctionsSQL' installs. Raise it with
 -- any change to that SQL. The tracked migration takes its name from it.
 groupsTriggerFunctionsVersion :: Int
-groupsTriggerFunctionsVersion = 15
+groupsTriggerFunctionsVersion = 16
 
 -- | The three statement-level AFTER triggers calling a queue's groups maintenance
 -- functions, each handed its affected rows through a transition table.

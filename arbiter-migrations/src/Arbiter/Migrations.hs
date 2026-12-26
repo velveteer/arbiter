@@ -133,7 +133,8 @@ import Arbiter.Core.Job.Schema
   , triggerFunctionsCommentPrefix
   )
 import Arbiter.Core.Job.Schema.Groups
-  ( createGroupsEmptiedIndexSQL
+  ( addGroupsReadyRankColumnsSQL
+  , createGroupsEmptiedIndexSQL
   , createGroupsTableSQL
   , createGroupsTriggerFunctionsSQL
   , createGroupsTriggersSQL
@@ -144,6 +145,7 @@ import Arbiter.Core.Job.Schema.Groups
   , groupsTriggerBase
   , groupsTriggerFunctionsVersion
   , migrateGroupsDueRankingSQL
+  , migrateGroupsReadyRankSQL
   , migrateGroupsReadyRankingSQL
   )
 import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..), RegistryTables (..))
@@ -1202,12 +1204,14 @@ jobQueueMigrationsForTable schemaName tableName admission =
       , script "create-group-retried-index" createJobQueueGroupRetriedIndexSQL
       , script "create-grouped-due-index" createJobQueueGroupedDueIndexSQL
       , script "create-group-in-flight-index" createJobQueueGroupInFlightIndexSQL
+      , script "add-groups-ready-rank-columns" addGroupsReadyRankColumnsSQL
       , script (versioned "create-groups-trigger-functions" groupsTriggerFunctionsVersion) createGroupsTriggerFunctionsSQL
       , script "create-groups-triggers" createGroupsTriggersSQL
       , script "add-kind-column" addKindColumnSQL
       , script "add-backoff-column" addBackoffColumnSQL
       , script "migrate-ungrouped-due-ranking" migrateUngroupedDueRankingSQL
       , script "migrate-groups-due-ranking" migrateGroupsDueRankingSQL
+      , script "migrate-groups-ready-rank" migrateGroupsReadyRankSQL
       ]
     concurrencyTriggers
       | tableConcurrency admission =
