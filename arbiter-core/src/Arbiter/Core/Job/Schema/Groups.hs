@@ -382,27 +382,35 @@ summaryValueChanged =
     <> " OR n.cancel_requested_at IS DISTINCT FROM o.cancel_requested_at"
     <> " OR n.throttled_until IS DISTINCT FROM o.throttled_until"
 
+-- | How a summary update gets the rank of each group's next ready job.
+data ReadyRank
+  = -- | Keep the stored rank. Only for a statement that changes no ready job. A lookup costs
+    -- time in each call, also when its result is not used.
+    KeepRank
+  | -- | Look the rank up. The lookup reads past the hidden jobs that come before the ready one.
+    FindRank
+
 -- | Apply a group's count deltas and replace the extrema with indexed
 -- lookups. @deltaRows@ supplies @group_key@, @count_delta@ and @ready_delta@. Each
--- lookup stops at its first match. The lookup of the ready rank reads past the hidden jobs that
--- come before it. A group whose summary comes out unchanged
--- keeps its row.
-groupsSnapshotUpdate :: Text -> Text -> Text -> Text
-groupsSnapshotUpdate groupsTbl tbl deltaRows =
+-- lookup stops at its first match. A group whose summary comes out unchanged keeps its row.
+groupsSnapshotUpdate :: ReadyRank -> Text -> Text -> Text -> Text
+groupsSnapshotUpdate readyRank groupsTbl tbl deltaRows =
   let scheduled = scheduledPredicate "q."
-      ready = readyPredicate "q."
       inFlight = inFlightPredicate "q."
       emptied = "hp.priority IS NULL"
       readyCount = [text|CASE WHEN ${emptied} THEN 0 ELSE GREATEST(0, g0.ready_count + d.ready_delta) END|]
       due = groupDue readyCount "nd.not_visible_until" "fi.not_visible_until"
+      (rankSource, rankLookup) = case readyRank of
+        KeepRank -> ("g0", "")
+        FindRank -> ("rh", "\n" <> nextReadyLateral tbl)
    in [text|
     WITH t AS (
       SELECT g0.group_key,
         CASE WHEN ${emptied} THEN 0 ELSE GREATEST(0, g0.job_count + d.count_delta) END AS job_count,
         ${readyCount} AS ready_count,
         COALESCE(hp.priority, 0) AS min_priority,
-        rh.priority AS ready_priority,
-        rh.id AS ready_id,
+        ${rankSource}.ready_priority,
+        ${rankSource}.ready_id,
         ${due} AS next_due,
         fi.not_visible_until AS in_flight_until
       FROM (
@@ -413,24 +421,7 @@ groupsSnapshotUpdate groupsTbl tbl deltaRows =
         SELECT q.priority FROM ${tbl} q
         WHERE q.group_key = d.group_key
         ORDER BY q.priority ASC, q.id ASC LIMIT 1
-      ) hp ON TRUE
-      LEFT JOIN LATERAL (
-        SELECT head.priority, head.id
-        FROM (
-          (
-            SELECT q.attempts, q.priority, q.id FROM ${tbl} q
-            WHERE q.group_key = d.group_key AND q.attempts > 0 AND ${ready}
-            ORDER BY q.attempts DESC, q.priority ASC, q.id ASC LIMIT 1
-          )
-          UNION ALL
-          (
-            SELECT q.attempts, q.priority, q.id FROM ${tbl} q
-            WHERE q.group_key = d.group_key AND q.attempts = 0 AND ${ready}
-            ORDER BY q.priority ASC, q.id ASC LIMIT 1
-          )
-        ) head
-        ORDER BY head.attempts DESC, head.priority ASC, head.id ASC LIMIT 1
-      ) rh ON TRUE
+      ) hp ON TRUE${rankLookup}
       LEFT JOIN LATERAL (
         SELECT q.not_visible_until FROM ${tbl} q
         WHERE q.group_key = d.group_key AND ${scheduled}
@@ -456,13 +447,41 @@ groupsSnapshotUpdate groupsTbl tbl deltaRows =
           IS DISTINCT FROM (t.job_count, t.ready_count, t.min_priority, t.ready_priority, t.ready_id, t.next_due, t.in_flight_until);
   |]
 
--- | Removed rows leave their group summary.
+-- | A join that finds the next ready job of each group in alias @d@, in claim order.
+nextReadyLateral :: Text -> Text
+nextReadyLateral tbl =
+  let ready = readyPredicate "q."
+   in [text|
+    LEFT JOIN LATERAL (
+      SELECT head.priority AS ready_priority, head.id AS ready_id
+      FROM (
+        (
+          SELECT q.attempts, q.priority, q.id FROM ${tbl} q
+          WHERE q.group_key = d.group_key AND q.attempts > 0 AND ${ready}
+          ORDER BY q.attempts DESC, q.priority ASC, q.id ASC LIMIT 1
+        )
+        UNION ALL
+        (
+          SELECT q.attempts, q.priority, q.id FROM ${tbl} q
+          WHERE q.group_key = d.group_key AND q.attempts = 0 AND ${ready}
+          ORDER BY q.priority ASC, q.id ASC LIMIT 1
+        )
+      ) head
+      ORDER BY head.attempts DESC, head.priority ASC, head.id ASC LIMIT 1
+    ) rh ON TRUE
+  |]
+
+-- | Removed rows leave their group summary. A finished job was not ready, so its group keeps
+-- the rank of the next ready job.
 groupsDeleteFunction :: Text -> Text -> Text -> Text
 groupsDeleteFunction funcName groupsTbl tbl =
   let ready = readyPredicate ""
       lockRows = groupsLock groupsTbl "SELECT group_key FROM old_table WHERE group_key IS NOT NULL"
-      removeUpdate =
+      keepUpdate = removeUpdate KeepRank
+      findUpdate = removeUpdate FindRank
+      removeUpdate readyRank =
         groupsSnapshotUpdate
+          readyRank
           groupsTbl
           tbl
           [text|
@@ -479,7 +498,11 @@ groupsDeleteFunction funcName groupsTbl tbl =
       END IF;
 
       ${lockRows}
-      ${removeUpdate}
+      IF EXISTS (SELECT 1 FROM old_table WHERE group_key IS NOT NULL AND ${ready} LIMIT 1) THEN
+        ${findUpdate}
+      ELSE
+        ${keepUpdate}
+      END IF;
       RETURN NULL;
     END;
     ${dollarQuote} LANGUAGE plpgsql;
@@ -528,6 +551,7 @@ groupsUpdateFunction funcName groupsTbl tbl =
           |]
       departureUpdate =
         groupsSnapshotUpdate
+          FindRank
           groupsTbl
           tbl
           [text|
@@ -539,6 +563,7 @@ groupsUpdateFunction funcName groupsTbl tbl =
           |]
       arrivalUpdate =
         groupsSnapshotUpdate
+          FindRank
           groupsTbl
           tbl
           [text|
@@ -562,11 +587,13 @@ groupsUpdateFunction funcName groupsTbl tbl =
         |]
       extendedUpdate =
         groupsSnapshotUpdate
+          KeepRank
           groupsTbl
           tbl
           "SELECT held.group_key, 0 AS count_delta, 0 AS ready_delta FROM unnest(held_keys) AS held(group_key)"
       sameGroupUpdate =
         groupsSnapshotUpdate
+          FindRank
           groupsTbl
           tbl
           [text|
