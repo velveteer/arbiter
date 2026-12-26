@@ -336,6 +336,16 @@ operationsSpec mkMessage mkResult runM = do
         void $ execStatement ("UPDATE " <> tbl <> " SET attempts = 1 WHERE id = ?") [pval CInt8 (jobKey retrying)]
       map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey ungrouped]
       map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey retrying]
+    it "keeps the rank of its retried job when an urgent job joins it" $ \env -> do
+      Inserted retrying <- runM env (HL.insertJob (setPriority 10 (defaultGroupedJob "rank-retry" (mkMessage "retrying"))))
+      runM env $ do
+        schemaName <- getSchema
+        let tbl = Schema.jobQueueTable schemaName (HL.queueTable @payload @m)
+        void $ execStatement ("UPDATE " <> tbl <> " SET attempts = 1 WHERE id = ?") [pval CInt8 (jobKey retrying)]
+      Inserted _urgent <- runM env (HL.insertJob (setPriority 0 (defaultGroupedJob "rank-retry" (mkMessage "urgent"))))
+      Inserted ungrouped <- runM env (HL.insertJob (setPriority 1 (defaultJob (mkMessage "ungrouped"))))
+      map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey ungrouped]
+      map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey retrying]
 
   describe "a claim beside a group whose first job is held or scheduled" $ do
     let grouped key name prio = setPriority prio (defaultGroupedJob key (mkMessage name))

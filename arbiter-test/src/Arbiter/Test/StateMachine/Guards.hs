@@ -27,7 +27,7 @@ import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.Operations qualified as Ops
 import Control.Concurrent (threadDelay)
 import Control.Exception (finally)
-import Control.Monad (replicateM_, void)
+import Control.Monad (replicateM, replicateM_, void)
 import Data.Foldable (toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
@@ -113,6 +113,10 @@ guardSpec run schema table withConn reset = do
     withinSecs 30 (scheduledRankGuard @sm run reset 0)
   it "a scheduled job that comes due goes before less urgent ready work" $
     withinSecs 30 (dueRankGuard @sm run reset)
+  it "a due group behind a less urgent one runs while urgent groups keep coming" $
+    withinSecs 30 (dueBehindGuard @sm run reset [Just "live-0", Just "live-1"])
+  it "a due group behind a less urgent one runs while urgent ungrouped jobs keep coming" $
+    withinSecs 30 (dueBehindGuard @sm run reset [Nothing])
   it "a freshly scheduled job becomes claimable when its delay elapses" $
     withinSecs 60 (scheduledDueGuard @sm run reset)
   it "a DLQ'd rollup tree is restored intact on retry and drains" $
@@ -597,6 +601,33 @@ dueRankGuard run reset = do
   threadDelay pastScheduleMicros
   claimed <- run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
   map (\job -> (groupKey job, priority job)) claimed `shouldBe` [(Just "rank-parked", 0)]
+
+-- | Deterministic guard that no group hides a due group. The first group due has an urgent job
+-- that is parked and a less urgent job that is due. The next one has an urgent job that is
+-- due. Urgent ready jobs keep coming in the groups @live@, and each claim has one slot.
+dueBehindGuard
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> IO ()
+  -> [Maybe Text]
+  -> IO ()
+dueBehindGuard run reset live = do
+  let ins group delay prio = void (mkInsert @sm id group delay prio Nothing)
+      arrive = traverse_ (\group -> ins group Nothing 0) live
+      claimOne = do
+        arrive
+        claimed <- HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload]
+        void (HL.ackJobsBatch claimed)
+        pure (map groupKey claimed)
+  reset
+  run $ do
+    ins (Just "due-less-urgent") (Just 3600) 0
+    ins (Just "due-less-urgent") (Just 0) 1
+    ins (Just "due-urgent") (Just 1) 0
+  threadDelay pastScheduleMicros
+  claimed <- run (replicateM 10 claimOne)
+  concat claimed `shouldContain` [Just "due-urgent"]
 
 -- | Deterministic guard. A freshly inserted scheduled job becomes claimable when
 -- its delay elapses, for both the grouped and ungrouped paths.

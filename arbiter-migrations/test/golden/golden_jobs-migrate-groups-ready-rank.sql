@@ -1,7 +1,7 @@
 LOCK TABLE "arbiter"."golden_jobs" IN SHARE ROW EXCLUSIVE MODE;
-UPDATE "arbiter"."golden_jobs_groups" summary SET ready_priority = ranked.head[1], ready_id = ranked.head[2]
+UPDATE "arbiter"."golden_jobs_groups" summary SET ready_priority = ranked.head[2], ready_id = ranked.head[3]
 FROM (
-  SELECT group_key, MIN(ARRAY[priority::bigint, id]) AS head
+  SELECT group_key, MIN(ARRAY[-attempts::bigint, priority::bigint, id]) AS head
   FROM "arbiter"."golden_jobs"
   WHERE group_key IS NOT NULL AND not_visible_until IS NULL AND NOT suspended AND cancel_requested_at IS NULL AND attempts < COALESCE(max_attempts, 10)
   GROUP BY group_key

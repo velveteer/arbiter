@@ -45,8 +45,12 @@ import Arbiter.Core.SqlLiterals (attemptsLeftSQL)
 -- * Stage one: groups
 
 -- | Find the groups with ready or due work and the head of each, its first row in claim
--- order. Reserves the groups but takes no row locks. Emits @group_candidates@, one row per group this claim can try, in the
--- order of their heads.
+-- order. Reserves the groups but takes no row locks. Emits @group_candidates@, one row per group
+-- this claim can try.
+--
+-- Each group keeps the rank that its scan gave it, the better one if both scans found it. The
+-- choice of the slots uses the same rank. With a different one, a group could come first in its
+-- scan, lose its slot in each claim, and hide the groups behind it.
 groupCtes :: ClaimShape -> [Cte]
 groupCtes shape@ClaimShape {groups, slotBudget} =
   [ xidEpoch
@@ -55,13 +59,17 @@ groupCtes shape@ClaimShape {groups, slotBudget} =
   , cte
       "group_candidates"
       [text|
-        SELECT candidate.group_key, candidate.in_flight_until, candidate.head_priority, candidate.head_id
+        SELECT candidate.*
         FROM (
-          SELECT * FROM ready_groups
-          UNION
-          SELECT * FROM due_groups
+          SELECT DISTINCT ON (found.group_key) found.*
+          FROM (
+            SELECT * FROM ready_groups
+            UNION ALL
+            SELECT * FROM due_groups
+          ) found
+          ORDER BY found.group_key, found.rank_priority ASC, found.rank_id ASC
         ) candidate
-        ORDER BY candidate.head_priority ASC, candidate.head_id ASC
+        ORDER BY candidate.rank_priority ASC, candidate.rank_id ASC
         LIMIT ${slotBudget}
       |]
   ]
@@ -71,7 +79,8 @@ groupCtes shape@ClaimShape {groups, slotBudget} =
 groupSource :: ClaimShape -> Text -> Text
 groupSource shape@ClaimShape {groups, slotBudget} ordered =
   [text|
-    SELECT free_group.group_key, free_group.in_flight_until, free_group.head_priority, free_group.head_id
+    SELECT free_group.group_key, free_group.in_flight_until, free_group.rank_priority,
+           free_group.rank_id, free_group.head_priority, free_group.head_id
     FROM (
       ${free}
     ) free_group
@@ -93,6 +102,7 @@ freeGroups :: ClaimShape -> Text -> Text
 freeGroups shape@ClaimShape {admission, jobs} ordered =
   [text|
     SELECT candidate_group.group_key, candidate_group.in_flight_until,
+           candidate_group.rank_priority, COALESCE(candidate_group.rank_id, head.id) AS rank_id,
            candidate_group.xmax AS seen_xmax,
            head.priority AS head_priority, head.id AS head_id
     FROM (
@@ -135,22 +145,27 @@ readyGroups :: Text -> Text
 readyGroups groups =
   orderedGroups
     groups
+    "ordered.ready_priority AS rank_priority, ordered.ready_id AS rank_id"
     "ordered.ready_count > 0 AND ordered.in_flight_until IS NULL"
     "ordered.ready_priority ASC, ordered.ready_id ASC"
 
 -- | The groups with a due job, by the lowest priority of all their jobs, longest due first
--- within a priority.
+-- within a priority. The id of the rank is NULL, because the summary has none for a due job.
 dueGroups :: Text -> Text
 dueGroups groups =
   byParkedPriority groups "min_priority" "parked.next_due IS NOT NULL" $
-    orderedGroups groups "ordered.min_priority = level.priority AND ordered.next_due <= NOW()" "ordered.next_due ASC"
+    orderedGroups
+      groups
+      "ordered.min_priority AS rank_priority, NULL::bigint AS rank_id"
+      "ordered.min_priority = level.priority AND ordered.next_due <= NOW()"
+      "ordered.next_due ASC"
 
--- | The group summaries that match @found@, in @order@, with no other checks. So a plan that
--- sorts does not first run the other filters for each group.
-orderedGroups :: Text -> Text -> Text -> Text
-orderedGroups groups found order =
+-- | The group summaries that match @found@ with their @rank@, in @order@, with no other checks.
+-- So a plan that sorts does not first run the other filters for each group.
+orderedGroups :: Text -> Text -> Text -> Text -> Text
+orderedGroups groups rank found order =
   [text|
-    SELECT ordered.group_key, ordered.in_flight_until, ordered.xmin, ordered.xmax
+    SELECT ordered.group_key, ordered.in_flight_until, ${rank}, ordered.xmin, ordered.xmax
     FROM ${groups} ordered
     WHERE ${found} AND ordered.job_count > 0
     ORDER BY ${order}
@@ -360,7 +375,7 @@ ungroupedScan tbl extra visible order limit =
 
 -- * Stage three: slots
 
--- | Interleave group heads and ungrouped batches by priority and keep the first
+-- | Interleave groups and ungrouped batches by rank and keep the first
 -- @slotBudget@. Each slot is one group or one ungrouped batch. Emits @allocated_slots@.
 slotCtes :: ClaimShape -> [Cte]
 slotCtes ClaimShape {slotBudget} =
@@ -369,7 +384,7 @@ slotCtes ClaimShape {slotBudget} =
       [text|
         SELECT slot.group_key, slot.ungrouped_batch
         FROM (
-          SELECT group_key, NULL::bigint AS ungrouped_batch, head_priority AS min_priority, head_id AS min_id
+          SELECT group_key, NULL::bigint AS ungrouped_batch, rank_priority AS min_priority, rank_id AS min_id
           FROM group_candidates
           UNION ALL
           SELECT NULL::text, batch_num, min_priority, min_id

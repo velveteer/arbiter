@@ -1,6 +1,8 @@
 # Cron Jobs
 
 ```haskell
+{-# LANGUAGE OverloadedRecordDot #-}
+
 import Data.Time.Zones.All (TZLabel (..))  -- from the tz package
 
 data ReportPayload

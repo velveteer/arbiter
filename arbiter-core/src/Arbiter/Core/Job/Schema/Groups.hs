@@ -155,7 +155,7 @@ migrateGroupsDueRankingSQL schemaName tableName =
         (Just "next_due IS NOT NULL")
     ]
 
--- | Add the rank of a group's ready jobs to the summary. It is NULL in a group with none.
+-- | Add the rank of a group's next ready job to the summary. It is NULL in a group with none.
 addGroupsReadyRankColumnsSQL :: SchemaName -> TableName -> Text
 addGroupsReadyRankColumnsSQL schemaName tableName =
   T.unlines (lockOutWriters schemaName tableName : map (addColumnSQL groupsTbl) ["ready_priority INT", "ready_id BIGINT"])
@@ -168,19 +168,20 @@ lockOutWriters :: SchemaName -> TableName -> Text
 lockOutWriters schemaName tableName =
   "LOCK TABLE " <> jobQueueTable schemaName tableName <> " IN SHARE ROW EXCLUSIVE MODE;"
 
--- | Fill the rank of each group's ready jobs, make the ranking index use it, and drop
+-- | Fill the rank of each group's next ready job, make the ranking index use it, and drop
 -- @min_id@. The trigger functions that maintain the rank must be in place.
 migrateGroupsReadyRankSQL :: SchemaName -> TableName -> Text
 migrateGroupsReadyRankSQL schemaName tableName =
   let groupsTbl = jobQueueGroupsTable schemaName tableName
       tbl = jobQueueTable schemaName tableName
       ready = readyPredicate ""
+      claimOrder = claimOrderKey ""
       ranking = queueIndexName tableName "groups_ranking"
    in T.unlines
         [ lockOutWriters schemaName tableName
-        , "UPDATE " <> groupsTbl <> " summary SET ready_priority = ranked.head[1], ready_id = ranked.head[2]"
+        , "UPDATE " <> groupsTbl <> " summary SET ready_priority = ranked.head[2], ready_id = ranked.head[3]"
         , "FROM ("
-        , "  SELECT group_key, MIN(ARRAY[priority::bigint, id]) AS head"
+        , "  SELECT group_key, MIN(" <> claimOrder <> ") AS head"
         , "  FROM " <> tbl
         , "  WHERE group_key IS NOT NULL AND " <> ready
         , "  GROUP BY group_key"
@@ -205,10 +206,19 @@ createGroupsEmptiedIndexSQL schemaName tableName =
 
 -- | The @ON CONFLICT@ merge of newly grouped rows into an existing group summary.
 -- The ready rank is whichever side ranks first as a whole @(ready_priority, ready_id)@ pair.
-groupsMergeSet :: Text -> Text
-groupsMergeSet groupsTbl =
-  let takesReady =
-        [text|EXCLUDED.ready_count > 0 AND (${groupsTbl}.ready_count = 0 OR (EXCLUDED.ready_priority, EXCLUDED.ready_id) < (${groupsTbl}.ready_priority, ${groupsTbl}.ready_id))|]
+-- New rows have no attempts, so they stay behind a retried job.
+groupsMergeSet :: Text -> Text -> Text
+groupsMergeSet groupsTbl tbl =
+  let ready = readyPredicate "q."
+      takesReady =
+        [text|
+          EXCLUDED.ready_count > 0 AND (${groupsTbl}.ready_count = 0
+            OR (EXCLUDED.ready_priority, EXCLUDED.ready_id) < (${groupsTbl}.ready_priority, ${groupsTbl}.ready_id)
+              AND NOT EXISTS (
+                SELECT 1 FROM ${tbl} q
+                WHERE q.group_key = ${groupsTbl}.group_key AND q.attempts > 0 AND ${ready}
+              ))
+        |]
       due =
         groupDue
           [text|${groupsTbl}.ready_count + EXCLUDED.ready_count|]
@@ -245,9 +255,9 @@ groupsCreateLock groupsTbl keys =
     ${lockGroupKeyOnConflictSQL};
   |]
 
-groupsInsertFunction :: Text -> Text -> Text
-groupsInsertFunction funcName groupsTbl =
-  let mergeSet = groupsMergeSet groupsTbl
+groupsInsertFunction :: Text -> Text -> Text -> Text
+groupsInsertFunction funcName groupsTbl tbl =
+  let mergeSet = groupsMergeSet groupsTbl tbl
       aggs = groupAggregates ""
       lockRows = groupsCreateLock groupsTbl "SELECT group_key FROM new_table WHERE group_key IS NOT NULL"
    in [text|
@@ -302,19 +312,26 @@ groupSummary =
   |]
 
 -- | The summary columns that rank a group and count its jobs. The claim ranks ready groups by
--- @ready_priority@ and @ready_id@, and due groups by @min_priority@. That one counts every job,
--- because a job comes due with no write that could change a rank.
+-- @ready_priority@ and @ready_id@, the ready job it takes first. It ranks due groups by
+-- @min_priority@, which counts every job, because a job comes due with no write that could
+-- change a rank.
 rankAndCounts :: Text -> Text
 rankAndCounts col =
   let readyCount = readyCountAggregate col
       ready = readyPredicate col
+      claimOrder = claimOrderKey col
    in [text|
     MIN(${col}priority) AS min_priority,
-    MIN(${col}priority) FILTER (WHERE ${ready}) AS ready_priority,
-    (MIN(ARRAY[${col}priority::bigint, ${col}id]) FILTER (WHERE ${ready}))[2] AS ready_id,
+    (MIN(${claimOrder}) FILTER (WHERE ${ready}))[2]::int AS ready_priority,
+    (MIN(${claimOrder}) FILTER (WHERE ${ready}))[3] AS ready_id,
     COUNT(*) AS job_count,
     ${readyCount} AS ready_count
   |]
+
+-- | A key that sorts the jobs of a group as a claim takes them: retried first, then by
+-- priority and id. @col@ prefixes each column.
+claimOrderKey :: Text -> Text
+claimOrderKey col = [text|ARRAY[-${col}attempts::bigint, ${col}priority::bigint, ${col}id]|]
 
 readyCountAggregate :: Text -> Text
 readyCountAggregate col =
@@ -398,9 +415,21 @@ groupsSnapshotUpdate groupsTbl tbl deltaRows =
         ORDER BY q.priority ASC, q.id ASC LIMIT 1
       ) hp ON TRUE
       LEFT JOIN LATERAL (
-        SELECT q.priority, q.id FROM ${tbl} q
-        WHERE q.group_key = d.group_key AND ${ready}
-        ORDER BY q.priority ASC, q.id ASC LIMIT 1
+        SELECT head.priority, head.id
+        FROM (
+          (
+            SELECT q.attempts, q.priority, q.id FROM ${tbl} q
+            WHERE q.group_key = d.group_key AND q.attempts > 0 AND ${ready}
+            ORDER BY q.attempts DESC, q.priority ASC, q.id ASC LIMIT 1
+          )
+          UNION ALL
+          (
+            SELECT q.attempts, q.priority, q.id FROM ${tbl} q
+            WHERE q.group_key = d.group_key AND q.attempts = 0 AND ${ready}
+            ORDER BY q.priority ASC, q.id ASC LIMIT 1
+          )
+        ) head
+        ORDER BY head.attempts DESC, head.priority ASC, head.id ASC LIMIT 1
       ) rh ON TRUE
       LEFT JOIN LATERAL (
         SELECT q.not_visible_until FROM ${tbl} q
@@ -484,7 +513,7 @@ groupsUpdateFunction funcName groupsTbl tbl =
       readyOld = readyPredicate "o."
       readyNew = readyPredicate "n."
       aggsN = groupAggregates "n."
-      mergeSet = groupsMergeSet groupsTbl
+      mergeSet = groupsMergeSet groupsTbl tbl
       lockRows =
         groupsCreateLock
           groupsTbl
@@ -615,7 +644,7 @@ createGroupsTriggerFunctionsSQL schemaName tableName =
       baseName = groupsTriggerBase tableName
       (funcInsert, funcDelete, funcUpdate) = maintenanceFunctionNames schemaName baseName
    in T.unlines
-        [ groupsInsertFunction funcInsert groupsTbl
+        [ groupsInsertFunction funcInsert groupsTbl tbl
         , groupsDeleteFunction funcDelete groupsTbl tbl
         , groupsUpdateFunction funcUpdate groupsTbl tbl
         , stampTriggerFunctionsSQL groupsTriggerFunctionsVersion [funcInsert, funcDelete, funcUpdate]
