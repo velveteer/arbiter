@@ -39,11 +39,11 @@ migrationConfig = Mig.defaultMigrationConfig {Mig.retiredQueues = ["old_email_qu
 -- Find and drop leftovers by hand
 orphans <- Mig.orphanedQueues AppRegistry connStr
 for_ orphans $ \queue -> do
-  result <- Mig.dropQueue connStr "arbiter" Mig.defaultMigrationConfig queue
+  result <- Mig.dropQueue AppRegistry connStr Mig.defaultMigrationConfig queue
   case result of
     Mig.MigrationSuccess -> putStrLn ("dropped " <> show queue)
     Mig.MigrationError why -> putStrLn ("kept " <> show queue <> ": " <> why)
 
 -- Drop a queue that still holds jobs or has workers. Stop them and its producers first.
-result <- Mig.forceDropQueue connStr "arbiter" Mig.defaultMigrationConfig "old_email_queue"
+result <- Mig.forceDropQueue AppRegistry connStr Mig.defaultMigrationConfig "old_email_queue"
 ```

@@ -893,8 +893,8 @@ dropQueueTests connStr =
         defaultMigrationConfig
         noRegistrySeeds
         >>= shouldMigrate
-    dropQ = dropQueue connStr dropSchema defaultMigrationConfig
-    forceDropQ = forceDropQueue connStr dropSchema
+    dropQ = dropQueue (MigrationRegistry DropSchema) connStr defaultMigrationConfig
+    forceDropQ = forceDropQueue (MigrationRegistry DropSchema) connStr
     exec conn = void . PG.execute_ conn . sql
     claimKeyed conn table = do
       exec

@@ -612,24 +612,24 @@ registerQueues :: PG.Connection -> SchemaName -> [TableName] -> IO ()
 registerQueues conn schemaName tables =
   void (PG.execute conn (Query (encodeUtf8 (registerQueuesSQL schemaName))) (Only (PGArray tables)))
 
--- | Drop one queue: its tables, its trigger functions, its @arbiter_queues@,
--- @cron_schedules@, @arbiter_workers@ and @arbiter_dedup_windows@ rows, and its migration
--- history. Its archive goes with it. A later migrate that names the queue creates it fresh. Policy rows are
+-- | Drop one queue from the registry's schema: its tables, its trigger functions,
+-- its @arbiter_queues@, @cron_schedules@, @arbiter_workers@ and @arbiter_dedup_windows@ rows,
+-- and its migration history. Its archive goes with it. A later migrate that names the queue creates it fresh. Policy rows are
 -- keyed by prefix and stay. Runs in one transaction under the schema's migration lock.
 -- Returns 'MigrationError' for a name without an @arbiter_queues@ row, while a live
 -- worker serves the queue, while the queue or its DLQ holds jobs, or while another
 -- transaction holds a lock on one of its tables. 'forceDropQueue' skips the in-use checks.
 dropQueue
-  :: ByteString
+  :: forall registry
+  ->(RegistryTables registry)
+  => ByteString
   -- ^ Database connection string
-  -> SchemaName
-  -- ^ Schema for the arbiter tables
   -> MigrationConfig
   -- ^ Only 'migrationLockTimeout' applies
   -> TableName
   -- ^ Queue table name
   -> IO MigrationResult
-dropQueue connStr schemaName config = runDrop connStr schemaName config RefuseInUse
+dropQueue registry connStr config = runDrop connStr (registrySchema registry) config RefuseInUse
 
 -- | 'dropQueue' without the in-use refusals. Drops the queue with its jobs, DLQ rows
 -- and archive, releasing the concurrency slots its claimed jobs hold. Drops it even
@@ -639,17 +639,17 @@ dropQueue connStr schemaName config = runDrop connStr schemaName config RefuseIn
 -- 'MigrationError' for a name without an
 -- @arbiter_queues@ row.
 forceDropQueue
-  :: ByteString
+  :: forall registry
+  ->(RegistryTables registry)
+  => ByteString
   -- ^ Database connection string
-  -> SchemaName
-  -- ^ Schema for the arbiter tables
   -> MigrationConfig
   -- ^ Only 'migrationLockTimeout' applies
   -> TableName
   -- ^ Queue table name
   -> IO MigrationResult
-forceDropQueue connStr schemaName config =
-  runDrop connStr schemaName config (Force (migrationLockTimeout config))
+forceDropQueue registry connStr config =
+  runDrop connStr (registrySchema registry) config (Force (migrationLockTimeout config))
 
 runDrop :: ByteString -> SchemaName -> MigrationConfig -> DropMode -> TableName -> IO MigrationResult
 runDrop connStr schemaName config mode table =

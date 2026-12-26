@@ -64,6 +64,7 @@ ArbS.withSimpleDb (AppIn "arbiter_eu") connStr Arb.defaultPoolConfig $ \runDb ->
 Functions that need the registry or a payload type take it as an argument, such as
 `Admin.listDLQJobs EmailPayload 50 0`. If a constructor has the same name as its type, GHC
 reads the name as the constructor. Write `type` before it: `Admin.listDLQJobs (type EmailPayload) 50 0`.
+GHC2021 also needs the `ExplicitNamespaces` extension for this. GHC2024 includes it.
 
 ## Migrations
 
