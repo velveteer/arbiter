@@ -14,28 +14,6 @@ A PostgreSQL job queue for Haskell applications.
 
 </div>
 
-## Why Arbiter
-
-If your data is in PostgreSQL, your jobs can be there too. A job commits in the same
-transaction as the change that caused it, so you never have one without the other:
-
-```haskell
-PG.withTransaction conn $ do
-  _ <- PG.execute conn insertOrder order
-  ArbS.inTransaction AppRegistry conn $
-    Arb.insertJob (Arb.defaultJob (ChargeCard orderId))
-```
-
-This works with `postgresql-simple`, `hasql` and `orville`. A handler can complete its job
-in the same transaction as its own writes.
-
-You also get rate limits, concurrency limits, cron, job trees, ordered groups and an
-[admin UI](https://demo.arbiterq.dev/), with no other service to run. The compiler checks
-that each payload has a queue and that each handler returns the correct result type.
-
-One PostgreSQL server runs [tens of thousands of jobs per second](https://arbiterq.dev/docs/backends/index.html#benchmarks).
-Programs in other languages can use the same queues through the [REST API](https://arbiterq.dev/docs/rest-api.html).
-
 ## Installation
 
 Add the repository to your project. Replace `arbiter-simple` with
@@ -137,9 +115,39 @@ processEmail job = case Arb.payload job of
     pure Worker.done
 ```
 
+## Transactions
+
+A job can share a transaction with your own writes, both when you enqueue it and when it
+completes:
+
+```haskell
+import Database.PostgreSQL.Simple qualified as PG
+
+-- The user and the job commit together
+signUp :: PG.Connection -> Text -> Text -> IO ()
+signUp conn email name = PG.withTransaction conn $ do
+  _ <- PG.execute conn "INSERT INTO users (email) VALUES (?)" (PG.Only email)
+  ArbS.inTransaction AppRegistry conn $
+    void $ Arb.insertJob (Arb.defaultJob $ SendWelcome email name)
+
+-- Commit runs recordWelcome in the transaction that completes the job
+processEmail :: Worker.OutcomeHandler App EmailPayload
+processEmail job = case Arb.payload job of
+  SendWelcome recipient name -> do
+    liftIO $ sendEmail recipient ("Welcome, " <> name)
+    pure $ Worker.Commit (recordWelcome recipient)
+
+-- withConn gives that transaction's connection
+recordWelcome :: Text -> App ()
+recordWelcome recipient = ArbS.withConn $ \conn ->
+  void $ liftIO $
+    PG.execute conn "INSERT INTO welcomed (email) VALUES (?)" (PG.Only recipient)
+```
+
 ## Limits and Schedules
 
-A payload type declares its own rate limits, concurrency limits and cron schedules:
+A payload type declares its own rate limits, concurrency limits and cron
+schedules. These are seeded and kept up-to-date by the registry migration.
 
 ```haskell
 import Arbiter.Concurrency
