@@ -22,7 +22,7 @@ import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.JobResult
 import Arbiter.Core.Listen qualified as Listen
-import Arbiter.Core.MonadArbiter (MonadArbiter (..))
+import Arbiter.Core.MonadArbiter (MonadArbiter (..), getSchema)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Threads (micros)
 import Arbiter.Core.Trace (ConsumeShape, consumeSpanFor, toConsumeShape)

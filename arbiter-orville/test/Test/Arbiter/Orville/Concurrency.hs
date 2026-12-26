@@ -3,7 +3,7 @@
 
 module Test.Arbiter.Orville.Concurrency (spec) where
 
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)
 import Arbiter.Test.Concurrency
   ( concurrencySpec
   , isolationSpec
@@ -23,19 +23,19 @@ import Test.Arbiter.Orville.TestHelpers
   , setupOrvilleTest
   )
 
-testSchema :: Text
-testSchema = "arbiter_orville_concurrency_test"
-
-type OrvilleConcurrencyTestRegistry = '[Queue "arbiter_orville_concurrency_test" TestPayload]
+type OrvilleConcurrencyTestRegistry =
+  Registry
+    "arbiter_orville_concurrency_test"
+    '[Queue "arbiter_orville_concurrency_test" TestPayload]
 
 testTable :: Text
 testTable = "arbiter_orville_concurrency_test"
 
 spec :: ByteString -> Spec
 spec connStr = do
-  strictEnv <- runIO (createOrvilleTestEnv (serializableByDefault connStr) testSchema testTable 1)
+  strictEnv <- runIO (createOrvilleTestEnv (serializableByDefault connStr) testTable 1)
   isolationSpec (runOrvilleTest @OrvilleConcurrencyTestRegistry strictEnv)
-  beforeAll (setupOrvilleTest connStr testSchema testTable concurrencyPoolSize) $ beforeWith (\env -> cleanupOrvilleTest env >> pure env) $ do
+  beforeAll (setupOrvilleTest connStr testTable concurrencyPoolSize) $ beforeWith (\env -> cleanupOrvilleTest env >> pure env) $ do
     concurrencySpec @TestPayload
       TestMessage
       (runOrvilleTest @OrvilleConcurrencyTestRegistry)

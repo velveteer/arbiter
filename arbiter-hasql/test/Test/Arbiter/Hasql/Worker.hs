@@ -15,7 +15,7 @@ module Test.Arbiter.Hasql.Worker
 
 import Arbiter.Core.Listen (withChannels)
 import Arbiter.Core.MonadArbiter (JobHandler, getListener)
-import Arbiter.Core.QueueRegistry (Queue, QueueWithResult)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueWithResult, RegistrySchema, registrySchema)
 import Arbiter.Test.Fixtures (QueueAPayload (..), QueueBPayload (..), WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil)
 import Arbiter.Test.Setup (addQueueTable, cleanupOnce, execute_, quietHubLog, setupOnce, withConn)
@@ -28,6 +28,7 @@ import Data.ByteString (ByteString)
 import Data.IORef (newIORef, readIORef)
 import Data.Maybe (isJust)
 import Data.Text (Text, pack)
+import GHC.TypeLits (KnownSymbol)
 import System.Timeout (timeout)
 import Test.Hspec
 import UnliftIO.Async (async, cancel)
@@ -59,22 +60,25 @@ workerStartMicros = 1_000_000
 stopTimeoutMicros :: Int
 stopTimeoutMicros = 5_000_000
 
-workerTestSchemaName :: Text
-workerTestSchemaName = "arbiter_hasql_worker_test"
-
-type HasqlWorkerTestRegistry = '[QueueWithResult "arbiter_hasql_worker_test" WorkerTestPayload (Maybe [Text])]
+type HasqlWorkerTestRegistry =
+  Registry
+    "arbiter_hasql_worker_test"
+    '[QueueWithResult "arbiter_hasql_worker_test" WorkerTestPayload (Maybe [Text])]
 
 spec :: ByteString -> Spec
-spec connStr = withHasqlBackend HasqlWorkerTestRegistry connStr workerTestSchemaName TestKit.workerSpec
+spec connStr = withHasqlBackend HasqlWorkerTestRegistry connStr TestKit.workerSpec
 
 listenSchema :: Text
-listenSchema = "arbiter_hasql_listen_test"
+listenSchema = registrySchema HasqlListenRegistry
 
-type HasqlListenRegistry = '[Queue "arbiter_hasql_listen_test" WorkerTestPayload]
+type HasqlListenRegistry =
+  Registry
+    "arbiter_hasql_listen_test"
+    '[Queue "arbiter_hasql_listen_test" WorkerTestPayload]
 
 listenerSpec :: ByteString -> Spec
 listenerSpec connStr =
-  withHasqlBackend HasqlListenRegistry connStr listenSchema $ \backend -> do
+  withHasqlBackend HasqlListenRegistry connStr $ \backend -> do
     TestKit.listenerSpec backend
     dedicatedListenerSpec connStr
     transportListenerSpec connStr
@@ -91,7 +95,7 @@ dedicatedListenerSpec connStr =
       pool <- createHasqlPool 1 connStr
       env <-
         useDedicatedListener (testConnect blackHoleConnStr)
-          =<< createHasqlEnvWithPool HasqlListenRegistry pool listenSchema
+          =<< createHasqlEnvWithPool HasqlListenRegistry pool
       let handler :: JobHandler (HasqlDb HasqlListenRegistry IO) WorkerTestPayload ()
           handler _conn _job = pure ()
       config <- transactionalWorkerConfig 1 handler
@@ -105,7 +109,7 @@ transportListenerSpec :: ByteString -> Spec
 transportListenerSpec connStr =
   describe "pool listener" $ do
     it "delivers a NOTIFY over the native transport" $ do
-      env <- createHasqlEnv HasqlListenRegistry (nativeConnect connStr) listenSchema
+      env <- createHasqlEnv HasqlListenRegistry (nativeConnect connStr)
       Just listener <- runHasqlDb env getListener
       received <- newIORef (0 :: Int)
       let chan = "arbiter_hasql_native_listen"
@@ -116,7 +120,7 @@ transportListenerSpec connStr =
       destroyHasqlEnv env
     it "stops on deregistration when the session cleanup fails" $ do
       pool <- createHasqlPoolWith refusingCancelConnect 2 connStr
-      env <- createHasqlEnvWithPool HasqlListenRegistry pool listenSchema
+      env <- createHasqlEnvWithPool HasqlListenRegistry pool
       Just listener <- runHasqlDb env getListener
       stopped <-
         timeout stopTimeoutMicros $
@@ -126,7 +130,7 @@ transportListenerSpec connStr =
       destroyHasqlEnv env
 
 mqSchema :: Text
-mqSchema = "arbiter_hasql_mq_test"
+mqSchema = registrySchema HasqlMultiQRegistry
 
 mqTableA :: Text
 mqTableA = "mqh_listen_a"
@@ -135,9 +139,11 @@ mqTableB :: Text
 mqTableB = "mqh_listen_b"
 
 type HasqlMultiQRegistry =
-  '[ Queue "mqh_listen_a" QueueAPayload
-   , Queue "mqh_listen_b" QueueBPayload
-   ]
+  Registry
+    "arbiter_hasql_mq_test"
+    '[ Queue "mqh_listen_a" QueueAPayload
+     , Queue "mqh_listen_b" QueueBPayload
+     ]
 
 multiQueueSpec :: ByteString -> Spec
 multiQueueSpec connStr =
@@ -162,7 +168,7 @@ multiQueueSpec connStr =
     freshEnv = do
       cleanupOnce connStr mqSchema mqTableA
       cleanupOnce connStr mqSchema mqTableB
-      createHasqlEnv HasqlMultiQRegistry (testConnect connStr) mqSchema
+      createHasqlEnv HasqlMultiQRegistry (testConnect connStr)
 
 workerPoolSize :: Int
 workerPoolSize = 10
@@ -170,23 +176,25 @@ workerPoolSize = 10
 -- | Build the schema and one env over a shared pool, then run a suite over the backend.
 withHasqlBackend
   :: forall registry
-  ->ByteString
-  -> Text
+  ->(KnownSymbol (RegistrySchema registry))
+  => ByteString
   -> (TestKit.TestBackend WorkerTestPayload (HasqlDb registry IO) (HasqlEnv registry) -> Spec)
   -> Spec
-withHasqlBackend registry connStr schema suite =
+withHasqlBackend registry connStr suite =
   beforeAll (setupOnce connStr schema schema True) $ do
     pool <- runIO (createHasqlPool workerPoolSize connStr)
-    env <- runIO (createHasqlEnvWithPool registry pool schema)
-    afterAll_ (destroyHasqlEnv env) $ suite (hasqlBackend connStr schema env)
+    env <- runIO (createHasqlEnvWithPool registry pool)
+    afterAll_ (destroyHasqlEnv env) $ suite (hasqlBackend connStr env)
+  where
+    schema = registrySchema registry
 
 hasqlBackend
   :: forall registry
-   . ByteString
-  -> Text
+   . (KnownSymbol (RegistrySchema registry))
+  => ByteString
   -> HasqlEnv registry
   -> TestKit.TestBackend WorkerTestPayload (HasqlDb registry IO) (HasqlEnv registry)
-hasqlBackend connStr schema env =
+hasqlBackend connStr env =
   TestKit.TestBackend
     { schema
     , table = schema
@@ -195,50 +203,52 @@ hasqlBackend connStr schema env =
     , mkFailing = FailingTask
     , mkEnv = cleanupOnce connStr schema schema >> pure env
     , pollOnly = disableListener
-    , mkFreshEnv = cleanupOnce connStr schema schema >> createHasqlEnv registry (testConnect connStr) schema
+    , mkFreshEnv = cleanupOnce connStr schema schema >> createHasqlEnv registry (testConnect connStr)
     , destroyEnv = destroyHasqlEnv
     , mkHandler = TestKit.plainHandler
     , runCommand = runHasqlCommand
     , runM = runHasqlDb
     }
+  where
+    schema = registrySchema registry
 
-deadlineSchema :: Text
-deadlineSchema = "arbiter_hasql_deadline_test"
-
-type HasqlDeadlineRegistry = '[Queue "arbiter_hasql_deadline_test" WorkerTestPayload]
+type HasqlDeadlineRegistry =
+  Registry
+    "arbiter_hasql_deadline_test"
+    '[Queue "arbiter_hasql_deadline_test" WorkerTestPayload]
 
 deadlineSpec :: ByteString -> Spec
-deadlineSpec connStr = withHasqlBackend HasqlDeadlineRegistry connStr deadlineSchema TestKit.deadlineSpec
+deadlineSpec connStr = withHasqlBackend HasqlDeadlineRegistry connStr TestKit.deadlineSpec
 
-cronSchema :: Text
-cronSchema = "arbiter_hasql_cron_test"
-
-type HasqlCronRegistry = '[Queue "arbiter_hasql_cron_test" WorkerTestPayload]
+type HasqlCronRegistry =
+  Registry
+    "arbiter_hasql_cron_test"
+    '[Queue "arbiter_hasql_cron_test" WorkerTestPayload]
 
 cronSpec :: ByteString -> Spec
-cronSpec connStr = withHasqlBackend HasqlCronRegistry connStr cronSchema TestKit.cronSpec
+cronSpec connStr = withHasqlBackend HasqlCronRegistry connStr TestKit.cronSpec
 
-reclaimSchema :: Text
-reclaimSchema = "arbiter_hasql_reclaim_test"
-
-type HasqlReclaimRegistry = '[Queue "arbiter_hasql_reclaim_test" WorkerTestPayload]
+type HasqlReclaimRegistry =
+  Registry
+    "arbiter_hasql_reclaim_test"
+    '[Queue "arbiter_hasql_reclaim_test" WorkerTestPayload]
 
 reclaimSpec :: ByteString -> Spec
-reclaimSpec connStr = withHasqlBackend HasqlReclaimRegistry connStr reclaimSchema TestKit.reclaimSpec
+reclaimSpec connStr = withHasqlBackend HasqlReclaimRegistry connStr TestKit.reclaimSpec
 
-recoverySchema :: Text
-recoverySchema = "arbiter_hasql_recovery_test"
-
-type HasqlRecoveryRegistry = '[Queue "arbiter_hasql_recovery_test" WorkerTestPayload]
+type HasqlRecoveryRegistry =
+  Registry
+    "arbiter_hasql_recovery_test"
+    '[Queue "arbiter_hasql_recovery_test" WorkerTestPayload]
 
 connectionRecoverySpec :: ByteString -> Spec
 connectionRecoverySpec connStr =
-  withHasqlBackend HasqlRecoveryRegistry connStr recoverySchema TestKit.connectionRecoverySpec
+  withHasqlBackend HasqlRecoveryRegistry connStr TestKit.connectionRecoverySpec
 
-lifecycleSchema :: Text
-lifecycleSchema = "arbiter_hasql_lifecycle_test"
-
-type HasqlLifecycleRegistry = '[QueueWithResult "arbiter_hasql_lifecycle_test" WorkerTestPayload (Maybe [Text])]
+type HasqlLifecycleRegistry =
+  Registry
+    "arbiter_hasql_lifecycle_test"
+    '[QueueWithResult "arbiter_hasql_lifecycle_test" WorkerTestPayload (Maybe [Text])]
 
 lifecycleSpec :: ByteString -> Spec
-lifecycleSpec connStr = withHasqlBackend HasqlLifecycleRegistry connStr lifecycleSchema TestKit.lifecycleSpec
+lifecycleSpec connStr = withHasqlBackend HasqlLifecycleRegistry connStr TestKit.lifecycleSpec

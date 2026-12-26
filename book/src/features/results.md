@@ -10,7 +10,7 @@ data SyncReport = SyncReport {rowsChanged :: Int, notes :: [Text]}
 instance Semigroup SyncReport where
   a <> b = SyncReport (rowsChanged a + rowsChanged b) (notes a <> notes b)
 
-type SyncRegistry = '[ QueueWithResult "sync_queue" SyncPayload (Maybe SyncReport) ]
+type SyncRegistry = Registry "arbiter" '[ QueueWithResult "sync_queue" SyncPayload (Maybe SyncReport) ]
 
 syncHandler :: Arb.JobHandler (ArbS.SimpleDb SyncRegistry IO) SyncPayload (Maybe SyncReport)
 syncHandler _conn job = do

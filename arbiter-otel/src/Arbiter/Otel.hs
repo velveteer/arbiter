@@ -10,7 +10,7 @@
 -- import Arbiter.Otel qualified as Otel
 --
 -- Otel.withTelemetryFromEnv $ \\tel ->
---   Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb AppRegistry connect \"arbiter\") (emailCfg, imageCfg)
+--   Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb AppRegistry connect) (emailCfg, imageCfg)
 -- @
 module Arbiter.Otel
   ( -- * Setup

@@ -15,7 +15,7 @@ import Arbiter.Core.Job.Types
   , payload
   , primaryKey
   )
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
 import Arbiter.Test.Fixtures (WorkerTestPayload (..))
 import Arbiter.Test.Poll (waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup qualified as TestSetup
@@ -56,7 +56,10 @@ import Test.Arbiter.Orville.TestHelpers
   , runOrvilleTest
   )
 
-type AdapterRegistry = '[Queue "arbiter_orville_adapter_test" WorkerTestPayload]
+type AdapterRegistry =
+  Registry
+    "arbiter_orville_adapter_test"
+    '[Queue "arbiter_orville_adapter_test" WorkerTestPayload]
 
 type Base = ReaderT O.OrvilleState IO
 
@@ -65,16 +68,16 @@ data RollbackAck = RollbackAck
   deriving anyclass (Exception)
 
 adapterSchema :: Text
-adapterSchema = "arbiter_orville_adapter_test"
+adapterSchema = registrySchema AdapterRegistry
 
 adapterEnv :: OrvilleEnv AdapterRegistry
-adapterEnv = toOrvilleEnv AdapterRegistry adapterSchema
+adapterEnv = toOrvilleEnv AdapterRegistry
 
 spec :: ByteString -> Spec
 spec connStr =
   beforeAll
     ( TestSetup.setupOnce connStr adapterSchema adapterSchema True
-        >> createOrvilleTestEnv connStr adapterSchema adapterSchema orvillePoolSize
+        >> createOrvilleTestEnv connStr adapterSchema orvillePoolSize
     )
     $ afterAll destroyOrvilleTestEnv
     $ do

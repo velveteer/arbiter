@@ -6,12 +6,12 @@ import Arbiter.Otel qualified as Otel
 -- Metrics, gauges, spans and logs over OTLP
 main :: IO ()
 main = Otel.withTelemetryFromEnv $ \tel ->
-  Otel.runWorkerPoolsIn tel (ArbS.withSimpleDb AppRegistry connStr "arbiter") workers
+  Otel.runWorkerPoolsIn tel (ArbS.withSimpleDb AppRegistry connStr) workers
 
 -- Your app already owns the providers
 main :: IO ()
 main = Otel.withExternalTelemetry providers $ \tel ->
-  Otel.runWorkerPoolsIn tel (ArbS.withSimpleDb AppRegistry connStr "arbiter") workers
+  Otel.runWorkerPoolsIn tel (ArbS.withSimpleDb AppRegistry connStr) workers
   where
     providers =
       Otel.defaultExternalProviders
@@ -22,7 +22,7 @@ main = Otel.withExternalTelemetry providers $ \tel ->
 
 -- Your own env, its pool sized for the workers and the gauge loop
 poolCfg <- Worker.poolConfigForWorkers workers
-env <- ArbS.createSimpleEnvWithConfig AppRegistry connStr "arbiter" poolCfg
+env <- ArbS.createSimpleEnvWithConfig AppRegistry connStr poolCfg
 ArbS.runSimpleDb env $
   Otel.withGauges tel logCfg (Worker.runWorkerPools (Otel.instrumentPools tel workers))
 ```

@@ -4,7 +4,7 @@
 -- | Simple backend wrapper for the shared state-machine property suite.
 module Test.Arbiter.Simple.StateMachine (spec) where
 
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
 import Arbiter.Test.Setup (cleanupData, createPoolOf, setupOnce, stateMachinePoolSize)
 import Arbiter.Test.StateMachine (SMPayload, stateMachineSpec)
 import Data.ByteString (ByteString)
@@ -16,17 +16,20 @@ import Test.Hspec
 import Arbiter.Simple.SimpleDb (SimpleDb, createSimpleEnvWithPool, runSimpleDb)
 
 testSchema :: Text
-testSchema = "arbiter_simple_sm_test"
+testSchema = registrySchema SMRegistry
 
 testTable :: Text
 testTable = "arbiter_simple_sm_test"
 
-type SMRegistry = '[Queue "arbiter_simple_sm_test" SMPayload]
+type SMRegistry =
+  Registry
+    "arbiter_simple_sm_test"
+    '[Queue "arbiter_simple_sm_test" SMPayload]
 
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   pool <- runIO (createPoolOf stateMachinePoolSize connStr)
-  env <- runIO (createSimpleEnvWithPool SMRegistry pool testSchema)
+  env <- runIO (createSimpleEnvWithPool SMRegistry pool)
   let run :: forall a. SimpleDb SMRegistry IO a -> IO a
       run = runSimpleDb env
       withConn :: forall a. (PG.Connection -> IO a) -> IO a

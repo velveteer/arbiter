@@ -47,7 +47,7 @@ import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.QueuePayload (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)
 import Arbiter.Core.QueueRegistry.Seeds (registryConcurrencyPolicies)
 import Arbiter.Core.Selector (runSelector)
 import Arbiter.Core.Sql.Concurrency qualified as Tmpl
@@ -101,7 +101,7 @@ instance QueuePayload CLPayload where
       sel CLGlobal = globalConcurrency (concurrencyPolicy "gpolicy" 2) "all"
 
 -- | A one-queue registry over 'CLPayload'.
-type CLReg = '[Queue "arbiter_concurrency_test" CLPayload]
+type CLReg schema = Registry schema '[Queue "arbiter_concurrency_test" CLPayload]
 
 -- | A second payload declaring a different policy, with a two-payload registry.
 newtype CLPayload2 = CLPayload2 Text
@@ -111,7 +111,7 @@ newtype CLPayload2 = CLPayload2 Text
 instance QueuePayload CLPayload2 where
   concurrencyFor = concurrencyBy (concurrencyPolicy "declpolicy2" 5) (\(CLPayload2 text) -> text)
 
-type CLReg2 = '[Queue "clq1" CLPayload, Queue "clq2" CLPayload2]
+type CLReg2 = Registry "arbiter" '[Queue "clq1" CLPayload, Queue "clq2" CLPayload2]
 
 -- | The most time a prune may take next to an open enqueue.
 pruneTimeoutMicros :: Int
@@ -137,8 +137,8 @@ groupedJob groupKey policy suffix = defaultGroupedJob groupKey (CLPayload (polic
 -- | The concurrency-limit suite, run against any backend.
 -- Build the schema with 'Arbiter.Test.Setup.setupOnce' and empty it before each test with 'Arbiter.Test.Setup.cleanupData'.
 concurrencyLimitSpec
-  :: forall env m
-   . (HasRegistry m CLReg)
+  :: forall schema env m
+   . (HasRegistry m (CLReg schema))
   => (forall a. env -> m a -> IO a)
   -> SpecWith env
 concurrencyLimitSpec runM = do
@@ -254,7 +254,7 @@ concurrencyLimitSpec runM = do
     inFlight env (fullKey "declpolicy" "tx") `shouldReturn` Just 2
 
   it "the registry collects the declared policy for migration seeding" $ \_ ->
-    registryConcurrencyPolicies CLReg
+    registryConcurrencyPolicies (CLReg "arbiter")
       `shouldBe` Set.fromList
         [ ConcurrencyPolicy "declpolicy" 2
         , ConcurrencyPolicy "mx" 1

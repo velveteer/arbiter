@@ -10,7 +10,7 @@ type MyAPI =
     :<|> "arbiter" :> (Servant.ArbiterAPI AppRegistry :<|> ServantUI.AdminUI)
 
 -- Over an env your app keeps for its lifetime
-env <- ArbS.createSimpleEnv AppRegistry connStr "arbiter"
+env <- ArbS.createSimpleEnv AppRegistry connStr
 config <- Servant.createArbiterServer (ArbS.runSimpleDb env)
 let server = myHandlers :<|> (Servant.arbiterServer config :<|> ServantUI.adminUIServer)
 ```

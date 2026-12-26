@@ -35,7 +35,7 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
 import Arbiter.Core.QueuePayload (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)
 import Arbiter.Core.QueueRegistry.Seeds (registryRateLimitPolicies)
 import Arbiter.Core.RateLimit.Schema
   ( arbiterRateLimitPoliciesTable
@@ -94,7 +94,7 @@ data RLPayload = RLPayload
   deriving anyclass (FromJSON, ToJSON)
 
 -- | A one-queue registry over 'RLPayload'.
-type RLReg = '[Queue "arbiter_ratelimit_test" RLPayload]
+type RLReg schema = Registry schema '[Queue "arbiter_ratelimit_test" RLPayload]
 
 -- 3 tokens, burst 3, refilling 3 every 2 seconds (1.5 tokens/sec).
 rlPolicy :: RateLimitPolicy
@@ -114,7 +114,9 @@ rateLimitTable = "arbiter_ratelimit_test"
 -- | Upsert the registry's reflected policy rows into a schema.
 setupRateLimitPolicy :: ByteString -> Text -> IO ()
 setupRateLimitPolicy connStr schema = withConn connStr $ \conn ->
-  traverse_ (execute_ conn . upsertRateLimitPolicyRowSQL schema) (Set.toList (registryRateLimitPolicies RLReg))
+  traverse_
+    (execute_ conn . upsertRateLimitPolicyRowSQL schema)
+    (Set.toList (registryRateLimitPolicies (RLReg "arbiter")))
 
 job :: Text -> JobWrite RLPayload
 job suffix = defaultJob (RLPayload suffix 1)
@@ -129,8 +131,8 @@ groupedJob groupKey suffix = defaultGroupedJob groupKey (RLPayload suffix 1)
 -- Build the schema with 'Arbiter.Test.Setup.setupOnce' and empty it before each test with 'Arbiter.Test.Setup.cleanupData'.
 -- Seed the policies once with 'setupRateLimitPolicy'. 'Arbiter.Test.Setup.cleanupData' keeps them.
 rateLimitSpec
-  :: forall env m
-   . (HasRegistry m RLReg)
+  :: forall schema env m
+   . (HasRegistry m (RLReg schema))
   => (forall a. env -> m a -> IO a)
   -> SpecWith env
 rateLimitSpec runM = do

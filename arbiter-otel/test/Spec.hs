@@ -32,7 +32,7 @@ import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Core.QueuePayload (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Arbiter.Core.Trace
   ( ConsumeShape (..)
@@ -150,10 +150,13 @@ meteredPolicy = tokenBucket meteredPrefix 3 2
 meteredPrefix :: Text
 meteredPrefix = "metered"
 
-type Reg = '[Queue "greetings" Greeting, Queue "metered" Metered]
+type Reg =
+  Registry
+    "arbiter_otel_test"
+    '[Queue "greetings" Greeting, Queue "metered" Metered]
 
 schema :: Text
-schema = "arbiter_otel_test"
+schema = registrySchema Reg
 
 queue :: Text
 queue = "greetings"
@@ -186,7 +189,7 @@ freshSchema connStr = do
   withConn connStr $ \conn -> do
     execute_ conn "SET client_min_messages = warning"
     execute_ conn ("DROP SCHEMA IF EXISTS " <> quoteIdentifier schema <> " CASCADE")
-  migrated <- runMigrationsForRegistry Reg connStr schema defaultMigrationConfig
+  migrated <- runMigrationsForRegistry Reg connStr defaultMigrationConfig
   migrated `shouldBe` MigrationSuccess
 
 -- | A tracer provider whose processor keeps every span it ends.
@@ -283,7 +286,7 @@ spec :: Spec
 spec = do
   connStr <- runIO getTestConnectionString
   runIO (freshSchema connStr)
-  plainEnv <- runIO (createSimpleEnv Reg connStr schema)
+  plainEnv <- runIO (createSimpleEnv Reg connStr)
 
   describe "trace context" $ do
     it "stamps the ambient span onto an enqueued job" $ do

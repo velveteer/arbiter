@@ -10,7 +10,7 @@ REST API for managing and monitoring Arbiter job queues, built on Servant.
 {-# LANGUAGE OverloadedStrings #-}
 
 import Arbiter.Core (QueuePayload (..))
-import Arbiter.Servant (Queue, createArbiterServer, runArbiterAPI)
+import Arbiter.Servant (JobPayloadRegistry (..), Queue, createArbiterServer, runArbiterAPI)
 import Arbiter.Simple (createSimpleEnv, runSimpleDb)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
@@ -23,16 +23,16 @@ data EmailPayload = SendEmail {to :: Text, subject :: Text, body :: Text}
 
 instance QueuePayload EmailPayload
 
-type AppRegistry = '[Queue "email_queue" EmailPayload]
+type AppRegistry = Registry "arbiter" '[ Queue "email_queue" EmailPayload ]
 
 connStr :: ByteString
 connStr = "host=localhost dbname=arbiter"
 
 main :: IO ()
 main = do
-  -- Run the Arbiter migrations first. "arbiter" is the migrated schema.
+  -- Run the Arbiter migrations first.
   -- Live SSE updates also need enableEventStreaming = True.
-  env <- createSimpleEnv AppRegistry connStr "arbiter"
+  env <- createSimpleEnv AppRegistry connStr
   config <- createArbiterServer (runSimpleDb env)
   runArbiterAPI 8080 config
 ```

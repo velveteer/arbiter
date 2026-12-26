@@ -9,7 +9,7 @@ let maintenance cfg =
         , Worker.maintenanceBucketIdle = 300      -- idle age before a full bucket is pruned
         , Worker.maintenanceTimeout = 300         -- statement timeout
         }
-Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr "arbiter") $
+Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) $
   Worker.withMaintenance maintenance workers
 
 -- Per pool
@@ -37,7 +37,7 @@ Or call `POST /arbiter/api/maintenance` from a cron job.
 migrationConfig = Mig.defaultMigrationConfig {Mig.retiredQueues = ["old_email_queue"]}
 
 -- Find and drop leftovers by hand
-orphans <- Mig.orphanedQueues AppRegistry connStr "arbiter"
+orphans <- Mig.orphanedQueues AppRegistry connStr
 for_ orphans $ \queue -> do
   result <- Mig.dropQueue connStr "arbiter" Mig.defaultMigrationConfig queue
   case result of

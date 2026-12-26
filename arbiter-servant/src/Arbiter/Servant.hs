@@ -13,7 +13,7 @@
 -- main = do
 --   -- Run migrations with event streaming enabled before starting the server.
 --   -- The server runs over any backend env.
---   env <- createSimpleEnv MyRegistry connStr "arbiter"
+--   env <- createSimpleEnv MyRegistry connStr
 --   config <- createArbiterServer (runSimpleDb env)
 --
 --   -- Start API server on port 8080
@@ -21,7 +21,8 @@
 -- @
 module Arbiter.Servant
   ( -- * Registry
-    QueueSpec (..)
+    JobPayloadRegistry (..)
+  , QueueSpec (..)
   , Queue
 
     -- * Server
@@ -65,7 +66,7 @@ module Arbiter.Servant
   , module Arbiter.Servant.Types
   ) where
 
-import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueSpec (..))
 
 import Arbiter.Servant.API
 import Arbiter.Servant.Server

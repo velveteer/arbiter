@@ -117,7 +117,7 @@ import Arbiter.Core.Job.Types
 import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.JobResult (EncodeJobResult, encodeJobResult)
 import Arbiter.Core.JobTree qualified as JT
-import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf)
+import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf, getSchema)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload)
 import Arbiter.Core.QueueScope

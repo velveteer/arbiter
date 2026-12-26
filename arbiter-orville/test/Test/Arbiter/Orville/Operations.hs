@@ -7,7 +7,7 @@ module Test.Arbiter.Orville.Operations (spec) where
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
 import Arbiter.Core.MonadArbiter (executeStatement)
-import Arbiter.Core.QueueRegistry (QueueWithResult)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Test.Fixtures (TestPayload (..))
@@ -24,10 +24,10 @@ import Test.Hspec
 
 import Test.Arbiter.Orville.TestHelpers (cleanupOrvilleTest, runOrvilleTest, setupOrvilleTest)
 
-testSchema :: Text
-testSchema = "arbiter_orville_ops_test"
-
-type OrvilleOpsTestRegistry = '[QueueWithResult "arbiter_orville_ops_test" TestPayload [Text]]
+type OrvilleOpsTestRegistry =
+  Registry
+    "arbiter_orville_ops_test"
+    '[QueueWithResult "arbiter_orville_ops_test" TestPayload [Text]]
 
 testTable :: Text
 testTable = "arbiter_orville_ops_test"
@@ -38,7 +38,7 @@ failingInsert secret =
   [sql|INSERT INTO arbiter_orville_ops_test.arbiter_queues (queue_name, dlq_retention_secs) VALUES (#{secret :: CText}, -1)|]
 
 spec :: ByteString -> Spec
-spec connStr = beforeAll (setupOrvilleTest connStr testSchema testTable sharedPoolSize) $ beforeWith (\env -> cleanupOrvilleTest env >> pure env) $ do
+spec connStr = beforeAll (setupOrvilleTest connStr testTable sharedPoolSize) $ beforeWith (\env -> cleanupOrvilleTest env >> pure env) $ do
   operationsSpec @TestPayload TestMessage pure (runOrvilleTest @OrvilleOpsTestRegistry)
 
   describe "Statement errors" $ do

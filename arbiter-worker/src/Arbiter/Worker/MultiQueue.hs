@@ -319,7 +319,7 @@ type DbBracket m = PoolConfig -> ((forall a. m a -> IO a) -> IO ()) -> IO ()
 -- 'poolConfigForWorkers' size:
 --
 -- @
--- Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr \"arbiter\") workers
+-- Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) workers
 -- @
 --
 -- Throws as 'runWorkerPools' and 'poolConfigForWorkers' do. A bad selection or config

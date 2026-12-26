@@ -42,7 +42,7 @@ module Arbiter.Servant.API
 
 import Arbiter.Core.Enum (enumFromTextCI)
 import Arbiter.Core.Job.Types (JobRead, JobStatus, jobStatusToText)
-import Arbiter.Core.QueueRegistry (JobPayloadRegistry, SpecName, SpecPayload, SpecResult)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry, QueueSpec, RegistryQueues, SpecName, SpecPayload, SpecResult)
 import Arbiter.Core.Sql.Jobs
   ( ArchiveSortColumn (..)
   , DLQSortColumn (..)
@@ -731,9 +731,9 @@ type SharedAPI =
     :<|> "concurrency" :> NamedRoutes ConcurrencyAPI
     :<|> "health" :> NamedRoutes HealthAPI
 
--- | A 'TableAPI' route per registry entry, followed by the shared
+-- | A 'TableAPI' route per queue, followed by the shared
 -- top-level routes.
-type family RegistryToAPI (registry :: JobPayloadRegistry) :: Type where
+type family RegistryToAPI (queues :: [QueueSpec]) :: Type where
   RegistryToAPI '[] = SharedAPI
   RegistryToAPI (spec ': rest) =
     ("queues" :> SpecName spec :> NamedRoutes (TableAPI (SpecPayload spec) (SpecResult spec)))
@@ -742,4 +742,4 @@ type family RegistryToAPI (registry :: JobPayloadRegistry) :: Type where
 -- | Top-level Arbiter API, mounted at @\/api@. The route tree under that
 -- prefix is generated from the registry. See 'RegistryToAPI' for the shape.
 type ArbiterAPI :: JobPayloadRegistry -> Type
-type ArbiterAPI registry = "api" :> RegistryToAPI registry
+type ArbiterAPI registry = "api" :> RegistryToAPI (RegistryQueues registry)

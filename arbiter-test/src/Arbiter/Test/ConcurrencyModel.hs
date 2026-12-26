@@ -68,8 +68,8 @@ claimBatch = 500
 -- | The concurrency-limit model properties, run against any backend.
 -- The schema must hold the 'concurrencyTable' queue.
 concurrencyModelSpec
-  :: forall sm
-   . (HasRegistry sm CLReg)
+  :: forall schema sm
+   . (HasRegistry sm (CLReg schema))
   => (forall a. sm a -> IO a)
   -- ^ Runner
   -> Text
@@ -165,7 +165,7 @@ claimDeltas :: Ov -> MM -> Map Text Int
 claimDeltas overrides = Map.mapWithKey (\prefix state -> min (ksPending state) (max 0 (eff overrides prefix state - ksClaimed state)))
 
 prop_model
-  :: (HasRegistry sm CLReg)
+  :: (HasRegistry sm (CLReg schema))
   => (forall a. sm a -> IO a)
   -> (forall a. (PG.Connection -> IO a) -> IO a)
   -> Text
@@ -179,7 +179,7 @@ prop_model run withConn schema = withTests 60 $ property $ do
 type Held = Map Text [JobRead CLPayload]
 
 step
-  :: (HasRegistry sm CLReg)
+  :: (HasRegistry sm (CLReg schema))
   => (forall a. sm a -> IO a)
   -> (forall a. (PG.Connection -> IO a) -> IO a)
   -> Text
@@ -243,7 +243,7 @@ step run withConn schema (model, overrides, held) operation = do
   pure (model', overrides', held')
 
 prop_concurrent
-  :: (HasRegistry sm CLReg)
+  :: (HasRegistry sm (CLReg schema))
   => (forall a. sm a -> IO a)
   -> (forall a. (PG.Connection -> IO a) -> IO a)
   -> Text
@@ -280,7 +280,7 @@ prop_concurrent run withConn schema = withTests 30 $ property $ do
 -- with no job on that key still drains. Generated over batch size, per-poll slot
 -- budget, group size, and key layout.
 prop_groupedDrain
-  :: (HasRegistry sm CLReg)
+  :: (HasRegistry sm (CLReg schema))
   => (forall a. sm a -> IO a)
   -> (forall a. (PG.Connection -> IO a) -> IO a)
   -> Text

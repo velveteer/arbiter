@@ -68,7 +68,7 @@ Delete it from the instance. No worker fires it then.
 
 ```haskell
 -- Also delete the rows of removed schedules, with their overrides
-Mig.runMigrationsForRegistry AppRegistry connStr "arbiter" Mig.defaultMigrationConfig {Mig.pruneCron = True}
+Mig.runMigrationsForRegistry AppRegistry connStr Mig.defaultMigrationConfig {Mig.pruneCron = True}
 ```
 
 Schedule functions: [`Arbiter.Core.Cron` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-Cron.html).

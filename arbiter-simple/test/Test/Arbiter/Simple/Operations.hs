@@ -9,7 +9,7 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Types
 import Arbiter.Core.MonadArbiter (executeStatement)
-import Arbiter.Core.QueueRegistry (QueueWithResult)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult, registrySchema)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Test.Fixtures (TestPayload (..))
@@ -33,9 +33,12 @@ blockMicros :: Int
 blockMicros = 100_000
 
 testSchema :: Text
-testSchema = "arbiter_simple_test"
+testSchema = registrySchema SimpleOpsTestRegistry
 
-type SimpleOpsTestRegistry = '[QueueWithResult "arbiter_simple_test" TestPayload [Text]]
+type SimpleOpsTestRegistry =
+  Registry
+    "arbiter_simple_test"
+    '[QueueWithResult "arbiter_simple_test" TestPayload [Text]]
 
 testTable :: Text
 testTable = "arbiter_simple_test"
@@ -48,14 +51,14 @@ failingInsert secret =
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createSharedPool connStr)
-  sharedEnv <- runIO (createSimpleEnvWithPool SimpleOpsTestRegistry sharedPool testSchema)
+  sharedEnv <- runIO (createSimpleEnvWithPool SimpleOpsTestRegistry sharedPool)
   around (\action -> withResource sharedPool (cleanupData testSchema testTable) >> action sharedEnv) $ do
     operationsSpec @TestPayload TestMessage pure runSimpleDb
 
     it "refuses a key without reading the window table for IgnoreDuplicate and ReplaceDuplicate" $ \env -> do
       let keyed dedup label = setDedupKey (Just (dedup "plain-key")) (defaultJob (TestMessage label))
           rename from to = "ALTER TABLE " <> from <> " RENAME TO " <> to
-          inTx conn = inTransaction SimpleOpsTestRegistry conn testSchema
+          inTx conn = inTransaction SimpleOpsTestRegistry conn
       Inserted holder <- runSimpleDb env $ HL.insertJob (keyed IgnoreDuplicate "holder")
       void (runSimpleDb env (HL.claimNextVisibleJobs TestPayload 1 60) :: IO [JobRead TestPayload])
       results <- withResource sharedPool $ \conn -> PG.withTransaction conn $ do
@@ -81,7 +84,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         withResource sharedPool $ \conn ->
           PG.withTransaction conn $ do
-            Inserted _inserted <- inTransaction SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
+            Inserted _inserted <- inTransaction SimpleOpsTestRegistry conn $ HL.insertJob job
             pure ()
 
         claimed <- runSimpleDb env (HL.claimNextVisibleJobs TestPayload 1 60)
@@ -93,7 +96,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
         result <-
           ( withResource sharedPool $ \conn ->
               PG.withTransaction conn $ do
-                Inserted _inserted <- inTransaction SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
+                Inserted _inserted <- inTransaction SimpleOpsTestRegistry conn $ HL.insertJob job
                 throwIO (userError "Intentional rollback")
           )
             `catch` \(exception :: SomeException) -> pure (show exception)
@@ -111,7 +114,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
           PG.withTransaction conn $ do
             execute_ conn "INSERT INTO test_tx_table VALUES ('test-value')"
-            Inserted _inserted <- inTransaction SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
+            Inserted _inserted <- inTransaction SimpleOpsTestRegistry conn $ HL.insertJob job
             pure ()
 
           result <- PG.query_ conn "SELECT value FROM test_tx_table" :: IO [[Text]]
@@ -129,7 +132,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
           result <-
             ( PG.withTransaction conn $ do
                 execute_ conn "INSERT INTO test_rollback_table VALUES ('should-rollback')"
-                Inserted _inserted <- inTransaction SimpleOpsTestRegistry conn testSchema $ HL.insertJob job
+                Inserted _inserted <- inTransaction SimpleOpsTestRegistry conn $ HL.insertJob job
                 throwIO (userError "Force rollback")
             )
               `catch` \(exception :: SomeException) -> pure (show exception)
@@ -147,7 +150,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
         withConn connStr $ \connA -> withConn connStr $ \connB -> do
           _ <- PG.execute_ connA "BEGIN"
           Inserted _ <-
-            inTransaction SimpleOpsTestRegistry connA testSchema
+            inTransaction SimpleOpsTestRegistry connA
               $ HL.insertJob
               $ setGroupKey (Just "g1")
               $ defaultJob (TestMessage "JobA")
@@ -156,7 +159,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
           asyncB <- async $ do
             _ <- PG.execute_ connB "BEGIN"
             Inserted job <-
-              inTransaction SimpleOpsTestRegistry connB testSchema
+              inTransaction SimpleOpsTestRegistry connB
                 $ HL.insertJob
                 $ setGroupKey (Just "g1")
                 $ defaultJob (TestMessage "JobB")

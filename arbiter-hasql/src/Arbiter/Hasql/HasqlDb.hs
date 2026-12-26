@@ -1,6 +1,7 @@
 {-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE UndecidableInstances #-}
 
 -- | The hasql database monad with a built-in 'MonadArbiter' instance:
 --
@@ -64,17 +65,17 @@ import Arbiter.Core.Backend
   , withConn
   )
 import Arbiter.Core.Backend qualified as Backend
-import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.PoolConfig (PoolConfig)
 import Arbiter.Core.PoolConfig qualified as PC
-import Arbiter.Core.QueueRegistry (JobPayloadRegistry)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistrySchema)
 import Control.Exception (Exception, throwIO)
 import Control.Monad.Catch (MonadCatch, MonadMask, MonadThrow)
 import Control.Monad.IO.Class (MonadIO)
 import Control.Monad.Reader (MonadReader, asks)
 import Control.Monad.Trans.Class (MonadTrans (..))
 import Data.Pool (Pool)
+import GHC.TypeLits (KnownSymbol)
 import Hasql.Connection qualified as Hasql
 import UnliftIO (MonadUnliftIO)
 
@@ -136,10 +137,9 @@ newtype HasqlDb (registry :: JobPayloadRegistry) m a = HasqlDb
 instance MonadTrans (HasqlDb registry) where
   lift = HasqlDb . Db . lift
 
-instance (MonadUnliftIO m) => MonadArbiter (HasqlDb registry m) where
+instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m) => MonadArbiter (HasqlDb registry m) where
   type RegistryOf (HasqlDb registry m) = registry
   type Handler (HasqlDb registry m) job result = Hasql.Connection -> job -> HasqlDb registry m result
-  getSchema = asks schema
   executeQuery = hasqlExecuteQuery
   executeQueryPrepared query = asks (preparedStatements . driverConfig) >>= (`hasqlExecuteQueryPrepared` query)
   executeStatement = hasqlExecuteStatement
@@ -164,7 +164,7 @@ runHasqlDb env = runDb env . unHasqlDb
 -- import Arbiter.Hasql qualified as ArbH
 --
 -- _ <- Hasql.use conn (Session.script \"BEGIN\")
--- ArbH.inTransaction MyRegistry conn \"arbiter\" $ do
+-- ArbH.inTransaction MyRegistry conn $ do
 --   Arb.insertJob (Arb.defaultJob myPayload)
 -- _ <- Hasql.use conn (Session.script \"COMMIT\")
 -- @
@@ -173,7 +173,6 @@ inTransaction
   ->forall m a
    . Hasql.Connection
   -- ^ Connection with an open transaction
-  -> SchemaName
   -> HasqlDb registry m a
   -> m a
 inTransaction registry = inTransactionWith registry id
@@ -186,11 +185,10 @@ inTransactionWith
   -- ^ Settings adjustment
   -> Hasql.Connection
   -- ^ Connection with an open transaction
-  -> SchemaName
   -> HasqlDb registry m a
   -> m a
-inTransactionWith _registry adjust conn schemaName =
-  runDb (adjust (Backend.pinnedEnv hasqlDriver conn schemaName)) . unHasqlDb
+inTransactionWith _registry adjust conn =
+  runDb (adjust (Backend.pinnedEnv hasqlDriver conn)) . unHasqlDb
 
 -- | Create a 'HasqlEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Run worker pools
 -- with 'withHasqlDb' and @Arbiter.Worker.runWorkerPoolsIn@, which size the pool.
@@ -202,9 +200,8 @@ createHasqlEnv
    . (MonadIO m)
   => HasqlConnect
   -- ^ Connection settings
-  -> SchemaName
   -> m (HasqlEnv registry)
-createHasqlEnv registry connect schemaName = createHasqlEnvWithConfig registry connect schemaName PC.defaultPoolConfig
+createHasqlEnv registry connect = createHasqlEnvWithConfig registry connect PC.defaultPoolConfig
 
 -- | Create a 'HasqlEnv' with custom pool settings. While anything listens, the listener holds
 -- one pool slot.
@@ -215,7 +212,7 @@ createHasqlEnv registry connect schemaName = createHasqlEnvWithConfig registry c
 --       , poolIdleTimeout = 120
 --       , poolStripes = Just 4
 --       }
--- env <- createHasqlEnvWithConfig MyRegistry (toHasqlConnect Ffi.adapter connStr) "arbiter" config
+-- env <- createHasqlEnvWithConfig MyRegistry (toHasqlConnect Ffi.adapter connStr) config
 -- @
 createHasqlEnvWithConfig
   :: forall registry
@@ -223,12 +220,11 @@ createHasqlEnvWithConfig
    . (MonadIO m)
   => HasqlConnect
   -- ^ Connection settings
-  -> SchemaName
   -> PoolConfig
   -- ^ Pool configuration
   -> m (HasqlEnv registry)
-createHasqlEnvWithConfig _registry connect schemaName config =
-  connectSettings connect <$> createEnvWithConfig hasqlDriver (acquireOrThrow connect) Hasql.release schemaName config
+createHasqlEnvWithConfig _registry connect config =
+  connectSettings connect <$> createEnvWithConfig hasqlDriver (acquireOrThrow connect) Hasql.release config
 
 -- | Give the env a dedicated LISTEN connection that takes no pool slot.
 useDedicatedListener :: (MonadIO m) => HasqlConnect -> HasqlEnv registry -> m (HasqlEnv registry)
@@ -249,17 +245,15 @@ withHasqlDb
    . (MonadUnliftIO m)
   => HasqlConnect
   -- ^ Connection settings
-  -> SchemaName
   -> PoolConfig
   -- ^ Pool configuration
   -> ((forall a. HasqlDb registry m a -> m a) -> m b)
   -> m b
-withHasqlDb _registry connect schemaName config use =
+withHasqlDb _registry connect config use =
   Backend.withEnvWithConfig
     hasqlDriver
     (acquireOrThrow connect)
     Hasql.release
-    schemaName
     config
     (\env -> use (runHasqlDb (connectSettings connect env)))
 
@@ -272,7 +266,6 @@ createHasqlEnvWithPool
    . (MonadIO m)
   => Pool Hasql.Connection
   -- ^ Caller's connection pool
-  -> SchemaName
   -> m (HasqlEnv registry)
 createHasqlEnvWithPool _registry = createEnvWithPool hasqlDriver
 

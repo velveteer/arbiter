@@ -132,12 +132,14 @@ demoApp mDevDir config =
 
 -- | Demo registry with multiple queues
 type DemoRegistry =
-  '[ Arb.Queue "demo_queue" DemoPayload
-   , Arb.Queue "email_queue" EmailPayload
-   , Arb.Queue "notifications" NotificationPayload
-   , Arb.Queue "bulk_queue" BulkPayload
-   , Arb.QueueWithResult "pipeline" PipelinePayload [Text]
-   ]
+  Arb.Registry
+    "arbiter_demo"
+    '[ Arb.Queue "demo_queue" DemoPayload
+     , Arb.Queue "email_queue" EmailPayload
+     , Arb.Queue "notifications" NotificationPayload
+     , Arb.Queue "bulk_queue" BulkPayload
+     , Arb.QueueWithResult "pipeline" PipelinePayload [Text]
+     ]
 
 -- | Email recipient tiers, each rate-limited separately.
 data EmailTier = Internal | External | System
@@ -204,27 +206,26 @@ runDemo tel = do
   connStr <-
     maybe "host=localhost port=5432 user=postgres password=master dbname=postgres" BS.pack
       <$> lookupEnv "DATABASE_URL"
-  schemaStr <- fromMaybe "arbiter_demo" <$> lookupEnv "SCHEMA"
   port <- envOr "PORT" defaultPort
-  let schema = T.pack schemaStr
   putStrLn "Resetting schema..."
   let connect = ArbH.toHasqlConnect Ffi.adapter connStr
   bracket (ArbH.acquireConnect connect >>= either die pure) Hasql.release $ \conn ->
-    runSQL conn (TE.encodeUtf8 ("DROP SCHEMA IF EXISTS " <> quoteIdentifier schema <> " CASCADE"))
+    runSQL
+      conn
+      (TE.encodeUtf8 ("DROP SCHEMA IF EXISTS " <> quoteIdentifier (Arb.registrySchema DemoRegistry) <> " CASCADE"))
 
   putStrLn "Running migrations..."
   migrationResult <-
     Mig.runMigrationsForRegistry
       DemoRegistry
       connStr
-      schema
       Mig.defaultMigrationConfig {Mig.enableEventStreaming = True}
   case migrationResult of
     Mig.MigrationSuccess -> putStrLn "Migrations complete"
     Mig.MigrationError err -> die $ "Migration failed: " <> err
 
   -- Producer env for seeding and the background load generator.
-  producerEnv <- ArbH.createHasqlEnv DemoRegistry connect schema
+  producerEnv <- ArbH.createHasqlEnv DemoRegistry connect
 
   putStrLn "Seeding demo data..."
   seedDemoData producerEnv
@@ -301,7 +302,7 @@ runDemo tel = do
 
   putStrLn $ "Telemetry: " <> T.unpack (Otel.telemetrySummary tel)
   race_
-    (Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb DemoRegistry connect schema) workers)
+    (Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb DemoRegistry connect) workers)
     (runSettings (setPort port defaultSettings) app)
 
 -- ---------------------------------------------------------------------------

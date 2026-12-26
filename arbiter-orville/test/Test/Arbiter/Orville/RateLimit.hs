@@ -1,7 +1,6 @@
-{-# LANGUAGE OverloadedStrings #-}
-
 module Test.Arbiter.Orville.RateLimit (spec) where
 
+import Arbiter.Core.QueueRegistry (registrySchema)
 import Arbiter.Test.RateLimit (RLReg, rateLimitSpec, rateLimitTable, setupRateLimitPolicy)
 import Arbiter.Test.Setup (setupOnce, sharedPoolSize)
 import Data.ByteString (ByteString)
@@ -10,12 +9,14 @@ import Test.Hspec
 
 import Test.Arbiter.Orville.TestHelpers (cleanupOrvilleTest, createOrvilleTestEnv, runOrvilleTest)
 
+type LimitRegistry = RLReg "arbiter_orville_ratelimit_test"
+
 testSchema :: Text
-testSchema = "arbiter_orville_ratelimit_test"
+testSchema = registrySchema LimitRegistry
 
 spec :: ByteString -> Spec
 spec connStr =
   beforeAll (setupOnce connStr testSchema rateLimitTable False >> setupRateLimitPolicy connStr testSchema) $ do
-    env <- runIO (createOrvilleTestEnv @RLReg connStr testSchema rateLimitTable sharedPoolSize)
+    env <- runIO (createOrvilleTestEnv @LimitRegistry connStr rateLimitTable sharedPoolSize)
     before (cleanupOrvilleTest env >> pure env) $
-      rateLimitSpec (runOrvilleTest @RLReg)
+      rateLimitSpec (runOrvilleTest @LimitRegistry)

@@ -41,7 +41,8 @@ import Arbiter.Core.Listen (Notification (..), withChannels)
 import Arbiter.Core.MonadArbiter (HasRegistry, MonadArbiter, RegistryOf, getListener, getSchema, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry
-  ( JobPayloadRegistry
+  ( QueueSpec
+  , RegistryQueues
   , RegistryTables
   , SpecName
   , SpecPayload
@@ -1594,9 +1595,9 @@ sharedServer config =
     :<|> healthServer config
 
 -- | Builds a registry's per-queue server implementations. @registry@ is the whole
--- registry. @reg@ is the part still to build. Each result type needs @FromJSON@ and an
+-- registry. @reg@ has the queues still to build. Each result type needs @FromJSON@ and an
 -- 'EncodeJobResult' instance. Each payload type needs 'QueuePayload'.
-class BuildServer registry (reg :: JobPayloadRegistry) where
+class BuildServer registry (reg :: [QueueSpec]) where
   -- | The server for the queues in @reg@, then the shared routes.
   buildServer :: (HasRegistry m registry) => ArbiterServerConfig m -> ServerT (RegistryToAPI reg) Handler
 
@@ -1623,15 +1624,15 @@ instance
 
 -- | A backend @m@ that serves the full API for @registry@.
 type ServesRegistry registry m =
-  (BuildServer registry registry, HasRegistry m registry, HasServer (ArbiterAPI registry) '[])
+  (BuildServer registry (RegistryQueues registry), HasRegistry m registry, HasServer (ArbiterAPI registry) '[])
 
 -- | Complete Arbiter server at @\/api\/...@.
 arbiterServer
   :: forall registry m
-   . (BuildServer registry registry, HasRegistry m registry)
+   . (BuildServer registry (RegistryQueues registry), HasRegistry m registry)
   => ArbiterServerConfig m
   -> ServerT (ArbiterAPI registry) Handler
-arbiterServer = buildServer @registry @registry
+arbiterServer = buildServer @registry @(RegistryQueues registry)
 
 -- | Hoisted server for integration into a route tree using a custom monad.
 arbiterServerHoisted

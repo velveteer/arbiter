@@ -27,7 +27,7 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.MonadArbiter (executeStatement)
 import Arbiter.Core.QueuePayload (QueuePayload)
-import Arbiter.Core.QueueRegistry (QueueWithResult)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult, registrySchema)
 import Arbiter.Core.Sql.Query (raw)
 import Arbiter.Test.Setup (cleanupData, setupOnce, withConn)
 import Arbiter.Worker.Config
@@ -83,12 +83,15 @@ data Task
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, QueuePayload, ToJSON)
 
-type TaskRegistry = '[QueueWithResult "testing_tasks" Task Text]
+type TaskRegistry =
+  Registry
+    "arbiter_testing_test"
+    '[QueueWithResult "testing_tasks" Task Text]
 
 type TaskDb = SimpleDb TaskRegistry IO
 
 testSchema :: Text
-testSchema = "arbiter_testing_test"
+testSchema = registrySchema TaskRegistry
 
 taskTable :: Text
 taskTable = "testing_tasks"
@@ -358,7 +361,7 @@ spec connStr =
     withTasks :: TaskDb a -> IO a
     withTasks body = do
       withConn connStr (cleanupData testSchema taskTable)
-      bracket (createSimpleEnv TaskRegistry connStr testSchema) destroySimpleEnv (`runSimpleDb` body)
+      bracket (createSimpleEnv TaskRegistry connStr) destroySimpleEnv (`runSimpleDb` body)
 
     drain = do
       config <- workerConfig 1 runTask

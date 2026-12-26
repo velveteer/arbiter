@@ -23,7 +23,7 @@ import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.QueuePayload (QueuePayload)
-import Arbiter.Core.QueueRegistry (Queue, QueueWithResult)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueWithResult, registrySchema)
 import Arbiter.Test.Poll (waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup (addQueueTable, cleanupData, setupOnce, withConn)
 import Arbiter.Worker (mergedChildResults)
@@ -60,12 +60,14 @@ newtype PlainResultPayload = PlainResultTask Text
   deriving anyclass (FromJSON, QueuePayload, ToJSON)
 
 type PlainRegistry =
-  '[ Queue "plain_noresult" NoResultPayload
-   , QueueWithResult "plain_result" PlainResultPayload [Text]
-   ]
+  Registry
+    "arbiter_plain_result_test"
+    '[ Queue "plain_noresult" NoResultPayload
+     , QueueWithResult "plain_result" PlainResultPayload [Text]
+     ]
 
 testSchema :: Text
-testSchema = "arbiter_plain_result_test"
+testSchema = registrySchema PlainRegistry
 
 noResultTable :: Text
 noResultTable = "plain_noresult"
@@ -204,4 +206,4 @@ spec connStr =
             waitUntil 15_000 $ isJust <$> readIORef mergedRef
           readIORef mergedRef >>= (`shouldBe` Just ["from-acc-b"])
   where
-    withEnv = bracket (createSimpleEnv PlainRegistry connStr testSchema) destroySimpleEnv
+    withEnv = bracket (createSimpleEnv PlainRegistry connStr) destroySimpleEnv

@@ -1,5 +1,6 @@
 {-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE UndecidableInstances #-}
 
 -- | The postgresql-simple database monad with a built-in 'MonadArbiter' instance:
 --
@@ -47,11 +48,10 @@ import Arbiter.Core.Backend
   , withConn
   )
 import Arbiter.Core.Backend qualified as Backend
-import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.PoolConfig (PoolConfig)
 import Arbiter.Core.PoolConfig qualified as PC
-import Arbiter.Core.QueueRegistry (JobPayloadRegistry)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistrySchema)
 import Arbiter.LibPQ (libPQListenConn, withLibPQListenConn)
 import Control.Monad.Catch (MonadCatch, MonadMask, MonadThrow)
 import Control.Monad.IO.Class (MonadIO)
@@ -61,6 +61,7 @@ import Data.ByteString (ByteString)
 import Data.Pool (Pool)
 import Database.PostgreSQL.Simple (Connection, close, connectPostgreSQL)
 import Database.PostgreSQL.Simple.Internal (withConnection)
+import GHC.TypeLits (KnownSymbol)
 import UnliftIO (MonadUnliftIO)
 
 import Arbiter.Simple.MonadArbiter
@@ -97,10 +98,9 @@ newtype SimpleDb (registry :: JobPayloadRegistry) m a = SimpleDb
 instance MonadTrans (SimpleDb registry) where
   lift = SimpleDb . Db . lift
 
-instance (MonadUnliftIO m) => MonadArbiter (SimpleDb registry m) where
+instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m) => MonadArbiter (SimpleDb registry m) where
   type RegistryOf (SimpleDb registry m) = registry
   type Handler (SimpleDb registry m) job result = Connection -> job -> SimpleDb registry m result
-  getSchema = asks schema
   executeQuery = simpleExecuteQuery
   executeStatement = simpleExecuteStatement
   withDbTransaction = simpleWithDbTransaction
@@ -125,7 +125,7 @@ runSimpleDb env = runDb env . unSimpleDb
 --
 -- PG.withTransaction conn $ do
 --   PG.execute conn \"INSERT INTO orders ...\" params
---   ArbS.inTransaction MyRegistry conn \"arbiter\" $
+--   ArbS.inTransaction MyRegistry conn $
 --     Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 -- @
 inTransaction
@@ -133,10 +133,9 @@ inTransaction
   ->forall m a
    . Connection
   -- ^ Connection with an open transaction
-  -> SchemaName
   -> SimpleDb registry m a
   -> m a
-inTransaction _registry conn schemaName = Backend.inTransaction simpleDriver conn schemaName . unSimpleDb
+inTransaction _registry conn = Backend.inTransaction simpleDriver conn . unSimpleDb
 
 -- | Create a 'SimpleEnv' with 'Arbiter.Core.PoolConfig.defaultPoolConfig'. Run worker pools
 -- with 'withSimpleDb' and @Arbiter.Worker.runWorkerPoolsIn@, which size the pool.
@@ -148,10 +147,9 @@ createSimpleEnv
    . (MonadIO m)
   => ByteString
   -- ^ PostgreSQL connection string
-  -> SchemaName
   -> m (SimpleEnv registry)
-createSimpleEnv registry connStr schemaName =
-  createSimpleEnvWithConfig registry connStr schemaName PC.defaultPoolConfig
+createSimpleEnv registry connStr =
+  createSimpleEnvWithConfig registry connStr PC.defaultPoolConfig
 
 -- | Create a 'SimpleEnv' with custom pool settings. While anything listens, the listener holds
 -- one pool slot.
@@ -162,7 +160,7 @@ createSimpleEnv registry connStr schemaName =
 --       , poolIdleTimeout = 120
 --       , poolStripes = Just 4
 --       }
--- env <- createSimpleEnvWithConfig MyRegistry "host=localhost dbname=mydb" "arbiter" config
+-- env <- createSimpleEnvWithConfig MyRegistry "host=localhost dbname=mydb" config
 -- @
 createSimpleEnvWithConfig
   :: forall registry
@@ -170,7 +168,6 @@ createSimpleEnvWithConfig
    . (MonadIO m)
   => ByteString
   -- ^ PostgreSQL connection string
-  -> SchemaName
   -> PoolConfig
   -- ^ Pool configuration
   -> m (SimpleEnv registry)
@@ -181,7 +178,7 @@ createSimpleEnvWithConfig _registry connStr = createEnvWithConfig simpleDriver (
 -- slot.
 --
 -- @
--- ArbS.withSimpleDb MyRegistry connStr \"arbiter\" Arb.defaultPoolConfig $ \\runDb ->
+-- ArbS.withSimpleDb MyRegistry connStr Arb.defaultPoolConfig $ \\runDb ->
 --   runDb $ void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 withSimpleDb
@@ -190,17 +187,15 @@ withSimpleDb
    . (MonadUnliftIO m)
   => ByteString
   -- ^ PostgreSQL connection string
-  -> SchemaName
   -> PoolConfig
   -- ^ Pool configuration
   -> ((forall a. SimpleDb registry m a -> m a) -> m b)
   -> m b
-withSimpleDb _registry connStr schemaName config use =
+withSimpleDb _registry connStr config use =
   Backend.withEnvWithConfig
     simpleDriver
     (connectPostgreSQL connStr)
     close
-    schemaName
     config
     (\env -> use (runSimpleDb env))
 
@@ -213,7 +208,6 @@ createSimpleEnvWithPool
    . (MonadIO m)
   => Pool Connection
   -- ^ Caller's connection pool
-  -> SchemaName
   -> m (SimpleEnv registry)
 createSimpleEnvWithPool _registry = createEnvWithPool simpleDriver
 

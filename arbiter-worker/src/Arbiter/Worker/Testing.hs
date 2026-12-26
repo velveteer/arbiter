@@ -32,7 +32,7 @@ import Arbiter.Core.Job.Types
   , primaryKey
   )
 import Arbiter.Core.JobResult (EncodeJobResult)
-import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf)
+import Arbiter.Core.MonadArbiter (ResultOf, getSchema)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Trace (consumeSpanFor, toConsumeShape)
 import Control.Monad (unless)

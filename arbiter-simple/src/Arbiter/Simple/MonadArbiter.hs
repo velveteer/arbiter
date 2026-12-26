@@ -14,7 +14,6 @@
 -- instance Arb.MonadArbiter MyApp where
 --   type RegistryOf MyApp = MyRegistry
 --   type Handler MyApp job result = Connection -> job -> MyApp result
---   getSchema                = asks appSchema
 --   executeQuery             = ArbS.simpleExecuteQuery
 --   executeStatement         = ArbS.simpleExecuteStatement
 --   withDbTransaction        = ArbS.simpleWithDbTransaction

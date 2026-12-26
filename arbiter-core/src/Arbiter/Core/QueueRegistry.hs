@@ -11,11 +11,13 @@
 -- registry. 'AllQueuesUnique' checks the registry up front.
 module Arbiter.Core.QueueRegistry
   ( -- * Registry type
-    JobPayloadRegistry
+    JobPayloadRegistry (..)
   , QueueSpec (..)
   , Queue
 
     -- * Registry lookups
+  , RegistrySchema
+  , RegistryQueues
   , TableForPayload
   , ResultFor
   , SpecForPayload
@@ -29,6 +31,7 @@ module Arbiter.Core.QueueRegistry
 
     -- * Runtime utilities
   , RegistryTables
+  , registrySchema
   , registryTableNames
   , registryPayloads
   , registryQueueKinds
@@ -50,17 +53,26 @@ type data QueueSpec = QueueWithResult Symbol Type Type
 -- needs @import Arbiter.Core hiding (Queue)@ or a qualified import.
 type Queue (table :: Symbol) (payload :: Type) = QueueWithResult table payload ()
 
--- | A type-level registry mapping table names to payload and result types.
+-- | A type-level registry: the schema of the arbiter tables and the queues in it.
 --
 -- Example:
 --
 -- @
 -- type MyAppRegistry =
---   '[ Queue "email_jobs" EmailPayload
---    , QueueWithResult "image_jobs" ImagePayload Score
---    ]
+--   Registry "arbiter"
+--     '[ Queue "email_jobs" EmailPayload
+--      , QueueWithResult "image_jobs" ImagePayload Score
+--      ]
 -- @
-type JobPayloadRegistry = [QueueSpec]
+type data JobPayloadRegistry = Registry Symbol [QueueSpec]
+
+-- | A registry's schema name.
+type family RegistrySchema (registry :: JobPayloadRegistry) :: Symbol where
+  RegistrySchema (Registry schema _) = schema
+
+-- | A registry's queues.
+type family RegistryQueues (registry :: JobPayloadRegistry) :: [QueueSpec] where
+  RegistryQueues (Registry _ queues) = queues
 
 -- | A queue's table name.
 type family SpecName (spec :: QueueSpec) :: Symbol where
@@ -77,7 +89,7 @@ type family SpecResult (spec :: QueueSpec) :: Type where
 -- | Look up a payload type's registry entry.
 type family SpecForPayload (payload :: Type) (registry :: JobPayloadRegistry) :: QueueSpec where
   SpecForPayload payload registry =
-    Inferred (TypeError AmbiguousPayloadMsg) payload (MatchIn payload '[] registry)
+    Inferred (TypeError AmbiguousPayloadMsg) payload (MatchIn payload '[] (RegistryQueues registry))
 
 -- | @spec@ once GHC knows @payload@. While @payload@ is an unsolved type variable the
 -- equations can't be chosen, and GHC reports @err@ in place of the lookup's internals.
@@ -92,7 +104,7 @@ type Resolved (err :: Bool) (registry :: JobPayloadRegistry) = IsResolved (Resol
 -- | @'True@ once GHC knows @registry@. While @registry@ is stuck, the equations can't be
 -- chosen.
 type family ResolvedFlag (err :: Bool) (registry :: JobPayloadRegistry) :: Bool where
-  ResolvedFlag _ '[QueueWithResult "" Unresolved ()] = 'False
+  ResolvedFlag _ (Registry _ '[QueueWithResult "" Unresolved ()]) = 'False
   ResolvedFlag _ _ = 'True
 
 -- | Holds for every registry GHC knows. GHC 9.10 treats a stuck constraint family in a
@@ -112,7 +124,7 @@ type AmbiguousPayloadMsg =
 -- | Walk to the entry for @payload@. Carries the entries already passed over
 -- and compares the match with all other entries.
 type family
-  MatchIn (payload :: Type) (seen :: JobPayloadRegistry) (rest :: JobPayloadRegistry)
+  MatchIn (payload :: Type) (seen :: [QueueSpec]) (rest :: [QueueSpec])
     :: QueueSpec
   where
   MatchIn payload seen (QueueWithResult table payload result ': rest) =
@@ -120,17 +132,17 @@ type family
   MatchIn payload seen (spec ': rest) = MatchIn payload (spec ': seen) rest
   MatchIn payload _ '[] = PayloadNotRegistered payload
 
--- | Registry concatenation.
+-- | Queue list concatenation.
 type family
-  AppendSpecs (xs :: JobPayloadRegistry) (ys :: JobPayloadRegistry)
-    :: JobPayloadRegistry
+  AppendSpecs (xs :: [QueueSpec]) (ys :: [QueueSpec])
+    :: [QueueSpec]
   where
   AppendSpecs '[] ys = ys
   AppendSpecs (x ': xs) ys = x ': AppendSpecs xs ys
 
 -- | The match, unless another entry reuses its payload type or table name.
 type family
-  OnlyMatch (payload :: Type) (spec :: QueueSpec) (others :: JobPayloadRegistry)
+  OnlyMatch (payload :: Type) (spec :: QueueSpec) (others :: [QueueSpec])
     :: QueueSpec
   where
   OnlyMatch _ spec '[] = spec
@@ -163,52 +175,64 @@ type family ResultFor (payload :: Type) (registry :: JobPayloadRegistry) :: Type
   ResultFor payload registry = SpecResult (SpecForPayload payload registry)
 
 -- | Compile-time check that no two entries share a queue name or a payload type.
-type family AllQueuesUnique (registry :: JobPayloadRegistry) :: Constraint where
-  AllQueuesUnique '[] = ()
-  AllQueuesUnique (spec ': rest) =
+type AllQueuesUnique (registry :: JobPayloadRegistry) = UniqueQueues (RegistryQueues registry)
+
+type family UniqueQueues (queues :: [QueueSpec]) :: Constraint where
+  UniqueQueues '[] = ()
+  UniqueQueues (spec ': rest) =
     ( NotInTables (SpecName spec) rest
     , NotInPayloads (SpecPayload spec) rest
-    , AllQueuesUnique rest
+    , UniqueQueues rest
     )
 
--- | Check that a table name doesn't appear in the rest of the registry.
-type family NotInTables (table :: Symbol) (registry :: JobPayloadRegistry) :: Constraint where
+-- | Check that a table name doesn't appear in the other queues.
+type family NotInTables (table :: Symbol) (queues :: [QueueSpec]) :: Constraint where
   NotInTables _ '[] = ()
   NotInTables table (QueueWithResult table _ _ ': _) = TypeError (DuplicateTableMsg table)
   NotInTables table (_ ': rest) = NotInTables table rest
 
--- | Check that a payload type doesn't appear in the rest of the registry.
-type family NotInPayloads (payload :: Type) (registry :: JobPayloadRegistry) :: Constraint where
+-- | Check that a payload type doesn't appear in the other queues.
+type family NotInPayloads (payload :: Type) (queues :: [QueueSpec]) :: Constraint where
   NotInPayloads _ '[] = ()
   NotInPayloads payload (QueueWithResult _ payload _ ': _) = TypeError (DuplicatePayloadMsg payload)
   NotInPayloads payload (_ ': rest) = NotInPayloads payload rest
 
--- | A type-level registry whose queue names and payload types can be read at runtime.
-class (AllQueuesUnique registry) => RegistryTables (registry :: JobPayloadRegistry) where
+-- | A registry whose schema, queue names and payload types can be read at runtime.
+class
+  (AllQueuesUnique registry, KnownSymbol (RegistrySchema registry), QueueTables (RegistryQueues registry)) =>
+  RegistryTables (registry :: JobPayloadRegistry)
+
+instance
+  (AllQueuesUnique registry, KnownSymbol (RegistrySchema registry), QueueTables (RegistryQueues registry))
+  => RegistryTables registry
+
+class QueueTables (queues :: [QueueSpec]) where
   tableNames :: [Text]
   payloads :: (forall (payload :: Type) -> (QueuePayload payload) => a) -> [(Text, a)]
 
-instance RegistryTables '[] where
+instance QueueTables '[] where
   tableNames = []
   payloads _ = []
 
 instance
   ( KnownSymbol (SpecName spec)
-  , NotInPayloads (SpecPayload spec) rest
-  , NotInTables (SpecName spec) rest
   , QueuePayload (SpecPayload spec)
-  , RegistryTables rest
+  , QueueTables rest
   )
-  => RegistryTables (spec ': rest)
+  => QueueTables (spec ': rest)
   where
   tableNames = T.pack (symbolVal (Proxy @(SpecName spec))) : tableNames @rest
   payloads readPayload =
     (T.pack (symbolVal (Proxy @(SpecName spec))), readPayload (SpecPayload spec))
       : payloads @rest readPayload
 
+-- | The registry's schema name.
+registrySchema :: forall registry -> (KnownSymbol (RegistrySchema registry)) => Text
+registrySchema registry = T.pack (symbolVal (Proxy @(RegistrySchema registry)))
+
 -- | Every queue's table name, in registry order.
 registryTableNames :: forall registry -> (RegistryTables registry) => [Text]
-registryTableNames registry = tableNames @registry
+registryTableNames registry = tableNames @(RegistryQueues registry)
 
 -- | Each queue with a value read from its payload type, in registry order.
 registryPayloads
@@ -216,7 +240,7 @@ registryPayloads
   ->(RegistryTables registry)
   => (forall (payload :: Type) -> (QueuePayload payload) => a)
   -> [(Text, a)]
-registryPayloads registry readPayload = payloads @registry readPayload
+registryPayloads registry readPayload = payloads @(RegistryQueues registry) readPayload
 
 -- | Each queue with the labels its payload declares.
 registryQueueKinds :: forall registry -> (RegistryTables registry) => [(Text, [Text])]

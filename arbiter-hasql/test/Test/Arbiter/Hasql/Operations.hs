@@ -8,7 +8,7 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
 import Arbiter.Core.MonadArbiter (executeQuery, runHandlerWithConnection, withDbTransaction)
 import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
-import Arbiter.Core.QueueRegistry (QueueWithResult)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult, registrySchema)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Test.Fixtures (TestPayload (..))
@@ -39,9 +39,12 @@ import Arbiter.Hasql.HasqlDb
 import Test.Arbiter.Hasql.TestHelpers (createHasqlPool, testConnect)
 
 testSchema :: Text
-testSchema = "arbiter_hasql_ops_test"
+testSchema = registrySchema HasqlOpsTestRegistry
 
-type HasqlOpsTestRegistry = '[QueueWithResult "arbiter_hasql_ops_test" TestPayload [Text]]
+type HasqlOpsTestRegistry =
+  Registry
+    "arbiter_hasql_ops_test"
+    '[QueueWithResult "arbiter_hasql_ops_test" TestPayload [Text]]
 
 testTable :: Text
 testTable = "arbiter_hasql_ops_test"
@@ -57,7 +60,7 @@ failingSQL secret = [sql|SELECT @{n :: CInt8} FROM (SELECT (1 / 0)::bigint AS n 
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createHasqlPool sharedPoolSize connStr)
-  mkEnv <- runIO (createHasqlEnvWithPool HasqlOpsTestRegistry sharedPool testSchema)
+  mkEnv <- runIO (createHasqlEnvWithPool HasqlOpsTestRegistry sharedPool)
   around (\action -> cleanupOnce connStr testSchema testTable >> action mkEnv) $ do
     operationsSpec @TestPayload TestMessage pure runHasqlDb
 
@@ -84,7 +87,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         withResource sharedPool $ \conn -> do
           Compat.runSQL conn "BEGIN"
-          inTransaction HasqlOpsTestRegistry conn testSchema (void (HL.insertJob job))
+          inTransaction HasqlOpsTestRegistry conn (void (HL.insertJob job))
           Compat.runSQL conn "COMMIT"
 
         claimed <- runHasqlDb env (HL.claimNextVisibleJobs TestPayload 1 60)
@@ -93,7 +96,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
       it "prepares no statement when the config disables prepared statements" $ \_ -> do
         bracket (Compat.acquireConnect (testConnect connStr) >>= either fail pure) Hasql.release $ \conn -> do
           Compat.runSQL conn "BEGIN"
-          prepared <- inTransactionWith HasqlOpsTestRegistry (setPreparedStatements False) conn testSchema $ do
+          prepared <- inTransactionWith HasqlOpsTestRegistry (setPreparedStatements False) conn $ do
             _ <- HL.claimNextVisibleJobs TestPayload 1 60 :: HasqlOpsDb [JobRead TestPayload]
             executeQuery preparedCountSQL
           Compat.runSQL conn "ROLLBACK"
@@ -101,7 +104,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
       it "prepares no statement in withHasqlDb when the connect settings disable them" $ \_ -> do
         let connect = withoutPreparedStatements (testConnect connStr)
-        prepared <- withHasqlDb HasqlOpsTestRegistry connect testSchema defaultPoolConfig {poolSize = 1} $ \run ->
+        prepared <- withHasqlDb HasqlOpsTestRegistry connect defaultPoolConfig {poolSize = 1} $ \run ->
           run . withDbTransaction $ do
             _ <- HL.claimNextVisibleJobs TestPayload 1 60 :: HasqlOpsDb [JobRead TestPayload]
             executeQuery preparedCountSQL
@@ -112,7 +115,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         withResource sharedPool $ \conn -> do
           Compat.runSQL conn "BEGIN"
-          inTransaction HasqlOpsTestRegistry conn testSchema (void (HL.insertJob job))
+          inTransaction HasqlOpsTestRegistry conn (void (HL.insertJob job))
           Compat.runSQL conn "ROLLBACK"
 
         claimed <- runHasqlDb env (HL.claimNextVisibleJobs TestPayload 1 60)

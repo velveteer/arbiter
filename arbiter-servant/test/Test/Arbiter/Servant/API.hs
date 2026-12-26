@@ -49,7 +49,7 @@ import Arbiter.Core.Job.Types
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueuePayload (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (QueueSpec (QueueWithResult))
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueSpec (QueueWithResult), registrySchema)
 import Arbiter.Core.Queues qualified as Q
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTable)
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView (rateLimitKey))
@@ -210,15 +210,11 @@ jsonMatch expected = ResponseMatcher 200 [] (MatchBody matcher)
       Nothing -> Just "Response body is not valid JSON"
 
 testSchema :: Text
-testSchema = "arbiter_servant_test"
+testSchema = registrySchema ServantTestRegistry
 
 -- | A schema of its own. Its maintenance gates are separate from the other tests.
 pacedSchema :: Text
-pacedSchema = "arbiter_servant_paced_test"
-
--- | A schema nothing created. Every maintenance operation raises in it.
-missingSchema :: Text
-missingSchema = "arbiter_servant_missing"
+pacedSchema = registrySchema PacedRegistry
 
 data ServantTestPayload
   = TestMessage Text
@@ -229,7 +225,14 @@ data ServantTestPayload
 instance QueuePayload ServantTestPayload where
   jobKinds = constructorKinds
 
-type ServantTestRegistry = '[QueueWithResult "arbiter_servant_test" ServantTestPayload [Text]]
+type ServantQueues = '[QueueWithResult "arbiter_servant_test" ServantTestPayload [Text]]
+
+type ServantTestRegistry = Registry "arbiter_servant_test" ServantQueues
+
+-- | A schema nothing created. Every maintenance operation raises in it.
+type MissingRegistry = Registry "arbiter_servant_missing" ServantQueues
+
+type PacedRegistry = RLReg "arbiter_servant_paced_test"
 
 testTable :: Text
 testTable = "arbiter_servant_test"
@@ -244,7 +247,7 @@ spec :: ByteString -> Spec
 spec connStr = do
   runIO (setupOnce connStr testSchema testTable False)
   sharedPool <- runIO (createSharedPool connStr)
-  mkEnv <- runIO (createSimpleEnvWithPool ServantTestRegistry sharedPool testSchema)
+  mkEnv <- runIO (createSimpleEnvWithPool ServantTestRegistry sharedPool)
   serverConfig <- runIO (createArbiterServer (runSimpleDb mkEnv))
   let app = arbiterApp @ServantTestRegistry serverConfig
 
@@ -2246,11 +2249,11 @@ spec connStr = do
     (pacedEnv, pacedConfig) <- runIO $ do
       setupOnce connStr pacedSchema rateLimitTable False
       setupRateLimitPolicy connStr pacedSchema
-      pacedEnv <- createSimpleEnvWithPool RLReg sharedPool pacedSchema
+      pacedEnv <- createSimpleEnvWithPool PacedRegistry sharedPool
       (,) pacedEnv <$> createArbiterServer (runSimpleDb pacedEnv)
     let pacedCleanup = withResource sharedPool $ cleanupData pacedSchema rateLimitTable
 
-    with (pacedCleanup >> pure (arbiterApp @RLReg pacedConfig)) $
+    with (pacedCleanup >> pure (arbiterApp @PacedRegistry pacedConfig)) $
       it "POST /maintenance holds the sparse operations to their own cadence" $ do
         firstResp <- post "/api/maintenance" ""
         secondResp <- post "/api/maintenance" ""
@@ -2263,7 +2266,7 @@ spec connStr = do
           Map.member "prune-rate-limit-buckets" (maintenanceOps secondPass) `shouldBe` False
           Map.member "sweep-stale-workers" (maintenanceOps secondPass) `shouldBe` True
 
-    with (pacedCleanup >> pure (arbiterApp @RLReg pacedConfig)) $ do
+    with (pacedCleanup >> pure (arbiterApp @PacedRegistry pacedConfig)) $ do
       let grant key amount =
             postJson
               (TE.encodeUtf8 ("/api/rate-limits/rl/buckets/" <> key <> "/tokens"))
@@ -2334,9 +2337,9 @@ spec connStr = do
         post "/api/concurrency/prune" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 0}|]
 
     missingConfig <- runIO $ do
-      missingEnv <- createSimpleEnvWithPool ServantTestRegistry sharedPool missingSchema
+      missingEnv <- createSimpleEnvWithPool MissingRegistry sharedPool
       createArbiterServer (runSimpleDb missingEnv)
-    with (pure (arbiterApp @ServantTestRegistry missingConfig)) $
+    with (pure (arbiterApp @MissingRegistry missingConfig)) $
       it "POST /maintenance names the operations that raised" $ do
         resp <- post "/api/maintenance" ""
         liftIO $ do

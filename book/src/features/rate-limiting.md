@@ -31,7 +31,7 @@ daily = RateLimitPolicy {policyPrefix = "daily", policyMax = 1000, policyRefill 
 void $ resetRateLimitBuckets daily
 
 -- Buckets survive a crash (unlogged by default, slower when durable)
-Mig.runMigrationsForRegistryOrThrow AppRegistry connStr "arbiter"
+Mig.runMigrationsForRegistryOrThrow AppRegistry connStr
   Mig.defaultMigrationConfig {Mig.rateLimitDurability = Mig.Durable}
 ```
 

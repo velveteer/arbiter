@@ -10,7 +10,7 @@ module Test.Arbiter.Simple.TypeErrors (spec) where
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (JobId (..), defaultJob)
 import Arbiter.Core.QueuePayload (QueuePayload, kindOf)
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)
 import Control.Exception (TypeError (..), evaluate, try)
 import Control.Monad (void)
 import Data.Aeson (FromJSON, ToJSON)
@@ -33,16 +33,25 @@ newtype SmsPayload = SendSms Text
 -- | A payload with no 'QueuePayload' instance.
 newtype BarePayload = BarePayload Text
 
-type Registry = '[Queue "type_errors_email" EmailPayload]
+type EmailRegistry =
+  Registry
+    "arbiter_type_errors"
+    '[Queue "type_errors_email" EmailPayload]
 
-type DuplicatePayload = '[Queue "type_errors_a" EmailPayload, Queue "type_errors_b" EmailPayload]
+type DuplicatePayload =
+  Registry
+    "arbiter_type_errors"
+    '[Queue "type_errors_a" EmailPayload, Queue "type_errors_b" EmailPayload]
 
-type DuplicateTable = '[Queue "type_errors_same" EmailPayload, Queue "type_errors_same" SmsPayload]
+type DuplicateTable =
+  Registry
+    "arbiter_type_errors"
+    '[Queue "type_errors_same" EmailPayload, Queue "type_errors_same" SmsPayload]
 
 spec :: ByteString -> Spec
 spec connStr = describe "registry mistakes" $ do
   it "names a payload type missing from the registry" $
-    inRegistry Registry (void (HL.insertJob (defaultJob (SendSms "hi"))))
+    inRegistry EmailRegistry (void (HL.insertJob (defaultJob (SendSms "hi"))))
       `failsWith` "Payload type SmsPayload not found in registry"
 
   it "names a payload type registered twice" $
@@ -58,7 +67,7 @@ spec connStr = describe "registry mistakes" $ do
       `failsWith` "QueuePayload BarePayload"
 
   it "asks for the payload type a call can't infer" $
-    inRegistry Registry (void (HL.cancelJob (JobId 5)))
+    inRegistry EmailRegistry (void (HL.cancelJob (JobId 5)))
       `failsWith` "Name its payload type with a type application"
 
   it "names a monad that can't run arbiter operations" $
@@ -67,7 +76,7 @@ spec connStr = describe "registry mistakes" $ do
   where
     inRegistry :: forall registry -> SimpleDb registry IO () -> IO ()
     inRegistry registry action =
-      bracket (createSimpleEnv registry connStr "arbiter_type_errors") destroySimpleEnv (`runSimpleDb` action)
+      bracket (createSimpleEnv registry connStr) destroySimpleEnv (`runSimpleDb` action)
 
 failsWith :: IO () -> String -> Expectation
 failsWith action expected = do

@@ -21,7 +21,7 @@ import GHC.TypeLits (ErrorMessage (..), KnownSymbol, TypeError, symbolVal)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types (JobRead, QueuePayload)
 import Arbiter.Core.Job.Types qualified as Job
-import Arbiter.Core.MonadArbiter (MonadArbiter (..))
+import Arbiter.Core.MonadArbiter (MonadArbiter (..), getSchema)
 import Arbiter.Core.QueueRegistry (RegistryTables, Resolved, TableForPayload, registryTableNames)
 
 -- | Constraints for queue operations (requires table name lookup from registry).

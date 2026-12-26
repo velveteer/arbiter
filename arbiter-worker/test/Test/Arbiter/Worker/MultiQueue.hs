@@ -7,7 +7,7 @@ module Test.Arbiter.Worker.MultiQueue (spec) where
 import Arbiter.Core.Job.Kind (constructorKinds)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.QueuePayload (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)
 import Control.Concurrent (threadDelay)
 import Control.Exception (Exception, bracket_)
 import Control.Monad (filterM)
@@ -60,7 +60,10 @@ newtype PeerPayload = PeerTask Text
 instance QueuePayload PeerPayload where
   jobKinds = constructorKinds
 
-type FailingRegistry = '[Queue "failing_queue" TaskPayload, Queue "peer_queue" PeerPayload]
+type FailingRegistry =
+  Registry
+    "arbiter"
+    '[Queue "failing_queue" TaskPayload, Queue "peer_queue" PeerPayload]
 
 -- | The registry's pools as a record.
 data FailingWorkers = FailingWorkers
@@ -74,13 +77,12 @@ instance MonadArbiter FailingDb where
   type RegistryOf FailingDb = FailingRegistry
   type Handler FailingDb job result = job -> FailingDb result
 
-  getSchema = throwIO PoolFailure
   executeQuery _ = throwIO PoolFailure
   executeQueryPrepared _ = throwIO PoolFailure
   executeStatement _ = throwIO PoolFailure
   withDbTransaction = id
   runHandlerWithConnection handler job = handler job
-  getListener = pure Nothing
+  getListener = throwIO PoolFailure
 
 -- | A database with no jobs. Its pools run until stopped.
 newtype IdleDb a = IdleDb {runIdleDb :: IO a}
@@ -90,7 +92,6 @@ instance MonadArbiter IdleDb where
   type RegistryOf IdleDb = FailingRegistry
   type Handler IdleDb job result = job -> IdleDb result
 
-  getSchema = pure "arbiter"
   executeQuery _ = pure []
   executeQueryPrepared _ = pure []
   executeStatement _ = pure 0

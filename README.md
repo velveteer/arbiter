@@ -22,7 +22,7 @@ transaction as the change that caused it, so you never have one without the othe
 ```haskell
 PG.withTransaction conn $ do
   _ <- PG.execute conn insertOrder order
-  ArbS.inTransaction AppRegistry conn "arbiter" $
+  ArbS.inTransaction AppRegistry conn $
     Arb.insertJob (Arb.defaultJob (ChargeCard orderId))
 ```
 
@@ -80,7 +80,7 @@ extra-deps:
 {-# LANGUAGE DataKinds, DerivingVia #-}
 
 import Arbiter.Core (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.Text (Text)
 import GHC.Generics (Generic, Generically (..))
@@ -92,8 +92,8 @@ data EmailPayload = SendWelcome Text Text
 -- Rate limits, concurrency caps, kinds and cron schedules are optional methods
 instance QueuePayload EmailPayload
 
--- Each queue table maps to one payload type, checked at compile time.
-type AppRegistry = '[ Queue "email_queue" EmailPayload ]
+-- The schema and its queues. Each queue table maps to one payload type, checked at compile time.
+type AppRegistry = Registry "arbiter" '[ Queue "email_queue" EmailPayload ]
 ```
 
 **Migrations** - once per deploy, before either process starts:
@@ -102,7 +102,7 @@ type AppRegistry = '[ Queue "email_queue" EmailPayload ]
 import Arbiter.Migrations qualified as Mig
 
 -- Throws Mig.MigrationFailed on failure
-Mig.runMigrationsForRegistryOrThrow AppRegistry connStr "arbiter" Mig.defaultMigrationConfig
+Mig.runMigrationsForRegistryOrThrow AppRegistry connStr Mig.defaultMigrationConfig
 ```
 
 **Producer** - enqueues only, no worker configuration:
@@ -112,7 +112,7 @@ import Arbiter.Core qualified as Arb
 import Arbiter.Simple qualified as ArbS
 import Control.Monad (void)
 
-ArbS.withSimpleDb AppRegistry connStr "arbiter" Arb.defaultPoolConfig $ \runDb ->
+ArbS.withSimpleDb AppRegistry connStr Arb.defaultPoolConfig $ \runDb ->
   runDb $ void $ Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
 ```
 
@@ -126,7 +126,7 @@ main :: IO ()
 main = do
   -- One pool of five worker threads. The returned outcome settles each job.
   config <- Worker.workerConfig 5 processEmail
-  Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr "arbiter") config
+  Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) config
 
 type App = ArbS.SimpleDb AppRegistry IO
 

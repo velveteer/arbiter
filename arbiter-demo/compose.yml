@@ -32,7 +32,6 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: "host=db port=5432 user=postgres password=master dbname=postgres"
-      SCHEMA: arbiter_demo
       PORT: "8080"
       # Self-restart cadence: the watchdog raises SIGTERM after this many
       # minutes, the process exits, and restart:always reseeds a clean demo.

@@ -42,13 +42,23 @@ See [Job Results](features/results.md). Every payload method: [`QueuePayload` Ha
 ## Type-Level Registry
 
 ```haskell
-import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueSpec (..))
 
+-- "arbiter" is the PostgreSQL schema.
 -- One payload type per queue. A repeated table name or payload type is a type error.
 type AppRegistry =
-  '[ Queue "email_queue" EmailPayload               -- no result
-   , QueueWithResult "image_queue" ImagePayload Score
-   ]
+  Registry "arbiter"
+    '[ Queue "email_queue" EmailPayload               -- no result
+     , QueueWithResult "image_queue" ImagePayload Score
+     ]
+```
+
+To run the same queues in more than one schema, make the schema a parameter:
+
+```haskell
+type AppIn schema = Registry schema '[ Queue "email_queue" EmailPayload ]
+
+ArbS.withSimpleDb (AppIn "arbiter_eu") connStr Arb.defaultPoolConfig $ \runDb -> ...
 ```
 
 Functions that need the registry or a payload type take it as an argument, such as
@@ -68,7 +78,7 @@ connStr = "host=localhost dbname=app"
 main :: IO ()
 main = do
   -- Throws Mig.MigrationFailed on failure
-  Mig.runMigrationsForRegistryOrThrow AppRegistry connStr "arbiter" Mig.defaultMigrationConfig
+  Mig.runMigrationsForRegistryOrThrow AppRegistry connStr Mig.defaultMigrationConfig
 ```
 
 If the app user cannot create schemas, create the schema as an admin first:
@@ -93,7 +103,7 @@ import Control.Monad (void)
 import Data.Function ((&))
 
 -- Opens a pool, closes it when the block returns
-ArbS.withSimpleDb AppRegistry connStr "arbiter" Arb.defaultPoolConfig $ \runDb -> runDb $ do
+ArbS.withSimpleDb AppRegistry connStr Arb.defaultPoolConfig $ \runDb -> runDb $ do
   -- Ungrouped: any free worker runs it
   _ <- Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
 
@@ -131,7 +141,7 @@ main :: IO ()
 main = do
   -- Five worker threads. The returned outcome settles each job.
   config <- Worker.workerConfig 5 processEmail
-  Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr "arbiter") config
+  Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) config
 
 type App = ArbS.SimpleDb AppRegistry IO
 

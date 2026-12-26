@@ -6,7 +6,7 @@ module Test.Arbiter.Simple.Concurrency (spec) where
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Insert (InsertResult (..))
 import Arbiter.Core.Job.Types
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
 import Arbiter.Test.Concurrency
   ( concurrencySpec
   , drainAll
@@ -34,9 +34,12 @@ import UnliftIO.Async (mapConcurrently, mapConcurrently_)
 import Arbiter.Simple.SimpleDb (createSimpleEnvWithPool, inTransaction, runSimpleDb)
 
 testSchema :: Text
-testSchema = "arbiter_simple_concurrency_test"
+testSchema = registrySchema SimpleConcurrencyTestRegistry
 
-type SimpleConcurrencyTestRegistry = '[Queue "arbiter_simple_concurrency_test" TestPayload]
+type SimpleConcurrencyTestRegistry =
+  Registry
+    "arbiter_simple_concurrency_test"
+    '[Queue "arbiter_simple_concurrency_test" TestPayload]
 
 testTable :: Text
 testTable = "arbiter_simple_concurrency_test"
@@ -68,9 +71,9 @@ claimerCount = 10
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createPoolOf concurrencyPoolSize connStr)
-  sharedEnv <- runIO (createSimpleEnvWithPool SimpleConcurrencyTestRegistry sharedPool testSchema)
+  sharedEnv <- runIO (createSimpleEnvWithPool SimpleConcurrencyTestRegistry sharedPool)
   strictPool <- runIO (createPoolOf 1 (serializableByDefault connStr))
-  strictEnv <- runIO (createSimpleEnvWithPool SimpleConcurrencyTestRegistry strictPool testSchema)
+  strictEnv <- runIO (createSimpleEnvWithPool SimpleConcurrencyTestRegistry strictPool)
   isolationSpec (runSimpleDb strictEnv)
   around (\action -> withResource sharedPool (cleanupData testSchema testTable) >> action sharedEnv) $ do
     concurrencySpec @TestPayload TestMessage runSimpleDb
@@ -85,7 +88,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
           -- Pod 1 inserts inside the slow transaction. The groups trigger holds the row lock.
           Inserted jobA <-
-            inTransaction SimpleConcurrencyTestRegistry connSlow testSchema $
+            inTransaction SimpleConcurrencyTestRegistry connSlow $
               HL.insertJob (setGroupKey (Just "serialize") $ defaultJob (TestMessage "SlowPod"))
 
           -- Pod 2 insert, concurrent claims, and Pod 1 commit run at the same time.
