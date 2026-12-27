@@ -1,4 +1,3 @@
-{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
@@ -57,7 +56,11 @@ newHeartbeatGuard config = do
                 (logConfig config)
                 job
                 "onJobHeartbeat"
-                (onJobHeartbeat (observabilityHooks config) job HeartbeatEvent {startedAt = start, extendedAt = now})
+                ( onJobHeartbeat
+                    (observabilityHooks config)
+                    job
+                    HeartbeatEvent {heartbeatStartedAt = start, heartbeatExtendedAt = now}
+                )
             )
       }
 

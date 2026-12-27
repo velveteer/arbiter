@@ -1,4 +1,3 @@
-{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 
@@ -16,7 +15,7 @@ import Arbiter.Core.Job.Types
   ( JobRead
   , JobWrite
   , ObservabilityHooks (..)
-  , UnavailableEvent (errorMessage)
+  , UnavailableEvent (unavailableReason)
   , defaultJob
   , defaultObservabilityHooks
   , lastError
@@ -210,7 +209,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
                 { onJobHeartbeat = \job _ ->
                     liftIO (stamp beatsRef job)
                 , onJobUnavailable = \job event ->
-                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> ((jobKey job, event.errorMessage) : seen, ()))
+                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> ((jobKey job, unavailableReason event) : seen, ()))
                 }
         stolenId <- insertedId env
         keptId <- insertedId env
@@ -497,7 +496,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
               defaultObservabilityHooks
                 { onJobHeartbeat = \_ _ -> recordBeat beatsRef
                 , onJobUnavailable = \_ event ->
-                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> (event.errorMessage : seen, ()))
+                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> (unavailableReason event : seen, ()))
                 }
 
         void (insertedId env)
@@ -541,7 +540,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
             hooks =
               defaultObservabilityHooks
                 { onJobUnavailable = \_ event ->
-                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> (event.errorMessage : seen, ()))
+                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> (unavailableReason event : seen, ()))
                 }
 
         void (insertedPlainId env)

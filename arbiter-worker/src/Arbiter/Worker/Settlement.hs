@@ -1,4 +1,3 @@
-{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The pool's side of a batch's lifecycle: the statements and hooks
@@ -111,19 +110,22 @@ poolEffects config statements consumeSpan = do
     hooks = observabilityHooks config
     hook = jobHook (logConfig config)
     report shape = \case
-      Claimed job startTime -> hook job "onJobClaimed" $ Job.onJobClaimed hooks job Event.ClaimEvent {Event.startedAt = startTime}
+      Claimed job startTime -> hook job "onJobClaimed" $ Job.onJobClaimed hooks job Event.ClaimEvent {Event.claimStartedAt = startTime}
       Succeeded job startTime endTime ->
         hook job "onJobSuccess" $
-          Job.onJobSuccess hooks job Event.SuccessEvent {Event.startedAt = startTime, Event.finishedAt = endTime}
+          Job.onJobSuccess
+            hooks
+            job
+            Event.SuccessEvent {Event.successStartedAt = startTime, Event.successFinishedAt = endTime}
       Failed job errorMsg startTime endTime outcome -> do
         fireFailure config shape job errorMsg startTime endTime
         case outcome of
           Retrying delay -> hook job "onJobRetry" $ Job.onJobRetry hooks job Event.RetryEvent {Event.retryDelay = delay}
           _ ->
             hook job "onJobFailedAndMovedToDLQ" $
-              Job.onJobFailedAndMovedToDLQ hooks job Event.DeadLetterEvent {Event.errorMessage = errorMsg}
+              Job.onJobFailedAndMovedToDLQ hooks job Event.DeadLetterEvent {Event.deadLetterError = errorMsg}
       Cancelled job reason -> fireCancelled config job reason
-      Unavailable job reason -> hook job "onJobUnavailable" $ Job.onJobUnavailable hooks job Event.UnavailableEvent {Event.errorMessage = reason}
+      Unavailable job reason -> hook job "onJobUnavailable" $ Job.onJobUnavailable hooks job Event.UnavailableEvent {Event.unavailableReason = reason}
 
 -- | How a pool runs a batch.
 type PoolMode m payload = Mode IO (UnliftIO m) (Job.JobRead payload) (NonEmpty (Job.JobWrite payload)) Value
@@ -240,7 +242,11 @@ fireFailure config shape job errorMsg startTime endTime = do
     Job.onJobFailure
       (observabilityHooks config)
       job
-      Event.FailureEvent {Event.errorMessage = errorMsg, Event.startedAt = startTime, Event.finishedAt = endTime}
+      Event.FailureEvent
+        { Event.failureError = errorMsg
+        , Event.failureStartedAt = startTime
+        , Event.failureFinishedAt = endTime
+        }
 
 -- | Report a cancelled job.
 fireCancelled
@@ -252,7 +258,7 @@ fireCancelled
 fireCancelled config job errorMsg = do
   recordJobCancelled job errorMsg
   jobHook (logConfig config) job "onJobCancelled" $
-    Job.onJobCancelled (observabilityHooks config) job Event.CancelEvent {Event.errorMessage = errorMsg}
+    Job.onJobCancelled (observabilityHooks config) job Event.CancelEvent {Event.cancelReason = errorMsg}
 
 -- | Fail @unhandled@ and cancel @unowned@ after one pass locks every row they touch.
 -- A cancel's pass covers the whole tree.

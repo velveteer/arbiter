@@ -1,4 +1,3 @@
-{-# LANGUAGE DuplicateRecordFields #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
 -- | Internal to the arbiter packages. Not covered by the PVP.
@@ -20,26 +19,26 @@ import Data.Time (NominalDiffTime, UTCTime)
 
 -- | What 'Arbiter.Core.Job.Types.onJobClaimed' reports.
 newtype ClaimEvent = ClaimEvent
-  { startedAt :: UTCTime
+  { claimStartedAt :: UTCTime
   -- ^ When the worker thread received the job's batch.
   }
   deriving stock (Eq, Show)
 
 -- | What 'Arbiter.Core.Job.Types.onJobSuccess' reports.
 data SuccessEvent = SuccessEvent
-  { startedAt :: UTCTime
+  { successStartedAt :: UTCTime
   -- ^ When the worker thread received the job's batch.
-  , finishedAt :: UTCTime
+  , successFinishedAt :: UTCTime
   -- ^ When the ack committed.
   }
   deriving stock (Eq, Show)
 
 -- | What 'Arbiter.Core.Job.Types.onJobFailure' reports.
 data FailureEvent = FailureEvent
-  { errorMessage :: Text
-  , startedAt :: UTCTime
+  { failureError :: Text
+  , failureStartedAt :: UTCTime
   -- ^ When the worker thread received the job's batch.
-  , finishedAt :: UTCTime
+  , failureFinishedAt :: UTCTime
   -- ^ When the handler failed the job.
   }
   deriving stock (Eq, Show)
@@ -53,27 +52,27 @@ newtype RetryEvent = RetryEvent
 
 -- | What 'Arbiter.Core.Job.Types.onJobFailedAndMovedToDLQ' reports.
 newtype DeadLetterEvent = DeadLetterEvent
-  { errorMessage :: Text
+  { deadLetterError :: Text
   }
   deriving stock (Eq, Show)
 
 -- | What 'Arbiter.Core.Job.Types.onJobCancelled' reports.
 newtype CancelEvent = CancelEvent
-  { errorMessage :: Text
+  { cancelReason :: Text
   }
   deriving stock (Eq, Show)
 
 -- | What 'Arbiter.Core.Job.Types.onJobUnavailable' reports.
 newtype UnavailableEvent = UnavailableEvent
-  { errorMessage :: Text
+  { unavailableReason :: Text
   }
   deriving stock (Eq, Show)
 
 -- | What 'Arbiter.Core.Job.Types.onJobHeartbeat' reports.
 data HeartbeatEvent = HeartbeatEvent
-  { startedAt :: UTCTime
+  { heartbeatStartedAt :: UTCTime
   -- ^ When the worker thread received the job's batch.
-  , extendedAt :: UTCTime
+  , heartbeatExtendedAt :: UTCTime
   -- ^ The worker's clock reading after the extend landed.
   }
   deriving stock (Eq, Show)

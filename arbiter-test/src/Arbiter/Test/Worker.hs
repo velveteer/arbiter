@@ -1,4 +1,3 @@
-{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# OPTIONS_GHC -Wno-x-partial #-}
@@ -50,13 +49,13 @@ import Arbiter.Core.Job.Id (JobId (..))
 import Arbiter.Core.Job.Insert (InsertResult (..), insertedJob)
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.Job.Types
-  ( ClaimEvent (startedAt)
-  , DeadLetterEvent (errorMessage)
-  , FailureEvent (finishedAt, startedAt)
+  ( ClaimEvent (claimStartedAt)
+  , DeadLetterEvent (deadLetterError)
+  , FailureEvent (failureFinishedAt, failureStartedAt)
   , JobRead
   , ObservabilityHooks (..)
   , RetryEvent (retryDelay)
-  , SuccessEvent (finishedAt, startedAt)
+  , SuccessEvent (successFinishedAt, successStartedAt)
   , attempts
   , claimedBy
   , dayRetention
@@ -871,8 +870,8 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       successRef <- newIORef []
       let hooks =
             defaultObservabilityHooks
-              { onJobClaimed = \job event -> liftIO $ atomicModifyIORef' claimedRef $ \jobs -> ((primaryKey job, event.startedAt) : jobs, ())
-              , onJobSuccess = \_ event -> liftIO $ atomicModifyIORef' successRef $ \times -> (event.startedAt : times, ())
+              { onJobClaimed = \job event -> liftIO $ atomicModifyIORef' claimedRef $ \jobs -> ((primaryKey job, claimStartedAt event) : jobs, ())
+              , onJobSuccess = \_ event -> liftIO $ atomicModifyIORef' successRef $ \times -> (successStartedAt event : times, ())
               }
       config <- mkConfig $ \_job -> pure ()
       let configWithHooks = config {observabilityHooks = hooks, workerCount = 1, pollInterval = 0.1}
@@ -896,7 +895,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       let hooks =
             defaultObservabilityHooks
               { onJobSuccess = \job event ->
-                  liftIO $ atomicModifyIORef' successRef $ \results -> ((primaryKey job, event.startedAt, event.finishedAt) : results, ())
+                  liftIO $ atomicModifyIORef' successRef $ \results -> ((primaryKey job, successStartedAt event, successFinishedAt event) : results, ())
               }
       config <- mkConfig $ \_job -> liftIO $ threadDelay shortHandlerMicros
       let configWithHooks = config {observabilityHooks = hooks, workerCount = 1, pollInterval = 0.1}
@@ -917,7 +916,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       let hooks =
             defaultObservabilityHooks
               { onJobFailure = \job event ->
-                  liftIO $ atomicModifyIORef' failureRef $ \results -> ((primaryKey job, event.startedAt, event.finishedAt) : results, ())
+                  liftIO $ atomicModifyIORef' failureRef $ \results -> ((primaryKey job, failureStartedAt event, failureFinishedAt event) : results, ())
               , onJobSuccess = \_ _ -> liftIO $ bumpRef successRef
               }
       config <- mkConfig $ \_job -> do
@@ -966,7 +965,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       let hooks =
             defaultObservabilityHooks
               { onJobRetry = \job event ->
-                  liftIO $ atomicModifyIORef' retryRef $ \seen -> ((primaryKey job, event.retryDelay) : seen, ())
+                  liftIO $ atomicModifyIORef' retryRef $ \seen -> ((primaryKey job, retryDelay event) : seen, ())
               }
       config <- mkConfig $ \_job -> throwRetry "retry me"
       let configWithHooks = config {observabilityHooks = hooks, workerCount = 1, pollInterval = 0.1}
@@ -984,7 +983,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       retryRef <- newIORef []
       let hooks =
             defaultObservabilityHooks
-              { onJobRetry = \_ event -> liftIO $ atomicModifyIORef' retryRef $ \seen -> (event.retryDelay : seen, ())
+              { onJobRetry = \_ event -> liftIO $ atomicModifyIORef' retryRef $ \seen -> (retryDelay event : seen, ())
               }
           hourly = withJitter NoJitter (constantBackoff 3600)
       config <- mkConfig $ \_job -> throwRetry "boom"
@@ -999,7 +998,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       retryRef <- newIORef []
       let hooks =
             defaultObservabilityHooks
-              { onJobRetry = \_ event -> liftIO $ atomicModifyIORef' retryRef $ \seen -> (event.retryDelay : seen, ())
+              { onJobRetry = \_ event -> liftIO $ atomicModifyIORef' retryRef $ \seen -> (retryDelay event : seen, ())
               }
       config <- mkConfig $ \_job -> throwRetryAfter 3600 "rate limited"
       Inserted inserted <-
@@ -1047,7 +1046,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       let hooks =
             defaultObservabilityHooks
               { onJobFailedAndMovedToDLQ = \job event ->
-                  liftIO $ atomicModifyIORef' dlqRef $ \seen -> ((event.errorMessage, primaryKey job) : seen, ())
+                  liftIO $ atomicModifyIORef' dlqRef $ \seen -> ((deadLetterError event, primaryKey job) : seen, ())
               }
       config <- mkConfig $ \_job -> throwRetry "always fails"
       let configWithHooks = config {observabilityHooks = hooks, workerCount = 1, pollInterval = 0.1}

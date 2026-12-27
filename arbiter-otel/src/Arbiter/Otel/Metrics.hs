@@ -1,4 +1,3 @@
-{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Job, admission and maintenance OpenTelemetry instruments, bound through
@@ -16,11 +15,11 @@ module Arbiter.Otel.Metrics
 
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (..))
 import Arbiter.Core.Job.Types
-  ( FailureEvent (finishedAt, startedAt)
+  ( FailureEvent (failureFinishedAt, failureStartedAt)
   , ObservabilityHooks (..)
   , PayloadKeys (..)
   , QueuePayload
-  , SuccessEvent (finishedAt, startedAt)
+  , SuccessEvent (successFinishedAt, successStartedAt)
   , defaultObservabilityHooks
   , kindsFor
   , payloadKeys
@@ -115,8 +114,8 @@ otelHooks meterSet queue =
     , onJobSuccess = \job event -> liftIO $ do
         let attributes = successAttr (labelOf job)
         counterAdd (processed meterSet) 1 attributes
-        histogramRecord (duration meterSet) (secs event.startedAt event.finishedAt) attributes
-    , onJobFailure = \job event -> liftIO (histogramRecord (duration meterSet) (secs event.startedAt event.finishedAt) (failureAttr (labelOf job)))
+        histogramRecord (duration meterSet) (secs (successStartedAt event) (successFinishedAt event)) attributes
+    , onJobFailure = \job event -> liftIO (histogramRecord (duration meterSet) (secs (failureStartedAt event) (failureFinishedAt event)) (failureAttr (labelOf job)))
     , onJobRetry = \job _ -> liftIO (counterAdd (retried meterSet) 1 (queueAttr (labelOf job)))
     , onJobFailedAndMovedToDLQ = \job _ -> liftIO (counterAdd (processed meterSet) 1 (dlqAttr (labelOf job)))
     , onJobCancelled = \job _ -> liftIO (counterAdd (processed meterSet) 1 (cancelledAttr (labelOf job)))
