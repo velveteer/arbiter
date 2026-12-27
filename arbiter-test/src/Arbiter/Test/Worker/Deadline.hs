@@ -41,6 +41,7 @@ import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeException, fromException, uninterruptibleMask_)
 import Control.Monad (void, when)
+import Control.Monad.Class.MonadTime.SI qualified as SI
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Either (isRight)
 import Data.Foldable (toList)
@@ -138,7 +139,8 @@ withJobsHeartbeat
   -> m a
 withJobsHeartbeat guard startTime jobs pending action = do
   inherit <- capturingContextIO
-  withRunInIO $ \run -> guardBatch guard (Batch jobs (run pending) startTime inherit) (run action)
+  claimedAt <- liftIO SI.getMonotonicTime
+  withRunInIO $ \run -> guardBatch guard (Batch jobs (run pending) claimedAt startTime inherit) (run action)
 
 -- | Deadline suite. The queue under test declares @()@ as its result type.
 deadlineSpec

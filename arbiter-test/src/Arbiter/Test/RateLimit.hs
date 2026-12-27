@@ -237,6 +237,12 @@ rateLimitSpec runM = do
       claimed <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 2 10 60)
       map primaryKey (concatMap NE.toList claimed) `shouldBe` [primaryKey later]
 
+  it "defers a job whose wait is past the interval range" $ \env ->
+    withoutRefill env 1e14 $ do
+      enqueue env (replicate 4 (job "endless"))
+      length <$> claim env `shouldReturn` 3
+      claim env `shouldReturn` []
+
   it "keeps a separate bucket per key" $ \env -> do
     enqueue env (replicate 5 (job "iso-a") <> replicate 5 (job "iso-b"))
     kept <- claim env

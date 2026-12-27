@@ -8,6 +8,7 @@
 module Arbiter.Hasql.Compat
   ( runSQL
   , connectionInTransaction
+  , connectionAborted
   , withHasqlListenConn
   , hasqlSettings
   , HasqlSettings
@@ -63,13 +64,21 @@ withDedicatedListenConn (HasqlConnect adapter connStr _) = withDriverListenConn 
 
 -- | Whether the connection is in a transaction block, valid or aborted.
 connectionInTransaction :: Hasql.Connection -> IO Bool
-connectionInTransaction conn =
+connectionInTransaction = checkStatus txStatusNeedsRollback
+
+-- | Whether the connection is in an aborted transaction block.
+connectionAborted :: Hasql.Connection -> IO Bool
+connectionAborted = checkStatus (== PQ.TransInError)
+
+-- | Test the transaction status. False when the connection is lost.
+checkStatus :: (PQ.TransactionStatus -> Bool) -> Hasql.Connection -> IO Bool
+checkStatus test conn =
   fromRight False
     <$> Hasql.use
       conn
       ( Session.onLibpqConnection $ \libpq -> do
           status <- PQ.transactionStatus libpq
-          pure (Right (txStatusNeedsRollback status), libpq)
+          pure (Right (test status), libpq)
       )
 
 -- | Run the listener loop on the connection's driver handle. The loop runs outside the

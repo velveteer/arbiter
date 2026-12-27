@@ -38,6 +38,7 @@ module Arbiter.Core.Exceptions
   , orThrowParsing
   , throwInternal
   , orThrowInternal
+  , refuseAborted
   , throwJobGone
   , throwJobGoneIds
   , throwScopedFailure
@@ -46,6 +47,7 @@ module Arbiter.Core.Exceptions
   ) where
 
 import Control.Exception (Exception (..), SomeException (..), asyncExceptionFromException, asyncExceptionToException)
+import Control.Monad (when)
 import Control.Monad.IO.Class (MonadIO)
 import Data.Int (Int64)
 import Data.Text (Text)
@@ -182,7 +184,7 @@ throwRetry :: (MonadIO m) => Text -> m a
 throwRetry msg = UE.throwIO (JobRetry (JobRetryException msg Nothing))
 
 -- | Fail the job and retry it after a delay in seconds, in place of the job's backoff.
--- The failure uses an attempt.
+-- The delay is at most one year. The failure uses an attempt.
 throwRetryAfter :: (MonadIO m) => NominalDiffTime -> Text -> m a
 throwRetryAfter delay msg = UE.throwIO (JobRetry (JobRetryException msg (Just delay)))
 
@@ -204,8 +206,8 @@ throwReleaseAfterLease :: (MonadIO m) => m a
 throwReleaseAfterLease = UE.throwIO (JobReleaseException Nothing)
 
 -- | Return the job to the queue without consuming an attempt, visible again after a
--- delay in seconds. With no failed attempt, the job does not hold its group while it waits.
--- 'throwRetryAfter' holds the group.
+-- delay in seconds, at most one year. With no failed attempt, the job does not hold its
+-- group while it waits. 'throwRetryAfter' holds the group.
 throwReleaseAfter :: (MonadIO m) => NominalDiffTime -> m a
 throwReleaseAfter delay = UE.throwIO (JobReleaseException (Just delay))
 
@@ -224,6 +226,11 @@ throwInternal msg = UE.throwIO (InternalException msg)
 -- | The 'Right' value, or 'throwInternal' on the rendered 'Left'.
 orThrowInternal :: (MonadIO m) => (e -> Text) -> Either e a -> m a
 orThrowInternal render = either (throwInternal . render) pure
+
+-- | Fail when the transaction is aborted. A commit would roll it back with no error.
+refuseAborted :: (MonadIO m) => Bool -> m ()
+refuseAborted aborted =
+  when aborted $ throwInternal "the transaction was aborted by a failed statement, so it cannot commit"
 
 -- | Throw 'JobGoneException' naming the jobs that went away.
 throwJobGoneIds :: (MonadIO m) => Text -> [Int64] -> m a

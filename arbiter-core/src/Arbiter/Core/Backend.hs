@@ -39,7 +39,7 @@ import Data.Pool (Pool, defaultPoolConfig, destroyAllResources, newPool, setNumS
 import Data.Text (Text)
 import UnliftIO (MonadUnliftIO, bracket, mask, onException, withRunInIO)
 
-import Arbiter.Core.Exceptions (throwInternal)
+import Arbiter.Core.Exceptions (refuseAborted, throwInternal)
 import Arbiter.Core.Listen (ListenConn, Listener, newListener)
 import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry)
@@ -188,29 +188,33 @@ withConn action = do
     (Nothing, Just connPool) -> withRunInIO $ \run -> withResource connPool (run . action)
     (Nothing, Nothing) -> throwInternal noConnection
 
--- | Transaction bracket over the backend's own statement runner and bracket. Nests via
--- savepoints.
+-- | Transaction bracket over the backend's own statement runner, aborted check and
+-- bracket. Nests via savepoints. Fails when the action caught the error of a statement
+-- that aborted the transaction.
 withSavepointTransaction
   :: (HasPoolState conn m, MonadUnliftIO m)
   => (conn -> ByteString -> IO ())
+  -> (conn -> IO Bool)
   -> (conn -> IO a -> IO a)
   -> m a
   -> m a
-withSavepointTransaction runSql transaction action = do
+withSavepointTransaction runSql isAborted transaction action = do
   st <- getPoolState
   case pinned st of
     Just (conn, depth) | depth > noTransactionDepth -> mask $ \restore -> do
       let spName = "arbiter_sp_" <> BSC.pack (show depth)
       liftIO $ runSql conn ("SAVEPOINT " <> spName)
       result <-
-        restore (localPoolState (\s -> s {pinned = Just (conn, depth + 1)}) action)
+        restore (runAt conn (depth + 1))
           `onException` liftIO (runSql conn ("ROLLBACK TO SAVEPOINT " <> spName))
       liftIO $ runSql conn ("RELEASE SAVEPOINT " <> spName)
       pure result
-    _ -> withConn $ \conn -> withRunInIO $ \run ->
-      transaction conn
-        $ run
-        $ localPoolState (\s -> s {pinned = Just (conn, outermostDepth)}) action
+    _ -> withConn $ \conn -> withRunInIO $ \run -> transaction conn (run (runAt conn outermostDepth))
+  where
+    runAt conn depth = do
+      result <- localPoolState (\s -> s {pinned = Just (conn, depth)}) action
+      liftIO (isAborted conn) >>= refuseAborted
+      pure result
 
 -- | The transaction depth of a pinned connection outside any transaction.
 noTransactionDepth :: Int

@@ -22,6 +22,7 @@ import Data.Text (Text)
 import Data.Time (UTCTime)
 import NeatInterpolation (text)
 
+import Arbiter.Core.Codec (storableText)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueGroupsTable, jobQueueTable)
 import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
 import Arbiter.Core.Job.Types (JobId (..), JobRead, claimSeq, claimedBy, primaryKey)
@@ -272,10 +273,11 @@ setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
 updateJobForRetrySQL :: SchemaName -> TableName -> Int64 -> Text -> Int64 -> Int64 -> Query ()
 updateJobForRetrySQL schemaName tableName backoff errorMsg jobId cseq =
   let tbl = jobQueueTable schemaName tableName
+      storedError = storableText errorMsg
    in [sql|
         UPDATE ${tbl}
         SET not_visible_until = NOW() + (#{backoff :: CInt8} * interval '1 second'),
-            last_error = #{errorMsg :: CText},
+            last_error = #{storedError :: CText},
             updated_at = NOW(),
             claimed_by = NULL
         WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8} AND NOT suspended

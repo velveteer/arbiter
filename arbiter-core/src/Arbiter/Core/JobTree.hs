@@ -22,21 +22,25 @@ module Arbiter.Core.JobTree
   ) where
 
 import Control.Exception (Exception)
-import Control.Monad (zipWithM)
+import Control.Monad (void, when, zipWithM)
 import Data.Aeson (Object, Value (..))
 import Data.Function (on)
 import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
+import Data.Maybe (isNothing, mapMaybe)
+import Data.Set qualified as Set
+import Data.Text (Text)
 import UnliftIO (IORef, newIORef, readIORef, writeIORef)
 import UnliftIO.Exception qualified as UE
 
 import Arbiter.Core.Exceptions (throwInternal)
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobId (..), JobRead, JobWrite, QueuePayload, primaryKey)
+import Arbiter.Core.Job.Types (JobId (..), JobRead, JobWrite, QueuePayload, dedupKey, groupKey, primaryKey)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.Sql.Groups qualified as Tmpl
 import Arbiter.Core.Trace (markSpanError, withPublishSpan)
 
 -- | The job whose dedup key stopped a tree insert, and why. A
@@ -113,13 +117,26 @@ insertJobTree schemaName tableName tree =
     inserted <- UE.try $ do
       stamp <- Ops.traceStamp
       -- A finalizer root waits suspended for its children.
-      withDbTransaction $ go conflict stamp Nothing (not (isLeaf tree)) tree
+      withDbTransaction $ do
+        lockGroups
+        go conflict stamp Nothing (not (isLeaf tree)) tree
     case inserted of
       Right jobs -> pure (Right jobs)
       Left TreeInsertFailed -> do
         markSpanError "insertJobTree: dedup conflict"
         readIORef conflict >>= maybe (throwInternal "insertJobTree: no conflict recorded") (pure . Left)
   where
+    -- Lock the tree's groups in key order. A tree with a keyed job skips this, because an
+    -- insert takes its dedup key before its group.
+    lockGroups :: m ()
+    lockGroups =
+      when (Set.size groups > 1 && all (isNothing . dedupKey) (treeWrites tree))
+        $ void
+        $ executeStatement (Tmpl.lockGroupKeysSQL schemaName tableName (Set.toAscList groups))
+
+    groups :: Set.Set Text
+    groups = Set.fromList (mapMaybe groupKey (treeWrites tree))
+
     isLeaf :: JobTree payload -> Bool
     isLeaf (Leaf _) = True
     isLeaf _ = False

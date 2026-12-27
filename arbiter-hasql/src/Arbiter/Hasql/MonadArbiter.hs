@@ -36,7 +36,7 @@ module Arbiter.Hasql.MonadArbiter
   ) where
 
 import Arbiter.Core.Backend (HasPoolState, withConn, withSavepointTransaction)
-import Arbiter.Core.MonadArbiter (Query (..))
+import Arbiter.Core.MonadArbiter (Query (..), refuseNul)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Int (Int64)
@@ -46,7 +46,7 @@ import Hasql.Session qualified as Session
 import Hasql.Statement qualified as S
 import UnliftIO (MonadUnliftIO, mask, onException, tryAny)
 
-import Arbiter.Hasql.Compat (connectionInTransaction, runSQL)
+import Arbiter.Hasql.Compat (connectionAborted, connectionInTransaction, runSQL)
 import Arbiter.Hasql.Decode qualified as Decode
 import Arbiter.Hasql.Encode qualified as Encode
 import Arbiter.Hasql.Error (orThrowHasql)
@@ -64,9 +64,11 @@ hasqlExecuteQueryPrepared
   => Bool
   -> Query a
   -> m [a]
-hasqlExecuteQueryPrepared prepare query = withConn $ \conn ->
-  liftIO . runStatement conn $
-    mkStatement (qPositional query) (Encode.buildEncoder (qParams query)) (Decode.hasqlRowDecoder (qDecode query))
+hasqlExecuteQueryPrepared prepare query = do
+  refuseNul (qParams query)
+  withConn $ \conn ->
+    liftIO . runStatement conn $
+      mkStatement (qPositional query) (Encode.buildEncoder (qParams query)) (Decode.hasqlRowDecoder (qDecode query))
   where
     mkStatement = if prepare then S.preparable else S.unpreparable
 
@@ -75,9 +77,11 @@ hasqlExecuteStatement
   :: (HasPoolState Hasql.Connection m, MonadUnliftIO m)
   => Query a
   -> m Int64
-hasqlExecuteStatement query = withConn $ \conn ->
-  liftIO . runStatement conn $
-    S.unpreparable (qPositional query) (Encode.buildEncoder (qParams query)) D.rowsAffected
+hasqlExecuteStatement query = do
+  refuseNul (qParams query)
+  withConn $ \conn ->
+    liftIO . runStatement conn $
+      S.unpreparable (qPositional query) (Encode.buildEncoder (qParams query)) D.rowsAffected
 
 runStatement :: Hasql.Connection -> S.Statement () r -> IO r
 runStatement conn stmt = Hasql.use conn (Session.statement () stmt) >>= orThrowHasql
@@ -85,7 +89,7 @@ runStatement conn stmt = Hasql.use conn (Session.statement () stmt) >>= orThrowH
 -- | Transaction bracket at @READ COMMITTED@, whatever the session's default. Nests via
 -- savepoints.
 hasqlWithDbTransaction :: (HasPoolState Hasql.Connection m, MonadUnliftIO m) => m a -> m a
-hasqlWithDbTransaction = withSavepointTransaction runSQL beginCommitOrRollback
+hasqlWithDbTransaction = withSavepointTransaction runSQL connectionAborted beginCommitOrRollback
 
 beginCommitOrRollback :: Hasql.Connection -> IO a -> IO a
 beginCommitOrRollback conn action = mask $ \restore -> do

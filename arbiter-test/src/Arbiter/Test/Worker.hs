@@ -21,7 +21,7 @@ module Arbiter.Test.Worker
   ) where
 
 import Arbiter.Core.Admin qualified as Admin
-import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, withJitter)
+import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, maxRetryDelay, withJitter)
 import Arbiter.Core.Codec (Col (..), col, pval)
 import Arbiter.Core.Exceptions
   ( JobCancelBranchException (..)
@@ -1022,6 +1022,20 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       attempts parked `shouldBe` 1
       lastError parked `shouldBe` Just "rate limited"
       notVisibleUntil parked `shouldSatisfy` maybe False (> addUTCTime 3500 before')
+
+    it "caps a retry delay at one year and keeps its message" $ \env -> do
+      retryRef <- newIORef []
+      let hooks =
+            defaultObservabilityHooks
+              { onJobRetry = \_ event -> liftIO $ atomicModifyIORef' retryRef $ \seen -> (event.retryDelay : seen, ())
+              }
+      config <- mkConfig $ \_job -> throwRetryAfter 1e13 "much later"
+      Inserted inserted <- runM env $ HL.insertJob (setMaxAttempts (Just 3) $ defaultJob (mkSimple "retry-far"))
+      withAsync (runM env $ runWorkerPool config {observabilityHooks = hooks, workerCount = 1, pollInterval = 0.1}) $ \_ ->
+        waitUntil 10_000 $ not . null <$> readIORef retryRef
+      readIORef retryRef `shouldReturn` [maxRetryDelay]
+      Just parked <- runM env (HL.getJobById @payload (primaryKey inserted))
+      lastError parked `shouldBe` Just "much later"
 
     it "throwReleaseAfter parks the job without using an attempt" $ \env -> do
       callsRef <- newIORef (0 :: Int)

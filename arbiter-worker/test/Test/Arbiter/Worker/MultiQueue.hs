@@ -26,6 +26,7 @@ import UnliftIO.Async (cancel, withAsync)
 
 import Arbiter.Worker
   ( MaintenanceConfig (..)
+  , WithMaintenance
   , WorkerConfig (..)
   , WorkerConfigException (..)
   , WorkerPoolSelectionException (..)
@@ -69,6 +70,14 @@ type FailingRegistry =
 data FailingWorkers = FailingWorkers
   { failingPool :: WorkerConfig FailingDb TaskPayload
   , peerPool :: WorkerConfig FailingDb PeerPayload
+  }
+  deriving stock (Generic)
+  deriving anyclass (WorkerPools FailingDb)
+
+-- | A record with reaper settings on one field.
+data PacedWorkers = PacedWorkers
+  { plainPool :: WorkerConfig FailingDb TaskPayload
+  , pacedPool :: WithMaintenance FailingDb (WorkerConfig FailingDb PeerPayload)
   }
   deriving stock (Generic)
   deriving anyclass (WorkerPools FailingDb)
@@ -203,6 +212,19 @@ spec = do
       let inner = withMaintenance (\cfg -> cfg {maintenanceInterval = 10}) first
           outer = withMaintenance (\cfg -> cfg {maintenanceInterval = maintenanceInterval cfg * 2}) inner
       maintenanceInterval (workerPoolsMaintenance outer) `shouldBe` 20
+
+    it "applies the withMaintenance of each pool in a tuple, in pool order" $ do
+      first <- failingConfig
+      peer <- peerConfig
+      let pools =
+            ( withMaintenance (\cfg -> cfg {maintenanceInterval = 10}) first
+            , withMaintenance (\cfg -> cfg {maintenanceInterval = maintenanceInterval cfg * 2}) peer
+            )
+      maintenanceInterval (workerPoolsMaintenance pools) `shouldBe` 20
+
+    it "applies the withMaintenance of a record field" $ do
+      pools <- PacedWorkers <$> failingConfig <*> (withMaintenance (\cfg -> cfg {maintenanceInterval = 10}) <$> peerConfig)
+      maintenanceInterval (workerPoolsMaintenance pools) `shouldBe` 10
 
   describe "worker config" $ do
     it "accepts a poll interval above the stale threshold" $ do

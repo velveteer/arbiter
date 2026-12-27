@@ -10,6 +10,7 @@ module Arbiter.Worker.Settlement
   , batchLog
   ) where
 
+import Arbiter.Core.Backoff (maxRetryDelay)
 import Arbiter.Core.Exceptions (throwJobGoneIds)
 import Arbiter.Core.HighLevel (JobOperation)
 import Arbiter.Core.HighLevel qualified as Arb
@@ -341,7 +342,7 @@ handleJobFailure locks (errorMsg, failureKind) job
         <$> Ops.moveToDLQ locks schemaName (Job.queueName job) errorMsg job
   | otherwise = do
       delay <- case failureKind of
-        RetryAfterFailure after -> pure after
+        RetryAfterFailure after -> pure (min maxRetryDelay after)
         _ -> liftIO (Job.jobRetryDelay job)
       wrote "no longer available for retry" (Retrying delay)
         <$> whenHeld 0 (Arb.retryJobAfter delay errorMsg job)

@@ -32,6 +32,7 @@ module Arbiter.Core.MonadArbiter
   , countOr0Prepared
   , queryMaybe
   , queryAny
+  , refuseNul
   ) where
 
 import Data.Int (Int64)
@@ -40,7 +41,16 @@ import Data.Maybe (listToMaybe)
 import GHC.TypeLits (ErrorMessage (..), KnownSymbol, TypeError)
 import UnliftIO (MonadUnliftIO)
 
-import Arbiter.Core.Codec (Col (..), NullCol (..), ParamType (..), Params, RowCodec, SomeParam (..), runCodec)
+import Arbiter.Core.Codec
+  ( Col (..)
+  , NullCol (..)
+  , ParamType (..)
+  , Params
+  , RowCodec
+  , SomeParam (..)
+  , refuseNul
+  , runCodec
+  )
 import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Job.Types (JobRead)
 import Arbiter.Core.Job.Types.Internal (Stored (..), storedBytes)
@@ -85,7 +95,8 @@ class (KnownSymbol (RegistrySchema (RegistryOf m)), MonadUnliftIO m) => MonadArb
   -- decoder is ignored.
   executeStatement :: Query a -> m Int64
 
-  -- | Run an action in a transaction. Nesting creates savepoints. The transaction must be
+  -- | Run an action in a transaction. Nesting creates savepoints. It fails when the action
+  -- caught the error of a statement that aborted the transaction. The transaction must be
   -- @READ COMMITTED@, whatever the session's default. At a stricter level, two acks that run
   -- together can both miss the other and leave their parent job suspended.
   withDbTransaction :: m a -> m a

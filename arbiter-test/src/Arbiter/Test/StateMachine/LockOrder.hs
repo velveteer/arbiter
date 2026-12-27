@@ -13,7 +13,7 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Id (DLQId (..), JobId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Schema (jobQueueGroupsTable, jobQueueTable)
-import Arbiter.Core.Job.Types (JobRead, primaryKey, setNotVisibleUntil)
+import Arbiter.Core.Job.Types (DedupKey (..), JobRead, primaryKey, setDedupKey, setNotVisibleUntil)
 import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.JobTree qualified as JT
@@ -83,6 +83,19 @@ lockOrderSpec run schema table withConn reset = do
     withinSecs 30 (newGroupLockOrder @sm run withConn reset)
   it "a spawn into a later group does not deadlock with a multi-group insert" $
     withinSecs 30 (spawnGroupLockOrder @sm run withConn reset)
+  it "a tree insert into groups in descending order does not deadlock with a multi-group insert" $
+    withinSecs
+      30
+      ( crossGroupWakeLockOrder @sm
+          (const (void (HL.insertJobTree (smJob (Just "zz") "sm root" <~~ (smJob (Just "aa") "sm leaf" :| [])))))
+          run
+          schema
+          table
+          withConn
+          reset
+      )
+  it "a tree insert that replaces a job does not deadlock with the job's ack" $
+    withinSecs 30 (replacingTreeLockOrder @sm run schema table withConn reset)
   it "a spawn then its ack do not deadlock with an ack under the same concurrency key" $
     withinSecs 30 (spawnCountLockOrder @sm run schema withConn reset)
   for_ newKeys $ \(kind, extras) ->
@@ -405,6 +418,35 @@ spawnGroupLockOrder run withConn reset = do
       putMVar proceed ()
       outcomes <- (,) <$> wait spawnDone <*> wait insertDone
       [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
+
+-- | A transaction that locks a job's row and then acks it, against a tree insert that
+-- replaces the job.
+replacingTreeLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+replacingTreeLockOrder run schema table withConn reset = do
+  reset
+  let keyed = setDedupKey (Just (ReplaceDuplicate "sm-tree")) . smJob (Just "aa")
+      lockRow job =
+        void . MA.executeQuery . rows (col "id" CInt8) $
+          mkQuery
+            [Lit ("SELECT id FROM " <> jobQueueTable schema table <> " WHERE id = " <> T.pack (show (jobKey job)) <> " FOR UPDATE")]
+            []
+            (pure ())
+  void (run (HL.insertJob (keyed "sm replaced")))
+  [held] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  besidePaused
+    run
+    withConn
+    (lockRow held)
+    (void (HL.ackJob held))
+    (void (HL.insertJobTree (keyed "sm root" <~~ (smJob (Just "zz") "sm leaf" :| []))))
 
 -- | A spawn into a group and then the parent's ack, against the ack of a job in that group.
 -- Both acks release a slot of one concurrency key.

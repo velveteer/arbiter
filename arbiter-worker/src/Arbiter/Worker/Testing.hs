@@ -35,6 +35,7 @@ import Arbiter.Core.MonadArbiter (ResultOf, getSchema)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Trace (consumeSpanFor, toConsumeShape)
 import Control.Monad (unless)
+import Control.Monad.Class.MonadTime.SI (getMonotonicTime)
 import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (traverse_)
 import Data.Text (Text)
@@ -96,13 +97,14 @@ drainQueue poolConfig = do
   guard <- newHeartbeatGuard config
   mode <- poolMode config statements
   effectsFor <- poolEffects config statements (consumeSpanFor queueName (toConsumeShape batchSize))
-  let runJobs jobs = liftIO . handle (\JobForceCancelled {} -> pure ()) $ do
-        handoff <- newHandoff guard
+  let runJobs claimedAt jobs = liftIO . handle (\JobForceCancelled {} -> pure ()) $ do
+        handoff <- newHandoff guard claimedAt
         runBatch (effectsFor jobs) guard mode handoff jobs
       drain = do
+        claimedAt <- liftIO getMonotonicTime
         Ops.Claimed {claimedJobs = batches, rejectedRows, unseededKeys} <- Ops.claimJobsBatchedCached statements oneBatch
         traverse_ (throwParsing . snd) rejectedRows
-        traverse_ runJobs batches
+        traverse_ (runJobs claimedAt) batches
         Ops.seedUnseededKeys unseededKeys
         unless (null batches && null unseededKeys) drain
   withAsync (runHeartbeatGuard guard) (const drain)

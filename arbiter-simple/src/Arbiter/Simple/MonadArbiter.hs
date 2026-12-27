@@ -39,6 +39,7 @@ import Arbiter.Core.MonadArbiter
   ( Col (..)
   , NullCol (..)
   , ParamType (..)
+  , Piece (..)
   , SomeParam (..)
   , Stored (..)
   , runCodec
@@ -50,11 +51,14 @@ import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import Data.Int (Int64)
+import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Database.PostgreSQL.LibPQ qualified as PQ
 import Database.PostgreSQL.Simple (Connection)
 import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.FromField (FromField (..), ResultError (..), returnError, typeOid)
 import Database.PostgreSQL.Simple.FromRow (RowParser, field)
+import Database.PostgreSQL.Simple.Internal (withConnection)
 import Database.PostgreSQL.Simple.ToField (Action (..), ToField (..), toField)
 import Database.PostgreSQL.Simple.Transaction (IsolationLevel (ReadCommitted), withTransactionLevel)
 import Database.PostgreSQL.Simple.TypeInfo.Static qualified as TI
@@ -86,13 +90,17 @@ runSplit
   -> (Connection -> Query -> [Action] -> IO r)
   -> MA.Query a
   -> m r
-runSplit bare withParams query =
+runSplit bare withParams query = do
+  MA.refuseNul params
   withConn $ \conn -> liftIO $ run conn `catch` (throwIO . withoutDetail)
   where
-    run conn = case MA.qParams query of
-      [] -> bare conn sql
-      params -> withParams conn sql (map someParamToAction params)
-    sql = Query (TE.encodeUtf8 (MA.qSql query))
+    params = MA.qParams query
+    run conn
+      | null params = bare conn (toQuery (MA.qSql query))
+      | otherwise = withParams conn (toQuery (foldMap placeholder (MA.qPieces query))) (map someParamToAction params)
+    toQuery = Query . TE.encodeUtf8
+    placeholder Hole = "?"
+    placeholder (Lit literal) = T.replace "?" "??" literal
 
 -- | The error without the server's detail line, which can quote the row's values.
 withoutDetail :: PG.SqlError -> PG.SqlError
@@ -109,7 +117,12 @@ simpleWithDbTransaction
   => m a
   -> m a
 simpleWithDbTransaction =
-  withSavepointTransaction (\conn sql -> void (PG.execute_ conn (Query sql))) (withTransactionLevel ReadCommitted)
+  withSavepointTransaction
+    (\conn sql -> void (PG.execute_ conn (Query sql)))
+    isAborted
+    (withTransactionLevel ReadCommitted)
+  where
+    isAborted conn = (== PQ.TransInError) <$> withConnection conn PQ.transactionStatus
 
 -- | Run a handler on the pinned connection, or on a borrowed pool connection when none is pinned.
 simpleRunHandlerWithConnection

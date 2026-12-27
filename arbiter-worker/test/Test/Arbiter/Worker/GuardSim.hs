@@ -25,7 +25,6 @@ import Control.Monad.Class.MonadThrow (MonadCatch (..), MonadMask (..), MonadThr
 import Control.Monad.Class.MonadTime.SI
   ( DiffTime
   , Time (..)
-  , UTCTime
   , addTime
   , addUTCTime
   , diffTime
@@ -33,7 +32,7 @@ import Control.Monad.Class.MonadTime.SI
   , getMonotonicTime
   )
 import Control.Monad.Class.MonadTimer.SI (threadDelay)
-import Control.Monad.IOSim (IOSim)
+import Control.Monad.IOSim (IOSim, setCurrentTime)
 import Data.Foldable (for_)
 import Data.Int (Int64)
 import Data.List (unfoldr)
@@ -127,8 +126,8 @@ data Setup = Setup
   , maxDuration :: Maybe DiffTime
   , replies :: [Reply]
   -- ^ Consumed in order. The last one repeats.
-  , rowLeases :: [(Int64, DiffTime)]
-  -- ^ Each row's @not_visible_until@, from the start of the simulation.
+  , claimGaps :: [(Int64, DiffTime)]
+  -- ^ How long before each batch started that its claim was issued.
   , settleLags :: [DiffTime]
   -- ^ How long each returned statement takes to reach the timers, in landing order.
   -- The last one repeats.
@@ -137,7 +136,7 @@ data Setup = Setup
   }
   deriving stock (Show)
 
--- | A setup whose rows carry no lease of their own.
+-- | A setup whose batches start as their claims are issued.
 plainSetup :: DiffTime -> DiffTime -> Maybe DiffTime -> [Reply] -> Setup
 plainSetup every timeout duration answers =
   Setup
@@ -145,14 +144,19 @@ plainSetup every timeout duration answers =
     , leaseTimeout = timeout
     , maxDuration = duration
     , replies = answers
-    , rowLeases = []
+    , claimGaps = []
     , settleLags = []
     , logBlocks = False
     }
 
+-- | How long before the job's batch started that its claim was issued.
+gapOf :: Setup -> Int64 -> DiffTime
+gapOf setup job = fromMaybe 0 (lookup job (claimGaps setup))
+
 -- | The guard under test and the scenario's event recorder.
 data World s = World
-  { worldGuard :: HeartbeatGuard (IOSim s) Int64
+  { worldSetup :: Setup
+  , worldGuard :: HeartbeatGuard (IOSim s) Int64
   , record :: Recorder s Event
   }
 
@@ -160,13 +164,12 @@ data World s = World
 world :: Setup -> IOSim s (World s, IOSim s [Event])
 world setup = do
   exploreRaces
-  epoch <- getCurrentTime
   (recorder, events) <- newRecorder
   script <- newTVarIO (replies setup)
   attempts <- newTVarIO (0 :: Int)
   lags <- newTVarIO (settleLags setup)
-  guard <- startGuard (guardConfig setup epoch recorder script attempts lags)
-  pure (World {worldGuard = guard, record = recorder}, events)
+  guard <- startGuard (guardConfig setup recorder script attempts lags)
+  pure (World {worldSetup = setup, worldGuard = guard, record = recorder}, events)
 
 -- | Explore every schedule of a scenario and check its event log.
 simulate :: Setup -> (forall s. World s -> IOSim s ()) -> ([Event] -> Property) -> Property
@@ -180,19 +183,17 @@ simulate setup scenario judge = exploreScenario judge run
 
 guardConfig
   :: Setup
-  -> UTCTime
   -> Recorder s Event
   -> TVar (IOSim s) [Reply]
   -> TVar (IOSim s) Int
   -> TVar (IOSim s) [DiffTime]
   -> GuardConfig (IOSim s) Int64
-guardConfig setup epoch recorder script attempts lags =
+guardConfig setup recorder script attempts lags =
   GuardConfig
     { configInterval = interval setup
     , configTimeout = leaseTimeout setup
     , configMaxDuration = maxDuration setup
     , configKey = id
-    , configLease = \job -> (`addUTCTime` epoch) . realToFrac <$> lookup job (rowLeases setup)
     , configExtend = extend
     , configExtended = atomically (stateTVar lags (scripted 0)) >>= threadDelay
     , configLog = \level jobs _ -> recorder (Logged level jobs) >> when (logBlocks setup) (threadDelay neverReturns)
@@ -241,13 +242,20 @@ handlerUnder under w job elapsed = void . forkIO . guarded w under job elapsed (
 guarded :: World s -> (IOSim s () -> IOSim s ()) -> Int64 -> DiffTime -> IOSim s [Int64] -> IOSim s () -> IOSim s ()
 guarded w under job elapsed pending body = do
   start <- addUTCTime (negate (realToFrac elapsed)) <$> getCurrentTime
+  now <- getMonotonicTime
   record w (Registered job)
   outcome <-
     try
       ( under
           ( guardBatch
               (worldGuard w)
-              Batch {batchJobs = job :| [], batchPending = pending, batchStart = start, batchInherit = id}
+              Batch
+                { batchJobs = job :| []
+                , batchPending = pending
+                , batchClaimedAt = addTime (negate (elapsed + gapOf (worldSetup w) job)) now
+                , batchStart = start
+                , batchInherit = id
+                }
               body
           )
       )
@@ -257,9 +265,14 @@ guarded w under job elapsed pending body = do
 guardedBatch :: World s -> NonEmpty Int64 -> IOSim s [Int64] -> IOSim s () -> IOSim s ()
 guardedBatch w jobs@(first :| _) pending body = do
   start <- getCurrentTime
+  now <- getMonotonicTime
   outcome <-
     try
-      (guardBatch (worldGuard w) Batch {batchJobs = jobs, batchPending = pending, batchStart = start, batchInherit = id} body)
+      ( guardBatch
+          (worldGuard w)
+          Batch {batchJobs = jobs, batchPending = pending, batchClaimedAt = now, batchStart = start, batchInherit = id}
+          body
+      )
   case outcome of
     Left exc -> case fromException exc of
       Just (JobForceCancelled cancelled unavailable) -> record w (CancelledIds cancelled unavailable)
@@ -321,7 +334,7 @@ data BatchPlan = BatchPlan
   , elapsed :: DiffTime
   -- ^ How long the batch had run before it registered.
   , claimGap :: DiffTime
-  -- ^ How long before the batch started that the claim leased its row.
+  -- ^ How long before the batch started that its claim was issued.
   , runs :: DiffTime
   , acksAt :: Maybe DiffTime
   -- ^ When the body settles its job, emptying the pending set.
@@ -352,11 +365,7 @@ genPlan = do
       <*> pure []
       <*> pure []
       <*> pure False
-  pure Plan {planSetup = setup {rowLeases = [(planJob b, rowLeaseAt setup b) | b <- batches]}, planBatches = batches}
-
--- | The row's @not_visible_until@: the claim leased it before the batch started.
-rowLeaseAt :: Setup -> BatchPlan -> DiffTime
-rowLeaseAt setup batch = startsAt batch - elapsed batch - claimGap batch + leaseTimeout setup
+  pure Plan {planSetup = setup {claimGaps = [(planJob b, claimGap b) | b <- batches]}, planBatches = batches}
 
 genBatch :: Int64 -> Gen BatchPlan
 genBatch job = do
@@ -495,11 +504,7 @@ judgePlan (plan, events) =
         job = planJob batch
         registered = registeredAt job
         -- An expired initial lease refuses entry at registration.
-        initialLease =
-          minimum
-            ( addTime (timeoutFor - elapsed batch) registered
-                : [Time off | Just off <- [lookup job (rowLeases setup)]]
-            )
+        initialLease = addTime (timeoutFor - elapsed batch - claimGap batch) registered
         renewals =
           [ addTime timeoutFor (issuedAt statement)
           | statement <- issued
@@ -580,7 +585,7 @@ spec = describe "Guard simulation" $ do
       )
   let lateReply verdicts =
         simulate
-          (plainSetup 0.5 4 Nothing [Answer 0 verdicts, Answer 0 []]) {rowLeases = [(1, 1)], settleLags = [4.5, 0]}
+          (plainSetup 0.5 4 Nothing [Answer 0 verdicts, Answer 0 []]) {claimGaps = [(1, 3)], settleLags = [4.5, 0]}
           ( \w -> do
               handler w 1 0 (threadDelay 10)
               handler w 2 0 (threadDelay 6)
@@ -819,28 +824,14 @@ spec = describe "Guard simulation" $ do
             (,,) second settlesDuring <$> events
       pure run
 
-  it "takes the initial lease from the row, not from the batch start" $
-    simulate (Setup 5 20 Nothing [Refuse 0] [(1, 3)] [] False) (\w -> handler w 1 0 (threadDelay 10) >> threadDelay 6) $ \events ->
+  it "starts the initial lease at the claim, not at the batch start" $
+    simulate (Setup 5 20 Nothing [Refuse 0] [(1, 17)] [] False) (\w -> handler w 1 0 (threadDelay 10) >> threadDelay 6) $ \events ->
       [() | (1, Gone reason, at) <- endings events, reason == leaseExpiredReason, withinPause (Time 3) at] `is` 1
 
-  it "takes the batch start where it precedes the row's own lease" $
-    simulate (Setup 5 20 Nothing [Refuse 0] [(1, 9)] [] False) (\w -> handler w 1 17 (threadDelay 10) >> threadDelay 6) $ \events ->
-      [() | (1, Gone reason, at) <- endings events, reason == leaseExpiredReason, withinPause (Time 3) at] `is` 1
-
-  it "refuses to enter a handler with an expired row lease"
+  it "refuses to enter a handler whose lease ran out before registration"
     $ simulate
-      (Setup 5 20 Nothing [Answer 0 [(1, Reclaim)]] [(1, -3)] [] False)
+      (Setup 5 20 Nothing [Answer 0 [(1, Reclaim)]] [(1, 23)] [] False)
       (\w -> handler w 1 0 (record w (Caught 1)) >> threadDelay 4)
-    $ \events ->
-      conjoin
-        [ [() | (1, Gone reason, _) <- endings events, reason == leaseExpiredReason] `is` 1
-        , [() | Caught 1 _ <- events] `is` 0
-        ]
-
-  it "refuses the whole batch when one sibling's row lease expired before registration"
-    $ simulate
-      (Setup 1 10 Nothing [Answer 0 []] [(1, 8), (2, -1)] [] False)
-      (\w -> guardedBatch w (1 :| [2]) (pure [1, 2]) (record w (Caught 1)))
     $ \events ->
       conjoin
         [ [() | (1, Gone reason, _) <- endings events, reason == leaseExpiredReason] `is` 1
@@ -887,8 +878,9 @@ spec = describe "Guard simulation" $ do
           let pending = readTVarIO settled >>= \done -> pure [1 | not done]
               inherit hook = atomically (putTMVar started ()) >> atomically (readTMVar inheritGate) >> hook
           void . forkIO $ do
+            now <- getMonotonicTime
             start <- getCurrentTime
-            outcome <- try (guardBatch (worldGuard w) (Batch (1 :| []) pending start inherit) (threadDelay 3))
+            outcome <- try (guardBatch (worldGuard w) (Batch (1 :| []) pending now start inherit) (threadDelay 3))
             record w (Ended 1 (classify outcome))
           atomically (readTMVar started)
           atomically (writeTVar settled True >> putTMVar inheritGate ())
@@ -933,6 +925,24 @@ spec = describe "Guard simulation" $ do
       )
     $ \events ->
       [() | (1, Done, at) <- endings events, at == Time 4] `is` 1
+
+  it "runs a batch after the wall clock steps past its lease"
+    $ simulate
+      (plainSetup 1 20 Nothing [])
+      ( \w -> do
+          now <- getMonotonicTime
+          start <- getCurrentTime
+          setCurrentTime (addUTCTime 90 start)
+          outcome <-
+            try
+              ( guardBatch
+                  (worldGuard w)
+                  Batch {batchJobs = 1 :| [], batchPending = pure [1], batchClaimedAt = now, batchStart = start, batchInherit = id}
+                  (threadDelay 5)
+              )
+          record w (Ended 1 (classify outcome))
+      )
+    $ \events -> [() | (1, Done, at) <- endings events, at == Time 5] `is` 1
 
   it "delivers one signal when the lease and the deadline pass together" $
     simulate (plainSetup 10 1 (Just 1) [Refuse 0]) (\w -> handler w 1 0 (swallowing w 1 1.5) >> threadDelay 3) $ \events ->

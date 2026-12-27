@@ -16,6 +16,7 @@ import Data.Text qualified as T
 import NeatInterpolation (text)
 
 import Arbiter.Core.Admission (effectivePolicyCol)
+import Arbiter.Core.Backoff (maxRetryDelay)
 import Arbiter.Core.Sql.Claim.Shape (ClaimAdmission (..), ClaimShape (..), isGated)
 import Arbiter.Core.Sql.Cte (Cte, cte, materialized)
 import Arbiter.Core.Sql.Query (mwhen)
@@ -366,7 +367,7 @@ rateSpendCtes ClaimShape {admission, buckets} =
             NOW() + ((wait + random() * LEAST(wait * ${jitterShare}, ${maxJitter}))
                      * interval '1 second') AS defer_until
           FROM (
-            SELECT judged.id, GREATEST(${tokenWait}, 0) AS wait
+            SELECT judged.id, LEAST(GREATEST(${tokenWait}, 0), ${maxWait}) AS wait
             FROM judged
             WHERE NOT rl_admit AND bucket_held${countRowHeld}
           ) denied
@@ -384,6 +385,7 @@ rateSpendCtes ClaimShape {admission, buckets} =
     jitterShare = doubleLiteral deferJitterShare
     maxJitter = doubleLiteral maxDeferJitterSeconds
     fallback = doubleLiteral defaultThrottleWaitSeconds
+    maxWait = doubleLiteral (realToFrac maxRetryDelay)
     refillTime = refillTimeExpr "stored_bucket"
     -- A stale-leased job on a count row this claim does not hold stays visible for a
     -- later cycle.

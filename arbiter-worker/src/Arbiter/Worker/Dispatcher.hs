@@ -10,6 +10,8 @@ import Arbiter.Core.Job.Types (JobRead)
 import Arbiter.Core.Listen (Notification)
 import Arbiter.Core.Operations qualified as Ops
 import Control.Monad (unless, void, when)
+import Control.Monad.Class.MonadTime.SI (Time, getMonotonicTime)
+import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (for_, traverse_)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (fromMaybe)
@@ -29,14 +31,15 @@ import Arbiter.Worker.NotificationListener (runNotificationConsumer)
 import Arbiter.Worker.WorkQueue (WorkQueue, awaitFinished, inFlight, pushWork)
 
 -- | Wake on NOTIFY, poll timer, or worker-finished, then claim up to capacity.
--- @notifVar@ is filled from the shared hub in "Arbiter.Core.Listen".
+-- @notifVar@ is filled from the shared hub in "Arbiter.Core.Listen". Each batch goes on
+-- the queue with the time read before its claim statement.
 runDispatcher
   :: forall payload m
    . (QueueOperation m payload)
   => WorkerConfig m payload
   -> Int
   -> Ops.JobStatements
-  -> WorkQueue (NonEmpty (JobRead payload))
+  -> WorkQueue (Time, NonEmpty (JobRead payload))
   -> STM.TVar (Maybe Notification)
   -> m ()
 runDispatcher config workerCapacity statements workQueue notifVar = do
@@ -54,6 +57,7 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
     claimAndEnqueue :: Int -> m ()
     claimAndEnqueue freeWorkers = do
       let claimSingles = fmap (map (:| [])) <$> Ops.claimJobsCached statements freeWorkers
+      claimedAt <- liftIO getMonotonicTime
       eJobs <- tryReported (logConfig config) Error claimGate "Dispatcher claim" $
         case handlerMode config of
           SingleJobMode _ -> claimSingles
@@ -62,7 +66,7 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
       case eJobs of
         Left _ -> STM.atomically (STM.writeTVar retryDelay Nothing)
         Right Ops.Claimed {claimedJobs = jobs, rejectedRows = rejected, unseededKeys} -> do
-          pushWork workQueue jobs
+          pushWork workQueue (map (claimedAt,) jobs)
           traverse_ deadLetter rejected
           unless (null unseededKeys) . void $
             tryReported (logConfig config) Error seedGate "Dispatcher rate-limit bucket seed" (Ops.seedUnseededKeys unseededKeys)

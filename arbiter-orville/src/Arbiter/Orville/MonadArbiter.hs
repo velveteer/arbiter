@@ -32,7 +32,7 @@ module Arbiter.Orville.MonadArbiter
   ) where
 
 import Arbiter.Core.Enum (showText)
-import Arbiter.Core.Exceptions (orThrowInternal)
+import Arbiter.Core.Exceptions (orThrowInternal, refuseAborted)
 import Arbiter.Core.MonadArbiter
   ( Col (..)
   , NullCol (..)
@@ -106,9 +106,14 @@ withoutStatement err =
     firstLine = BS8.takeWhile (/= '\n')
 
 -- | Transaction bracket at @READ COMMITTED@, whatever the session's default or the Orville
--- state. Nests via savepoints.
+-- state. Nests via savepoints. Fails when the action caught the error of a statement that
+-- aborted the transaction.
 orvilleWithDbTransaction :: (O.MonadOrville m) => m a -> m a
-orvilleWithDbTransaction = O.localOrvilleState (O.setBeginTransactionExpr beginReadCommitted) . O.withTransaction
+orvilleWithDbTransaction action =
+  O.localOrvilleState (O.setBeginTransactionExpr beginReadCommitted) . O.withTransaction $ do
+    result <- action
+    O.withConnection (liftIO . Conn.transactionStatus) >>= liftIO . refuseAborted . (== Just LibPQ.TransInError)
+    pure result
   where
     beginReadCommitted = Expr.beginTransaction (Just (Expr.isolationLevel Expr.readCommitted))
 

@@ -226,8 +226,6 @@ hubLoop listener hub = newFailureGate >>= go baseBackoff
     go backoff gate = do
       -- Set once the channels are subscribed.
       readyAt <- newIORef Nothing
-      -- Clear before each attempt.
-      atomically $ writeTVar (hubSubscribed hub) Set.empty
       result <-
         tryAny $
           listenerWithConn listener $ \conn ->
@@ -235,6 +233,8 @@ hubLoop listener hub = newFailureGate >>= go baseBackoff
               getMonotonicTime >>= writeIORef readyAt . Just
               recovered <- clearFailure gate
               when recovered . void $ logHub hubRecovered hub "arbiter listener: reconnected"
+      -- A lost connection has no subscriptions.
+      atomically $ writeTVar (hubSubscribed hub) Set.empty
       let msg = "arbiter listener: " <> either displayEx (const "connection loop exited unexpectedly") result
       mStart <- readIORef readyAt
       ended <- getMonotonicTime
@@ -277,7 +277,11 @@ connectionLoop hub conn onReady = do
           case wake of
             Idle -> nextIdle lastActive >>= loop lastActive desired
             Readable -> consume lastActive >> loop lastActive desired idle
-            Changed -> consume lastActive >> reconcile hub conn >>= \changed -> loop lastActive changed idle
+            -- The socket has no input, and a driver can block in a read of it.
+            Changed -> do
+              changed <- reconcile hub conn
+              getMonotonicTime >>= writeIORef lastActive
+              loop lastActive changed idle
     consume lastActive = do
       consumed <- listenConsumeInput conn
       unless consumed $ throwInternal "consumeInput failed"

@@ -22,7 +22,7 @@ import Control.Monad (unless, when)
 import Control.Monad.Class.MonadFork (MonadFork (..))
 import Control.Monad.Class.MonadTest (exploreRaces)
 import Control.Monad.Class.MonadThrow (MonadCatch (..), MonadThrow (..), SomeException, fromException, toException)
-import Control.Monad.Class.MonadTime.SI (DiffTime, Time (..), addTime, getCurrentTime, getMonotonicTime)
+import Control.Monad.Class.MonadTime.SI (DiffTime, Time (..), addTime, getMonotonicTime)
 import Control.Monad.Class.MonadTimer.SI (threadDelay)
 import Control.Monad.IOSim (IOSim)
 import Data.Foldable (for_, toList)
@@ -415,7 +415,6 @@ guardConfigFor rows recorder script deadline =
     , configTimeout = leaseTimeout
     , configMaxDuration = deadline
     , configKey = jobId
-    , configLease = const Nothing
     , configExtend = \jobs -> do
         recorder (Issued (map jobId jobs))
         reply <- atomically (stateTVar script (scripted Extends))
@@ -589,22 +588,23 @@ runPlan plan = do
   for_ (planMoves plan) $ \(delay, move) -> forkIO $ do
     threadDelay delay
     act rows recorder guard move
-  worker (modelEffects rows recorder) guard (modeFor rows recorder batch plan) batch recorder
+  worker (modelEffects rows recorder) guard (modeFor rows recorder batch plan) now batch recorder
   threadDelay horizon
   events <- readEvents
   table <- readTVarIO rows
   pure (plan, events, table)
 
--- | The worker thread: run the batch and record how it ended.
+-- | The worker thread: run the batch claimed at the time and record how it ended.
 worker
   :: Effects (IOSim s) () Job () ()
   -> HeartbeatGuard (IOSim s) Job
   -> Mode (IOSim s) () Job () ()
+  -> Time
   -> NonEmpty Job
   -> Recorder s Event
   -> IOSim s ()
-worker effects guard mode batch recorder = do
-  handoff <- newHandoff guard
+worker effects guard mode claimedAt batch recorder = do
+  handoff <- newHandoff guard claimedAt
   result <- try (runBatch effects guard mode handoff batch)
   case result of
     Right () -> recorder (Ended Returned)
@@ -944,11 +944,11 @@ expiredOnArrivalScenario = do
   (recorder, events) <- newRecorder
   rows <- newTVarIO Map.empty
   script <- newTVarIO [Extends]
-  leasedUntil <- getCurrentTime
-  threadDelay 1
-  guard <- startGuard (guardConfigFor rows recorder script Nothing) {configLease = const (Just leasedUntil)}
+  claimedAt <- getMonotonicTime
+  threadDelay leaseTimeout
+  guard <- startGuard (guardConfigFor rows recorder script Nothing)
   let batch = Job 1 1 1 :| [Job 2 1 1]
-  worker (modelEffects rows recorder) guard (SingleMode (ackOrGone rows recorder)) batch recorder
+  worker (modelEffects rows recorder) guard (SingleMode (ackOrGone rows recorder)) claimedAt batch recorder
   events
 
 -- | The claim hook runs before user processing but already owns a database lease.
@@ -966,5 +966,5 @@ claimHookScenario deadline reply hookDelay = do
               Claimed _ _ -> threadDelay hookDelay
               _ -> effectReport base ctx report
           }
-  worker effects guard (SingleMode (ackOrGone rows recorder)) (Job 1 1 1 :| []) recorder
+  worker effects guard (SingleMode (ackOrGone rows recorder)) (Time 0) (Job 1 1 1 :| []) recorder
   events

@@ -441,13 +441,25 @@ runMigrationsTrackedForTables
   -- ^ Policy and cron schedule rows to seed
   -> IO MigrationResult
 runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
-  case validateRegistryNames schemaName tables >> traverse_ validateRetired (retiredQueues config) >> validateCron of
+  case validateRegistryNames schemaName tables
+    >> traverse_ validateRetired (retiredQueues config)
+    >> validatePolicies
+    >> validateCron of
     Left err -> pure (MigrationError (T.unpack err))
     Right () -> reportFailures . bracket (connectPostgreSQL connStr) close $ \conn ->
       withMigrationLock conn schemaName (migrationLockTimeout config) $
         migrateSchema conn schemaName tableAdmissions config seeds
   where
     tables = map fst tableAdmissions
+    validatePolicies = traverse_ validatePolicy (seedRateLimitPolicies seeds)
+    validatePolicy policy
+      | all usable [policyMax policy, policyRefill policy] && policyInterval policy > 0 = Right ()
+      | otherwise =
+          Left $
+            "Arbiter rate-limit policy "
+              <> policyPrefix policy
+              <> " needs a finite non-negative size and refill, and a positive interval"
+    usable amount = amount >= 0 && not (isInfinite amount)
     validateCron = case repeatedNames (map (declaredName . snd) (seedCronSchedules seeds)) of
       [] -> Right ()
       names -> Left ("Arbiter cron schedule names repeat: " <> T.intercalate ", " names)

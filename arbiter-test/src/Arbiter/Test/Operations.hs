@@ -12,7 +12,7 @@ import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, exponentialBackoff, linearBackoff, withJitter)
 import Arbiter.Core.Codec (Col (..), col, jobRowCodec, pval)
 import Arbiter.Core.DedupWindows (arbiterDedupWindowsTable)
-import Arbiter.Core.Exceptions (JobGoneException (..), ParsingException (..))
+import Arbiter.Core.Exceptions (InternalException (..), JobGoneException (..), ParsingException (..))
 import Arbiter.Core.HighLevel (SetVisibilityResult (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive (archivePrimaryKey)
@@ -56,7 +56,7 @@ import GHC.TypeLits (KnownSymbol)
 import System.Timeout (timeout)
 import Test.Hspec
 import UnliftIO.Async (concurrently, wait, withAsync)
-import UnliftIO.Exception (throwIO)
+import UnliftIO.Exception (throwIO, try, tryAny)
 
 import Arbiter.Test.Concurrency (findDuplicates)
 import Arbiter.Test.Ids (jobKey, storedPayload)
@@ -225,6 +225,41 @@ operationsSpec mkMessage mkResult runM = do
               (col "due" CBool)
           pure (listToMaybe rows :: Maybe Bool)
       groupReadyCount = groupColumn "ready_count"
+
+  describe "transaction whose body catches a failed statement" $ do
+    let insertThenFail name = do
+          void (HL.insertJob (defaultJob (mkMessage name)))
+          void (tryAny (execQuery "SELECT 1 / 0 AS quotient" [] (col "quotient" CInt4)))
+
+    it "fails, and writes nothing" $ \env -> do
+      runM env (withDbTransaction (insertThenFail "lost")) `shouldThrow` refusedCommit
+      claimJobs env 10 `shouldReturn` []
+
+    it "fails as a nested transaction, and leaves the outer one usable" $ \env -> do
+      nested <- runM env . withDbTransaction $ do
+        nested <- try (withDbTransaction (insertThenFail "lost"))
+        void (HL.insertJob (defaultJob (mkMessage "after-nested")))
+        pure nested
+      nested `shouldSatisfy` either refusedCommit (const False)
+      map payload <$> claimJobs env 10 `shouldReturn` [mkMessage "after-nested"]
+
+  describe "NUL in text" $ do
+    it "stores a failure message with its NUL replaced" $ \env -> do
+      traverse_ (runM env . HL.insertJob . defaultJob . mkMessage) ["nul-retry", "nul-dead", "nul-batch"]
+      claimed <- claimJobs env 10
+      let named name = maybe (fail "no such job") pure (find ((== mkMessage name) . payload) claimed)
+      retried <- named "nul-retry"
+      dead <- named "nul-dead"
+      batched <- named "nul-batch"
+      runM env (HL.retryJobAfter 60 "a\0b" retried) `shouldReturn` 1
+      runM env (HL.moveToDLQ "a\0b" dead) `shouldReturn` 1
+      length <$> runM env (HL.moveToDLQBatch [(batched, "a\0b")]) `shouldReturn` 1
+      (>>= lastError) <$> getJob env (primaryKey retried) `shouldReturn` Just "a\xFFFD\&b"
+      map (lastError . DLQ.jobSnapshot) <$> dlqAll env `shouldReturn` replicate 2 (Just "a\xFFFD\&b")
+
+    it "refuses a dedup key that has one" $ \env -> do
+      let keyed key = setDedupKey (Just (IgnoreDuplicate key)) (defaultJob (mkMessage "nul-key"))
+      runM env (void (HL.insertJob (keyed "key\0a"))) `shouldThrow` anyException
 
   describe "job kind" $ do
     it "stores the label its payload derives" $ \env -> do
@@ -5582,6 +5617,33 @@ operationsSpec mkMessage mkResult runM = do
       Ops.mergeRawChildResults raw
         `shouldBe` Map.fromList [(jobKey done, Right (Aeson.String "ok")), (jobKey failed, Left "boom")]
 
+    it "drops a restored child's old error from its parent's snapshot" $ \env -> do
+      Right (_parent :| [_kept, _failed]) <-
+        runM env
+          $ HL.insertJobTree
+          $ JT.rollup
+            (defaultJob (mkMessage "SnapStaleParent"))
+            (JT.leaf (defaultJob (mkMessage "SnapStaleKept")) :| [JT.leaf (defaultJob (mkMessage "SnapStaleFailed"))])
+      let retryNamed name = do
+            Just dead <- dlqNamed name <$> dlqAll env
+            Just retried <- runM env $ Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey dead)
+            pure retried
+          merged job =
+            Ops.mergeRawChildResults
+              <$> runM env (onPayloadQueue @payload (\s t -> Ops.readChildResultsRaw s t (jobKey job)))
+      children <- claimJobs env 10
+      for_ children $ \job -> runM env (HL.moveToDLQ "boom" job)
+      [parentJob] <- claimJobs env 1
+      void $ runM env $ HL.moveToDLQ "parent failed" parentJob
+      Just kept <- dlqNamed "SnapStaleKept" <$> dlqAll env
+      void $ runM env $ Admin.deleteDLQJob @payload (DLQ.dlqPrimaryKey kept)
+      void $ retryNamed "SnapStaleFailed"
+      [restored] <- claimJobs env 10
+      payload restored `shouldBe` mkMessage "SnapStaleFailed"
+      void $ runM env (HL.ackJob restored)
+      [woken] <- claimJobs env 1
+      merged woken `shouldReturn` Map.singleton (jobKey (DLQ.jobSnapshot kept)) (Left "boom")
+
     it "DLQ retry preserves parent_state snapshot" $ \env -> do
       Right (parent :| children) <-
         runM env
@@ -6322,6 +6384,10 @@ operationsSpec mkMessage mkResult runM = do
       leaves <- claimJobs env 10
       length leaves `shouldBe` 2
       map payload leaves `shouldMatchList` [mkMessage "4LDLQLeafA", mkMessage "4LDLQLeafB"]
+
+-- | The error of a transaction that cannot commit.
+refusedCommit :: InternalException -> Bool
+refusedCommit (InternalException msg) = "aborted" `T.isInfixOf` msg
 
 -- | Run an operation on the payload's queue that HighLevel does not export.
 onPayloadQueue

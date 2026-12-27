@@ -90,8 +90,6 @@ data GuardConfig n job = GuardConfig
   -- ^ Interrupt a batch that runs longer than this. 'Nothing' sets no bound.
   , configKey :: job -> Int64
   -- ^ The job's primary key.
-  , configLease :: job -> Maybe UTCTime
-  -- ^ The row's lease deadline, as the claim read it back.
   , configExtend :: [job] -> n [SetVisibilityResult Int64]
   -- ^ Extend the jobs' leases by 'configTimeout', reporting each.
   , configExtended :: n ()
@@ -108,6 +106,8 @@ data Batch n job = Batch
   -- ^ The jobs the batch claimed.
   , batchPending :: n [job]
   -- ^ Read on the guard's threads, for the jobs still awaiting an outcome.
+  , batchClaimedAt :: Time
+  -- ^ Read before the claim statement. The first lease starts here.
   , batchStart :: UTCTime
   -- ^ When the batch started.
   , batchInherit :: n () -> n ()

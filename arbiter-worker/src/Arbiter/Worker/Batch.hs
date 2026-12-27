@@ -51,7 +51,7 @@ import Control.Concurrent.Class.MonadSTM
 import Control.Monad (unless, void, when)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (Exception (..), MonadCatch (..), MonadMask (..), MonadThrow (..), SomeException)
-import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime, MonadTime (..), UTCTime)
+import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime, MonadTime (..), Time, UTCTime)
 import Data.Foldable (asum, toList, traverse_)
 import Data.Int (Int64)
 import Data.List (partition, sortOn)
@@ -187,17 +187,19 @@ data Progress n = Progress
   }
 
 -- | Finalization state shared by the handler and the force-cancel finalizer, with
--- the batch's job key and start time.
+-- the batch's job key, claim time and start time.
 data Handoff n job = Handoff
   { handoffKey :: job -> Int64
+  , handoffClaimedAt :: Time
   , handoffStart :: UTCTime
   , handoffVar :: TVar n (Progress n)
   }
 
--- | A handoff keyed the way the guard keys its jobs, starting now.
-newHandoff :: (MonadSTM n, MonadTime n) => HeartbeatGuard n job -> n (Handoff n job)
-{-# SPECIALIZE newHandoff :: HeartbeatGuard IO job -> IO (Handoff IO job) #-}
-newHandoff guard = Handoff (guardKey guard) <$> getCurrentTime <*> newTVarIO emptyProgress
+-- | A handoff keyed the way the guard keys its jobs, starting now. Takes the time read
+-- before the claim statement.
+newHandoff :: (MonadSTM n, MonadTime n) => HeartbeatGuard n job -> Time -> n (Handoff n job)
+{-# SPECIALIZE newHandoff :: HeartbeatGuard IO job -> Time -> IO (Handoff IO job) #-}
+newHandoff guard claimedAt = Handoff (guardKey guard) claimedAt <$> getCurrentTime <*> newTVarIO emptyProgress
 
 -- | Initial settlement state.
 emptyProgress :: Progress n
@@ -326,7 +328,13 @@ runBatch effects guard mode handoff jobs = do
       trySync
         $ guardBatch
           guard
-          Batch {batchJobs = jobs, batchPending = pendingJobs handoff jobs, batchStart = startTime, batchInherit = inherit}
+          Batch
+            { batchJobs = jobs
+            , batchPending = pendingJobs handoff jobs
+            , batchClaimedAt = handoffClaimedAt handoff
+            , batchStart = startTime
+            , batchInherit = inherit
+            }
         $ do
           traverse_ (reportClaimed run) jobs
           case mode of

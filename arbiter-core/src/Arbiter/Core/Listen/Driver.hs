@@ -15,7 +15,7 @@ module Arbiter.Core.Listen.Driver
 
 import Control.Concurrent (threadWaitRead, threadWaitWrite)
 import Control.Exception (bracket, onException)
-import Control.Monad (forever, unless, void)
+import Control.Monad (forever, unless, void, (<=<))
 import Control.Monad.Except (runExceptT, throwError)
 import Control.Monad.Trans (lift)
 import Data.ByteString (ByteString)
@@ -25,10 +25,12 @@ import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
 import System.Posix.Types (Fd)
+import System.Timeout (timeout)
 
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (throwInternal)
 import Arbiter.Core.Listen (ListenConn (..))
+import Arbiter.Core.Threads (microsPerSecond)
 
 -- | Where an asynchronous connect stands.
 data ConnStatus
@@ -132,19 +134,28 @@ withDriverListenConn connector toConn connStr action =
         merr <- connectErrorMessage connector conn
         throwInternal $ "connect failed" <> foldMap ((": " <>) . T.pack . BSC.unpack) merr
 
+-- | How long the server may take over each reply during a connect, in microseconds.
+replyTimeoutMicros :: Int
+replyTimeoutMicros = 10 * microsPerSecond
+
 -- | Open a connection asynchronously. A teardown cancel interrupts the connect.
 interruptibleConnect :: ConnectDriver conn -> (conn -> IO (Maybe Fd)) -> ByteString -> IO conn
 interruptibleConnect connector socketOf connStr = do
   conn <- connectStart connector connStr
   st <- connectStatus connector conn
-  if st == ConnBad
-    then pure conn
-    else (poll conn >> pure conn) `onException` connectFinish connector conn
+  case st of
+    ConnBad -> pure conn
+    ConnOk -> finishing conn (poll conn)
+    -- libpq starts as if the last poll asked for a write.
+    ConnPending -> finishing conn (waitSocket conn threadWaitWrite >> poll conn)
   where
+    finishing conn steps = (steps >> pure conn) `onException` connectFinish connector conn
     poll conn = connectPoll connector conn >>= traverse_ (\wait -> waitSocket conn wait >> poll conn) . waitFor
-    waitFor PollReading = Just threadWaitRead
+    waitFor PollReading = Just awaitReply
     waitFor PollWriting = Just threadWaitWrite
     waitFor PollDone = Nothing
+    awaitReply =
+      maybe (throwInternal "server did not answer the connect") pure <=< timeout replyTimeoutMicros . threadWaitRead
     waitSocket conn wait =
       socketOf conn >>= \case
         Just socketFd -> wait socketFd

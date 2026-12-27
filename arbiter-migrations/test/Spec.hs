@@ -34,7 +34,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.Function ((&))
 import Data.Int (Int64)
 import Data.List (isInfixOf, sort)
@@ -59,6 +59,7 @@ import Arbiter.Migrations
   , MigrationFailed (..)
   , MigrationResult (..)
   , MigrationScript (scriptName, scriptSql)
+  , RegistrySeeds (..)
   , allTableAdmission
   , conflictingPolicyPrefixes
   , defaultMigrationConfig
@@ -449,6 +450,19 @@ migrationReconciliationTests connStr =
     , testCase "rejects repeated cron schedule names" $ do
         result <- runMigrationsForRegistry (DuplicateCronMigrationRegistry ReconciliationSchema) connStr triggerOn
         result @?= MigrationError "Arbiter cron schedule names repeat: nightly"
+    , testCase "rejects a rate-limit policy with no usable bucket" $ do
+        let seeded policy =
+              runMigrationsTrackedForTables
+                connStr
+                reconciliationSchema
+                [("migration_reconciliation_q", allTableAdmission)]
+                triggerOn
+                noRegistrySeeds {seedRateLimitPolicies = [policy]}
+            refused = MigrationError "Arbiter rate-limit policy bad needs a finite non-negative size and refill, and a positive interval"
+            unusable = 0 / 0
+        withFreshSchema connStr reconciliationSchema $ \_ ->
+          for_ [(unusable, 1, 1), (1, unusable, 1), (1 / 0, 1, 1), (-1, 1, 1), (1, 1, 0)] $ \(size, refill, interval) ->
+            seeded (RateLimitPolicy "bad" size refill interval) >>= (@?= refused)
     , testCase "repairs an event trigger with stale arguments" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOn

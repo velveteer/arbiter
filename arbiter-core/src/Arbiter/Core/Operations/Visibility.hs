@@ -16,6 +16,7 @@ import Data.Time (NominalDiffTime)
 import Data.UUID.Types (UUID)
 import GHC.Generics (Generic)
 
+import Arbiter.Core.Backoff (maxRetryDelay)
 import Arbiter.Core.Codec (Col (..), RowCodec, col, ncol)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types (ClaimSeq, JobId (..), JobRead, attempts, claimSeq, primaryKey)
@@ -87,6 +88,10 @@ setVisibilityTimeoutBatch schemaName tableName timeout jobs =
     $ Q.rows visibilityUpdateCodec
     $ Tmpl.setVisibilityTimeoutBatchSQL schemaName tableName (realToFrac timeout) jobs
 
+-- | A delay in whole seconds, rounded up, at most 'maxRetryDelay'.
+parkSeconds :: NominalDiffTime -> Int64
+parkSeconds = ceiling . min maxRetryDelay
+
 -- | Park a failed job for its retry backoff, recording the error. Returns 0 for a job
 -- another worker holds or a suspended job.
 updateJobForRetry
@@ -95,7 +100,7 @@ updateJobForRetry
   => SchemaName
   -> TableName
   -> NominalDiffTime
-  -- ^ Backoff, rounded up to whole seconds
+  -- ^ Backoff, rounded up to whole seconds, at most 'maxRetryDelay'
   -> Text
   -- ^ Error message
   -> JobRead payload
@@ -105,7 +110,7 @@ updateJobForRetry schemaName tableName backoff errorMsg job =
     ( Tmpl.updateJobForRetrySQL
         schemaName
         tableName
-        (ceiling backoff)
+        (parkSeconds backoff)
         errorMsg
         (unJobId (primaryKey job))
         (claimSeq job)
@@ -121,12 +126,12 @@ releaseJob
   => SchemaName
   -> TableName
   -> Maybe NominalDiffTime
-  -- ^ Delay in seconds
+  -- ^ Delay in seconds, at most 'maxRetryDelay'
   -> JobRead payload
   -> m Int64
 releaseJob schemaName tableName delay job =
   MA.executeStatement
-    (Tmpl.releaseJobSQL schemaName tableName (ceiling <$> delay) (unJobId (primaryKey job)) (claimSeq job) (attempts job))
+    (Tmpl.releaseJobSQL schemaName tableName (parkSeconds <$> delay) (unJobId (primaryKey job)) (claimSeq job) (attempts job))
 
 -- | 'releaseJob' over a batch in one statement, returning the ids released. Jobs another
 -- worker holds, suspended jobs and released claims are absent.
@@ -136,7 +141,7 @@ releaseJobsBatch
   => SchemaName
   -> TableName
   -> Maybe NominalDiffTime
-  -- ^ Delay in seconds
+  -- ^ Delay in seconds, at most 'maxRetryDelay'
   -> [JobRead payload]
   -> m [Int64]
 releaseJobsBatch _ _ _ [] = pure []
@@ -145,7 +150,7 @@ releaseJobsBatch schemaName tableName delay jobs =
     ( Tmpl.releaseJobsBatchSQL
         schemaName
         tableName
-        (ceiling <$> delay)
+        (parkSeconds <$> delay)
         (map (unJobId . primaryKey) jobs)
         (map claimSeq jobs)
         (map attempts jobs)

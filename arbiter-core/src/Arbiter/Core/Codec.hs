@@ -32,6 +32,8 @@ module Arbiter.Core.Codec
   , pnul
   , parr
   , pnarr
+  , storableText
+  , refuseNul
 
     -- * Bidirectional job write codec
   , Codec
@@ -65,6 +67,8 @@ module Arbiter.Core.Codec
   ) where
 
 import Control.Applicative.Free.Final (Ap, liftAp, runAp, runAp_)
+import Control.Monad (when)
+import Control.Monad.IO.Class (MonadIO)
 import Data.Aeson (Value, parseJSON, toJSON)
 import Data.Aeson.Types (parseMaybe)
 import Data.Functor.Compose (Compose (..))
@@ -80,6 +84,7 @@ import Arbiter.Core.Backoff (RetryBackoff)
 import Arbiter.Core.Concurrency.Spec (toConcurrencyKey)
 import Arbiter.Core.Concurrency.Stats (ConcurrencyKeyView (..), ConcurrencyPolicyView (..))
 import Arbiter.Core.CronSchedule (CronScheduleRow (..), overlapPolicyFromText)
+import Arbiter.Core.Exceptions (throwInternal)
 import Arbiter.Core.Job.Dedup (dedupFromParts)
 import Arbiter.Core.Job.Types
   ( DedupKey (..)
@@ -179,6 +184,22 @@ parr colType value = SomeParam (PArray colType) value
 -- | An array parameter with nullable elements.
 pnarr :: Col a -> [Maybe a] -> SomeParam
 pnarr colType value = SomeParam (PNullArray colType) value
+
+-- | Text with each NUL replaced by U+FFFD. PostgreSQL text cannot hold a NUL.
+storableText :: Text -> Text
+storableText = T.replace "\NUL" "\xFFFD"
+
+-- | Fail on a text parameter that holds a NUL. A driver that drops the NUL can make two
+-- keys equal.
+refuseNul :: (MonadIO m) => Params -> m ()
+refuseNul params = when (any holdsNul params) $ throwInternal "a text parameter holds a NUL character"
+  where
+    holdsNul (SomeParam (PScalar CText) value) = nul value
+    holdsNul (SomeParam (PNullable CText) value) = any nul value
+    holdsNul (SomeParam (PArray CText) values) = any nul values
+    holdsNul (SomeParam (PNullArray CText) values) = any (any nul) values
+    holdsNul _ = False
+    nul = T.any (== '\NUL')
 
 -- ---------------------------------------------------------------------------
 -- Bidirectional (profunctor) codec

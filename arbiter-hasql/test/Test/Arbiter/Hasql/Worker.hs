@@ -13,8 +13,9 @@ module Test.Arbiter.Hasql.Worker
   , lifecycleSpec
   ) where
 
+import Arbiter.Core.Exceptions (InternalException (..))
 import Arbiter.Core.Listen (withChannels)
-import Arbiter.Core.MonadArbiter (JobHandler, getListener)
+import Arbiter.Core.MonadArbiter (JobHandler, getListener, withDbTransaction)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueWithResult, RegistrySchema, registrySchema)
 import Arbiter.Test.Fixtures (QueueAPayload (..), QueueBPayload (..), WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil)
@@ -23,8 +24,10 @@ import Arbiter.Test.Worker qualified as TestKit
 import Arbiter.Worker.Config (transactionalWorkerConfig)
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.STM (atomically)
+import Control.Concurrent.STM (atomically, check)
+import Control.Monad (void)
 import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as BS8
 import Data.IORef (newIORef, readIORef)
 import Data.Maybe (isJust)
 import Data.Text (Text, pack)
@@ -32,6 +35,7 @@ import GHC.TypeLits (KnownSymbol)
 import System.Timeout (timeout)
 import Test.Hspec
 import UnliftIO.Async (async, cancel)
+import UnliftIO.Exception (tryAny)
 
 import Arbiter.Hasql.HasqlDb
   ( HasqlDb
@@ -87,9 +91,27 @@ listenerSpec connStr =
 blackHoleConnStr :: ByteString
 blackHoleConnStr = "host=10.255.255.1 port=5432 dbname=arbiter user=arbiter"
 
+-- | The connection string with a refused address before the server's own.
+refusedHostFirst :: ByteString -> ByteString
+refusedHostFirst = BS8.unwords . map twoHosts . BS8.words
+  where
+    twoHosts setting
+      | Just host <- BS8.stripPrefix "host=" setting = "host=" <> host <> "," <> host
+      | Just port <- BS8.stripPrefix "port=" setting = "port=1," <> port
+      | otherwise = setting
+
 dedicatedListenerSpec :: ByteString -> Spec
 dedicatedListenerSpec connStr =
-  describe "dedicated listener" $
+  describe "dedicated listener" $ do
+    it "tries the next host when the first refuses" $ do
+      pool <- createHasqlPool 1 connStr
+      env <-
+        useDedicatedListener (testConnect (refusedHostFirst connStr))
+          =<< createHasqlEnvWithPool HasqlListenRegistry pool
+      Just listener <- runHasqlDb env getListener
+      withChannels listener quietHubLog [("arbiter_hasql_next_host", \_ -> pure ())] $ \ready ->
+        timeout stopTimeoutMicros (atomically (ready >>= check)) `shouldReturn` Just ()
+      destroyHasqlEnv env
     it "lets pool shutdown interrupt a connect in progress" $ do
       cleanupOnce connStr listenSchema listenSchema
       pool <- createHasqlPool 1 connStr
@@ -117,6 +139,11 @@ transportListenerSpec connStr =
         waitUntil 5_000 (atomically ready)
         withConn connStr $ \conn -> execute_ conn "NOTIFY arbiter_hasql_native_listen"
         waitUntil 5_000 $ (== 1) <$> readIORef received
+      destroyHasqlEnv env
+    it "refuses to commit an aborted transaction over the native transport" $ do
+      env <- createHasqlEnv HasqlListenRegistry (nativeConnect connStr)
+      let failing = runHasqlDb env (withDbTransaction (void (tryAny (runHasqlCommand "SELECT 1 / 0"))))
+      failing `shouldThrow` \(InternalException _) -> True
       destroyHasqlEnv env
     it "stops on deregistration when the session cleanup fails" $ do
       pool <- createHasqlPoolWith refusingCancelConnect 2 connStr

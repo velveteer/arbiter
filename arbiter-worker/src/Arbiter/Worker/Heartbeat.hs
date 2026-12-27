@@ -19,7 +19,6 @@ import Arbiter.Core.Job.Types
   ( JobId (..)
   , JobRead
   , ObservabilityHooks (..)
-  , notVisibleUntil
   , primaryKey
   )
 import Control.Monad.IO.Class (MonadIO, liftIO)
@@ -46,7 +45,6 @@ newHeartbeatGuard config = do
       , configTimeout = toDiffTime (visibilityTimeout config)
       , configMaxDuration = toDiffTime <$> maxJobDuration config
       , configKey = unJobId . primaryKey
-      , configLease = notVisibleUntil
       , configExtend = fmap (map (fmap unJobId)) . run . Arb.setVisibilityTimeoutBatch (visibilityTimeout config)
       , configExtended = atomically (pulseHeartbeat config)
       , configLog = poolLog (logConfig config)

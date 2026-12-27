@@ -1,16 +1,22 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TupleSections #-}
 
 module Test.Arbiter.Worker.Logging (spec) where
 
-import Arbiter.Core.Listen (HubLog (..))
+import Arbiter.Core.Listen (HubLog (..), ListenConn (..))
 import Arbiter.Core.Listen qualified as Listen
+import Arbiter.Core.Listen.Driver (ConnStatus (..), ConnectDriver (..), Polling (..), withDriverListenConn)
+import Control.Concurrent (newEmptyMVar, putMVar, readMVar, threadDelay)
 import Control.Exception (ErrorCall (..), throwIO)
-import Control.Monad (void)
+import Control.Monad (void, when)
+import Data.Either (isLeft)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Text (Text)
+import System.Posix.IO (createPipe)
 import System.Timeout (timeout)
 import Test.Hspec
+import UnliftIO.Exception (tryAny)
 import UnliftIO.STM (atomically, checkSTM, modifyTVar', newTVarIO, readTVar, readTVarIO)
 
 import Arbiter.Worker.Logger
@@ -35,8 +41,12 @@ spec = do
 reportWaitMicros :: Int
 reportWaitMicros = 5_000_000
 
+-- | How long a connect to a silent server may take.
+silentConnectMicros :: Int
+silentConnectMicros = 15_000_000
+
 listenerSpec :: Spec
-listenerSpec = describe "Listener logging" $
+listenerSpec = describe "Listener" $ do
   it "reports a connection failure once for all registrants" $ do
     listener <- Listen.newListener (const (throwIO (ErrorCall "connect failed")))
     first <- newTVarIO ([] :: [Text])
@@ -45,7 +55,57 @@ listenerSpec = describe "Listener logging" $
       Listen.withChannels listener (reportingTo second) [("arbiter_logging_test_b", const (pure ()))] $ \_ -> do
         heard first
         readTVarIO second `shouldReturn` []
+
+  it "is not ready between a lost connection and the next attempt" $ do
+    dropped <- newEmptyMVar
+    connected <- newIORef False
+    listener <- Listen.newListener $ \run -> do
+      again <- atomicModifyIORef' connected (True,)
+      when again (threadDelay reportWaitMicros)
+      run idleConn {listenNotifies = Nothing <$ readMVar dropped, listenSocket = pure Nothing}
+    seen <- newTVarIO []
+    Listen.withChannels listener (reportingTo seen) [("arbiter_logging_test_c", const (pure ()))] $ \ready -> do
+      timeout reportWaitMicros (atomically (ready >>= checkSTM)) `shouldReturn` Just ()
+      putMVar dropped ()
+      timeout reportWaitMicros (atomically (readTVar seen >>= checkSTM . not . null)) `shouldReturn` Just ()
+      atomically ready `shouldReturn` False
+
+  it "subscribes a new channel without reading the socket" $ do
+    -- The read end of a pipe that no one writes to.
+    (silent, _) <- createPipe
+    listener <-
+      Listen.newListener ($ idleConn {listenSocket = pure (Just silent), listenConsumeInput = False <$ threadDelay maxBound})
+    let quiet = HubLog {hubRecovered = const (pure ()), hubWarn = const (pure ()), hubError = const (pure ()), hubRepeatInterval = 0}
+        subscribed ready = timeout reportWaitMicros (atomically (ready >>= checkSTM)) `shouldReturn` Just ()
+    Listen.withChannels listener quiet [("arbiter_logging_test_d", const (pure ()))] $ \first -> do
+      subscribed first
+      Listen.withChannels listener quiet [("arbiter_logging_test_e", const (pure ()))] subscribed
+
+  it "gives up on a server that never answers the connect" $ do
+    -- The connect waits to write first, then to read.
+    (silent, writable) <- createPipe
+    opened <- newIORef False
+    let connector =
+          ConnectDriver
+            { connectStart = const (pure ())
+            , connectPoll = const (pure PollReading)
+            , connectStatus = const (pure ConnPending)
+            , connectFinish = const (pure ())
+            , connectErrorMessage = const (pure Nothing)
+            }
+        nextWait = atomicModifyIORef' opened (\again -> (True, if again then silent else writable))
+        connect = withDriverListenConn connector (const idleConn {listenSocket = Just <$> nextWait}) "" (const (pure ()))
+    timeout silentConnectMicros (tryAny connect) >>= (`shouldSatisfy` maybe False isLeft)
   where
+    -- A connection with nothing to deliver.
+    idleConn =
+      ListenConn
+        { listenNotifies = pure Nothing
+        , listenSocket = pure Nothing
+        , listenConsumeInput = pure True
+        , listenExec = const (pure (Right ()))
+        , listenEscapeIdentifier = pure . Just
+        }
     -- Every attempt reports. A registrant that hears the hub hears repeats.
     heard seen =
       timeout reportWaitMicros (atomically (readTVar seen >>= checkSTM . (>= 2) . length))
