@@ -39,6 +39,7 @@ module Arbiter.Hasql.HasqlDb
   , withHasqlDb
   , disableListener
   , useDedicatedListener
+  , useDedicatedListenerWithConfig
   , setPreparedStatements
 
     -- * Hasql settings
@@ -65,6 +66,7 @@ import Arbiter.Core.Backend
   , withConn
   )
 import Arbiter.Core.Backend qualified as Backend
+import Arbiter.Core.Listen (ListenConfig, defaultListenConfig)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.PoolConfig (PoolConfig)
 import Arbiter.Core.PoolConfig qualified as PC
@@ -228,7 +230,12 @@ createHasqlEnvWithConfig _registry connect config =
 
 -- | Give the env a dedicated LISTEN connection that takes no pool slot.
 useDedicatedListener :: (MonadIO m) => HasqlConnect -> HasqlEnv registry -> m (HasqlEnv registry)
-useDedicatedListener = Backend.useDedicatedListener . withDedicatedListenConn
+useDedicatedListener = useDedicatedListenerWithConfig defaultListenConfig
+
+-- | 'useDedicatedListener' with custom connect settings.
+useDedicatedListenerWithConfig
+  :: (MonadIO m) => ListenConfig -> HasqlConnect -> HasqlEnv registry -> m (HasqlEnv registry)
+useDedicatedListenerWithConfig config = Backend.useDedicatedListener . withDedicatedListenConn config
 
 connectSettings :: HasqlConnect -> HasqlEnv registry -> HasqlEnv registry
 connectSettings = setPreparedStatements . connectPrepares

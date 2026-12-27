@@ -5,6 +5,8 @@ module Arbiter.Core.Listen
   ( Notification (..)
   , ListenConn (..)
   , Listener
+  , ListenConfig (listenReplyTimeout)
+  , defaultListenConfig
   , HubLog (..)
   , withChannels
   , newListener
@@ -93,6 +95,19 @@ data Listener = Listener
   , listenerWithConn :: (ListenConn -> IO ()) -> IO ()
   -- ^ Run the loop with a connection, for the connection's lifetime.
   }
+
+-- | How a listener opens a dedicated connection. The @connect_timeout@ of a connection
+-- string does not apply to it.
+newtype ListenConfig = ListenConfig
+  { listenReplyTimeout :: Maybe NominalDiffTime
+  -- ^ How long the server may take over each reply during a connect. After that the
+  -- connect fails, and the hub tries again. 'Nothing' waits forever.
+  }
+  deriving stock (Eq, Show)
+
+-- | 10 seconds for each reply.
+defaultListenConfig :: ListenConfig
+defaultListenConfig = ListenConfig {listenReplyTimeout = Just 10}
 
 -- | The connection operations the hub loop needs.
 data ListenConn = ListenConn

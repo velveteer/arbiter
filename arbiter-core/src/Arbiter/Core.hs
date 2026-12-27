@@ -54,6 +54,8 @@ module Arbiter.Core
     -- | 'Arbiter.Core.Listen.Notification' collides with @Database.PostgreSQL.Simple.Notification@.
     -- Import it from @Arbiter.Core.Listen@.
   , Listener
+  , ListenConfig (listenReplyTimeout)
+  , defaultListenConfig
   , ListenConn (..)
   , HubLog (..)
   , withChannels
@@ -94,8 +96,10 @@ import Arbiter.Core.JobResult
 import Arbiter.Core.JobTree hiding (insertJobTree) -- use HighLevel.insertJobTree
 import Arbiter.Core.Listen
   ( HubLog (..)
+  , ListenConfig (listenReplyTimeout)
   , ListenConn (..)
   , Listener
+  , defaultListenConfig
   , newListener
   , withChannels
   )

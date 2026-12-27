@@ -29,8 +29,8 @@ import System.Timeout (timeout)
 
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (throwInternal)
-import Arbiter.Core.Listen (ListenConn (..))
-import Arbiter.Core.Threads (microsPerSecond)
+import Arbiter.Core.Listen (ListenConfig (..), ListenConn (..))
+import Arbiter.Core.Threads (micros)
 
 -- | Where an asynchronous connect stands.
 data ConnStatus
@@ -120,13 +120,14 @@ interruptibleExec driver outcome conn sql = do
 
 -- | Run an action on a connection of its own, opened from a connection string.
 withDriverListenConn
-  :: ConnectDriver conn
+  :: ListenConfig
+  -> ConnectDriver conn
   -> (conn -> ListenConn)
   -> ByteString
   -> (ListenConn -> IO a)
   -> IO a
-withDriverListenConn connector toConn connStr action =
-  bracket (interruptibleConnect connector (listenSocket . toConn) connStr) (connectFinish connector) $ \conn -> do
+withDriverListenConn config connector toConn connStr action =
+  bracket (interruptibleConnect config connector (listenSocket . toConn) connStr) (connectFinish connector) $ \conn -> do
     st <- connectStatus connector conn
     if st == ConnOk
       then action (toConn conn)
@@ -134,13 +135,9 @@ withDriverListenConn connector toConn connStr action =
         merr <- connectErrorMessage connector conn
         throwInternal $ "connect failed" <> foldMap ((": " <>) . T.pack . BSC.unpack) merr
 
--- | How long the server may take over each reply during a connect, in microseconds.
-replyTimeoutMicros :: Int
-replyTimeoutMicros = 10 * microsPerSecond
-
 -- | Open a connection asynchronously. A teardown cancel interrupts the connect.
-interruptibleConnect :: ConnectDriver conn -> (conn -> IO (Maybe Fd)) -> ByteString -> IO conn
-interruptibleConnect connector socketOf connStr = do
+interruptibleConnect :: ListenConfig -> ConnectDriver conn -> (conn -> IO (Maybe Fd)) -> ByteString -> IO conn
+interruptibleConnect config connector socketOf connStr = do
   conn <- connectStart connector connStr
   st <- connectStatus connector conn
   case st of
@@ -154,8 +151,9 @@ interruptibleConnect connector socketOf connStr = do
     waitFor PollReading = Just awaitReply
     waitFor PollWriting = Just threadWaitWrite
     waitFor PollDone = Nothing
-    awaitReply =
-      maybe (throwInternal "server did not answer the connect") pure <=< timeout replyTimeoutMicros . threadWaitRead
+    awaitReply = maybe threadWaitRead awaitWithin (listenReplyTimeout config)
+    awaitWithin limit =
+      maybe (throwInternal "server did not answer the connect") pure <=< timeout (micros (max 0 limit)) . threadWaitRead
     waitSocket conn wait =
       socketOf conn >>= \case
         Just socketFd -> wait socketFd

@@ -12,6 +12,7 @@ import Control.Monad (void, when)
 import Data.Either (isLeft)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import System.Posix.IO (createPipe)
 import System.Timeout (timeout)
@@ -41,9 +42,9 @@ spec = do
 reportWaitMicros :: Int
 reportWaitMicros = 5_000_000
 
--- | How long a connect to a silent server may take.
+-- | How long a test watches a connect to a silent server.
 silentConnectMicros :: Int
-silentConnectMicros = 15_000_000
+silentConnectMicros = 1_000_000
 
 listenerSpec :: Spec
 listenerSpec = describe "Listener" $ do
@@ -81,22 +82,29 @@ listenerSpec = describe "Listener" $ do
       subscribed first
       Listen.withChannels listener quiet [("arbiter_logging_test_e", const (pure ()))] subscribed
 
-  it "gives up on a server that never answers the connect" $ do
-    -- The connect waits to write first, then to read.
-    (silent, writable) <- createPipe
-    opened <- newIORef False
-    let connector =
-          ConnectDriver
-            { connectStart = const (pure ())
-            , connectPoll = const (pure PollReading)
-            , connectStatus = const (pure ConnPending)
-            , connectFinish = const (pure ())
-            , connectErrorMessage = const (pure Nothing)
-            }
-        nextWait = atomicModifyIORef' opened (\again -> (True, if again then silent else writable))
-        connect = withDriverListenConn connector (const idleConn {listenSocket = Just <$> nextWait}) "" (const (pure ()))
-    timeout silentConnectMicros (tryAny connect) >>= (`shouldSatisfy` maybe False isLeft)
+  it "gives up on a silent server after the reply timeout" $
+    connectToSilence (Just 0.2) >>= (`shouldSatisfy` maybe False isLeft)
+
+  it "waits for a silent server when the reply timeout is off" $
+    connectToSilence Nothing >>= (`shouldSatisfy` isNothing)
   where
+    -- Connect to a server that never answers. Nothing when the connect still waits.
+    connectToSilence limit = do
+      -- The connect waits to write first, then to read.
+      (silent, writable) <- createPipe
+      opened <- newIORef False
+      let connector =
+            ConnectDriver
+              { connectStart = const (pure ())
+              , connectPoll = const (pure PollReading)
+              , connectStatus = const (pure ConnPending)
+              , connectFinish = const (pure ())
+              , connectErrorMessage = const (pure Nothing)
+              }
+          nextWait = atomicModifyIORef' opened (\again -> (True, if again then silent else writable))
+          config = Listen.defaultListenConfig {Listen.listenReplyTimeout = limit}
+          connect = withDriverListenConn config connector (const idleConn {listenSocket = Just <$> nextWait}) "" (const (pure ()))
+      timeout silentConnectMicros (tryAny connect)
     -- A connection with nothing to deliver.
     idleConn =
       ListenConn

@@ -32,6 +32,7 @@ module Arbiter.Simple.SimpleDb
   , withSimpleDb
   , disableListener
   , useDedicatedListener
+  , useDedicatedListenerWithConfig
   ) where
 
 import Arbiter.Core.Backend
@@ -48,6 +49,7 @@ import Arbiter.Core.Backend
   , withConn
   )
 import Arbiter.Core.Backend qualified as Backend
+import Arbiter.Core.Listen (ListenConfig, defaultListenConfig)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.PoolConfig (PoolConfig)
 import Arbiter.Core.PoolConfig qualified as PC
@@ -213,4 +215,9 @@ createSimpleEnvWithPool _registry = createEnvWithPool simpleDriver
 
 -- | Give the env a dedicated LISTEN connection that takes no pool slot.
 useDedicatedListener :: (MonadIO m) => ByteString -> SimpleEnv registry -> m (SimpleEnv registry)
-useDedicatedListener connStr = Backend.useDedicatedListener (withLibPQListenConn connStr)
+useDedicatedListener = useDedicatedListenerWithConfig defaultListenConfig
+
+-- | 'useDedicatedListener' with custom connect settings.
+useDedicatedListenerWithConfig
+  :: (MonadIO m) => ListenConfig -> ByteString -> SimpleEnv registry -> m (SimpleEnv registry)
+useDedicatedListenerWithConfig config connStr = Backend.useDedicatedListener (withLibPQListenConn config connStr)

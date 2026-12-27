@@ -20,7 +20,7 @@ module Arbiter.Hasql.Compat
   ) where
 
 import Arbiter.Core.Exceptions (throwInternal)
-import Arbiter.Core.Listen (ListenConn (..), Notification (..))
+import Arbiter.Core.Listen (ListenConfig, ListenConn (..), Notification (..))
 import Arbiter.Core.Listen.Driver
   ( ConnStatus (..)
   , ConnectDriver (..)
@@ -59,8 +59,8 @@ acquireConnect :: HasqlConnect -> IO (Either String Hasql.Connection)
 acquireConnect (HasqlConnect adapter connStr _) = first show <$> Hasql.acquire adapter (hasqlSettings connStr)
 
 -- | Run the listener loop on a driver connection of its own.
-withDedicatedListenConn :: HasqlConnect -> (ListenConn -> IO a) -> IO a
-withDedicatedListenConn (HasqlConnect adapter connStr _) = withDriverListenConn (pqiConnectDriver adapter) toListenConn connStr
+withDedicatedListenConn :: ListenConfig -> HasqlConnect -> (ListenConn -> IO a) -> IO a
+withDedicatedListenConn config (HasqlConnect adapter connStr _) = withDriverListenConn config (pqiConnectDriver adapter) toListenConn connStr
 
 -- | Whether the connection is in a transaction block, valid or aborted.
 connectionInTransaction :: Hasql.Connection -> IO Bool
