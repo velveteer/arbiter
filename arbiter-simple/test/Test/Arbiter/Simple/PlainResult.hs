@@ -23,7 +23,7 @@ import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.QueuePayload (QueuePayload)
-import Arbiter.Core.QueueRegistry (Queue, QueueWithResult)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueWithResult, registrySchema)
 import Arbiter.Test.Poll (waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup (addQueueTable, cleanupData, setupOnce, withConn)
 import Arbiter.Worker (mergedChildResults)
@@ -44,7 +44,6 @@ import Data.List (find, partition)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import GHC.Generics (Generic)
 import Test.Hspec (Spec, beforeAll, describe, it, shouldBe, shouldMatchList, shouldReturn)
@@ -61,12 +60,14 @@ newtype PlainResultPayload = PlainResultTask Text
   deriving anyclass (FromJSON, QueuePayload, ToJSON)
 
 type PlainRegistry =
-  '[ Queue "plain_noresult" NoResultPayload
-   , QueueWithResult "plain_result" PlainResultPayload [Text]
-   ]
+  Registry
+    "arbiter_plain_result_test"
+    '[ Queue "plain_noresult" NoResultPayload
+     , QueueWithResult "plain_result" PlainResultPayload [Text]
+     ]
 
 testSchema :: Text
-testSchema = "arbiter_plain_result_test"
+testSchema = registrySchema PlainRegistry
 
 noResultTable :: Text
 noResultTable = "plain_noresult"
@@ -104,8 +105,8 @@ spec connStr =
           withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1}) $ \_ ->
             waitUntil 10_000 $ (== 3) <$> readIORef ackedRef
           readIORef ackedRef >>= (`shouldBe` 3)
-          runSimpleDb env (Admin.countJobs @NoResultPayload) `shouldReturn` 0
-          arch <- runSimpleDb env $ Admin.listArchiveJobs @NoResultPayload 100 0
+          runSimpleDb env (Admin.countJobs NoResultPayload) `shouldReturn` 0
+          arch <- runSimpleDb env $ Admin.listArchiveJobs NoResultPayload 100 0
           map (payload . Archive.jobSnapshot) arch
             `shouldMatchList` [NoResultTask "a", NoResultTask "b", NoResultTask "c"]
           map Archive.archivedResult arch `shouldBe` [Nothing, Nothing, Nothing]
@@ -139,9 +140,9 @@ spec connStr =
             $ HL.insertJob (setArchiveFor (Just dayRetention) $ defaultJob (PlainResultTask "archived"))
           withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1}) $ \_ ->
             waitUntil 10_000 $ do
-              arch <- runSimpleDb env $ Admin.listArchiveJobs @PlainResultPayload 100 0
+              arch <- runSimpleDb env $ Admin.listArchiveJobs PlainResultPayload 100 0
               pure (any ((== PlainResultTask "archived") . payload . Archive.jobSnapshot) arch)
-          arch <- runSimpleDb env $ Admin.listArchiveJobs @PlainResultPayload 100 0
+          arch <- runSimpleDb env $ Admin.listArchiveJobs PlainResultPayload 100 0
           let mine = find ((== PlainResultTask "archived") . payload . Archive.jobSnapshot) arch
           (Archive.archivedResult =<< mine) `shouldBe` Just (toJSON ["alpha", "beta" :: Text])
 
@@ -205,4 +206,4 @@ spec connStr =
             waitUntil 15_000 $ isJust <$> readIORef mergedRef
           readIORef mergedRef >>= (`shouldBe` Just ["from-acc-b"])
   where
-    withEnv = bracket (createSimpleEnv (Proxy @PlainRegistry) connStr testSchema) destroySimpleEnv
+    withEnv = bracket (createSimpleEnv PlainRegistry connStr) destroySimpleEnv

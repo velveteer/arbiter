@@ -13,12 +13,13 @@ module Test.Arbiter.Orville.TestHelpers
 
 import Arbiter.Core.Listen (Listener)
 import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
-import Arbiter.Core.QueueRegistry (JobPayloadRegistry)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistrySchema, registrySchema)
 import Arbiter.LibPQ (newLibPQListener)
 import Arbiter.Test.Setup qualified as TestSetup
 import Control.Monad.Trans.Reader (ReaderT, runReaderT)
 import Data.ByteString (ByteString)
 import Data.Text (Text)
+import GHC.TypeLits (KnownSymbol)
 import Orville.PostgreSQL qualified as O
 import Orville.PostgreSQL.Raw.Connection (destroyIdleConnections)
 
@@ -37,15 +38,17 @@ data OrvilleTestEnv (registry :: JobPayloadRegistry) = OrvilleTestEnv
 -- | 'OrvilleDb' over a reader of the env's 'O.OrvilleState'
 type TestOrville registry = OrvilleDb registry (ReaderT O.OrvilleState IO)
 
-setupOrvilleTest :: ByteString -> Text -> Text -> Int -> IO (OrvilleTestEnv registry)
-setupOrvilleTest connStr schemaName tableName maxConns = do
-  TestSetup.setupOnce connStr schemaName tableName False
-  createOrvilleTestEnv connStr schemaName tableName maxConns
+setupOrvilleTest
+  :: forall registry. (KnownSymbol (RegistrySchema registry)) => ByteString -> Text -> Int -> IO (OrvilleTestEnv registry)
+setupOrvilleTest connStr tableName maxConns = do
+  TestSetup.setupOnce connStr (registrySchema registry) tableName False
+  createOrvilleTestEnv connStr tableName maxConns
 
 -- | Build an env (Orville pool plus a dedicated LISTEN connection) against a
 -- schema whose tables already exist. The DDL is the caller's responsibility.
-createOrvilleTestEnv :: ByteString -> Text -> Text -> Int -> IO (OrvilleTestEnv registry)
-createOrvilleTestEnv connStr schemaName tableName maxConns = do
+createOrvilleTestEnv
+  :: forall registry. (KnownSymbol (RegistrySchema registry)) => ByteString -> Text -> Int -> IO (OrvilleTestEnv registry)
+createOrvilleTestEnv connStr tableName maxConns = do
   orvillePool <-
     O.createConnectionPool $
       toOrvilleConnectionOptions
@@ -56,7 +59,7 @@ createOrvilleTestEnv connStr schemaName tableName maxConns = do
 
   pure $
     OrvilleTestEnv
-      { testSchema = schemaName
+      { testSchema = registrySchema registry
       , testTableName = tableName
       , testConnStr = connStr
       , testOrvilleState = orvilleState
@@ -87,9 +90,10 @@ cleanupOrvilleTest env = TestSetup.cleanupOnce (testConnStr env) (testSchema env
 runOrvilleTest :: OrvilleTestEnv registry -> TestOrville registry a -> IO a
 runOrvilleTest env = flip runReaderT (testOrvilleState env) . runOrvilleDb (arbiterEnv env)
 
--- | A handler written in 'TestOrville' against the given schema, run in its base monad
-orvilleTestHandler :: Text -> (job -> TestOrville registry result) -> job -> ReaderT O.OrvilleState IO result
-orvilleTestHandler schemaName handler = runOrvilleDb (toOrvilleEnv schemaName) . handler
+-- | A handler written in 'TestOrville', run in its base monad
+orvilleTestHandler
+  :: forall registry job result. (job -> TestOrville registry result) -> job -> ReaderT O.OrvilleState IO result
+orvilleTestHandler handler = runOrvilleDb (toOrvilleEnv registry) . handler
 
-arbiterEnv :: OrvilleTestEnv registry -> OrvilleEnv registry
-arbiterEnv env = (toOrvilleEnv (testSchema env)) {listener = testListen env}
+arbiterEnv :: forall registry. OrvilleTestEnv registry -> OrvilleEnv registry
+arbiterEnv env = (toOrvilleEnv registry) {listener = testListen env}

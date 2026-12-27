@@ -17,7 +17,7 @@ import GHC.Generics (Generic)
 
 import Arbiter.Core.Codec (Col (..), RowCodec, col, ncol)
 import Arbiter.Core.Job.Schema (TableName)
-import Arbiter.Core.MonadArbiter (MonadArbiter (..), queryMaybe)
+import Arbiter.Core.MonadArbiter (MonadArbiter (..), getSchema, queryMaybe)
 import Arbiter.Core.SchemaTables (allSchemaTables)
 import Arbiter.Core.Sql.Health qualified as Sql
 import Arbiter.Core.Sql.Query (rows)

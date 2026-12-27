@@ -42,21 +42,35 @@ See [Job Results](features/results.md). Every payload method: [`QueuePayload` Ha
 ## Type-Level Registry
 
 ```haskell
-import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..))
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueSpec (..))
 
+-- "arbiter" is the PostgreSQL schema.
 -- One payload type per queue. A repeated table name or payload type is a type error.
 type AppRegistry =
-  '[ Queue "email_queue" EmailPayload               -- no result
-   , QueueWithResult "image_queue" ImagePayload Score
-   ]
+  Registry "arbiter"
+    '[ Queue "email_queue" EmailPayload               -- no result
+     , QueueWithResult "image_queue" ImagePayload Score
+     ]
 ```
+
+To run the same queues in more than one schema, make the schema a parameter:
+
+```haskell
+type AppIn schema = Registry schema '[ Queue "email_queue" EmailPayload ]
+
+ArbS.withSimpleDb (AppIn "arbiter_eu") connStr Arb.defaultPoolConfig $ \runDb -> ...
+```
+
+Functions that need the registry or a payload type take it as an argument, such as
+`Admin.listDLQJobs EmailPayload 50 0`. If a constructor has the same name as its type, GHC
+reads the name as the constructor. Write `type` before it: `Admin.listDLQJobs (type EmailPayload) 50 0`.
+GHC2021 also needs the `ExplicitNamespaces` extension for this. GHC2024 includes it.
 
 ## Migrations
 
 ```haskell
 import Arbiter.Migrations qualified as Mig
 import Data.ByteString (ByteString)
-import Data.Proxy (Proxy (..))
 
 -- Every backend takes a libpq connection string
 connStr :: ByteString
@@ -65,7 +79,7 @@ connStr = "host=localhost dbname=app"
 main :: IO ()
 main = do
   -- Throws Mig.MigrationFailed on failure
-  Mig.runMigrationsForRegistryOrThrow (Proxy @AppRegistry) connStr "arbiter" Mig.defaultMigrationConfig
+  Mig.runMigrationsForRegistryOrThrow AppRegistry connStr Mig.defaultMigrationConfig
 ```
 
 If the app user cannot create schemas, create the schema as an admin first:
@@ -88,10 +102,9 @@ import Arbiter.Core qualified as Arb
 import Arbiter.Simple qualified as ArbS
 import Control.Monad (void)
 import Data.Function ((&))
-import Data.Proxy (Proxy (..))
 
 -- Opens a pool, closes it when the block returns
-ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter" Arb.defaultPoolConfig $ \runDb -> runDb $ do
+ArbS.withSimpleDb AppRegistry connStr Arb.defaultPoolConfig $ \runDb -> runDb $ do
   -- Ungrouped: any free worker runs it
   _ <- Arb.insertJob (Arb.defaultJob $ SendWelcome "alice@example.com" "Alice")
 
@@ -124,13 +137,12 @@ import Arbiter.Core qualified as Arb
 import Arbiter.Simple qualified as ArbS
 import Arbiter.Worker qualified as Worker
 import Control.Monad.IO.Class (liftIO)
-import Data.Proxy (Proxy (..))
 
 main :: IO ()
 main = do
   -- Five worker threads. The returned outcome settles each job.
   config <- Worker.workerConfig 5 processEmail
-  Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") config
+  Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) config
 
 type App = ArbS.SimpleDb AppRegistry IO
 

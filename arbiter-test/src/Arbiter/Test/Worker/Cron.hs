@@ -11,7 +11,7 @@ import Arbiter.Core.CronSchedule (CronScheduleUpdate (..))
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
-import Arbiter.Core.Job.Types (DedupKey (IgnoreDuplicate), JobRead, dedupKey, defaultJob, payload, setDedupKey)
+import Arbiter.Core.Job.Types (DedupKey (IgnoreDuplicate), dedupKey, defaultJob, payload, setDedupKey)
 import Arbiter.Core.MonadArbiter (withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Worker (WorkerState (ShuttingDown))
@@ -98,7 +98,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           initCronSchedules silentLogConfig table [cron]
           catchUpAt schema table [cron] tick
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         length jobs `shouldBe` 1
         payload (head jobs) `shouldBe` mkSimple "cron-fired"
         dedupKey (head jobs) `shouldBe` Just (IgnoreDuplicate "arbiter_cron:every-min:2025-06-15T12:00")
@@ -116,7 +116,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           initCronSchedules silentLogConfig table [cron]
           catchUpAt schema table [cron] tick
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         length jobs `shouldBe` 0
 
       it "SkipOverlap: two ticks at different times produce only 1 job" $ \env -> do
@@ -133,7 +133,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           catchUpAt schema table [cron] tick1
           catchUpAt schema table [cron] tick2
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         -- Both ticks produce the same dedup key "arbiter_cron:every-min". One job results.
         length jobs `shouldBe` 1
 
@@ -151,7 +151,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           catchUpAt schema table [cron] tick1
           catchUpAt schema table [cron] tick2
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         length jobs `shouldBe` 2
 
       it "AllowOverlap: a tick keeps the builder's dedup key" $ \env -> do
@@ -167,7 +167,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           void $ HL.insertJob (setDedupKey sharedKey (defaultJob (mkSimple "from-app")))
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` [mkSimple "from-app"]
 
       it "SkipOverlap: a tick replaces the builder's dedup key" $ \env -> do
@@ -182,7 +182,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 1 0)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map dedupKey jobs `shouldBe` [Just (IgnoreDuplicate "arbiter_cron:skip-own-key")]
 
       it "only matching schedules fire when multiple are provided" $ \env -> do
@@ -203,7 +203,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           initCronSchedules silentLogConfig table [cjAlways, cjNever]
           catchUpAt schema table [cjAlways, cjNever] tick
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         length jobs `shouldBe` 1
         payload (head jobs) `shouldBe` mkSimple "always-fires"
 
@@ -219,7 +219,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           initCronSchedules silentLogConfig table [cron]
           catchUpAt schema table [cron] tick
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         length jobs `shouldBe` 1
         payload (head jobs) `shouldBe` mkSimple "2025-06-15T14:30"
 
@@ -252,11 +252,11 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           Nothing -> expectationFailure "bad-1 schedule missing"
 
         -- The good cron's job was inserted.
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` [mkSimple "ok"]
 
         runM env $ catchUpAt schema table [recovered] (mkTime 2025 6 15 12 1 0)
-        recoveredJobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        recoveredJobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload recoveredJobs `shouldBe` [mkSimple "recovered"]
 
       it "fires later backfill and live ticks after a tick keeps failing" $ \env -> do
@@ -273,13 +273,13 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           void $ Ops.touchCronChecked schema [name cron] (mkTime 2025 6 15 11 59 0)
           catchUpAt schema table [cron] currentTick
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` map (mkSimple . formatMinute) [mkTime 2025 6 15 12 1 0, currentTick]
         Just row <- runM env $ Ops.getCronScheduleByName schema (name cron)
         CS.lastCheckedAt row `shouldBe` Just currentTick
 
         runM env $ catchUpAt schema table [cron] (mkTime 2025 6 15 12 3 0)
-        next <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        next <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload next `shouldBe` [mkSimple "2025-06-15T12:03"]
 
       it "retries a failed newest backfill tick on the next pass" $ \env -> do
@@ -302,7 +302,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         CS.lastCheckedAt held `shouldBe` Just (mkTime 2025 6 15 12 0 0)
 
         runM env $ catchUpAt schema table [recovered] nextTick
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` map (mkSimple . formatMinute) [mkTime 2025 6 15 12 0 0, failedTick, nextTick]
         Just row <- runM env $ Ops.getCronScheduleByName schema (name cron)
         CS.lastCheckedAt row `shouldBe` Just nextTick
@@ -321,7 +321,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           void $ Ops.touchCronChecked schema [name cron] (mkTime 2025 6 15 11 59 0)
           catchUpAt schema table [cron] currentTick
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` [mkSimple "2025-06-15T12:01"]
         Just row <- runM env $ Ops.getCronScheduleByName schema (name cron)
         CS.lastCheckedAt row `shouldBe` Just currentTick
@@ -350,7 +350,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           wait holder
 
         runM env $ catchUpAt schema table [cron] currentTick
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` map (mkSimple . formatMinute) [mkTime 2025 6 15 12 0 0, currentTick]
 
     describe "processRunRequests" $ do
@@ -367,7 +367,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           _ <- Ops.requestCronRun schema "run-nightly"
           runRequestsAt schema [cron] now
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` [mkSimple "manual"]
 
         Just row <- runM env $ Ops.getCronScheduleByName schema "run-nightly"
@@ -393,7 +393,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         CS.runRequestedAt pendingRow `shouldNotBe` Nothing
 
         runM env $ runRequestsAt schema [working] now
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` [mkSimple "manual"]
 
         Just firedRow <- runM env $ Ops.getCronScheduleByName schema "run-atomic"
@@ -438,7 +438,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
 
         now <- getCurrentTime
         runM env $ runRequestsAt schema [cron] now
-        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs (type payload) 100 0
         map payload jobs `shouldBe` []
 
         Just row <- runM env $ Ops.getCronScheduleByName schema "run-expire"
@@ -461,7 +461,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           _ <- Ops.requestCronRun schema "run-own-key"
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 0)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` [mkSimple "from-app"]
 
       it "AllowOverlap: a manual run does not suppress a Backfill replay" $ \env -> do
@@ -479,7 +479,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 45)
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 30 45)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         let expected = map mkSimple ["2025-06-15T10:00", "2025-06-15T11:00", "2025-06-15T12:00", "2025-06-15T12:30"]
         length jobs `shouldBe` length expected
         map payload jobs `shouldSatisfy` all (`elem` expected)
@@ -500,7 +500,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 45)
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 30 45)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` [mkSimple "2025-06-15T12:30"]
 
       it "does nothing without a pending request" $ \env -> do
@@ -509,7 +509,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           initCronSchedules silentLogConfig table [cron]
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 0)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         length jobs `shouldBe` 0
 
       it "passes the builder a minute-truncated Manual tick" $ \env -> do
@@ -524,7 +524,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           _ <- Ops.requestCronRun schema "run-tick"
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 45)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` [mkSimple (T.pack (show Tick {kind = Manual, time = mkTime 2025 6 15 12 30 0}))]
 
       it "refuses a second request while one is still pending" $ \env -> do
@@ -565,7 +565,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           _ <- Ops.requestCronRun schema "run-skip"
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 31 0)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         length jobs `shouldBe` 1
 
       it "disabling a schedule drops its pending request" $ \env -> do
@@ -585,7 +585,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 }
           runRequestsAt schema [cron] (mkTime 2025 6 15 12 30 0)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         length jobs `shouldBe` 0
         Just row <- runM env $ Ops.getCronScheduleByName schema "run-off"
         CS.runRequestedAt row `shouldBe` Nothing
@@ -633,7 +633,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
                 }
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         length jobs `shouldBe` 0
 
       it "uses DB expression override over default" $ \env -> do
@@ -654,7 +654,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           -- A tick at 12:00 does not fire under the 3am override.
           catchUpAt schema table [cron] (mkTime 2025 6 15 12 0 0)
 
-        jobs <- runM env $ HL.claimNextVisibleJobs 10 60 :: IO [JobRead payload]
+        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         length jobs `shouldBe` 0
 
       it "updates last_fired_at on successful fire" $ \env -> do
@@ -692,7 +692,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         now <- getCurrentTime
         runM env $ catchUpAt schema table [cron] now
 
-        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs (type payload) 100 0
         -- Expect at least 5 missed minutes plus the current one.
         length jobs `shouldSatisfy` (>= 5)
 
@@ -717,7 +717,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         now <- getCurrentTime
         runM env $ catchUpAt schema table [cron] now
 
-        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs (type payload) 100 0
         length jobs `shouldBe` 1
 
       it "fires only the current minute when last_checked_at is null" $ \env -> do
@@ -735,7 +735,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         now <- getCurrentTime
         runM env $ catchUpAt schema table [cron] now
 
-        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs (type payload) 100 0
         length jobs `shouldBe` 1
 
       it "sets last_checked_at to currentTick" $ \env -> do
@@ -783,12 +783,12 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           initCronSchedules silentLogConfig table [cron]
           catchUpAt schema table [cron] tick
 
-        claimed <- runM env $ HL.claimNextVisibleJobs 100 60 :: IO [JobRead payload]
+        claimed <- runM env $ HL.claimNextVisibleJobs (type payload) 100 60
         length claimed `shouldBe` 1
         runM env $ traverse_ (void . HL.ackJob) claimed
 
         runM env $ catchUpAt schema table [cron] tick
-        afterRetry <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
+        afterRetry <- runM env $ Admin.listJobs (type payload) 100 0
         afterRetry `shouldBe` []
 
       it "DST fall-back: a fixed-time schedule fires once after its first job is acked" $ \env -> do
@@ -806,12 +806,12 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           initCronSchedules silentLogConfig table [cron]
           catchUpAt schema table [cron] firstPass
 
-        claimed <- runM env $ HL.claimNextVisibleJobs 100 60 :: IO [JobRead payload]
+        claimed <- runM env $ HL.claimNextVisibleJobs (type payload) 100 60
         length claimed `shouldBe` 1
         runM env $ traverse_ (void . HL.ackJob) claimed
 
         runM env $ catchUpAt schema table [cron] secondPass
-        afterSecond <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
+        afterSecond <- runM env $ Admin.listJobs (type payload) 100 0
         afterSecond `shouldBe` []
 
       it "gate prevents double-fire when last_fired_at already covers the minute" $ \env -> do
@@ -827,7 +827,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
               (cronUpdate schema "last_fired_at = ?")
               (tick, "skew-race" :: Text)
         runM env $ catchUpAt schema table [cron] tick
-        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs (type payload) 100 0
         length jobs `shouldBe` 0
 
       it "gate lets the next minute through after firing the previous one" $ \env -> do
@@ -842,7 +842,7 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
               (cronUpdate schema "last_fired_at = ?")
               (tickPrev, "skew-advance" :: Text)
         runM env $ catchUpAt schema table [cron] tickNext
-        jobs <- runM env $ Admin.listJobs 100 0 :: IO [JobRead payload]
+        jobs <- runM env $ Admin.listJobs (type payload) 100 0
         length jobs `shouldBe` 1
 
     describe "cron concurrency primitives" $ do

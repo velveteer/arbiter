@@ -4,14 +4,14 @@
 import Arbiter.Core.Admin qualified as Admin
 
 -- Hold the email queue during a vendor outage
-_ <- Admin.setQueuePaused @EmailPayload True
-_ <- Admin.setQueuePaused @EmailPayload False
+_ <- Admin.setQueuePaused EmailPayload True
+_ <- Admin.setQueuePaused EmailPayload False
 
 -- Pause one pool
 _ <- Admin.setWorkerPaused (Worker.workerId emailConfig) True
 
 -- Find one user's jobs and hold them
-jobs <- Admin.listJobsFiltered @EmailPayload [Admin.FilterGroupKey "user-42"] 50 0  -- limit, offset
+jobs <- Admin.listJobsFiltered EmailPayload [Admin.FilterGroupKey "user-42"] 50 0  -- limit, offset
 for_ jobs $ \job -> Arb.suspendJob (Arb.primaryKey job)
 for_ jobs $ \job -> Arb.resumeJob (Arb.primaryKey job)
 
@@ -36,7 +36,7 @@ let jobId = Arb.primaryKey job
 _ <- Arb.cancelJob jobId         -- delete one job, 0 when it has children
 _ <- Arb.cancelJobCascade jobId  -- delete a job and its descendants
 _ <- Arb.forceCancelJob jobId    -- the same, and stop running handlers now
-_ <- Arb.forceCancelGroup @EmailPayload "user-42"
+_ <- Arb.forceCancelGroup EmailPayload "user-42"
 
 _ <- Arb.promoteJob jobId        -- run a delayed job now
 _ <- Arb.rescheduleJob jobId runAt

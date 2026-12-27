@@ -16,13 +16,12 @@ import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.MonadArbiter (MonadArbiter, RegistryOf)
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.QueueRegistry (RegistryTables (..))
+import Arbiter.Core.QueueRegistry (RegistryTables, registryTableNames)
 import Arbiter.Core.Threads (micros)
 import Control.Monad (forever, void, when)
 import Data.Either (fromRight)
 import Data.Foldable (fold, traverse_)
 import Data.Maybe (catMaybes)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
 import UnliftIO (MonadUnliftIO, SomeException)
@@ -68,7 +67,7 @@ runMaintenancePass logCfg config = do
   tryWarnEither
     logCfg
     "Reaper queue discovery failed, pass skipped"
-    (Ops.schemaQueues schema (registryTableNames (Proxy @(RegistryOf m))))
+    (Ops.schemaQueues schema (registryTableNames (RegistryOf m)))
     >>= either (const (pure [minBound .. maxBound])) (maintainQueues logCfg config schema)
 
 -- | 'runMaintenancePass' over the given queues.

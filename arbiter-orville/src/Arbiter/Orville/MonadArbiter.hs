@@ -12,7 +12,6 @@
 -- instance Arb.MonadArbiter MyApp where
 --   type RegistryOf MyApp = MyRegistry
 --   type Handler MyApp job result = job -> MyApp result
---   getSchema                = asks appSchema
 --   executeQuery             = ArbO.orvilleExecuteQuery
 --   executeStatement         = ArbO.orvilleExecuteStatement
 --   withDbTransaction        = ArbO.orvilleWithDbTransaction

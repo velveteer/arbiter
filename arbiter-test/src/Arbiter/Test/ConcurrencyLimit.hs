@@ -47,7 +47,7 @@ import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.QueuePayload (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)
 import Arbiter.Core.QueueRegistry.Seeds (registryConcurrencyPolicies)
 import Arbiter.Core.Selector (runSelector)
 import Arbiter.Core.Sql.Concurrency qualified as Tmpl
@@ -101,7 +101,7 @@ instance QueuePayload CLPayload where
       sel CLGlobal = globalConcurrency (concurrencyPolicy "gpolicy" 2) "all"
 
 -- | A one-queue registry over 'CLPayload'.
-type CLReg = '[Queue "arbiter_concurrency_test" CLPayload]
+type CLReg schema = Registry schema '[Queue "arbiter_concurrency_test" CLPayload]
 
 -- | A second payload declaring a different policy, with a two-payload registry.
 newtype CLPayload2 = CLPayload2 Text
@@ -111,7 +111,7 @@ newtype CLPayload2 = CLPayload2 Text
 instance QueuePayload CLPayload2 where
   concurrencyFor = concurrencyBy (concurrencyPolicy "declpolicy2" 5) (\(CLPayload2 text) -> text)
 
-type CLReg2 = '[Queue "clq1" CLPayload, Queue "clq2" CLPayload2]
+type CLReg2 = Registry "arbiter" '[Queue "clq1" CLPayload, Queue "clq2" CLPayload2]
 
 -- | The most time a prune may take next to an open enqueue.
 pruneTimeoutMicros :: Int
@@ -137,8 +137,8 @@ groupedJob groupKey policy suffix = defaultGroupedJob groupKey (CLPayload (polic
 -- | The concurrency-limit suite, run against any backend.
 -- Build the schema with 'Arbiter.Test.Setup.setupOnce' and empty it before each test with 'Arbiter.Test.Setup.cleanupData'.
 concurrencyLimitSpec
-  :: forall env m
-   . (HasRegistry m CLReg)
+  :: forall schema env m
+   . (HasRegistry m (CLReg schema))
   => (forall a. env -> m a -> IO a)
   -> SpecWith env
 concurrencyLimitSpec runM = do
@@ -146,7 +146,7 @@ concurrencyLimitSpec runM = do
       tshow = T.pack . show :: Int -> Text
       enqueue env jobs = void (runM env (HL.insertJobsBatch jobs) :: IO [InsertResult CLPayload])
       -- Claims are attributed.
-      claimAs env = runM env (HL.claimNextVisibleJobsAs 100 60 wid) :: IO [JobRead CLPayload]
+      claimAs env = runM env (HL.claimNextVisibleJobsAs (type CLPayload) 100 60 wid) :: IO [JobRead CLPayload]
       rowOf env held = runM env (HL.getJobById (primaryKey held)) :: IO (Maybe (JobRead CLPayload))
       ackAll env jobs = runM env (traverse_ HL.ackJob jobs)
       retryAll env jobs = runM env (traverse_ (HL.retryJobAfter 60 "boom") jobs)
@@ -223,7 +223,7 @@ concurrencyLimitSpec runM = do
     enqueue env (replicate 5 (job "cap" "a"))
     first <- claimAs env
     length first `shouldBe` 3
-    stats <- runM env (Admin.getQueueStats @CLPayload)
+    stats <- runM env (Admin.getQueueStats (type CLPayload))
     Admin.inFlightJobs stats `shouldBe` 3
     Admin.readyJobs stats `shouldBe` 0
     Admin.blockedJobs stats `shouldBe` 2
@@ -236,7 +236,7 @@ concurrencyLimitSpec runM = do
     first <- claimAs env
     length first `shouldBe` 1
     timeOut env 120
-    stats <- runM env (Admin.getQueueStats @CLPayload)
+    stats <- runM env (Admin.getQueueStats (type CLPayload))
     Admin.readyJobs stats `shouldBe` 1
     Admin.blockedJobs stats `shouldBe` 1
 
@@ -254,7 +254,7 @@ concurrencyLimitSpec runM = do
     inFlight env (fullKey "declpolicy" "tx") `shouldReturn` Just 2
 
   it "the registry collects the declared policy for migration seeding" $ \_ ->
-    registryConcurrencyPolicies @CLReg
+    registryConcurrencyPolicies (CLReg "arbiter")
       `shouldBe` Set.fromList
         [ ConcurrencyPolicy "declpolicy" 2
         , ConcurrencyPolicy "mx" 1
@@ -265,7 +265,7 @@ concurrencyLimitSpec runM = do
 
   it "the registry unions declared policies across all payloads" $ \_ ->
     -- Two payloads, six policies.
-    registryConcurrencyPolicies @CLReg2
+    registryConcurrencyPolicies CLReg2
       `shouldBe` Set.fromList
         [ ConcurrencyPolicy "declpolicy" 2
         , ConcurrencyPolicy "mx" 1
@@ -504,7 +504,7 @@ concurrencyLimitSpec runM = do
     enqueue env [job "dlq" "a"]
     claimed <- claimAs env
     runM env (traverse_ (void . HL.moveToDLQ "boom") claimed)
-    dlqs <- runM env (Admin.listDLQJobs 10 0) :: IO [DLQ.DLQJob CLPayload]
+    dlqs <- runM env (Admin.listDLQJobs (type CLPayload) 10 0)
     runM
       env
       (traverse_ (\dlqJob -> void (Admin.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob) :: m (Maybe (JobRead CLPayload)))) dlqs)
@@ -520,7 +520,7 @@ concurrencyLimitSpec runM = do
     parents <- claimAs env
     length parents `shouldBe` 1
     timeOut env 120
-    dlqs <- runM env (Admin.listDLQJobs 10 0) :: IO [DLQ.DLQJob CLPayload]
+    dlqs <- runM env (Admin.listDLQJobs (type CLPayload) 10 0)
     runM
       env
       (traverse_ (\dlqJob -> void (Admin.retryFromDLQ (DLQ.dlqPrimaryKey dlqJob) :: m (Maybe (JobRead CLPayload)))) dlqs)
@@ -636,7 +636,7 @@ concurrencyLimitSpec runM = do
     claimed <- newEmptyMVar
     release <- newEmptyMVar
     claimer <- async $ runM env $ withDbTransaction $ do
-      claimedJobs <- HL.claimNextVisibleJobsAs 100 60 wid :: m [JobRead CLPayload]
+      claimedJobs <- HL.claimNextVisibleJobsAs (type CLPayload) 100 60 wid :: m [JobRead CLPayload]
       liftIO $ putMVar claimed (length claimedJobs)
       liftIO $ takeMVar release
     takeMVar claimed `shouldReturn` 1
@@ -666,7 +666,7 @@ concurrencyLimitSpec runM = do
     claimed <- newEmptyMVar
     release <- newEmptyMVar
     claimer <- async $ runM env $ withDbTransaction $ do
-      claimedJobs <- HL.claimNextVisibleJobsAs 100 60 wid :: m [JobRead CLPayload]
+      claimedJobs <- HL.claimNextVisibleJobsAs (type CLPayload) 100 60 wid :: m [JobRead CLPayload]
       liftIO $ putMVar claimed (length claimedJobs)
       liftIO $ takeMVar release
     takeMVar claimed `shouldReturn` 1
@@ -737,7 +737,7 @@ concurrencyLimitSpec runM = do
     filled <- claimAs env
     length filled `shouldBe` 1
     enqueue env [groupedJob "bgrp" "bh" "head", groupedJob "bgrp" "bh" "sib"]
-    stalled <- runM env (HL.claimNextVisibleJobsBatched 5 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
+    stalled <- runM env (HL.claimNextVisibleJobsBatched (type CLPayload) 5 100 60)
     concatMap NE.toList stalled `shouldSatisfy` null
 
   it "concurrent claimers never exceed the limit, and the key fills to the cap" $ \env -> do
@@ -813,7 +813,7 @@ concurrencyLimitSpec runM = do
                 <> " SET not_visible_until = NOW() - interval '1 second' WHERE group_key IS NOT NULL"
             )
             []
-      claimed <- runM env (HL.claimNextVisibleJobsAs 1 60 wid) :: IO [JobRead CLPayload]
+      claimed <- runM env (HL.claimNextVisibleJobsAs (type CLPayload) 1 60 wid)
       map payload claimed `shouldBe` [CLPayload "declpolicy:window-cold"]
 
   it "gates a group on the row it would claim" $ \env -> do
@@ -842,7 +842,7 @@ concurrencyLimitSpec runM = do
         execStatement
           ("UPDATE " <> jobQueueTable schema concurrencyTable <> " SET attempts = 1 WHERE id = ?")
           [pval CInt8 (jobKey retrying)]
-    claimed <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
+    claimed <- runM env (HL.claimNextVisibleJobsBatched (type CLPayload) 2 100 60)
     map primaryKey (concatMap NE.toList claimed) `shouldBe` [primaryKey retrying]
 
   it "stalls a group behind its retrying job's full key at any batch size" $ \env -> do
@@ -854,7 +854,7 @@ concurrencyLimitSpec runM = do
     enqueue env [setPriority 2 (groupedJob "bg" "declpolicy" "bhot")]
     markAttempted env (fullKey "declpolicy" "bhot")
     for_ [1, 2, 5] $ \size -> do
-      claimed <- runM env (HL.claimNextVisibleJobsBatched size 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
+      claimed <- runM env (HL.claimNextVisibleJobsBatched (type CLPayload) size 100 60)
       map payload (concatMap NE.toList claimed) `shouldBe` []
     claimAs env `shouldReturn` []
 
@@ -866,6 +866,6 @@ concurrencyLimitSpec runM = do
     Inserted first <- runM env (HL.insertJob (setPriority 0 (groupedJob "og" "declpolicy" "ofree")))
     Inserted second <- runM env (HL.insertJob (setPriority 5 (groupedJob "og" "declpolicy" "slot")))
     Inserted _later <- runM env (HL.insertJob (setPriority 1 (job "declpolicy" "slot")))
-    claimed <- runM env (HL.claimNextVisibleJobsBatched 2 100 60) :: IO [NE.NonEmpty (JobRead CLPayload)]
+    claimed <- runM env (HL.claimNextVisibleJobsBatched (type CLPayload) 2 100 60)
     Set.fromList (map primaryKey (concatMap NE.toList claimed))
       `shouldBe` Set.fromList [primaryKey first, primaryKey second]

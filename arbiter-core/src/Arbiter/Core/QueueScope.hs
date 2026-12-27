@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 -- | The schema and table an operation runs against.
 module Arbiter.Core.QueueScope
@@ -20,8 +21,8 @@ import GHC.TypeLits (ErrorMessage (..), KnownSymbol, TypeError, symbolVal)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types (JobRead, QueuePayload)
 import Arbiter.Core.Job.Types qualified as Job
-import Arbiter.Core.MonadArbiter (MonadArbiter (..))
-import Arbiter.Core.QueueRegistry (RegistryTables (..), Resolved, TableForPayload)
+import Arbiter.Core.MonadArbiter (MonadArbiter (..), getSchema)
+import Arbiter.Core.QueueRegistry (RegistryTables, Resolved, TableForPayload, registryTableNames)
 
 -- | Constraints for queue operations (requires table name lookup from registry).
 type QueueOperation m payload =
@@ -41,8 +42,8 @@ type NotArbiterMonad m =
 type JobOperation m payload = (MonadArbiter m, QueuePayload payload)
 
 -- | The table name @payload@'s entry in this monad's registry declares.
-queueTable :: forall payload m. (KnownSymbol (TableForPayload payload (RegistryOf m))) => Text
-queueTable = T.pack $ symbolVal (Proxy @(TableForPayload payload (RegistryOf m)))
+queueTable :: forall payload m -> (KnownSymbol (TableForPayload payload (RegistryOf m))) => Text
+queueTable payload m = T.pack $ symbolVal (Proxy @(TableForPayload payload (RegistryOf m)))
 
 -- | Run an operation against the schema and the table @payload@'s registry entry names.
 onQueue
@@ -50,7 +51,7 @@ onQueue
    . (KnownSymbol (TableForPayload payload (RegistryOf m)), MonadArbiter m)
   => (SchemaName -> TableName -> m a)
   -> m a
-onQueue operation = getSchema >>= \schemaName -> operation schemaName (queueTable @payload @m)
+onQueue operation = getSchema >>= \schemaName -> operation schemaName (queueTable payload m)
 
 -- | Run an operation against the schema.
 onSchema :: (MonadArbiter m) => (SchemaName -> m a) -> m a
@@ -62,7 +63,7 @@ onRegistry
    . (MonadArbiter m, RegistryTables (RegistryOf m))
   => (SchemaName -> [TableName] -> m a)
   -> m a
-onRegistry operation = getSchema >>= \schemaName -> operation schemaName (registryTableNames (Proxy @(RegistryOf m)))
+onRegistry operation = getSchema >>= \schemaName -> operation schemaName (registryTableNames (RegistryOf m))
 
 -- | Run an operation against the schema and the table a job came from.
 onJob :: (MonadArbiter m) => JobRead payload -> (SchemaName -> TableName -> m a) -> m a

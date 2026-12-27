@@ -6,7 +6,7 @@ module Test.Arbiter.Simple.Concurrency (spec) where
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Insert (InsertResult (..))
 import Arbiter.Core.Job.Types
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
 import Arbiter.Test.Concurrency
   ( concurrencySpec
   , drainAll
@@ -26,7 +26,6 @@ import Data.ByteString (ByteString)
 import Data.Foldable (for_)
 import Data.IORef (atomicWriteIORef, newIORef, readIORef)
 import Data.Pool (withResource)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Database.PostgreSQL.Simple qualified as PG
 import Test.Hspec
@@ -35,9 +34,12 @@ import UnliftIO.Async (mapConcurrently, mapConcurrently_)
 import Arbiter.Simple.SimpleDb (createSimpleEnvWithPool, inTransaction, runSimpleDb)
 
 testSchema :: Text
-testSchema = "arbiter_simple_concurrency_test"
+testSchema = registrySchema SimpleConcurrencyTestRegistry
 
-type SimpleConcurrencyTestRegistry = '[Queue "arbiter_simple_concurrency_test" TestPayload]
+type SimpleConcurrencyTestRegistry =
+  Registry
+    "arbiter_simple_concurrency_test"
+    '[Queue "arbiter_simple_concurrency_test" TestPayload]
 
 testTable :: Text
 testTable = "arbiter_simple_concurrency_test"
@@ -69,9 +71,9 @@ claimerCount = 10
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createPoolOf concurrencyPoolSize connStr)
-  sharedEnv <- runIO (createSimpleEnvWithPool (Proxy @SimpleConcurrencyTestRegistry) sharedPool testSchema)
+  sharedEnv <- runIO (createSimpleEnvWithPool SimpleConcurrencyTestRegistry sharedPool)
   strictPool <- runIO (createPoolOf 1 (serializableByDefault connStr))
-  strictEnv <- runIO (createSimpleEnvWithPool (Proxy @SimpleConcurrencyTestRegistry) strictPool testSchema)
+  strictEnv <- runIO (createSimpleEnvWithPool SimpleConcurrencyTestRegistry strictPool)
   isolationSpec (runSimpleDb strictEnv)
   around (\action -> withResource sharedPool (cleanupData testSchema testTable) >> action sharedEnv) $ do
     concurrencySpec @TestPayload TestMessage runSimpleDb
@@ -86,14 +88,14 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
           -- Pod 1 inserts inside the slow transaction. The groups trigger holds the row lock.
           Inserted jobA <-
-            inTransaction @SimpleConcurrencyTestRegistry connSlow testSchema $
+            inTransaction SimpleConcurrencyTestRegistry connSlow $
               HL.insertJob (setGroupKey (Just "serialize") $ defaultJob (TestMessage "SlowPod"))
 
           -- Pod 2 insert, concurrent claims, and Pod 1 commit run at the same time.
           results <-
             mapConcurrently
               id
-              $ replicate raceClaimerCount (runSimpleDb env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead TestPayload])
+              $ replicate raceClaimerCount (runSimpleDb env (HL.claimNextVisibleJobs TestPayload 1 60) :: IO [JobRead TestPayload])
                 <> [ do
                        void
                          $ runSimpleDb env
@@ -112,7 +114,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
           for_ allClaimed $ \job -> void $ runSimpleDb env (HL.ackJob job)
           drainAll
-            (runSimpleDb env (HL.claimNextVisibleJobs 100 60) :: IO [JobRead TestPayload])
+            (runSimpleDb env (HL.claimNextVisibleJobs TestPayload 100 60) :: IO [JobRead TestPayload])
             (void . runSimpleDb env . HL.ackJob)
 
         violations <- readIORef violationsRef
@@ -133,7 +135,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
             claimer = do
               done <- readIORef doneRef
-              claimed <- runSimpleDb env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead TestPayload]
+              claimed <- runSimpleDb env (HL.claimNextVisibleJobs TestPayload 1 60)
               for_ claimed $ \job -> void $ runSimpleDb env (HL.ackJob job)
               unless (done && null claimed) $ do
                 when (null claimed) $ threadDelay claimerIdleDelayMicros
@@ -142,7 +144,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
         mapConcurrently_ id $ replicate inserterCount inserter <> replicate claimerCount claimer
 
         drainAll
-          (runSimpleDb env (HL.claimNextVisibleJobs 100 60) :: IO [JobRead TestPayload])
+          (runSimpleDb env (HL.claimNextVisibleJobs TestPayload 100 60) :: IO [JobRead TestPayload])
           (void . runSimpleDb env . HL.ackJob)
 
         withResource sharedPool $ \conn -> do

@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 -- | Versioned, tracked migrations for job queue schemas, run once in order.
 -- History lives in a @schema_migrations@ table inside the target schema.
@@ -148,7 +149,7 @@ import Arbiter.Core.Job.Schema.Groups
   , migrateGroupsReadyRankSQL
   , migrateGroupsReadyRankingSQL
   )
-import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..), RegistryTables (..))
+import Arbiter.Core.QueueRegistry (Queue, QueueSpec (..), RegistryTables, registrySchema, registryTableNames)
 import Arbiter.Core.QueueRegistry.Seeds
   ( registryConcurrencyPolicies
   , registryConcurrencyTables
@@ -189,7 +190,6 @@ import Data.List (sort)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, listToMaybe)
-import Data.Proxy (Proxy (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -252,71 +252,63 @@ defaultMigrationConfig =
     , retiredQueues = []
     }
 
--- | Migrate every queue in a registry into one schema. The schema itself is created
+-- | Migrate every queue in a registry into the registry's schema. The schema itself is created
 -- first, outside migration tracking. Names that fail 'validateRegistryNames' return
 -- 'MigrationError' before the connection opens. A database failure also returns it. A migration
 -- that changed after it was applied stops the run before it applies a script.
 --
 -- @
 -- type AppRegistry =
---   '[ Queue "email_jobs" EmailPayload
---    , Queue "order_jobs" OrderPayload
---    ]
+--   Registry "arbiter"
+--     '[ Queue "email_jobs" EmailPayload
+--      , Queue "order_jobs" OrderPayload
+--      ]
 --
 -- main :: IO ()
 -- main = do
 --   result <- runMigrationsForRegistry
---               (Proxy \@AppRegistry)
+--               AppRegistry
 --               "host=localhost dbname=mydb"
---               "arbiter"
 --               defaultMigrationConfig
 --   print result
 -- @
 runMigrationsForRegistry
   :: forall registry
-   . (RegistryTables registry)
-  => Proxy registry
-  -- ^ Proxy for the job payload registry
-  -> ByteString
+  ->(RegistryTables registry)
+  => ByteString
   -- ^ Database connection string
-  -> SchemaName
-  -- ^ Schema for the arbiter tables
   -> MigrationConfig
   -- ^ Migration options
   -> IO MigrationResult
-runMigrationsForRegistry proxy connStr schemaName config = do
-  let ccTables = Map.fromList (registryConcurrencyTables @registry)
-      rlTables = Map.fromList (registryRateLimitTables @registry)
+runMigrationsForRegistry registry connStr config = do
+  let ccTables = Map.fromList (registryConcurrencyTables registry)
+      rlTables = Map.fromList (registryRateLimitTables registry)
       admissionFor table =
         TableAdmission
           { tableConcurrency = Map.findWithDefault False table ccTables
           , tableRateLimit = Map.findWithDefault False table rlTables
           }
-      tables = [(table, admissionFor table) | table <- registryTableNames proxy]
+      tables = [(table, admissionFor table) | table <- registryTableNames registry]
       -- Policies come from each payload's 'rateLimitFor' and 'concurrencyFor' selectors.
       seeds =
         RegistrySeeds
-          { seedRateLimitPolicies = Set.toList (registryRateLimitPolicies @registry)
-          , seedConcurrencyPolicies = Set.toList (registryConcurrencyPolicies @registry)
-          , seedCronSchedules = registryCronSchedules @registry
+          { seedRateLimitPolicies = Set.toList (registryRateLimitPolicies registry)
+          , seedConcurrencyPolicies = Set.toList (registryConcurrencyPolicies registry)
+          , seedCronSchedules = registryCronSchedules registry
           }
-  runMigrationsTrackedForTables connStr schemaName tables config seeds
+  runMigrationsTrackedForTables connStr (registrySchema registry) tables config seeds
 
 -- | 'runMigrationsForRegistry' that throws 'MigrationFailed' when a migration fails.
 runMigrationsForRegistryOrThrow
   :: forall registry
-   . (RegistryTables registry)
-  => Proxy registry
-  -- ^ Proxy for the job payload registry
-  -> ByteString
+  ->(RegistryTables registry)
+  => ByteString
   -- ^ Database connection string
-  -> SchemaName
-  -- ^ Schema for the arbiter tables
   -> MigrationConfig
   -- ^ Migration options
   -> IO ()
-runMigrationsForRegistryOrThrow proxy connStr schemaName config =
-  runMigrationsForRegistry proxy connStr schemaName config >>= \case
+runMigrationsForRegistryOrThrow registry connStr config =
+  runMigrationsForRegistry registry connStr config >>= \case
     MigrationSuccess -> pure ()
     MigrationError err -> throwIO (MigrationFailed err)
 
@@ -620,24 +612,24 @@ registerQueues :: PG.Connection -> SchemaName -> [TableName] -> IO ()
 registerQueues conn schemaName tables =
   void (PG.execute conn (Query (encodeUtf8 (registerQueuesSQL schemaName))) (Only (PGArray tables)))
 
--- | Drop one queue: its tables, its trigger functions, its @arbiter_queues@,
--- @cron_schedules@, @arbiter_workers@ and @arbiter_dedup_windows@ rows, and its migration
--- history. Its archive goes with it. A later migrate that names the queue creates it fresh. Policy rows are
+-- | Drop one queue from the registry's schema: its tables, its trigger functions,
+-- its @arbiter_queues@, @cron_schedules@, @arbiter_workers@ and @arbiter_dedup_windows@ rows,
+-- and its migration history. Its archive goes with it. A later migrate that names the queue creates it fresh. Policy rows are
 -- keyed by prefix and stay. Runs in one transaction under the schema's migration lock.
 -- Returns 'MigrationError' for a name without an @arbiter_queues@ row, while a live
 -- worker serves the queue, while the queue or its DLQ holds jobs, or while another
 -- transaction holds a lock on one of its tables. 'forceDropQueue' skips the in-use checks.
 dropQueue
-  :: ByteString
+  :: forall registry
+  ->(RegistryTables registry)
+  => ByteString
   -- ^ Database connection string
-  -> SchemaName
-  -- ^ Schema for the arbiter tables
   -> MigrationConfig
   -- ^ Only 'migrationLockTimeout' applies
   -> TableName
   -- ^ Queue table name
   -> IO MigrationResult
-dropQueue connStr schemaName config = runDrop connStr schemaName config RefuseInUse
+dropQueue registry connStr config = runDrop connStr (registrySchema registry) config RefuseInUse
 
 -- | 'dropQueue' without the in-use refusals. Drops the queue with its jobs, DLQ rows
 -- and archive, releasing the concurrency slots its claimed jobs hold. Drops it even
@@ -647,17 +639,17 @@ dropQueue connStr schemaName config = runDrop connStr schemaName config RefuseIn
 -- 'MigrationError' for a name without an
 -- @arbiter_queues@ row.
 forceDropQueue
-  :: ByteString
+  :: forall registry
+  ->(RegistryTables registry)
+  => ByteString
   -- ^ Database connection string
-  -> SchemaName
-  -- ^ Schema for the arbiter tables
   -> MigrationConfig
   -- ^ Only 'migrationLockTimeout' applies
   -> TableName
   -- ^ Queue table name
   -> IO MigrationResult
-forceDropQueue connStr schemaName config =
-  runDrop connStr schemaName config (Force (migrationLockTimeout config))
+forceDropQueue registry connStr config =
+  runDrop connStr (registrySchema registry) config (Force (migrationLockTimeout config))
 
 runDrop :: ByteString -> SchemaName -> MigrationConfig -> DropMode -> TableName -> IO MigrationResult
 runDrop connStr schemaName config mode table =
@@ -670,16 +662,15 @@ runDrop connStr schemaName config mode table =
 -- | The schema's @arbiter_queues@ names that the registry does not declare, in name
 -- order. Candidates for 'retiredQueues'.
 orphanedQueues
-  :: (RegistryTables registry)
-  => Proxy registry
-  -> ByteString
+  :: forall registry
+  ->(RegistryTables registry)
+  => ByteString
   -- ^ Database connection string
-  -> SchemaName
-  -- ^ Schema for the arbiter tables
   -> IO [TableName]
-orphanedQueues proxy connStr schemaName =
+orphanedQueues registry connStr =
   bracket (connectPostgreSQL connStr) close $ \conn ->
-    Set.toAscList . (`Set.difference` Set.fromList (registryTableNames proxy)) <$> recordedQueues conn schemaName
+    Set.toAscList . (`Set.difference` Set.fromList (registryTableNames registry))
+      <$> recordedQueues conn (registrySchema registry)
 
 -- | The schema's @arbiter_queues@ names.
 recordedQueues :: PG.Connection -> SchemaName -> IO (Set.Set TableName)

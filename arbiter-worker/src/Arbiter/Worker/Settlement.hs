@@ -18,7 +18,7 @@ import Arbiter.Core.Job.Event.Internal qualified as Event
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.JobResult
-import Arbiter.Core.MonadArbiter (MonadArbiter (..))
+import Arbiter.Core.MonadArbiter (MonadArbiter (..), getSchema)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Trace
   ( ConsumeShape (..)

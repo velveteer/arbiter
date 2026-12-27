@@ -9,7 +9,7 @@ let workers = (emailConfig, imageConfig)
 void $ Signals.installHandler Signals.sigTERM shutdown Nothing
 void $ Signals.installHandler Signals.sigINT shutdown Nothing
 
-Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
+Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) workers
 ```
 
 - Claiming stops at once. `runWorkerPoolsIn` returns when in-flight jobs finish

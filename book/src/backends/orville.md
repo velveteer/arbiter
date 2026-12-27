@@ -4,7 +4,7 @@ The examples use this app monad and registry:
 
 ```haskell
 import Arbiter.Core qualified as Arb
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)
 import Arbiter.LibPQ qualified as LibPQ
 import Arbiter.Orville qualified as ArbO
 import Arbiter.Orville.Worker qualified as ArbO
@@ -12,9 +12,10 @@ import Arbiter.Worker qualified as Worker
 import Orville.PostgreSQL qualified as O
 
 type AppRegistry =
-  '[ Queue "order_queue" OrderPayload
-   , Queue "email_queue" EmailPayload
-   ]
+  Registry "arbiter"
+    '[ Queue "order_queue" OrderPayload
+     , Queue "email_queue" EmailPayload
+     ]
 
 newtype AppM a = AppM (ReaderT O.OrvilleState IO a)
   deriving newtype
@@ -32,7 +33,7 @@ runAppM st (AppM action) = runReaderT action st
 
 ```haskell
 arbiterEnv :: ArbO.OrvilleEnv AppRegistry
-arbiterEnv = ArbO.toOrvilleEnv "arbiter" -- the schema you migrated
+arbiterEnv = ArbO.toOrvilleEnv AppRegistry
 
 -- AppM with arbiter operations
 type App = ArbO.OrvilleDb AppRegistry AppM

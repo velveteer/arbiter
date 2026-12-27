@@ -127,17 +127,19 @@ demoApp :: Maybe FilePath -> Servant.ArbiterServerConfig (ArbH.HasqlDb DemoRegis
 demoApp mDevDir config =
   serve (Proxy @DemoAPI) $
     Servant.arbiterServer config
-      :<|> swaggerSchemaUIServer (OpenApi.openApiSpec @DemoRegistry "demo")
+      :<|> swaggerSchemaUIServer (OpenApi.openApiSpec DemoRegistry "demo")
       :<|> maybe ServantUI.adminUIServer ServantUI.adminUIServerDev mDevDir
 
 -- | Demo registry with multiple queues
 type DemoRegistry =
-  '[ Arb.Queue "demo_queue" DemoPayload
-   , Arb.Queue "email_queue" EmailPayload
-   , Arb.Queue "notifications" NotificationPayload
-   , Arb.Queue "bulk_queue" BulkPayload
-   , Arb.QueueWithResult "pipeline" PipelinePayload [Text]
-   ]
+  Arb.Registry
+    "arbiter_demo"
+    '[ Arb.Queue "demo_queue" DemoPayload
+     , Arb.Queue "email_queue" EmailPayload
+     , Arb.Queue "notifications" NotificationPayload
+     , Arb.Queue "bulk_queue" BulkPayload
+     , Arb.QueueWithResult "pipeline" PipelinePayload [Text]
+     ]
 
 -- | Email recipient tiers, each rate-limited separately.
 data EmailTier = Internal | External | System
@@ -204,27 +206,26 @@ runDemo tel = do
   connStr <-
     maybe "host=localhost port=5432 user=postgres password=master dbname=postgres" BS.pack
       <$> lookupEnv "DATABASE_URL"
-  schemaStr <- fromMaybe "arbiter_demo" <$> lookupEnv "SCHEMA"
   port <- envOr "PORT" defaultPort
-  let schema = T.pack schemaStr
   putStrLn "Resetting schema..."
   let connect = ArbH.toHasqlConnect Ffi.adapter connStr
   bracket (ArbH.acquireConnect connect >>= either die pure) Hasql.release $ \conn ->
-    runSQL conn (TE.encodeUtf8 ("DROP SCHEMA IF EXISTS " <> quoteIdentifier schema <> " CASCADE"))
+    runSQL
+      conn
+      (TE.encodeUtf8 ("DROP SCHEMA IF EXISTS " <> quoteIdentifier (Arb.registrySchema DemoRegistry) <> " CASCADE"))
 
   putStrLn "Running migrations..."
   migrationResult <-
     Mig.runMigrationsForRegistry
-      (Proxy @DemoRegistry)
+      DemoRegistry
       connStr
-      schema
       Mig.defaultMigrationConfig {Mig.enableEventStreaming = True}
   case migrationResult of
     Mig.MigrationSuccess -> putStrLn "Migrations complete"
     Mig.MigrationError err -> die $ "Migration failed: " <> err
 
   -- Producer env for seeding and the background load generator.
-  producerEnv <- ArbH.createHasqlEnv (Proxy @DemoRegistry) connect schema
+  producerEnv <- ArbH.createHasqlEnv DemoRegistry connect
 
   putStrLn "Seeding demo data..."
   seedDemoData producerEnv
@@ -301,7 +302,7 @@ runDemo tel = do
 
   putStrLn $ "Telemetry: " <> T.unpack (Otel.telemetrySummary tel)
   race_
-    (Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb (Proxy @DemoRegistry) connect schema) workers)
+    (Otel.runWorkerPoolsIn tel (ArbH.withHasqlDb DemoRegistry connect) workers)
     (runSettings (setPort port defaultSettings) app)
 
 -- ---------------------------------------------------------------------------
@@ -461,18 +462,18 @@ seedQueues = do
   void $
     Arb.insertJob
       (Arb.setGroupKey (Just "integrations") $ Arb.setMaxAttempts (Just 5) $ Arb.defaultJob (TestMessage "flaky-webhook"))
-  [flaky1] <- Arb.claimNextVisibleJobs @DemoPayload seedClaimCount seedClaimLease
+  [flaky1] <- Arb.claimNextVisibleJobs DemoPayload seedClaimCount seedClaimLease
   void $ Arb.retryJobAfter 0 "connection reset by upstream" flaky1
-  [flaky2] <- Arb.claimNextVisibleJobs @DemoPayload seedClaimCount seedClaimLease
+  [flaky2] <- Arb.claimNextVisibleJobs DemoPayload seedClaimCount seedClaimLease
   void $ Arb.retryJobAfter seedRetryBackoff "connection reset by upstream" flaky2
 
   void $
     Arb.insertJob
       (Arb.setGroupKey (Just "ingest") $ Arb.setMaxAttempts (Just 5) $ Arb.defaultJob (TestMessage "corrupt-record"))
   replicateM_ 4 $ do
-    [failed] <- Arb.claimNextVisibleJobs @DemoPayload seedClaimCount seedClaimLease
+    [failed] <- Arb.claimNextVisibleJobs DemoPayload seedClaimCount seedClaimLease
     void $ Arb.retryJobAfter 0 "unparseable payload" failed
-  [doomed] <- Arb.claimNextVisibleJobs @DemoPayload seedClaimCount seedClaimLease
+  [doomed] <- Arb.claimNextVisibleJobs DemoPayload seedClaimCount seedClaimLease
   void $ Arb.moveToDLQ "unparseable payload after 5 attempts" doomed
 
   -- demo_queue: ready jobs with varied priority and group keys
@@ -500,7 +501,7 @@ seedQueues = do
 
   -- email_queue: a few ready, one scheduled, one bounced to the DLQ
   void $ Arb.insertJob (Arb.setMaxAttempts (Just 2) $ Arb.defaultJob (SendEmail "nobody@invalid.test"))
-  [rejected] <- Arb.claimNextVisibleJobs @EmailPayload seedClaimCount seedClaimLease
+  [rejected] <- Arb.claimNextVisibleJobs EmailPayload seedClaimCount seedClaimLease
   void $ Arb.retryJobAfter 0 "recipient rejected (550)" rejected
   traverse_
     (void . Arb.insertJob . Arb.defaultJob . SendEmail)

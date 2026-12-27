@@ -13,7 +13,6 @@
 -- instance Arb.MonadArbiter MyApp where
 --   type RegistryOf MyApp = MyRegistry
 --   type Handler MyApp job result = Hasql.Connection -> job -> MyApp result
---   getSchema                = asks appSchema
 --   executeQuery             = ArbH.hasqlExecuteQuery
 --   executeQueryPrepared     = ArbH.hasqlExecuteQueryPrepared True
 --   executeStatement         = ArbH.hasqlExecuteStatement

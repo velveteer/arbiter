@@ -196,7 +196,7 @@ exhaustionGuard run schema table withConn reset = do
   -- cycles are no-ops.
   replicateM_ 3 $
     run $ do
-      jobs <- HL.claimNextVisibleJobs 100 60 :: sm [JobRead SMPayload]
+      jobs <- HL.claimNextVisibleJobs (type SMPayload) 100 60 :: sm [JobRead SMPayload]
       traverse_ (void . HL.setVisibilityTimeout 0) jobs
   -- No live job is past its limit.
   exactViolations schema table withConn >>= (`shouldBe` [])
@@ -226,7 +226,7 @@ drainToEmpty run = go
     go bound
       | bound <= 0 = pure ()
       | otherwise = do
-          jobs <- run (HL.claimNextVisibleJobs 50 60 :: sm [JobRead SMPayload])
+          jobs <- run (HL.claimNextVisibleJobs (type SMPayload) 50 60 :: sm [JobRead SMPayload])
           if null jobs
             then pure ()
             else run (traverse_ (void . HL.ackJob) jobs) >> go (bound - 1)
@@ -274,7 +274,7 @@ starvationGuard run reset = do
   let crowders = [1 .. 30 :: Int]
       grp prefix index = prefix <> T.pack (show index)
       ins group lbl = void (run (HL.insertJob (defaultGroupedJob group (smPayload lbl))))
-      claim1 = run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
+      claim1 = run (HL.claimNextVisibleJobs (type SMPayload) 1 60 :: sm [JobRead SMPayload])
   -- Backoff-blocked crowders. Each fails its head into a long backoff with a
   -- ready successor queued behind it.
   reset
@@ -345,7 +345,7 @@ dedupReplaceStaleLeaseGuard run schema table withConn reset = do
   reset
   let job = setDedupKey (Just (ReplaceDuplicate "drsl-key")) $ defaultGroupedJob "drslg" (smPayload "drsl")
   void (run (HL.insertJob job))
-  _ <- run (HL.claimNextVisibleJobsAs 1 1 (UUID.fromWords 0 0 0 1) :: sm [JobRead SMPayload])
+  _ <- run (HL.claimNextVisibleJobsAs (type SMPayload) 1 1 (UUID.fromWords 0 0 0 1) :: sm [JobRead SMPayload])
   threadDelay pastLeaseMicros
   void (run (HL.insertJob job))
   stale <-
@@ -368,16 +368,16 @@ promoteLeaseGuard run schema table withConn reset = do
   -- Back in flight on a second attempt.
   reset
   jid <- run (mkInsert @sm id Nothing Nothing 0 Nothing)
-  _ <- run (HL.claimNextVisibleJobsAs 1 60 smWorker :: sm [JobRead SMPayload])
+  _ <- run (HL.claimNextVisibleJobsAs (type SMPayload) 1 60 smWorker :: sm [JobRead SMPayload])
   run (mkRetry @sm jid 0)
-  attempt2 <- run (HL.claimNextVisibleJobsAs 1 60 smWorker :: sm [JobRead SMPayload])
+  attempt2 <- run (HL.claimNextVisibleJobsAs (type SMPayload) 1 60 smWorker :: sm [JobRead SMPayload])
   map primaryKey attempt2 `shouldBe` [JobId jid]
   run (HL.promoteJob @SMPayload (JobId jid)) >>= (`shouldBe` 0)
   isLiveInFlight schema table withConn jid >>= (`shouldBe` True)
   -- Released with a zero visibility timeout. Still claimed, no window left.
   reset
   rid <- run (mkInsert @sm id Nothing Nothing 0 Nothing)
-  released <- run (HL.claimNextVisibleJobsAs 1 60 smWorker :: sm [JobRead SMPayload])
+  released <- run (HL.claimNextVisibleJobsAs (type SMPayload) 1 60 smWorker :: sm [JobRead SMPayload])
   map primaryKey released `shouldBe` [JobId rid]
   run (traverse (HL.setVisibilityTimeout 0) released) >>= (`shouldBe` [1])
   leaseState schema table withConn rid >>= (`shouldBe` (False, False, Nothing))
@@ -403,9 +403,9 @@ reclaimGuard
 reclaimGuard run reset = do
   let insClaimExpire group = do
         void (run (mkInsert @sm id (Just group) Nothing 0 Nothing))
-        _ <- run (HL.claimNextVisibleJobs 1 1 :: sm [JobRead SMPayload])
+        _ <- run (HL.claimNextVisibleJobs (type SMPayload) 1 1 :: sm [JobRead SMPayload])
         threadDelay pastLeaseMicros
-      claim1 = run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
+      claim1 = run (HL.claimNextVisibleJobs (type SMPayload) 1 60 :: sm [JobRead SMPayload])
   -- Through the next_due trigger path alone.
   reset
   insClaimExpire "rc-trig"
@@ -432,7 +432,7 @@ expiredLeaseDriftGuard
 expiredLeaseDriftGuard run schema table withConn reset = do
   reset
   void (run (mkInsert @sm id (Just "drift-lapse") Nothing 0 Nothing))
-  claimed <- run (HL.claimNextVisibleJobs 1 1 :: sm [JobRead SMPayload])
+  claimed <- run (HL.claimNextVisibleJobs (type SMPayload) 1 1 :: sm [JobRead SMPayload])
   length claimed `shouldBe` 1
   threadDelay pastLeaseMicros
   driftViolations schema table withConn >>= (`shouldBe` [])
@@ -483,12 +483,12 @@ concurrentReclaimGuard run schema table withConn reset = do
     ids <- run (traverse (\(group, prio) -> mkInsert @sm id group Nothing prio Nothing) seeds)
     let total = length ids
     -- Claim with a 1s lease and abandon, simulating crashed workers.
-    void (run (HL.claimNextVisibleJobs total 1 :: sm [JobRead SMPayload]))
+    void (run (HL.claimNextVisibleJobs (type SMPayload) total 1 :: sm [JobRead SMPayload]))
     threadDelay crashedLeaseLapseMicros
     -- Race workers to reclaim and ack until drained, recording every acked id.
     acked <- newIORef []
     let drain = do
-          jobs <- run (HL.claimNextVisibleJobs 5 60 :: sm [JobRead SMPayload])
+          jobs <- run (HL.claimNextVisibleJobs (type SMPayload) 5 60 :: sm [JobRead SMPayload])
           if null jobs
             then pure ()
             else do
@@ -519,10 +519,10 @@ renewalDetectorGuard run schema table withConn reset = do
   flip finally (withConn $ \conn -> removeHolDetector conn schema table) $ do
     truncateHol schema table withConn
     void (run (mkInsert @sm id (Just "renewal") Nothing 0 (Just 1)))
-    stale <- run (HL.claimNextVisibleJobs 1 1 :: sm [JobRead SMPayload])
+    stale <- run (HL.claimNextVisibleJobs (type SMPayload) 1 1 :: sm [JobRead SMPayload])
     threadDelay crashedLeaseLapseMicros
     void (run (mkInsert @sm id (Just "renewal") Nothing 0 Nothing))
-    live <- run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
+    live <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60 :: sm [JobRead SMPayload])
     (length stale, length live) `shouldBe` (1, 1)
     run (traverse (HL.setVisibilityTimeout 60) stale) >>= (`shouldBe` [0])
     refused <- withConn $ \conn -> holViolations conn schema table
@@ -547,7 +547,7 @@ priorityOrderGuard
 priorityOrderGuard run reset = do
   let ins group prio = void (mkInsert @sm id group Nothing prio Nothing)
       claimPriorities acc = do
-        claimed <- run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
+        claimed <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60 :: sm [JobRead SMPayload])
         case claimed of
           [] -> pure (reverse acc)
           jobs -> claimPriorities (map priority jobs <> acc)
@@ -560,7 +560,7 @@ priorityOrderGuard run reset = do
   reset
   run (ins (Just "pg-hi") 5)
   run (ins (Just "pg-lo") 0)
-  claimed <- run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
+  claimed <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60 :: sm [JobRead SMPayload])
   map priority claimed `shouldBe` [0]
 
 -- | Deterministic guard that a group ranks by work that can run. Its oldest job is not due
@@ -580,7 +580,7 @@ scheduledRankGuard run reset readyPriority = do
     ins "rank-parked" (Just 3600) 0
     ins "rank-live" Nothing 0
     ins "rank-parked" Nothing readyPriority
-  claimed <- run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
+  claimed <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60 :: sm [JobRead SMPayload])
   map groupKey claimed `shouldBe` [Just "rank-live"]
 
 -- | Deterministic guard that a job which came due goes before less urgent ready work, in its
@@ -599,7 +599,7 @@ dueRankGuard run reset = do
     ins "rank-parked" Nothing 1
     ins "rank-parked" (Just 1) 0
   threadDelay pastScheduleMicros
-  claimed <- run (HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload])
+  claimed <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60 :: sm [JobRead SMPayload])
   map (\job -> (groupKey job, priority job)) claimed `shouldBe` [(Just "rank-parked", 0)]
 
 -- | Deterministic guard that no group hides a due group. The first group due has an urgent job
@@ -617,7 +617,7 @@ dueBehindGuard run reset live = do
       arrive = traverse_ (\group -> ins group Nothing 0) live
       claimOne = do
         arrive
-        claimed <- HL.claimNextVisibleJobs 1 60 :: sm [JobRead SMPayload]
+        claimed <- HL.claimNextVisibleJobs (type SMPayload) 1 60 :: sm [JobRead SMPayload]
         void (HL.ackJobsBatch claimed)
         pure (map groupKey claimed)
   reset
@@ -643,11 +643,11 @@ scheduledDueGuard run reset = do
         void (run (mkInsert @sm id (Just "sched-g") (Just delay) 0 Nothing))
         void (run (mkInsert @sm id Nothing (Just delay) 0 Nothing))
   insertScheduled 3600
-  early <- run (HL.claimNextVisibleJobs 5 60 :: sm [JobRead SMPayload])
+  early <- run (HL.claimNextVisibleJobs (type SMPayload) 5 60 :: sm [JobRead SMPayload])
   length early `shouldBe` 0
   insertScheduled 1
   threadDelay pastScheduleMicros
-  due <- run (HL.claimNextVisibleJobs 5 60 :: sm [JobRead SMPayload])
+  due <- run (HL.claimNextVisibleJobs (type SMPayload) 5 60 :: sm [JobRead SMPayload])
   length due `shouldBe` 2
 
 -- | Deterministic guard for the recursive @retryFromDLQ@ restore. A rollup tree
@@ -706,7 +706,7 @@ combinedGateGuard run schema withConn reset = do
                   (mkInsert @sm (applyExtras (Extras (Just conc) (Just rate))) Nothing Nothing 0 Nothing)
               )
           )
-      claimN limit = run (HL.claimNextVisibleJobsAs limit 60 smWorker :: sm [JobRead SMPayload])
+      claimN limit = run (HL.claimNextVisibleJobsAs (type SMPayload) limit 60 smWorker :: sm [JobRead SMPayload])
   -- Concurrency is the tighter gate. cap-a admits 1 and the bucket holds 3.
   insBoth "cap-a" "rk-1" 4
   concCapped <- claimN 10
@@ -737,10 +737,10 @@ flaggedParentRetryGuard run schema table withConn reset = do
   reset
   Right (_ :| [child]) <-
     run (HL.insertJobTree @SMPayload (smJob Nothing "fp parent" <~~ (smJob Nothing "fp child" :| [])))
-  claimedChild <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
+  claimedChild <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
   map primaryKey claimedChild `shouldBe` [primaryKey child]
   run (traverse_ (void . HL.moveToDLQ "fp dlq") claimedChild)
-  parents <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
+  parents <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
   run (traverse_ (void . HL.forceCancelJob @SMPayload . primaryKey) parents)
   dlqId <- lookupDlqId schema table withConn (jobKey child)
   restored <- run (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload)))

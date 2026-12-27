@@ -227,6 +227,7 @@ TABLE golden_jobs_dlq
 TABLE golden_jobs_groups
   group_key text NOT NULL
   min_priority integer NOT NULL DEFAULT 0
+  min_id bigint NOT NULL DEFAULT 0
   job_count integer NOT NULL DEFAULT 0
   in_flight_until timestamp with time zone
   ready_count integer NOT NULL DEFAULT 0

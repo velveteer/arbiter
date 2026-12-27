@@ -20,7 +20,7 @@ import Arbiter.Core.Job.Types
 import Arbiter.Core.MonadArbiter (HasRegistry, ResultOf)
 import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
 import Arbiter.Core.QueuePayload (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
 import Arbiter.Core.RateLimit.Spec (limitBy, tokenBucket)
 import Arbiter.Hasql (HasqlDb, createHasqlEnvWithConfig, runHasqlDb)
 import Arbiter.Migrations (MigrationResult (..), defaultMigrationConfig, runMigrationsForRegistry)
@@ -52,7 +52,6 @@ import Data.Int (Int32, Int64)
 import Data.List (find, partition)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
-import Data.Proxy (Proxy (..))
 import Data.String (fromString)
 import Data.Tagged (Tagged (..))
 import Data.Text (Text)
@@ -87,7 +86,7 @@ import Test.Tasty.Providers (IsTest (..), singleTest, testPassed)
 import BenchHasql (hasqlTransports)
 
 benchSchema :: Text
-benchSchema = "arbiter"
+benchSchema = registrySchema BenchRegistry
 
 -- | Reads @ARBITER_TEST_CONN_STRING@ when set. Otherwise it is 'defaultBenchConnStr'.
 getBenchConnStr :: IO ByteString
@@ -184,11 +183,13 @@ instance QueuePayload BenchBoth where
   concurrencyFor = concurrencyBy (concurrencyPolicy "bbc" openGateLimit) (\(BenchBoth index) -> gateKey2 index)
 
 type BenchRegistry =
-  '[ Queue "bench_queue" BenchPayload
-   , Queue "bench_rl_queue" BenchRl
-   , Queue "bench_cc_queue" BenchCc
-   , Queue "bench_both_queue" BenchBoth
-   ]
+  Registry
+    "arbiter"
+    '[ Queue "bench_queue" BenchPayload
+     , Queue "bench_rl_queue" BenchRl
+     , Queue "bench_cc_queue" BenchCc
+     , Queue "bench_both_queue" BenchBoth
+     ]
 
 data QueueFlavor
   = Ungrouped
@@ -635,7 +636,7 @@ runWorkerTrial runM statsConn configs totalJobs durationUs =
       (mapConcurrently_ (\config -> runM $ runWorkerPool config) configs)
       (threadDelay durationUs)
     end <- getCurrentTime
-    remaining <- runM (Admin.countJobs @BenchPayload)
+    remaining <- runM (Admin.countJobs BenchPayload)
     let processed = totalJobs - fromIntegral remaining :: Int
         elapsed = realToFrac (diffUTCTime end start) :: Double
     pure (fromIntegral processed / elapsed, processed)
@@ -780,7 +781,7 @@ setupSchema :: IO ()
 setupSchema = withBenchConn $ \conn -> do
   execute_ conn $ "DROP SCHEMA IF EXISTS " <> benchSchema <> " CASCADE"
   connStr <- getBenchConnStr
-  res <- runMigrationsForRegistry (Proxy @BenchRegistry) connStr benchSchema defaultMigrationConfig
+  res <- runMigrationsForRegistry BenchRegistry connStr defaultMigrationConfig
   case res of
     MigrationSuccess -> pure ()
     MigrationError err -> die $ "Migration failed: " <> err
@@ -1033,12 +1034,11 @@ main = do
   benchConnStr <- getBenchConnStr
 
   let benchPoolConfig = defaultPoolConfig {poolSize = 25, poolIdleTimeout = 60, poolStripes = Just 4}
-  simpleEnv <- createSimpleEnvWithConfig (Proxy @BenchRegistry) benchConnStr benchSchema benchPoolConfig
+  simpleEnv <- createSimpleEnvWithConfig BenchRegistry benchConnStr benchPoolConfig
 
   hasqlEnvs <-
     traverse
-      ( \(label, connect) -> (label,) <$> createHasqlEnvWithConfig (Proxy @BenchRegistry) (connect benchConnStr) benchSchema benchPoolConfig
-      )
+      (\(label, connect) -> (label,) <$> createHasqlEnvWithConfig BenchRegistry (connect benchConnStr) benchPoolConfig)
       hasqlTransports
 
   let orvilleOptions = toOrvilleConnectionOptions benchConnStr benchPoolConfig
@@ -1064,7 +1064,7 @@ main = do
       <> show (trialDurationUs `div` 1_000_000)
       <> "s per trial)..."
 
-  producerEnv <- createSimpleEnv (Proxy @BenchRegistry) benchConnStr benchSchema
+  producerEnv <- createSimpleEnv BenchRegistry benchConnStr
   settleGated <- once quietBenchDb
   telemetry <- once benchTelemetry
 
@@ -1091,7 +1091,7 @@ main = do
             ]
 
       orvilleRun :: RunM OrvilleM
-      orvilleRun action = runReaderT (runOrvilleDb (toOrvilleEnv benchSchema) action) orvilleState
+      orvilleRun action = runReaderT (runOrvilleDb (toOrvilleEnv BenchRegistry) action) orvilleState
 
   defaultMain
     $ map

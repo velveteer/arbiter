@@ -21,7 +21,6 @@ import Arbiter.Core.MonadArbiter (withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTable)
-import Arbiter.Core.RateLimit.Spec (RateLimitKey)
 import Arbiter.Core.Sql.Claim (ClaimAdmission (..), claimJobsBatchedSQL)
 import Arbiter.Core.Sql.Lifecycle (setVisibilityTimeoutBatchSQL)
 import Arbiter.Core.Sql.Query (Piece (..), Query (..), mkQuery, rows)
@@ -269,7 +268,7 @@ crossGroupWakeLockOrderAfter prepare settle run schema table withConn reset = do
   let scheduled group = setNotVisibleUntil (Just later) (smJob (Just group) "sm scheduled")
   void (run (HL.insertJobTree @SMPayload (smJob (Just "aa") "sm parent" <~~ (smJob (Just "zz") "sm child" :| []))))
   void (run (HL.insertJob (scheduled "mm")))
-  [child] <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
+  [child] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
   run (prepare child)
   held <- newEmptyMVar
   release <- newEmptyMVar
@@ -313,7 +312,7 @@ descendingSettleLockOrder
 descendingSettleLockOrder settle run schema table withConn reset = do
   reset
   void (run (HL.insertJobsBatch_ [smJob Nothing "sm low", smJob Nothing "sm high"]))
-  claimed <- sortOn primaryKey <$> (run (HL.claimNextVisibleJobs 2 60) :: IO [JobRead SMPayload])
+  claimed <- sortOn primaryKey <$> (run (HL.claimNextVisibleJobs (type SMPayload) 2 60) :: IO [JobRead SMPayload])
   [low, high] <- pure claimed
   let lockRow conn job =
         void
@@ -385,7 +384,7 @@ spawnGroupLockOrder run withConn reset = do
   later <- addUTCTime 3600 <$> getCurrentTime
   let scheduled group = setNotVisibleUntil (Just later) (smJob (Just group) "sm scheduled")
   void (run (HL.insertJobsBatch_ [smJob (Just "aa") "sm parent", scheduled "zz"]))
-  [parent] <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
+  [parent] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
   spawned <- newEmptyMVar
   proceed <- newEmptyMVar
   let spawner = tryAny . run . withDbTransaction $ do
@@ -415,7 +414,7 @@ spawnCountLockOrder run schema withConn reset = do
   resetSeeded reset schema withConn
   let keyed = applyExtras (Extras (Just "cap-b") Nothing)
   void (run (HL.insertJobsBatch_ [keyed (smJob (Just "aa") "sm parent"), keyed (smJob (Just "zz") "sm other")]))
-  claimed <- run (HL.claimNextVisibleJobs 2 60) :: IO [JobRead SMPayload]
+  claimed <- run (HL.claimNextVisibleJobs (type SMPayload) 2 60)
   [parent, other] <- pure (sortOn Job.groupKey claimed)
   besidePaused
     run
@@ -459,11 +458,11 @@ topUpLockOrder run schema withConn reset = do
   resetSeeded reset schema withConn
   let insert = void . HL.insertJob :: Job.JobWrite SMPayload -> sm ()
       keyed = applyExtras (Extras Nothing (Just "rk-1"))
-      claim = run (HL.claimNextVisibleJobs 5 60) :: IO [JobRead SMPayload]
+      claim = run (HL.claimNextVisibleJobs (type SMPayload) 5 60) :: IO [JobRead SMPayload]
   -- The first job takes the only token, so the claim defers the second.
   run (insert (keyed (smJob Nothing "sm admitted")))
   run (insert (keyed (smJob (Just "zz") "sm throttled")))
-  [key] <- run (Admin.listJobs 1 0) >>= traverse (rateLimitKeyOf :: JobRead SMPayload -> IO RateLimitKey)
+  [key] <- run (Admin.listJobs (type SMPayload) 1 0) >>= traverse rateLimitKeyOf
   void (run (HL.addRateLimitTokens key (-1000)))
   void (run (HL.addRateLimitTokens key 1))
   length <$> claim `shouldReturn` 1
@@ -523,10 +522,10 @@ respawnDLQDeleteLockOrder
 respawnDLQDeleteLockOrder run schema table withConn reset = do
   reset
   void (run (HL.insertJobTree @SMPayload (smJob Nothing "sm parent" <~~ smChildren Nothing "sm child" 2)))
-  [failed, done] <- run (HL.claimNextVisibleJobs 2 60) :: IO [JobRead SMPayload]
+  [failed, done] <- run (HL.claimNextVisibleJobs (type SMPayload) 2 60)
   void (run (HL.moveToDLQ "sm dlq" failed))
   void (run (HL.ackJob done))
-  [parent] <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
+  [parent] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
   dlqId <- lookupDlqId schema table withConn (jobKey failed)
   held <- newEmptyMVar
   release <- newEmptyMVar
@@ -569,7 +568,7 @@ retryDLQDeleteLockOrder
 retryDLQDeleteLockOrder run schema table withConn reset = do
   reset
   void (run (HL.insertJobTree @SMPayload (smJob Nothing "sm parent" <~~ smChildren Nothing "sm child" 2)))
-  [failed, done] <- run (HL.claimNextVisibleJobs 2 60) :: IO [JobRead SMPayload]
+  [failed, done] <- run (HL.claimNextVisibleJobs (type SMPayload) 2 60)
   void (run (HL.moveToDLQ "sm dlq" failed))
   void (run (HL.ackJob done))
   dlqId <- lookupDlqId schema table withConn (jobKey failed)
@@ -616,7 +615,8 @@ retryDLQCancelLockOrder run schema table withConn reset = do
   let sibling = applyExtras (Extras (Just "cap-a") Nothing) (smJob Nothing "sm sibling")
   void (run (HL.insertJobTree @SMPayload (smJob (Just "gp") "sm parent" <~~ (smJob Nothing "sm failed" :| [sibling]))))
   [failed, live] <-
-    sortOn (isJust . smConcSlot . Job.payload) <$> (run (HL.claimNextVisibleJobs 2 60) :: IO [JobRead SMPayload])
+    sortOn (isJust . smConcSlot . Job.payload)
+      <$> (run (HL.claimNextVisibleJobs (type SMPayload) 2 60) :: IO [JobRead SMPayload])
   void (run (HL.moveToDLQ "sm dlq" failed))
   dlqId <- lookupDlqId schema table withConn (jobKey failed)
   held <- newEmptyMVar
@@ -861,7 +861,7 @@ claimsSideBySide pause groupOf run schema table withConn reset = do
     takeMVar isHeld
     withAsync (run pausedClaim) $ \paused -> releasing resume $ do
       awaitLockWaiters withConn 1
-      second <- run (HL.claimNextVisibleJobs sideClaimSize 60) :: IO [JobRead SMPayload]
+      second <- run (HL.claimNextVisibleJobs (type SMPayload) sideClaimSize 60)
       putMVar resume ()
       wait holding
       first <- wait paused
@@ -895,7 +895,7 @@ claimReadsFewGroups run schema table reset = do
   (claimed, jobScans, groupReads) <- run . withDbTransaction $ do
     scansBefore <- jobScanCount
     readsBefore <- groupReadCount
-    jobs <- HL.claimNextVisibleJobs sideClaimSize 60 :: sm [JobRead SMPayload]
+    jobs <- HL.claimNextVisibleJobs (type SMPayload) sideClaimSize 60 :: sm [JobRead SMPayload]
     scansAfter <- jobScanCount
     readsAfter <- groupReadCount
     pure (length jobs, scansAfter - scansBefore, readsAfter - readsBefore)
@@ -929,7 +929,7 @@ claimReadsFewJobs prepare run schema table withConn reset = do
   fill
   (claimed, jobReads) <- run . withDbTransaction $ do
     readsBefore <- readCount
-    taken <- HL.claimNextVisibleJobs sideClaimSize 60 :: sm [JobRead SMPayload]
+    taken <- HL.claimNextVisibleJobs (type SMPayload) sideClaimSize 60 :: sm [JobRead SMPayload]
     readsAfter <- readCount
     pure (length taken, readsAfter - readsBefore)
   claimed `shouldBe` sideClaimSize
@@ -974,7 +974,7 @@ claimAfterWrite groupOf run schema table withConn reset = do
     length held `shouldBe` sideClaimSize
     outcome <- run . withDbTransaction $ do
       own <- withDbTransaction (HL.insertJob (Job.setPriority (-1) (smJob (Just "own") "sm own")))
-      jobs <- HL.claimNextVisibleJobs sideClaimSize 60 :: sm [JobRead SMPayload]
+      jobs <- HL.claimNextVisibleJobs (type SMPayload) sideClaimSize 60 :: sm [JobRead SMPayload]
       pure (primaryKey <$> insertedJob own, map primaryKey jobs)
     outcome <$ PG.rollback conn
   length claimed `shouldBe` sideClaimSize
@@ -994,7 +994,7 @@ clearLockOrder
 clearLockOrder run schema table withConn reset = do
   reset
   void (run (HL.insertJob (smJob (Just "aa") "sm clear order")))
-  jobs <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
+  jobs <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
   let rowOf = lockedRowSql schema table (const (maybe (JobId 0) primaryKey (listToMaybe jobs)))
       changed =
         col "id" CInt8
@@ -1102,7 +1102,7 @@ deferralLockOrderGuard run schema table withConn reset = do
   -- The ordered scan locks cap-a:s, then parks on the held cap-b:s.
   reconciler <- async (void (run (Admin.reconcileConcurrencyCounts :: sm Int64)))
   threadDelay parkMicros
-  claimer <- async (run (HL.claimNextVisibleJobsAs 10 60 smWorker :: sm [JobRead SMPayload]))
+  claimer <- async (run (HL.claimNextVisibleJobsAs (type SMPayload) 10 60 smWorker :: sm [JobRead SMPayload]))
   threadDelay parkMicros
   putMVar release ()
   wait holder
@@ -1157,7 +1157,7 @@ deferralClaimedByFlipGuard run schema table withConn reset = do
     lockConcurrencyKey conn concTbl "cap-c:s"
     PG.commit conn
   takeMVar held
-  claimedJobs <- run (HL.claimNextVisibleJobsAs 10 60 smWorker :: sm [JobRead SMPayload])
+  claimedJobs <- run (HL.claimNextVisibleJobsAs (type SMPayload) 10 60 smWorker :: sm [JobRead SMPayload])
   wait holder
   length claimedJobs `shouldBe` 1
   countQuery withConn ("SELECT count(*) FROM " <> tbl <> " WHERE throttled_until IS NOT NULL") >>= (`shouldBe` 0)
@@ -1217,7 +1217,7 @@ replacedRowLockOrder
 replacedRowLockOrder settle run schema table withConn reset = do
   reset
   void (run (HL.insertJobsBatch_ [smJob Nothing "sm low", smJob Nothing "sm high"]))
-  jobs <- sortOn primaryKey <$> (run (HL.claimNextVisibleJobs 2 60) :: IO [JobRead SMPayload])
+  jobs <- sortOn primaryKey <$> (run (HL.claimNextVisibleJobs (type SMPayload) 2 60) :: IO [JobRead SMPayload])
   lowJob <- maybe (throwIO (userError "no job claimed")) pure (headMay jobs)
   let low = primaryKey lowJob
   let tbl = jobQueueTable schema table
@@ -1325,7 +1325,7 @@ parentRowLockOrder move run schema table withConn reset = do
       ( HL.insertJobTree @SMPayload
           (JT.rollup (smJob (Just "pr-parent") "pr parent") (JT.leaf (smJob (Just "pr-child") "pr child") :| []))
       )
-  [child] <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
+  [child] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
   held <- newEmptyMVar
   release <- newEmptyMVar
   grabbed <- newEmptyMVar
@@ -1384,7 +1384,7 @@ ancestorSpawnLockOrder shared run schema table withConn reset = do
               (JT.rollup (smJob Nothing "as mid") (JT.leaf (smJob Nothing "as leaf") :| []) :| [])
           )
       )
-  [leaf] <- run (HL.claimNextVisibleJobs 1 60) :: IO [JobRead SMPayload]
+  [leaf] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
   held <- newEmptyMVar
   release <- newEmptyMVar
   let lockRoot =

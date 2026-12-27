@@ -8,7 +8,7 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
 import Arbiter.Core.MonadArbiter (executeQuery, runHandlerWithConnection, withDbTransaction)
 import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
-import Arbiter.Core.QueueRegistry (QueueWithResult)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult, registrySchema)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Test.Fixtures (TestPayload (..))
@@ -21,7 +21,6 @@ import Data.ByteString (ByteString)
 import Data.Foldable (for_, traverse_)
 import Data.Int (Int64)
 import Data.Pool (withResource)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Hasql.Connection qualified as Hasql
 import Test.Hspec
@@ -40,9 +39,12 @@ import Arbiter.Hasql.HasqlDb
 import Test.Arbiter.Hasql.TestHelpers (createHasqlPool, testConnect)
 
 testSchema :: Text
-testSchema = "arbiter_hasql_ops_test"
+testSchema = registrySchema HasqlOpsTestRegistry
 
-type HasqlOpsTestRegistry = '[QueueWithResult "arbiter_hasql_ops_test" TestPayload [Text]]
+type HasqlOpsTestRegistry =
+  Registry
+    "arbiter_hasql_ops_test"
+    '[QueueWithResult "arbiter_hasql_ops_test" TestPayload [Text]]
 
 testTable :: Text
 testTable = "arbiter_hasql_ops_test"
@@ -58,7 +60,7 @@ failingSQL secret = [sql|SELECT @{n :: CInt8} FROM (SELECT (1 / 0)::bigint AS n 
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createHasqlPool sharedPoolSize connStr)
-  mkEnv <- runIO (createHasqlEnvWithPool (Proxy @HasqlOpsTestRegistry) sharedPool testSchema)
+  mkEnv <- runIO (createHasqlEnvWithPool HasqlOpsTestRegistry sharedPool)
   around (\action -> cleanupOnce connStr testSchema testTable >> action mkEnv) $ do
     operationsSpec @TestPayload TestMessage pure runHasqlDb
 
@@ -66,7 +68,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
       it "runs a handler on a borrowed pool connection when none is pinned" $ \env -> do
         result <- runHasqlDb env $ do
           _ <- HL.insertJob (defaultJob (TestMessage "Unpinned"))
-          [job] <- HL.claimNextVisibleJobs 1 60 :: HasqlOpsDb [JobRead TestPayload]
+          [job] <- HL.claimNextVisibleJobs TestPayload 1 60 :: HasqlOpsDb [JobRead TestPayload]
           runHandlerWithConnection (\conn _ -> ["ran"] <$ liftIO (Compat.runSQL conn "SELECT 1")) job
         result `shouldBe` ["ran"]
 
@@ -85,26 +87,26 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         withResource sharedPool $ \conn -> do
           Compat.runSQL conn "BEGIN"
-          inTransaction @HasqlOpsTestRegistry conn testSchema (void (HL.insertJob job))
+          inTransaction HasqlOpsTestRegistry conn (void (HL.insertJob job))
           Compat.runSQL conn "COMMIT"
 
-        claimed <- runHasqlDb env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead TestPayload]
+        claimed <- runHasqlDb env (HL.claimNextVisibleJobs TestPayload 1 60)
         map payload claimed `shouldBe` [TestMessage "InTx"]
 
       it "prepares no statement when the config disables prepared statements" $ \_ -> do
         bracket (Compat.acquireConnect (testConnect connStr) >>= either fail pure) Hasql.release $ \conn -> do
           Compat.runSQL conn "BEGIN"
-          prepared <- inTransactionWith @HasqlOpsTestRegistry (setPreparedStatements False) conn testSchema $ do
-            _ <- HL.claimNextVisibleJobs 1 60 :: HasqlOpsDb [JobRead TestPayload]
+          prepared <- inTransactionWith HasqlOpsTestRegistry (setPreparedStatements False) conn $ do
+            _ <- HL.claimNextVisibleJobs TestPayload 1 60 :: HasqlOpsDb [JobRead TestPayload]
             executeQuery preparedCountSQL
           Compat.runSQL conn "ROLLBACK"
           prepared `shouldBe` [0]
 
       it "prepares no statement in withHasqlDb when the connect settings disable them" $ \_ -> do
         let connect = withoutPreparedStatements (testConnect connStr)
-        prepared <- withHasqlDb (Proxy @HasqlOpsTestRegistry) connect testSchema defaultPoolConfig {poolSize = 1} $ \run ->
+        prepared <- withHasqlDb HasqlOpsTestRegistry connect defaultPoolConfig {poolSize = 1} $ \run ->
           run . withDbTransaction $ do
-            _ <- HL.claimNextVisibleJobs 1 60 :: HasqlOpsDb [JobRead TestPayload]
+            _ <- HL.claimNextVisibleJobs TestPayload 1 60 :: HasqlOpsDb [JobRead TestPayload]
             executeQuery preparedCountSQL
         prepared `shouldBe` [0]
 
@@ -113,10 +115,10 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         withResource sharedPool $ \conn -> do
           Compat.runSQL conn "BEGIN"
-          inTransaction @HasqlOpsTestRegistry conn testSchema (void (HL.insertJob job))
+          inTransaction HasqlOpsTestRegistry conn (void (HL.insertJob job))
           Compat.runSQL conn "ROLLBACK"
 
-        claimed <- runHasqlDb env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead TestPayload]
+        claimed <- runHasqlDb env (HL.claimNextVisibleJobs TestPayload 1 60)
         claimed `shouldSatisfy` null
 
       it "commits two job inserts in one transaction" $ \env -> do
@@ -125,7 +127,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         runHasqlDb env (withDbTransaction (traverse_ HL.insertJob [job1, job2]))
 
-        claimed <- runHasqlDb env (HL.claimNextVisibleJobs 2 60) :: IO [JobRead TestPayload]
+        claimed <- runHasqlDb env (HL.claimNextVisibleJobs TestPayload 2 60)
         map payload claimed `shouldMatchList` [TestMessage "SharedTx", TestMessage "SharedTx2"]
 
       it "rolls back both job inserts when the transaction fails" $ \env -> do
@@ -142,5 +144,5 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         result `shouldContain` "Force rollback"
 
-        claimed <- runHasqlDb env (HL.claimNextVisibleJobs 2 60) :: IO [JobRead TestPayload]
+        claimed <- runHasqlDb env (HL.claimNextVisibleJobs TestPayload 2 60)
         claimed `shouldSatisfy` null

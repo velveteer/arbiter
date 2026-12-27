@@ -32,7 +32,7 @@ import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Core.QueuePayload (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
 import Arbiter.Core.Trace
   ( ConsumeShape (..)
@@ -72,7 +72,6 @@ import Data.Foldable (toList, traverse_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (listToMaybe)
-import Data.Proxy (Proxy (..))
 import Data.String (fromString)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -151,10 +150,13 @@ meteredPolicy = tokenBucket meteredPrefix 3 2
 meteredPrefix :: Text
 meteredPrefix = "metered"
 
-type Reg = '[Queue "greetings" Greeting, Queue "metered" Metered]
+type Reg =
+  Registry
+    "arbiter_otel_test"
+    '[Queue "greetings" Greeting, Queue "metered" Metered]
 
 schema :: Text
-schema = "arbiter_otel_test"
+schema = registrySchema Reg
 
 queue :: Text
 queue = "greetings"
@@ -187,7 +189,7 @@ freshSchema connStr = do
   withConn connStr $ \conn -> do
     execute_ conn "SET client_min_messages = warning"
     execute_ conn ("DROP SCHEMA IF EXISTS " <> quoteIdentifier schema <> " CASCADE")
-  migrated <- runMigrationsForRegistry (Proxy @Reg) connStr schema defaultMigrationConfig
+  migrated <- runMigrationsForRegistry Reg connStr defaultMigrationConfig
   migrated `shouldBe` MigrationSuccess
 
 -- | A tracer provider whose processor keeps every span it ends.
@@ -284,7 +286,7 @@ spec :: Spec
 spec = do
   connStr <- runIO getTestConnectionString
   runIO (freshSchema connStr)
-  plainEnv <- runIO (createSimpleEnv (Proxy @Reg) connStr schema)
+  plainEnv <- runIO (createSimpleEnv Reg connStr)
 
   describe "trace context" $ do
     it "stamps the ambient span onto an enqueued job" $ do
@@ -333,7 +335,7 @@ spec = do
         runSimpleDb plainEnv $
           onMaintenance (workerPoolsMaintenance (Otel.instrumentPools tel instrumented)) SweepExhaustedJobs 3
 
-        loop <- Otel.startGauges tel defaultLogConfig (runSimpleDb plainEnv) schema [(queue, kindsFor @Greeting)] 1
+        loop <- Otel.startGauges tel defaultLogConfig (runSimpleDb plainEnv) schema [(queue, kindsFor (type Greeting))] 1
         withAsync loop $ \_ -> do
           waitUntil 30_000 $
             recordedWith "arbiter.queue.depth" [("messaging.destination.name", queue)] <$> collected env
@@ -366,7 +368,7 @@ spec = do
     it "exports no token stats for a policy without buckets" $ do
       (meterProvider, env) <- createMeterProvider (materializeResources (mkResource [])) defaultSdkMeterProviderOptions
       Otel.withExternalTelemetry (everySecond meterProvider) $ \tel -> do
-        loop <- Otel.startGauges tel defaultLogConfig (runSimpleDb plainEnv) schema [(queue, kindsFor @Greeting)] 1
+        loop <- Otel.startGauges tel defaultLogConfig (runSimpleDb plainEnv) schema [(queue, kindsFor (type Greeting))] 1
         withAsync loop $ \_ -> do
           waitUntil 30_000 $
             recordedWith "arbiter.admission.limit" [("arbiter.policy.prefix", meteredPrefix)] <$> collected env

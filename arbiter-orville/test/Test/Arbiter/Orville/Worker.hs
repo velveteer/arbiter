@@ -1,4 +1,3 @@
-{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 
 module Test.Arbiter.Orville.Worker
@@ -11,12 +10,13 @@ module Test.Arbiter.Orville.Worker
   , lifecycleSpec
   ) where
 
-import Arbiter.Core.QueueRegistry (Queue, QueueWithResult)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueWithResult, RegistrySchema, registrySchema)
 import Arbiter.Test.Fixtures (WorkerTestPayload (..))
 import Arbiter.Test.Setup qualified as TestSetup
 import Arbiter.Test.Worker qualified as TestKit
 import Data.ByteString (ByteString)
 import Data.Text (Text)
+import GHC.TypeLits (KnownSymbol)
 import Test.Hspec (Spec, afterAll_, beforeAll, runIO)
 
 import Test.Arbiter.Orville.TestHelpers
@@ -31,34 +31,35 @@ import Test.Arbiter.Orville.TestHelpers
   , runOrvilleTest
   )
 
-workerTestSchemaName :: Text
-workerTestSchemaName = "arbiter_orville_worker_test"
-
 type OrvilleWorkerTestRegistry =
-  '[QueueWithResult "arbiter_orville_worker_test" WorkerTestPayload (Maybe [Text])]
+  Registry
+    "arbiter_orville_worker_test"
+    '[QueueWithResult "arbiter_orville_worker_test" WorkerTestPayload (Maybe [Text])]
 
 spec :: ByteString -> Spec
-spec connStr = withOrvilleBackend @OrvilleWorkerTestRegistry connStr workerTestSchemaName TestKit.workerSpec
+spec connStr = withOrvilleBackend @OrvilleWorkerTestRegistry connStr TestKit.workerSpec
 
 -- | Build the schema and one env over a shared pool, then run a suite over the backend.
 withOrvilleBackend
   :: forall registry
-   . ByteString
-  -> Text
+   . (KnownSymbol (RegistrySchema registry))
+  => ByteString
   -> (TestKit.TestBackend WorkerTestPayload (TestOrville registry) (OrvilleTestEnv registry) -> Spec)
   -> Spec
-withOrvilleBackend connStr schema suite =
+withOrvilleBackend connStr suite =
   beforeAll (TestSetup.setupOnce connStr schema schema True) $ do
-    env <- runIO (createOrvilleTestEnv connStr schema schema orvillePoolSize)
-    afterAll_ (destroyOrvilleTestEnv env) $ suite (orvilleBackend connStr schema env)
+    env <- runIO (createOrvilleTestEnv connStr schema orvillePoolSize)
+    afterAll_ (destroyOrvilleTestEnv env) $ suite (orvilleBackend connStr env)
+  where
+    schema = registrySchema registry
 
 orvilleBackend
   :: forall registry
-   . ByteString
-  -> Text
+   . (KnownSymbol (RegistrySchema registry))
+  => ByteString
   -> OrvilleTestEnv registry
   -> TestKit.TestBackend WorkerTestPayload (TestOrville registry) (OrvilleTestEnv registry)
-orvilleBackend connStr schema env =
+orvilleBackend connStr env =
   TestKit.TestBackend
     { schema
     , table = schema
@@ -67,50 +68,51 @@ orvilleBackend connStr schema env =
     , mkFailing = FailingTask
     , mkEnv = cleanupOrvilleTest env >> pure env
     , pollOnly = disableOrvilleListener
-    , mkFreshEnv = TestSetup.cleanupOnce connStr schema schema >> createOrvilleTestEnv connStr schema schema orvillePoolSize
+    , mkFreshEnv = TestSetup.cleanupOnce connStr schema schema >> createOrvilleTestEnv connStr schema orvillePoolSize
     , destroyEnv = destroyOrvilleTestEnv
-    , mkHandler = orvilleTestHandler schema
+    , mkHandler = orvilleTestHandler
     , runCommand = TestKit.statementCommand
     , runM = runOrvilleTest
     }
+  where
+    schema = registrySchema registry
 
-deadlineSchema :: Text
-deadlineSchema = "arbiter_orville_deadline_test"
-
-type OrvilleDeadlineRegistry = '[Queue "arbiter_orville_deadline_test" WorkerTestPayload]
+type OrvilleDeadlineRegistry =
+  Registry
+    "arbiter_orville_deadline_test"
+    '[Queue "arbiter_orville_deadline_test" WorkerTestPayload]
 
 deadlineSpec :: ByteString -> Spec
-deadlineSpec connStr = withOrvilleBackend @OrvilleDeadlineRegistry connStr deadlineSchema TestKit.deadlineSpec
+deadlineSpec connStr = withOrvilleBackend @OrvilleDeadlineRegistry connStr TestKit.deadlineSpec
 
-cronSchema :: Text
-cronSchema = "arbiter_orville_cron_test"
-
-type OrvilleCronRegistry = '[Queue "arbiter_orville_cron_test" WorkerTestPayload]
+type OrvilleCronRegistry =
+  Registry
+    "arbiter_orville_cron_test"
+    '[Queue "arbiter_orville_cron_test" WorkerTestPayload]
 
 cronSpec :: ByteString -> Spec
-cronSpec connStr = withOrvilleBackend @OrvilleCronRegistry connStr cronSchema TestKit.cronSpec
+cronSpec connStr = withOrvilleBackend @OrvilleCronRegistry connStr TestKit.cronSpec
 
-reclaimSchema :: Text
-reclaimSchema = "arbiter_orville_reclaim_test"
-
-type OrvilleReclaimRegistry = '[Queue "arbiter_orville_reclaim_test" WorkerTestPayload]
+type OrvilleReclaimRegistry =
+  Registry
+    "arbiter_orville_reclaim_test"
+    '[Queue "arbiter_orville_reclaim_test" WorkerTestPayload]
 
 reclaimSpec :: ByteString -> Spec
-reclaimSpec connStr = withOrvilleBackend @OrvilleReclaimRegistry connStr reclaimSchema TestKit.reclaimSpec
+reclaimSpec connStr = withOrvilleBackend @OrvilleReclaimRegistry connStr TestKit.reclaimSpec
 
-recoverySchema :: Text
-recoverySchema = "arbiter_orville_recovery_test"
-
-type OrvilleRecoveryRegistry = '[Queue "arbiter_orville_recovery_test" WorkerTestPayload]
+type OrvilleRecoveryRegistry =
+  Registry
+    "arbiter_orville_recovery_test"
+    '[Queue "arbiter_orville_recovery_test" WorkerTestPayload]
 
 connectionRecoverySpec :: ByteString -> Spec
-connectionRecoverySpec connStr = withOrvilleBackend @OrvilleRecoveryRegistry connStr recoverySchema TestKit.connectionRecoverySpec
-
-lifecycleSchema :: Text
-lifecycleSchema = "arbiter_orville_lifecycle_test"
+connectionRecoverySpec connStr = withOrvilleBackend @OrvilleRecoveryRegistry connStr TestKit.connectionRecoverySpec
 
 type OrvilleLifecycleRegistry =
-  '[QueueWithResult "arbiter_orville_lifecycle_test" WorkerTestPayload (Maybe [Text])]
+  Registry
+    "arbiter_orville_lifecycle_test"
+    '[QueueWithResult "arbiter_orville_lifecycle_test" WorkerTestPayload (Maybe [Text])]
 
 lifecycleSpec :: ByteString -> Spec
-lifecycleSpec connStr = withOrvilleBackend @OrvilleLifecycleRegistry connStr lifecycleSchema TestKit.lifecycleSpec
+lifecycleSpec connStr = withOrvilleBackend @OrvilleLifecycleRegistry connStr TestKit.lifecycleSpec

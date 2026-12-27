@@ -14,7 +14,7 @@ data MigrationJob
 instance Arb.QueuePayload MigrationJob
 
 -- One entry for the whole tree: children and parents share the queue.
-type MigrationRegistry = '[ QueueWithResult "migration_queue" MigrationJob (Sum Int) ]
+type MigrationRegistry = Registry "arbiter" '[ QueueWithResult "migration_queue" MigrationJob (Sum Int) ]
 
 rowIds <- findRowsToMigrate
 for_ (NE.nonEmpty (chunksOf 1000 rowIds)) $ \chunks -> do

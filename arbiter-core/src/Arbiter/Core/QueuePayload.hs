@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 
 -- | The class every registry payload has an instance of.
 module Arbiter.Core.QueuePayload
@@ -69,5 +70,5 @@ kindOf :: (QueuePayload payload) => payload -> Maybe Text
 kindOf = kindLabel jobKinds
 
 -- | Every label 'kindOf' can return. Empty when the set is not known.
-kindsFor :: forall payload. (QueuePayload payload) => [Text]
-kindsFor = kindLabels (jobKinds @payload)
+kindsFor :: forall payload -> (QueuePayload payload) => [Text]
+kindsFor payload = kindLabels (jobKinds @payload)

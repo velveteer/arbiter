@@ -22,7 +22,7 @@ import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.JobResult
 import Arbiter.Core.Listen qualified as Listen
-import Arbiter.Core.MonadArbiter (MonadArbiter (..))
+import Arbiter.Core.MonadArbiter (MonadArbiter (..), getSchema)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Threads (micros)
 import Arbiter.Core.Trace (ConsumeShape, consumeSpanFor, toConsumeShape)
@@ -115,7 +115,7 @@ runWorkerPoolWithCron schedules cfg = do
   throwIfInvalid config
   (`finally` resetRuntime config) $ do
     let workerCap = workerCount config
-        queueName = Arb.queueTable @payload @m
+        queueName = Arb.queueTable payload m
         cronJobs = if cronEnabled config then schedules else []
         -- Built once for the pool.
         consumeSpan = consumeSpanFor queueName (poolSpanShape config)

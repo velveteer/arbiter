@@ -9,7 +9,7 @@
 --
 -- enqueue :: (MonadOrville m, MonadUnliftIO m) => m ()
 -- enqueue =
---   ArbO.runOrvilleDb \@MyRegistry (ArbO.toOrvilleEnv "arbiter") $
+--   ArbO.runOrvilleDb (ArbO.toOrvilleEnv MyRegistry) $
 --     void $ Arb.insertJob (Arb.defaultJob myPayload)
 -- @
 --

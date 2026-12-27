@@ -97,7 +97,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
         unavailableCount <- readIORef unavailableCalls
         unavailableCount `shouldBe` 1
 
-        allJobs <- runM env $ Admin.listJobs @payload 10 0
+        allJobs <- runM env $ Admin.listJobs (type payload) 10 0
         map primaryKey allJobs `shouldContain` [jobId]
 
       it "onJobFailure fires when handler throws a retryable exception" $ \env -> do
@@ -168,7 +168,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
         completed <- readIORef handlerCompleted
         completed `shouldBe` False
 
-        allJobs <- runM env $ Admin.listJobs @payload 10 0
+        allJobs <- runM env $ Admin.listJobs (type payload) 10 0
         map primaryKey allJobs `shouldContain` [jobId]
 
     describe "Worker Loop Exception Safety" $ do

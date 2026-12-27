@@ -581,7 +581,7 @@ claimBatchSize = 3
 
 mkClaim :: forall sm. (ArbiterC sm) => sm [Int64]
 mkClaim = do
-  jobs <- HL.claimNextVisibleJobsAs claimBatchSize 60 smWorker :: sm [JobRead SMPayload]
+  jobs <- HL.claimNextVisibleJobsAs (type SMPayload) claimBatchSize 60 smWorker :: sm [JobRead SMPayload]
   pure (map jobKey jobs)
 
 -- | True if the id names a live row that is currently in flight.
@@ -696,7 +696,7 @@ runReaper schema table = do
 
 claimThenWith :: forall sm a. (ArbiterC sm) => (JobRead SMPayload -> sm a) -> sm [a]
 claimThenWith handle = do
-  jobs <- HL.claimNextVisibleJobsAs 3 30 smWorker :: sm [JobRead SMPayload]
+  jobs <- HL.claimNextVisibleJobsAs (type SMPayload) 3 30 smWorker :: sm [JobRead SMPayload]
   traverse handle jobs
 
 claimThen :: forall sm. (ArbiterC sm) => (JobRead SMPayload -> sm ()) -> sm ()

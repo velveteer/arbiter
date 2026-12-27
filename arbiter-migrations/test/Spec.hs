@@ -22,7 +22,7 @@ import Arbiter.Core.Cron
 import Arbiter.Core.Job.Schema (eventStreamingChannel)
 import Arbiter.Core.Job.Types (defaultJob)
 import Arbiter.Core.QueuePayload (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
 import Arbiter.Core.RateLimit.Schema (arbiterRateLimitsTableName)
 import Arbiter.Core.RateLimit.Spec (Durability (Durable), RateLimitPolicy (..))
 import Arbiter.Core.SqlLiterals (quoteIdentifier)
@@ -39,7 +39,6 @@ import Data.Function ((&))
 import Data.Int (Int64)
 import Data.List (isInfixOf, sort)
 import Data.Maybe (listToMaybe)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (encodeUtf8)
@@ -133,12 +132,20 @@ newtype RemovedQueuePayload = RemovedQueuePayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, QueuePayload, ToJSON)
 
-type MigrationRegistry = '[Queue "migration_reconciliation_q" MigrationPayload]
-type ExpandedMigrationRegistry =
-  '[ Queue "migration_reconciliation_q" MigrationPayload
-   , Queue "removed_reconciliation_q" RemovedQueuePayload
-   ]
-type DLQSuffixRegistry = '[Queue "events_dlq" MigrationPayload]
+type MigrationRegistry schema =
+  Registry
+    schema
+    '[Queue "migration_reconciliation_q" MigrationPayload]
+type ExpandedMigrationRegistry schema =
+  Registry
+    schema
+    '[ Queue "migration_reconciliation_q" MigrationPayload
+     , Queue "removed_reconciliation_q" RemovedQueuePayload
+     ]
+type DLQSuffixRegistry schema =
+  Registry
+    schema
+    '[Queue "events_dlq" MigrationPayload]
 newtype CronPayload = CronPayload Int
   deriving stock (Eq, Generic, Show)
   deriving anyclass (FromJSON, ToJSON)
@@ -170,12 +177,23 @@ instance QueuePayload DuplicateCronPayload where
     , schedule "nightly" "0 4 * * *" (\_ -> defaultJob (DuplicateCronPayload 2))
     ]
 
-type CronMigrationRegistry = '[Queue "migration_reconciliation_q" CronPayload]
-type ChangedCronMigrationRegistry = '[Queue "migration_reconciliation_q" ChangedCronPayload]
-type DuplicateCronMigrationRegistry = '[Queue "migration_reconciliation_q" DuplicateCronPayload]
+type CronMigrationRegistry schema =
+  Registry
+    schema
+    '[Queue "migration_reconciliation_q" CronPayload]
+type ChangedCronMigrationRegistry schema =
+  Registry
+    schema
+    '[Queue "migration_reconciliation_q" ChangedCronPayload]
+type DuplicateCronMigrationRegistry schema =
+  Registry
+    schema
+    '[Queue "migration_reconciliation_q" DuplicateCronPayload]
+
+type ReconciliationSchema = "arbiter_migration_reconciliation_test"
 
 reconciliationSchema :: Text
-reconciliationSchema = "arbiter_migration_reconciliation_test"
+reconciliationSchema = registrySchema (MigrationRegistry ReconciliationSchema)
 
 migrationReconciliationTests :: ByteString -> TestTree
 migrationReconciliationTests connStr =
@@ -189,7 +207,7 @@ migrationReconciliationTests connStr =
           bucketPersistence conn >>= (@?= Just "u")
     , testCase "registers each migrated queue and keeps its row's state" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
-          runMigrationsForRegistry (Proxy @ExpandedMigrationRegistry) connStr reconciliationSchema defaultMigrationConfig
+          runMigrationsForRegistry (ExpandedMigrationRegistry ReconciliationSchema) connStr defaultMigrationConfig
             >>= shouldMigrate
           void $
             PG.execute_
@@ -234,7 +252,7 @@ migrationReconciliationTests connStr =
           optionalFunctionCount conn >>= (@?= 2)
     , testCase "drops streaming triggers for queues removed from the registry" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
-          runMigrationsForRegistry (Proxy @ExpandedMigrationRegistry) connStr reconciliationSchema triggerOn >>= shouldMigrate
+          runMigrationsForRegistry (ExpandedMigrationRegistry ReconciliationSchema) connStr triggerOn >>= shouldMigrate
           removedQueueTriggerCount conn >>= (@?= 2)
           removedNotifyObjectCount conn >>= (@?= 2)
 
@@ -244,7 +262,7 @@ migrationReconciliationTests connStr =
           optionalFunctionCount conn >>= (@?= 0)
     , testCase "drops notify objects for queues removed from the registry" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
-          runMigrationsForRegistry (Proxy @ExpandedMigrationRegistry) connStr reconciliationSchema triggerOn >>= shouldMigrate
+          runMigrationsForRegistry (ExpandedMigrationRegistry ReconciliationSchema) connStr triggerOn >>= shouldMigrate
           removedNotifyObjectCount conn >>= (@?= 2)
 
           migrate triggerOn
@@ -253,7 +271,7 @@ migrationReconciliationTests connStr =
           optionalFunctionCount conn >>= (@?= 2)
     , testCase "drops the notify function of a removed queue whose table is gone" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
-          runMigrationsForRegistry (Proxy @ExpandedMigrationRegistry) connStr reconciliationSchema triggerOn >>= shouldMigrate
+          runMigrationsForRegistry (ExpandedMigrationRegistry ReconciliationSchema) connStr triggerOn >>= shouldMigrate
           removedNotifyObjectCount conn >>= (@?= 2)
 
           _ <-
@@ -399,7 +417,7 @@ migrationReconciliationTests connStr =
                   conn
                   "SELECT name, queue_name, default_expression, default_overlap, default_timezone, \
                   \override_expression, enabled FROM arbiter_migration_reconciliation_test.cron_schedules ORDER BY name"
-          runMigrationsForRegistry (Proxy @CronMigrationRegistry) connStr reconciliationSchema triggerOn >>= shouldMigrate
+          runMigrationsForRegistry (CronMigrationRegistry ReconciliationSchema) connStr triggerOn >>= shouldMigrate
           cronRows
             >>= ( @?=
                     [ ("nightly", queue, "0 3 * * *", "SkipOverlap", Just "America/Chicago", Nothing, True)
@@ -414,7 +432,7 @@ migrationReconciliationTests connStr =
               \INSERT INTO arbiter_migration_reconciliation_test.cron_schedules \
               \(name, queue_name, default_expression, default_overlap) \
               \VALUES ('stale', 'pre-migration', '* * * * *', 'AllowOverlap')"
-          runMigrationsForRegistry (Proxy @ChangedCronMigrationRegistry) connStr reconciliationSchema triggerOn
+          runMigrationsForRegistry (ChangedCronMigrationRegistry ReconciliationSchema) connStr triggerOn
             >>= shouldMigrate
           cronRows
             >>= ( @?=
@@ -423,13 +441,13 @@ migrationReconciliationTests connStr =
                     , ("stale", "pre-migration", "* * * * *", "AllowOverlap", Nothing, Nothing, True)
                     ]
                 )
-          runMigrationsForRegistry (Proxy @ChangedCronMigrationRegistry) connStr reconciliationSchema removeOn
+          runMigrationsForRegistry (ChangedCronMigrationRegistry ReconciliationSchema) connStr removeOn
             >>= shouldMigrate
           cronRows >>= (@?= [("nightly", queue, "30 3 * * *", "SkipOverlap", Nothing, Just "0 5 * * *", False)])
           migrate removeOn
           cronRows >>= (@?= [])
     , testCase "rejects repeated cron schedule names" $ do
-        result <- runMigrationsForRegistry (Proxy @DuplicateCronMigrationRegistry) connStr reconciliationSchema triggerOn
+        result <- runMigrationsForRegistry (DuplicateCronMigrationRegistry ReconciliationSchema) connStr triggerOn
         result @?= MigrationError "Arbiter cron schedule names repeat: nightly"
     , testCase "repairs an event trigger with stale arguments" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
@@ -494,7 +512,7 @@ migrationReconciliationTests connStr =
             assertEvent "\"dlq\" : true" dlqEvent
     , testCase "preserves queue names ending in the DLQ suffix" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
-          runMigrationsForRegistry (Proxy @DLQSuffixRegistry) connStr reconciliationSchema triggerOn >>= shouldMigrate
+          runMigrationsForRegistry (DLQSuffixRegistry ReconciliationSchema) connStr triggerOn >>= shouldMigrate
           definitions <- eventTriggerDefinitions conn
           length (filter (T.isInfixOf "('events_dlq', 'false')") definitions) @?= 1
           length (filter (T.isInfixOf "('events_dlq', 'true')") definitions) @?= 1
@@ -504,7 +522,7 @@ migrationReconciliationTests connStr =
     triggerOff = defaultMigrationConfig {enableNotifications = False, enableEventStreaming = False}
     triggerOn = defaultMigrationConfig {enableNotifications = True, enableEventStreaming = True}
     removeOn = triggerOn {pruneCron = True}
-    migrate config = runMigrationsForRegistry (Proxy @MigrationRegistry) connStr reconciliationSchema config >>= shouldMigrate
+    migrate config = runMigrationsForRegistry (MigrationRegistry ReconciliationSchema) connStr config >>= shouldMigrate
 
 lockSchema :: Text
 lockSchema = "arbiter_migration_lock_test"
@@ -596,7 +614,7 @@ migrationLockTests connStr =
                 <> " (4, '{}', 'parked', 0, NOW() + interval '1 day')"
             , "ALTER TABLE "
                 <> lockSchema
-                <> ".lock_probe_jobs_groups DROP COLUMN ready_priority, DROP COLUMN ready_id, ADD COLUMN min_id BIGINT NOT NULL DEFAULT 0"
+                <> ".lock_probe_jobs_groups DROP COLUMN ready_priority, DROP COLUMN ready_id"
             , "DELETE FROM " <> lockSchema <> ".schema_migrations WHERE filename LIKE '%-ready-rank%'"
             ]
           migrate defaultMigrationConfig >>= shouldMigrate
@@ -691,8 +709,10 @@ migrationLockTests connStr =
     tableLockTimedOut MigrationSuccess = False
     bounded = defaultMigrationConfig {migrationLockTimeout = Just 0.25}
 
+type DropSchema = "arbiter_drop_queue_test"
+
 dropSchema :: Text
-dropSchema = "arbiter_drop_queue_test"
+dropSchema = registrySchema (MigrationRegistry DropSchema)
 
 -- | The queue the drop tests remove, and one whose name extends it.
 droppedQueue, extendingQueue :: Text
@@ -830,37 +850,35 @@ dropQueueTests connStr =
           rowCount conn (inSchema "users") >>= (@?= 0)
     , testCase "lists the recorded queues the registry lacks" $
         withFreshSchema connStr dropSchema $ \_ -> do
-          runMigrationsForRegistry (Proxy @ExpandedMigrationRegistry) connStr dropSchema defaultMigrationConfig
+          runMigrationsForRegistry (ExpandedMigrationRegistry DropSchema) connStr defaultMigrationConfig
             >>= shouldMigrate
-          orphanedQueues (Proxy @MigrationRegistry) connStr dropSchema >>= (@?= ["removed_reconciliation_q"])
-          orphanedQueues (Proxy @ExpandedMigrationRegistry) connStr dropSchema >>= (@?= [])
+          orphanedQueues (MigrationRegistry DropSchema) connStr >>= (@?= ["removed_reconciliation_q"])
+          orphanedQueues (ExpandedMigrationRegistry DropSchema) connStr >>= (@?= [])
     , testCase "drops retired queues on migrate, keeping the ones it refuses until a later run" $
         withFreshSchema connStr dropSchema $ \conn -> do
-          runMigrationsForRegistry (Proxy @ExpandedMigrationRegistry) connStr dropSchema defaultMigrationConfig
+          runMigrationsForRegistry (ExpandedMigrationRegistry DropSchema) connStr defaultMigrationConfig
             >>= shouldMigrate
           exec conn ("INSERT INTO " <> inSchema "removed_reconciliation_q" <> " (payload) VALUES ('{}')")
           let retiring = defaultMigrationConfig {retiredQueues = ["removed_reconciliation_q"]}
-              migrateRetiring = runMigrationsForRegistry (Proxy @MigrationRegistry) connStr dropSchema retiring
+              migrateRetiring = runMigrationsForRegistry (MigrationRegistry DropSchema) connStr retiring
           migrateRetiring >>= shouldMigrate
-          orphanedQueues (Proxy @MigrationRegistry) connStr dropSchema >>= (@?= ["removed_reconciliation_q"])
+          orphanedQueues (MigrationRegistry DropSchema) connStr >>= (@?= ["removed_reconciliation_q"])
           exec conn ("DELETE FROM " <> inSchema "removed_reconciliation_q")
           migrateRetiring >>= shouldMigrate
           queueFootprint conn "removed_reconciliation_q" >>= (@?= (0, 0, 0, 0))
           migrateRetiring >>= shouldMigrate
     , testCase "rejects a queue both registered and retired" $
         runMigrationsForRegistry
-          (Proxy @MigrationRegistry)
+          (MigrationRegistry DropSchema)
           connStr
-          dropSchema
           defaultMigrationConfig {retiredQueues = ["migration_reconciliation_q"]}
           >>= shouldRefuse "both registered and retired"
     , testCase "throws a refused migration from the throwing runner" $ do
         outcome <-
           try $
             runMigrationsForRegistryOrThrow
-              (Proxy @MigrationRegistry)
+              (MigrationRegistry DropSchema)
               connStr
-              dropSchema
               defaultMigrationConfig {retiredQueues = ["migration_reconciliation_q"]}
         case outcome of
           Left (MigrationFailed message) -> assertBool message ("both registered and retired" `isInfixOf` message)
@@ -875,8 +893,8 @@ dropQueueTests connStr =
         defaultMigrationConfig
         noRegistrySeeds
         >>= shouldMigrate
-    dropQ = dropQueue connStr dropSchema defaultMigrationConfig
-    forceDropQ = forceDropQueue connStr dropSchema
+    dropQ = dropQueue (MigrationRegistry DropSchema) connStr defaultMigrationConfig
+    forceDropQ = forceDropQueue (MigrationRegistry DropSchema) connStr
     exec conn = void . PG.execute_ conn . sql
     claimKeyed conn table = do
       exec

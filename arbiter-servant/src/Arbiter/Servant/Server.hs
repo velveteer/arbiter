@@ -41,12 +41,14 @@ import Arbiter.Core.Listen (Notification (..), withChannels)
 import Arbiter.Core.MonadArbiter (HasRegistry, MonadArbiter, RegistryOf, getListener, getSchema, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry
-  ( JobPayloadRegistry
-  , RegistryTables (..)
+  ( QueueSpec
+  , RegistryQueues
+  , RegistryTables
   , SpecName
   , SpecPayload
   , SpecResult
   , registryQueueKinds
+  , registryTableNames
   )
 import Arbiter.Core.Queues qualified as Queues
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..))
@@ -779,7 +781,7 @@ statsServer
   -> StatsAPI (AsServerT Handler)
 statsServer tableName config =
   StatsAPI
-    { getStats = getStatsHandler tableName config (kindsFor @payload)
+    { getStats = getStatsHandler tableName config (kindsFor payload)
     }
 
 -- | Get queue statistics.
@@ -824,7 +826,7 @@ tableServer table config =
     , dlq = dlqServer @payload table config
     , archive = archiveServer @payload table config
     , stats = statsServer @payload table config
-    , listKinds = pure KindsResponse {kinds = kindsFor @payload}
+    , listKinds = pure KindsResponse {kinds = kindsFor payload}
     , listGroups = listGroupsHandler table config
     , getDetails = orNotFound config queueRowNotFound (Ops.getQueue (serverSchema config) table)
     , pauseQueue = setQueuePausedHandler config table True
@@ -1052,8 +1054,8 @@ queuesServer
   -> QueuesAPI (AsServerT Handler)
 queuesServer config =
   QueuesAPI
-    { listQueues = pure $ QueuesResponse {queues = registryTableNames (Proxy @(RegistryOf m))}
-    , getAllStats = getAllStatsHandler config (registryQueueKinds (Proxy @(RegistryOf m)))
+    { listQueues = pure $ QueuesResponse {queues = registryTableNames (RegistryOf m)}
+    , getAllStats = getAllStatsHandler config (registryQueueKinds (RegistryOf m))
     }
 
 -- | Set a queue's DLQ retention. 400 for a retention that is not positive.
@@ -1593,9 +1595,9 @@ sharedServer config =
     :<|> healthServer config
 
 -- | Builds a registry's per-queue server implementations. @registry@ is the whole
--- registry. @reg@ is the part still to build. Each result type needs @FromJSON@ and an
+-- registry. @reg@ has the queues still to build. Each result type needs @FromJSON@ and an
 -- 'EncodeJobResult' instance. Each payload type needs 'QueuePayload'.
-class BuildServer registry (reg :: JobPayloadRegistry) where
+class BuildServer registry (reg :: [QueueSpec]) where
   -- | The server for the queues in @reg@, then the shared routes.
   buildServer :: (HasRegistry m registry) => ArbiterServerConfig m -> ServerT (RegistryToAPI reg) Handler
 
@@ -1622,15 +1624,15 @@ instance
 
 -- | A backend @m@ that serves the full API for @registry@.
 type ServesRegistry registry m =
-  (BuildServer registry registry, HasRegistry m registry, HasServer (ArbiterAPI registry) '[])
+  (BuildServer registry (RegistryQueues registry), HasRegistry m registry, HasServer (ArbiterAPI registry) '[])
 
 -- | Complete Arbiter server at @\/api\/...@.
 arbiterServer
   :: forall registry m
-   . (BuildServer registry registry, HasRegistry m registry)
+   . (BuildServer registry (RegistryQueues registry), HasRegistry m registry)
   => ArbiterServerConfig m
   -> ServerT (ArbiterAPI registry) Handler
-arbiterServer = buildServer @registry @registry
+arbiterServer = buildServer @registry @(RegistryQueues registry)
 
 -- | Hoisted server for integration into a route tree using a custom monad.
 arbiterServerHoisted

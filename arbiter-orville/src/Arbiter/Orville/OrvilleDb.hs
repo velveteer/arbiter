@@ -1,4 +1,6 @@
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE UndecidableInstances #-}
 
 -- | A 'MonadArbiter' transformer over the application's Orville monad:
 --
@@ -9,7 +11,7 @@
 --
 -- O.withTransaction $ do
 --   O.insertEntity ordersTable order
---   ArbO.runOrvilleDb \@MyRegistry (ArbO.toOrvilleEnv "arbiter") $
+--   ArbO.runOrvilleDb (ArbO.toOrvilleEnv MyRegistry) $
 --     Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 -- @
 --
@@ -18,7 +20,7 @@
 module Arbiter.Orville.OrvilleDb
   ( -- * Database monad
     OrvilleDb (..)
-  , OrvilleEnv (schema, listener)
+  , OrvilleEnv (listener)
   , toOrvilleEnv
   , withListener
   , runOrvilleDb
@@ -27,17 +29,17 @@ module Arbiter.Orville.OrvilleDb
   , toOrvilleConnectionOptions
   ) where
 
-import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Listen (Listener)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.PoolConfig (PoolConfig (..))
-import Arbiter.Core.QueueRegistry (JobPayloadRegistry)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistrySchema)
 import Control.Monad.Catch (MonadCatch, MonadMask, MonadThrow)
 import Control.Monad.IO.Class (MonadIO)
 import Control.Monad.Trans.Class (MonadTrans (..))
 import Control.Monad.Trans.Reader (ReaderT (..), asks)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BS8
+import GHC.TypeLits (KnownSymbol)
 import Orville.PostgreSQL qualified as O
 import UnliftIO (MonadUnliftIO)
 
@@ -47,16 +49,15 @@ import Arbiter.Orville.MonadArbiter
   , orvilleWithDbTransaction
   )
 
--- | The schema of the arbiter tables and an optional LISTEN\/NOTIFY listener.
-data OrvilleEnv (registry :: JobPayloadRegistry) = OrvilleEnv
-  { schema :: SchemaName
-  , listener :: Maybe Listener
+-- | An optional LISTEN\/NOTIFY listener.
+newtype OrvilleEnv (registry :: JobPayloadRegistry) = OrvilleEnv
+  { listener :: Maybe Listener
   -- ^ A listener such as @Arbiter.LibPQ.newLibPQListener@ from arbiter-libpq. 'Nothing' for poll-only.
   }
 
--- | A poll-only env over this schema. Add a listener with 'withListener'.
-toOrvilleEnv :: SchemaName -> OrvilleEnv registry
-toOrvilleEnv schemaName = OrvilleEnv {schema = schemaName, listener = Nothing}
+-- | A poll-only env. Add a listener with 'withListener'.
+toOrvilleEnv :: forall registry -> OrvilleEnv registry
+toOrvilleEnv _registry = OrvilleEnv {listener = Nothing}
 
 -- | Set the env's listener. A record update of 'listener' can lose the registry type.
 withListener :: Listener -> OrvilleEnv registry -> OrvilleEnv registry
@@ -85,10 +86,9 @@ instance MonadTrans (OrvilleDb registry) where
 
 instance (O.MonadOrville m) => O.MonadOrville (OrvilleDb registry m)
 
-instance (MonadUnliftIO m, O.MonadOrville m) => MonadArbiter (OrvilleDb registry m) where
+instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m, O.MonadOrville m) => MonadArbiter (OrvilleDb registry m) where
   type RegistryOf (OrvilleDb registry m) = registry
   type Handler (OrvilleDb registry m) job result = job -> m result
-  getSchema = OrvilleDb $ asks schema
   executeQuery = orvilleExecuteQuery
   executeStatement = orvilleExecuteStatement
   withDbTransaction = orvilleWithDbTransaction

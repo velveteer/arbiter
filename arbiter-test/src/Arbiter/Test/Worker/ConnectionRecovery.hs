@@ -125,7 +125,7 @@ connectionRecoverySpec TestBackend {schema, connStr, mkSimple, mkFreshEnv, destr
           completed `shouldBe` 2
 
           let remainingCount =
-                length <$> runM env (Admin.listJobs @payload 10 0)
+                length <$> runM env (Admin.listJobs (type payload) 10 0)
           waitUntil 10_000 $ (== 0) <$> remainingCount
 
           remaining <- remainingCount

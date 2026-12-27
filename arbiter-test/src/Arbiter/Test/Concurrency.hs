@@ -148,7 +148,7 @@ concurrencySpec mkMessage runM = do
       void $ runM env $ HL.insertJob (setGroupKey (Just "heartbeat-visibility-test") $ defaultJob (mkMessage "Heartbeat"))
 
       -- Worker A claims the job with 5 second visibility
-      claimed1 <- runM env (HL.claimNextVisibleJobs 1 5) :: IO [JobRead payload]
+      claimed1 <- runM env (HL.claimNextVisibleJobs (type payload) 1 5)
       length claimed1 `shouldBe` 1
       let job = head claimed1
 
@@ -157,7 +157,7 @@ concurrencySpec mkMessage runM = do
       rowsUpdated `shouldBe` 1
 
       -- Worker B claims on a different pool connection and gets nothing.
-      claimed2 <- runM env (HL.claimNextVisibleJobs 1 5) :: IO [JobRead payload]
+      claimed2 <- runM env (HL.claimNextVisibleJobs (type payload) 1 5)
 
       length claimed2 `shouldBe` 0
 
@@ -166,7 +166,7 @@ concurrencySpec mkMessage runM = do
       void $ runM env $ HL.insertJob (setGroupKey (Just "heartbeat-timeout-test") $ defaultJob (mkMessage "Timeout"))
 
       -- Claim with a 2 second visibility.
-      claimed1 <- runM env (HL.claimNextVisibleJobs 1 2) :: IO [JobRead payload]
+      claimed1 <- runM env (HL.claimNextVisibleJobs (type payload) 1 2)
       length claimed1 `shouldBe` 1
       let job = head claimed1
 
@@ -178,13 +178,13 @@ concurrencySpec mkMessage runM = do
       threadDelay pastOriginalLeaseMicros
 
       -- The extended visibility blocks a claim.
-      claimed2 <- runM env (HL.claimNextVisibleJobs 1 2) :: IO [JobRead payload]
+      claimed2 <- runM env (HL.claimNextVisibleJobs (type payload) 1 2)
       length claimed2 `shouldBe` 0
 
     it "visibility timeout of 0 makes job immediately claimable" $ \env -> do
       -- Insert and claim job
       void $ runM env $ HL.insertJob (setGroupKey (Just "visibility-zero-test") $ defaultJob (mkMessage "Zero"))
-      claimed1 <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+      claimed1 <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
       length claimed1 `shouldBe` 1
       let job = head claimed1
 
@@ -192,7 +192,7 @@ concurrencySpec mkMessage runM = do
       void $ runM env (HL.setVisibilityTimeout 0 job)
 
       -- The job is claimable at once.
-      claimed2 <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+      claimed2 <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
       length claimed2 `shouldBe` 1
 
   describe "Concurrent Job Claims" $ do
@@ -207,7 +207,7 @@ concurrencySpec mkMessage runM = do
             )
             $ \_ -> do
               takeMVar held
-              claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+              claimed <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
               putMVar release ()
               map primaryKey claimed `shouldBe` map primaryKey free
 
@@ -233,8 +233,8 @@ concurrencySpec mkMessage runM = do
       release <- newEmptyMVar
       withAsync
         ( runM env $ withDbTransaction $ do
-            claimed <- HL.claimNextVisibleJobs 1 60
-            liftIO $ putMVar held (map primaryKey (claimed :: [JobRead payload])) >> takeMVar release
+            claimed <- HL.claimNextVisibleJobs (type payload) 1 60
+            liftIO $ putMVar held (map primaryKey claimed) >> takeMVar release
         )
         $ \_ -> do
           claimed <- takeMVar held
@@ -250,10 +250,10 @@ concurrencySpec mkMessage runM = do
           <$> HL.insertJobsBatch
             [ setMaxAttempts (Just 1) $ defaultGroupedJob ("exhausted-" <> T.pack (show i)) (mkMessage "old") | i <- [1 .. 12 :: Int]
             ]
-      exhausted <- runM env (HL.claimNextVisibleJobs 12 60) :: IO [JobRead payload]
+      exhausted <- runM env (HL.claimNextVisibleJobs (type payload) 12 60)
       for_ exhausted $ \job -> void $ runM env (HL.setVisibilityTimeout 0 job)
       Inserted healthy <- runM env $ HL.insertJob (defaultGroupedJob "healthy" (mkMessage "healthy"))
-      claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+      claimed <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
       map primaryKey claimed `shouldBe` [primaryKey healthy]
 
     it "claims healthy work beyond exhausted due group heads" $ \env -> do
@@ -264,11 +264,11 @@ concurrencySpec mkMessage runM = do
             [ setMaxAttempts (Just 1) $ defaultGroupedJob ("exhausted-due-" <> T.pack (show i)) (mkMessage "old")
             | i <- [1 .. 12 :: Int]
             ]
-      exhausted <- runM env (HL.claimNextVisibleJobs 12 0.2) :: IO [JobRead payload]
+      exhausted <- runM env (HL.claimNextVisibleJobs (type payload) 12 0.2)
       length exhausted `shouldBe` 12
       threadDelay pastShortLeaseMicros
       Inserted healthy <- runM env $ HL.insertJob (defaultGroupedJob "healthy-due" (mkMessage "healthy"))
-      claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+      claimed <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
       map primaryKey claimed `shouldBe` [primaryKey healthy]
 
     it "claims healthy work beyond force-cancelled heads whose lease lapsed" $ \env -> do
@@ -277,14 +277,14 @@ concurrencySpec mkMessage runM = do
         $ mapMaybe insertedJob
           <$> HL.insertJobsBatch
             [defaultGroupedJob ("flagged-due-" <> T.pack (show i)) (mkMessage "old") | i <- [1 .. 12 :: Int]]
-      flagged <- runM env (HL.claimNextVisibleJobs 12 1) :: IO [JobRead payload]
+      flagged <- runM env (HL.claimNextVisibleJobs (type payload) 12 1)
       length flagged `shouldBe` 12
       runM env $ withDbTransaction $ for_ flagged $ \job -> HL.forceCancelJob @payload (primaryKey job)
       threadDelay pastOneSecondLeaseMicros
       Inserted healthy <- runM env $ HL.insertJob (defaultGroupedJob "healthy-flagged" (mkMessage "healthy"))
-      claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+      claimed <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
       map primaryKey claimed `shouldBe` [primaryKey healthy]
-      live <- runM env (Admin.listJobs @payload 20 0)
+      live <- runM env (Admin.listJobs (type payload) 20 0)
       length live `shouldBe` 13
 
     it "concurrent workers claim disjoint ungrouped jobs" $ \env -> do
@@ -294,7 +294,7 @@ concurrencySpec mkMessage runM = do
 
       [claimsA, claimsB, claimsC] <-
         mapConcurrently
-          (\_ -> runM env (HL.claimNextVisibleJobs 2 60) :: IO [JobRead payload])
+          (\_ -> runM env (HL.claimNextVisibleJobs (type payload) 2 60) :: IO [JobRead payload])
           [1 :: Int, 2, 3]
 
       let raced = map primaryKey (claimsA <> claimsB <> claimsC)
@@ -302,7 +302,7 @@ concurrencySpec mkMessage runM = do
       findDuplicates raced `shouldBe` []
       -- Drain the jobs the race missed. A follow-up claim surfaces the unclaimed ones.
       drainedRef <- newIORef ([] :: [Int64])
-      drainAll (runM env (HL.claimNextVisibleJobs 6 60) :: IO [JobRead payload]) $ \job ->
+      drainAll (runM env (HL.claimNextVisibleJobs (type payload) 6 60) :: IO [JobRead payload]) $ \job ->
         atomicModifyIORef' drainedRef (\acc -> (jobKey job : acc, ()))
       drained <- readIORef drainedRef
       -- Every inserted job was claimed exactly once across the racing workers and the drain.
@@ -334,7 +334,7 @@ concurrencySpec mkMessage runM = do
           mapConcurrently
             id
             $ map
-              (\_ -> runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload])
+              (\_ -> runM env (HL.claimNextVisibleJobs (type payload) 1 60) :: IO [JobRead payload])
               [(1 :: Int) .. numWorkers]
               <> replicate
                 insertersPerRound
@@ -349,7 +349,7 @@ concurrencySpec mkMessage runM = do
         -- Ack the racy claims, then drain the rest, recording every processed id.
         let record job = atomicModifyIORef' processedRef (\acc -> (Set.insert (jobKey job) acc, ()))
         for_ (concat results) $ \job -> record job >> void (runM env (HL.ackJob job))
-        drainAll (runM env (HL.claimNextVisibleJobs 100 60) :: IO [JobRead payload]) $
+        drainAll (runM env (HL.claimNextVisibleJobs (type payload) 100 60) :: IO [JobRead payload]) $
           \job -> record job >> void (runM env (HL.ackJob job))
 
       violations <- readIORef violationRef
@@ -366,7 +366,7 @@ concurrencySpec mkMessage runM = do
       -- Three workers race to claim the same job.
       [claimsA, claimsB, claimsC] <-
         mapConcurrently
-          (\_ -> runM env (HL.claimNextVisibleJobs 2 60) :: IO [JobRead payload])
+          (\_ -> runM env (HL.claimNextVisibleJobs (type payload) 2 60) :: IO [JobRead payload])
           [1 :: Int, 2, 3]
 
       -- Exactly one worker claims it.
@@ -396,7 +396,7 @@ raceConditionSpec mkMessage runM = do
         claimedRef <- newIORef ([] :: [Int64])
 
         replicateConcurrently_ numWorkers $
-          claimAckLoop (runM env (HL.claimNextVisibleJobs 3 60) :: IO [JobRead payload]) 20 $ \job -> do
+          claimAckLoop (runM env (HL.claimNextVisibleJobs (type payload) 3 60) :: IO [JobRead payload]) 20 $ \job -> do
             atomicModifyIORef' claimedRef (\acc -> (jobKey job : acc, ()))
             void $ runM env (HL.ackJob job)
 
@@ -420,7 +420,7 @@ raceConditionSpec mkMessage runM = do
         claimedRef <- newIORef ([] :: [Int64])
 
         replicateConcurrently_ numWorkers $
-          claimAckLoop (runM env (HL.claimNextVisibleJobs 5 60) :: IO [JobRead payload]) 20 $ \job -> do
+          claimAckLoop (runM env (HL.claimNextVisibleJobs (type payload) 5 60) :: IO [JobRead payload]) 20 $ \job -> do
             atomicModifyIORef' claimedRef (\acc -> (jobKey job : acc, ()))
             void $ runM env (HL.ackJob job)
 
@@ -453,7 +453,7 @@ raceConditionSpec mkMessage runM = do
                     numClaimers
                     ( do
                         -- Claimer
-                        claimed <- runM env (HL.claimNextVisibleJobs 10 60) :: IO [JobRead payload]
+                        claimed <- runM env (HL.claimNextVisibleJobs (type payload) 10 60)
                         let ids = Set.fromList $ map primaryKey claimed
                         atomicModifyIORef' claimedRef (\acc -> (Set.union acc ids, ()))
                         for_ claimed $ \job -> runM env (HL.ackJob job)
@@ -462,7 +462,7 @@ raceConditionSpec mkMessage runM = do
           pure ()
 
         -- Drain remaining
-        drainAll (runM env (HL.claimNextVisibleJobs 100 60) :: IO [JobRead payload]) $ \job -> do
+        drainAll (runM env (HL.claimNextVisibleJobs (type payload) 100 60) :: IO [JobRead payload]) $ \job -> do
           atomicModifyIORef' claimedRef (\acc -> (Set.insert (primaryKey job) acc, ()))
           void $ runM env (HL.ackJob job)
 
@@ -483,14 +483,17 @@ raceConditionSpec mkMessage runM = do
         -- Track which jobs were successfully acked
         ackedRef <- newIORef Set.empty
 
-        replicateConcurrently_ numWorkers $
+        replicateConcurrently_ numWorkers
+          $
           -- A 50 empty-streak limit keeps workers retrying while jobs are in flight.
-          claimAckLoop (runM env (HL.claimNextVisibleJobs 2 (fromIntegral visibilityMs / 1000)) :: IO [JobRead payload]) 50 $
-            \job -> do
-              threadDelay (visibilityMs * 500) -- Half the visibility time
-              rows <- runM env (HL.ackJob job)
-              when (rows > 0) $
-                atomicModifyIORef' ackedRef (\acc -> (Set.insert (jobKey job) acc, ()))
+          claimAckLoop
+            (runM env (HL.claimNextVisibleJobs (type payload) 2 (fromIntegral visibilityMs / 1000)) :: IO [JobRead payload])
+            50
+          $ \job -> do
+            threadDelay (visibilityMs * 500) -- Half the visibility time
+            rows <- runM env (HL.ackJob job)
+            when (rows > 0) $
+              atomicModifyIORef' ackedRef (\acc -> (Set.insert (jobKey job) acc, ()))
 
         acked <- readIORef ackedRef
         -- Every job is acked.
@@ -509,7 +512,7 @@ raceConditionSpec mkMessage runM = do
               id
               $ replicate numWorkersPerAttempt
               $ do
-                claimed <- runM env (HL.claimNextVisibleJobs 1 0.1) :: IO [JobRead payload]
+                claimed <- runM env (HL.claimNextVisibleJobs (type payload) 1 0.1)
                 case claimed of
                   [] -> pure 0
                   (job : _) -> do
@@ -538,8 +541,11 @@ raceConditionSpec mkMessage runM = do
 
         claimedRef <- newIORef ([] :: [Int64])
 
-        replicateConcurrently_ numWorkers $
-          claimAckLoop (concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched 5 4 60) :: IO [JobRead payload]) 20 $ \job -> do
+        replicateConcurrently_ numWorkers
+          $ claimAckLoop
+            (concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched (type payload) 5 4 60) :: IO [JobRead payload])
+            20
+          $ \job -> do
             atomicModifyIORef' claimedRef (\acc -> (jobKey job : acc, ()))
             void $ runM env (HL.ackJob job)
 
@@ -568,7 +574,8 @@ raceConditionSpec mkMessage runM = do
           _ <-
             mapConcurrently
               ( \workerId -> do
-                  claimed <- concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched 10 3 60) :: IO [JobRead payload]
+                  claimed <-
+                    concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched (type payload) 10 3 60) :: IO [JobRead payload]
                   atomicModifyIORef' resultsRef (\acc -> ((workerId, map (\job -> (groupKey job, jobKey job)) claimed) : acc, ()))
                   for_ claimed $ \job -> runM env (HL.ackJob job)
               )
@@ -595,8 +602,9 @@ raceConditionSpec mkMessage runM = do
             atomicModifyIORef' gapCount (\count -> (count + length gappedGroups, ()))
 
           -- Drain remaining
-          drainAll (concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched 100 20 60) :: IO [JobRead payload]) $
-            \job -> void $ runM env (HL.ackJob job)
+          drainAll
+            (concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched (type payload) 100 20 60) :: IO [JobRead payload])
+            $ \job -> void $ runM env (HL.ackJob job)
 
         readIORef gapCount >>= (`shouldBe` 0)
 
@@ -621,9 +629,12 @@ raceConditionSpec mkMessage runM = do
               atomicModifyIORef' claimedRef (\acc -> (jobKey job : acc, ()))
               void $ runM env (HL.ackJob job)
             batchedWorker =
-              claimAckLoop (concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched 3 3 60) :: IO [JobRead payload]) 50 onJob
+              claimAckLoop
+                (concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched (type payload) 3 3 60) :: IO [JobRead payload])
+                50
+                onJob
             singleWorker =
-              claimAckLoop (runM env (HL.claimNextVisibleJobs 2 60) :: IO [JobRead payload]) 50 onJob
+              claimAckLoop (runM env (HL.claimNextVisibleJobs (type payload) 2 60) :: IO [JobRead payload]) 50 onJob
 
         _ <-
           mapConcurrently
@@ -645,7 +656,7 @@ raceConditionSpec mkMessage runM = do
           void $ runM env $ HL.insertJob (defaultJob (mkMessage "ack-race"))
 
           -- Claim it
-          claimed <- runM env (HL.claimNextVisibleJobs 1 60) :: IO [JobRead payload]
+          claimed <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
           case claimed of
             [] -> pure 0
             (job : _) -> do

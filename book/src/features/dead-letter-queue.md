@@ -5,7 +5,7 @@ import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Job.DLQ qualified as DLQ
 
 -- A job lands here after its last attempt, a DeadLetter or a throwDeadLetter. Log what failed.
-entries <- Admin.listDLQJobs @OrderPayload 50 0  -- limit, offset
+entries <- Admin.listDLQJobs OrderPayload 50 0  -- limit, offset
 for_ entries $ \entry -> do
   let job = DLQ.jobSnapshot entry
   -- Payloads come back as stored. Left when one no longer decodes.
@@ -15,8 +15,8 @@ for_ entries $ \entry -> do
 requeued <- Admin.retryFromDLQ (DLQ.dlqPrimaryKey entry)
 
 -- After an outage, retry what it killed
-count <- Admin.retryDLQFiltered @OrderPayload [Admin.FilterErrorText "connection refused"]
-count <- Admin.retryDLQFiltered @OrderPayload []  -- everything, oldest first
+count <- Admin.retryDLQFiltered OrderPayload [Admin.FilterErrorText "connection refused"]
+count <- Admin.retryDLQFiltered OrderPayload []  -- everything, oldest first
 count <- Admin.retryFromDLQBatch (map DLQ.dlqPrimaryKey entries)
 
 -- Delete entries for good
@@ -35,8 +35,8 @@ _ <- Admin.deleteDLQJobsBatch (map DLQ.dlqPrimaryKey entries)
 
 ```haskell
 -- Entries stay until retried or deleted. Purge them after 30 days.
-Admin.setQueueDLQRetention @OrderPayload (Just (30 * 86400))
-Admin.setQueueDLQRetention @OrderPayload Nothing  -- keep entries forever
+Admin.setQueueDLQRetention OrderPayload (Just (30 * 86400))
+Admin.setQueueDLQRetention OrderPayload Nothing  -- keep entries forever
 ```
 
 ## Retrying With a New Payload

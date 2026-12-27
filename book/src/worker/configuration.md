@@ -8,11 +8,11 @@ imageConfig <- Worker.workerConfig 2 processImage
 let workers = (emailConfig, imageConfig)
 
 -- Opens a connection pool sized for the workers, closes it on exit
-Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy @AppRegistry) connStr "arbiter") workers
+Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) workers
 
 -- Your own env, its pool sized for the workers
 poolCfg <- Worker.poolConfigForWorkers workers
-env <- ArbS.createSimpleEnvWithConfig (Proxy @AppRegistry) connStr "arbiter" poolCfg
+env <- ArbS.createSimpleEnvWithConfig AppRegistry connStr poolCfg
 ArbS.runSimpleDb env (Worker.runWorkerPools workers)
 ```
 

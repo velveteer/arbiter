@@ -168,8 +168,9 @@ lockOutWriters :: SchemaName -> TableName -> Text
 lockOutWriters schemaName tableName =
   "LOCK TABLE " <> jobQueueTable schemaName tableName <> " IN SHARE ROW EXCLUSIVE MODE;"
 
--- | Fill the rank of each group's next ready job, make the ranking index use it, and drop
--- @min_id@. The trigger functions that maintain the rank must be in place.
+-- | Fill the rank of each group's next ready job and make the ranking index use it. The
+-- trigger functions that maintain the rank must be in place. @min_id@ stays because the
+-- claim of an older worker reads it.
 migrateGroupsReadyRankSQL :: SchemaName -> TableName -> Text
 migrateGroupsReadyRankSQL schemaName tableName =
   let groupsTbl = jobQueueGroupsTable schemaName tableName
@@ -192,7 +193,6 @@ migrateGroupsReadyRankSQL schemaName tableName =
             groupsTbl
             "ready_priority ASC, ready_id ASC"
             (Just "ready_count > 0 AND in_flight_until IS NULL")
-        , "ALTER TABLE " <> groupsTbl <> " DROP COLUMN IF EXISTS min_id;"
         ]
 
 -- | Index over the summary rows the maintenance triggers emptied in place.

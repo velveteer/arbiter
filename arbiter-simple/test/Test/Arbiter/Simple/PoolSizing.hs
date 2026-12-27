@@ -11,7 +11,7 @@ import Arbiter.Core.Job.Types (defaultJob)
 import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.PoolConfig (PoolConfig, defaultPoolConfig, poolSize)
 import Arbiter.Core.QueuePayload (QueuePayload (..))
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
 import Arbiter.Test.Fixtures (WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil)
 import Arbiter.Test.Setup (cleanupOnce, setupOnce)
@@ -32,7 +32,6 @@ import Data.ByteString (ByteString)
 import Data.Either (isLeft)
 import Data.Foldable (for_)
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Generics (Generic)
@@ -44,7 +43,10 @@ import Arbiter.Simple
   , withSimpleDb
   )
 
-type SizingTestRegistry = '[Queue "arbiter_worker_sizing_test" WorkerTestPayload]
+type SizingTestRegistry =
+  Registry
+    "arbiter_worker_sizing_test"
+    '[Queue "arbiter_worker_sizing_test" WorkerTestPayload]
 
 newtype SizingCronPayload = SizingCronPayload Text
   deriving stock (Eq, Generic, Show)
@@ -53,10 +55,13 @@ newtype SizingCronPayload = SizingCronPayload Text
 instance QueuePayload SizingCronPayload where
   cronSchedules = [schedule "sizing-nightly" "0 3 * * *" (\_ -> defaultJob (SizingCronPayload "nightly"))]
 
-type SizingCronRegistry = '[Queue "arbiter_worker_sizing_test" SizingCronPayload]
+type SizingCronRegistry =
+  Registry
+    "arbiter_worker_sizing_test"
+    '[Queue "arbiter_worker_sizing_test" SizingCronPayload]
 
 testSchema :: Text
-testSchema = "arbiter_worker_sizing_test"
+testSchema = registrySchema SizingTestRegistry
 
 -- | Handler threads of the sized pool.
 sizedWorkers :: Int
@@ -134,11 +139,11 @@ spec connStr = do
               runWorkerPoolsIn
                 ( \poolCfg body -> do
                     writeIORef sizedRef (Just poolCfg)
-                    withSimpleDb (Proxy @SizingTestRegistry) connStr testSchema poolCfg body
+                    withSimpleDb SizingTestRegistry connStr poolCfg body
                 )
                 pools
         withAsync sizedWorkerRun $ \_ ->
-          withSimpleDb (Proxy @SizingTestRegistry) connStr testSchema defaultPoolConfig $ \run -> do
+          withSimpleDb SizingTestRegistry connStr defaultPoolConfig $ \run -> do
             for_ [1 :: Int .. 6] $ \jobIndex ->
               run
                 $ void

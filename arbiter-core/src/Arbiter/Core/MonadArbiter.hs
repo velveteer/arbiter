@@ -1,10 +1,14 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE UndecidableSuperClasses #-}
 
 -- | The database primitives every backend implements.
 module Arbiter.Core.MonadArbiter
   ( MonadArbiter (..)
   , JobHandler
   , HasRegistry
+  , getSchema
   , ResultOf
 
     -- * Instance kit
@@ -33,7 +37,7 @@ module Arbiter.Core.MonadArbiter
 import Data.Int (Int64)
 import Data.Kind (Type)
 import Data.Maybe (listToMaybe)
-import GHC.TypeLits (ErrorMessage (..), TypeError)
+import GHC.TypeLits (ErrorMessage (..), KnownSymbol, TypeError)
 import UnliftIO (MonadUnliftIO)
 
 import Arbiter.Core.Codec (Col (..), NullCol (..), ParamType (..), Params, RowCodec, SomeParam (..), runCodec)
@@ -41,15 +45,15 @@ import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Job.Types (JobRead)
 import Arbiter.Core.Job.Types.Internal (Stored (..), storedBytes)
 import Arbiter.Core.Listen (Listener)
-import Arbiter.Core.QueueRegistry (JobPayloadRegistry, ResultFor)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistrySchema, ResultFor, registrySchema)
 import Arbiter.Core.Sql.Query (Piece (..), Query (..), mkQuery)
 
 -- | Database abstraction for job queue operations. Each backend (postgresql-simple,
 -- hasql, Orville) provides an instance that maps queries to its native driver.
 --
--- The instance also names the monad's schema and queue registry. The high-level
--- API resolves table names and result types from them at compile time.
-class (MonadUnliftIO m) => MonadArbiter m where
+-- The instance also names the monad's registry. The high-level API resolves the schema,
+-- table names and result types from it.
+class (KnownSymbol (RegistrySchema (RegistryOf m)), MonadUnliftIO m) => MonadArbiter m where
   -- | This monad's registry. The default reports an instance that omits it.
   type RegistryOf m :: JobPayloadRegistry
 
@@ -67,9 +71,6 @@ class (MonadUnliftIO m) => MonadArbiter m where
   -- | Backend-specific handler shape (for example @Connection -> job -> m result@).
   -- 'JobHandler' instantiates it at one queue's job and result types.
   type Handler m job result :: Type
-
-  -- | The schema name for this monad's arbiter tables.
-  getSchema :: m SchemaName
 
   -- | Run a query and decode the result rows. The text, its parameters, and the
   -- decoder travel together in the 'Query'.
@@ -97,6 +98,10 @@ class (MonadUnliftIO m) => MonadArbiter m where
 
   -- | The env's shared LISTEN\/NOTIFY listener, or 'Nothing' for poll-only.
   getListener :: m (Maybe Listener)
+
+-- | The schema name for this monad's arbiter tables.
+getSchema :: forall m. (MonadArbiter m) => m SchemaName
+getSchema = pure (registrySchema (RegistryOf m))
 
 -- | A handler for @payload@'s queue. @result@ is what its registry entry declares.
 type JobHandler m (payload :: Type) result = Handler m (JobRead payload) result

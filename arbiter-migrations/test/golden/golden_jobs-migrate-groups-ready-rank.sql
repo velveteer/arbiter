@@ -11,4 +11,3 @@ CREATE INDEX IF NOT EXISTS "idx_golden_jobs_groups_ranking"
 ON "arbiter"."golden_jobs_groups" (ready_priority ASC, ready_id ASC)
 WHERE ready_count > 0 AND in_flight_until IS NULL;
 
-ALTER TABLE "arbiter"."golden_jobs_groups" DROP COLUMN IF EXISTS min_id;

@@ -4,7 +4,7 @@
 -- | Orville backend wrapper for the shared state-machine property suite.
 module Test.Arbiter.Orville.StateMachine (spec) where
 
-import Arbiter.Core.QueueRegistry (Queue)
+import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
 import Arbiter.Test.Setup (createSharedPool, setupOnce, stateMachinePoolSize)
 import Arbiter.Test.StateMachine (SMPayload, stateMachineSpec)
 import Data.ByteString (ByteString)
@@ -21,16 +21,19 @@ import Test.Arbiter.Orville.TestHelpers
   )
 
 testSchema :: Text
-testSchema = "arbiter_orville_sm_test"
+testSchema = registrySchema SMRegistry
 
 testTable :: Text
 testTable = "arbiter_orville_sm_test"
 
-type SMRegistry = '[Queue "arbiter_orville_sm_test" SMPayload]
+type SMRegistry =
+  Registry
+    "arbiter_orville_sm_test"
+    '[Queue "arbiter_orville_sm_test" SMPayload]
 
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
-  env <- runIO (createOrvilleTestEnv connStr testSchema testTable stateMachinePoolSize)
+  env <- runIO (createOrvilleTestEnv connStr testTable stateMachinePoolSize)
   pgPool <- runIO (createSharedPool connStr)
   let run :: forall a. TestOrville SMRegistry a -> IO a
       run = runOrvilleTest env

@@ -37,7 +37,6 @@ import Control.Monad.Trans.Cont (ContT (..), evalContT)
 import Data.Foldable (for_, traverse_)
 import Data.Kind (Constraint, Type)
 import Data.Maybe (fromMaybe, maybeToList)
-import Data.Proxy (Proxy (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -160,7 +159,7 @@ instance (GWorkerPools m (Rep pools), Generic pools) => WorkerPools m (Generical
 
 instance (PoolPayload m payload) => WorkerPools m (WorkerConfig m payload) where
   mapWorkerPools change = change
-  poolList cfg = [NamedWorkerPool (Arb.queueTable @payload @m) cfg]
+  poolList cfg = [NamedWorkerPool (Arb.queueTable payload m) cfg]
 
 instance (Distinct m (PoolPayloads (a, b)), WorkerPools m a, WorkerPools m b) => WorkerPools m (a, b) where
   mapWorkerPools change (a, b) = (mapWorkerPools change a, mapWorkerPools change b)
@@ -304,9 +303,9 @@ data NamedWorkerPool m
   }
 
 -- | Open a database pool of the given size and run the body with a function that runs
--- @m@ actions over it. @withSimpleDb@ and @withHasqlDb@, applied to their registry proxy,
--- connection settings and schema, are brackets that close the pool when the body
--- returns. A bracket for an application monad can be a top-level definition:
+-- @m@ actions over it. @withSimpleDb@ and @withHasqlDb@, applied to their registry
+-- and connection settings, are brackets that close the pool when the body returns. A
+-- bracket for an application monad can be a top-level definition:
 --
 -- @
 -- withApp :: DbBracket AppM
@@ -320,7 +319,7 @@ type DbBracket m = PoolConfig -> ((forall a. m a -> IO a) -> IO ()) -> IO ()
 -- 'poolConfigForWorkers' size:
 --
 -- @
--- Worker.runWorkerPoolsIn (ArbS.withSimpleDb (Proxy \@AppRegistry) connStr \"arbiter\") workers
+-- Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) workers
 -- @
 --
 -- Throws as 'runWorkerPools' and 'poolConfigForWorkers' do. A bad selection or config
@@ -484,7 +483,7 @@ selectFromEnvironment
   => pools
   -> IO [NamedWorkerPool m]
 selectFromEnvironment pools = do
-  requested <- requestedQueues (Proxy @(RegistryOf m))
+  requested <- requestedQueues (RegistryOf m)
   let listed = poolList pools
   selected <- either E.throwIO pure (selectPools (fromMaybe (map workerPoolName listed) requested) listed)
   traverse_ throwIfInvalidNamed selected

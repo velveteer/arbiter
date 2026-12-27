@@ -10,7 +10,7 @@ it "sends one welcome email" $ do
     signUp "alice@example.com"
 
     -- What did the code enqueue?
-    queued <- Testing.enqueuedJobs @EmailPayload
+    queued <- Testing.enqueuedJobs EmailPayload
     liftIO $ map Arb.payload queued `shouldBe` [SendWelcome "alice@example.com" "Alice"]
 
     -- Run it with the real handler
