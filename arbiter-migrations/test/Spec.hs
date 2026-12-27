@@ -614,7 +614,7 @@ migrationLockTests connStr =
                 <> " (4, '{}', 'parked', 0, NOW() + interval '1 day')"
             , "ALTER TABLE "
                 <> lockSchema
-                <> ".lock_probe_jobs_groups DROP COLUMN ready_priority, DROP COLUMN ready_id, ADD COLUMN min_id BIGINT NOT NULL DEFAULT 0"
+                <> ".lock_probe_jobs_groups DROP COLUMN ready_priority, DROP COLUMN ready_id"
             , "DELETE FROM " <> lockSchema <> ".schema_migrations WHERE filename LIKE '%-ready-rank%'"
             ]
           migrate defaultMigrationConfig >>= shouldMigrate
