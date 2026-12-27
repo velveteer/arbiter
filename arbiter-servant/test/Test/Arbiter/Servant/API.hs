@@ -277,14 +277,22 @@ spec connStr = do
               (PG.Only jobId)
           pure marked
 
-      awaitBlocked :: Int -> IO ()
-      awaitBlocked wanted = do
+      -- Wait until @wanted@ backends queue behind the backend @holder@, directly or behind
+      -- another waiter. Suites that share the database have lock waits of their own.
+      awaitBlocked :: Int -> Int -> IO ()
+      awaitBlocked holder wanted = do
         [PG.Only blocked] <-
           withResource sharedPool $ \conn ->
-            PG.query_
+            PG.query
               conn
-              "SELECT count(*)::int FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
-        unless (blocked >= wanted) $ threadDelay lockPollMicros >> awaitBlocked wanted
+              "WITH RECURSIVE queued (pid) AS (\
+              \  SELECT ?::int\
+              \  UNION\
+              \  SELECT activity.pid FROM pg_stat_activity activity\
+              \  JOIN queued ON queued.pid = ANY(pg_blocking_pids(activity.pid))\
+              \) SELECT count(*)::int - 1 FROM queued"
+              (PG.Only holder)
+        unless (blocked >= wanted) $ threadDelay lockPollMicros >> awaitBlocked holder wanted
 
       -- The statuses of two requests that both wait on one row's lock, in order.
       racedOnRow :: Int64 -> WaiSession () SResponse -> WaiSession () SResponse -> IO (Status, Status)
@@ -294,16 +302,18 @@ spec connStr = do
         firstAnswer <- newEmptyMVar
         secondAnswer <- newEmptyMVar
         blocked <- withResource sharedPool $ \conn -> PG.withTransaction conn $ do
-          _ :: [PG.Only Int64] <-
+          [PG.Only holder] <-
             PG.query
               conn
-              (fromString . T.unpack $ "SELECT id FROM " <> Schema.jobQueueTable testSchema testTable <> " WHERE id = ? FOR UPDATE")
+              ( fromString . T.unpack $
+                  "SELECT pg_backend_pid() FROM " <> Schema.jobQueueTable testSchema testTable <> " WHERE id = ? FOR UPDATE"
+              )
               (PG.Only jobId)
           timeout raceTimeoutMicros $ do
             start firstRequest firstAnswer
-            awaitBlocked 1
+            awaitBlocked holder 1
             start secondRequest secondAnswer
-            awaitBlocked 2
+            awaitBlocked holder 2
         blocked `shouldBe` Just ()
         (,) <$> statusOf firstAnswer <*> statusOf secondAnswer
 

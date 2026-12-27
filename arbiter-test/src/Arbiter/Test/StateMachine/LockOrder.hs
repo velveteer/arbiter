@@ -209,20 +209,24 @@ lockWaitSecs = 5
 lockPollMicros :: Int
 lockPollMicros = 10_000
 
--- | Wait until @count@ backends on this database wait on a lock.
-awaitLockWaiters :: WithConn -> Int64 -> IO ()
-awaitLockWaiters withConn =
-  awaitCount
-    withConn
-    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
-
--- | Wait until a backend waits on a lock the backend @holder@ holds.
-awaitBlockedBy :: WithConn -> Int -> IO ()
+-- | Wait until @count@ backends queue behind the backend @holder@, directly or behind another
+-- waiter. Suites that share the database have lock waits of their own.
+awaitBlockedBy :: WithConn -> Int -> Int64 -> IO ()
 awaitBlockedBy withConn holder =
   awaitCount
     withConn
-    ("SELECT count(*) FROM pg_stat_activity WHERE " <> T.pack (show holder) <> " = ANY(pg_blocking_pids(pid))")
-    1
+    ( "WITH RECURSIVE queued (pid) AS (SELECT "
+        <> T.pack (show holder)
+        <> " UNION SELECT activity.pid FROM pg_stat_activity activity"
+        <> " JOIN queued ON queued.pid = ANY(pg_blocking_pids(activity.pid)))"
+        <> " SELECT count(*) - 1 FROM queued"
+    )
+
+-- | The server process of the current connection.
+backendPid :: (ArbiterC sm) => sm Int
+backendPid =
+  fmap (fromIntegral . sum) . MA.executeQuery . rows (col "pid" CInt8) $
+    mkQuery [Lit "SELECT pg_backend_pid()::bigint AS pid"] [] (pure ())
 
 -- | Wait until the count query reaches @count@.
 awaitCount :: WithConn -> Text -> Int64 -> IO ()
@@ -280,18 +284,18 @@ crossGroupWakeLockOrderAfter prepare settle run schema table withConn reset = do
               (toQuery ("SELECT 1 FROM " <> jobQueueGroupsTable schema table <> " WHERE group_key = 'mm' FOR UPDATE"))
               :: IO [Only Int]
           )
-        putMVar held ()
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar held . fromOnly)
         takeMVar release
         PG.commit conn
       inserter = tryAny (run (void (HL.insertJobsBatch_ [scheduled "aa", scheduled "mm", scheduled "zz"])))
       acker = tryAny (run (settle child))
   withAsync holder $ \holding -> do
     link holding
-    takeMVar held
+    holderPid <- takeMVar held
     withAsync inserter $ \insertDone -> releasing release $ do
-      awaitLockWaiters withConn 1
+      awaitBlockedBy withConn holderPid 1
       withAsync acker $ \ackDone -> releasing release $ do
-        awaitLockWaiters withConn 2
+        awaitBlockedBy withConn holderPid 2
         putMVar release ()
         outcomes <- (,) <$> wait insertDone <*> wait ackDone
         let failures = [show err | Left err <- [fst outcomes, snd outcomes]]
@@ -328,15 +332,15 @@ descendingSettleLockOrder settle run schema table withConn reset = do
   let holder = tryAny . withConn $ \conn -> do
         PG.begin conn
         lockRow conn high
-        putMVar held ()
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar held . fromOnly)
         takeMVar proceed
         lockRow conn low
         PG.commit conn
       settler = tryAny (run (settle claimed))
   withAsync holder $ \holding -> releasing proceed $ do
-    takeMVar held
+    holderPid <- takeMVar held
     withAsync settler $ \settleDone -> releasing proceed $ do
-      awaitLockWaiters withConn 1
+      awaitBlockedBy withConn holderPid 1
       putMVar proceed ()
       outcomes <- (,) <$> wait holding <*> wait settleDone
       [show err | Left err <- [void (fst outcomes), snd outcomes]] `shouldBe` []
@@ -359,13 +363,14 @@ newGroupLockOrder run withConn reset = do
   proceed <- newEmptyMVar
   let creator = tryAny . run . withDbTransaction $ do
         void (HL.insertJob (scheduled "aa"))
-        liftIO (putMVar created () >> takeMVar proceed)
+        holder <- backendPid
+        liftIO (putMVar created holder >> takeMVar proceed)
         void (HL.insertJob (scheduled "zz"))
       inserter = tryAny (run (void (HL.insertJobsBatch_ [scheduled "aa", scheduled "zz"])))
   withAsync creator $ \creatorDone -> do
-    takeMVar created
+    holderPid <- takeMVar created
     withAsync inserter $ \insertDone -> releasing proceed $ do
-      awaitLockWaiters withConn 1
+      awaitBlockedBy withConn holderPid 1
       putMVar proceed ()
       outcomes <- (,) <$> wait creatorDone <*> wait insertDone
       [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
@@ -389,13 +394,14 @@ spawnGroupLockOrder run withConn reset = do
   proceed <- newEmptyMVar
   let spawner = tryAny . run . withDbTransaction $ do
         void (HL.spawnChildren parent (smChildren (Just "zz") "sm spawn child" 1))
-        liftIO (putMVar spawned () >> takeMVar proceed)
+        holder <- backendPid
+        liftIO (putMVar spawned holder >> takeMVar proceed)
         void (HL.ackJob parent)
       inserter = tryAny (run (void (HL.insertJobsBatch_ [scheduled "aa", scheduled "zz"])))
   withAsync spawner $ \spawnDone -> do
-    takeMVar spawned
+    holderPid <- takeMVar spawned
     withAsync inserter $ \insertDone -> releasing proceed $ do
-      awaitLockWaiters withConn 1
+      awaitBlockedBy withConn holderPid 1
       putMVar proceed ()
       outcomes <- (,) <$> wait spawnDone <*> wait insertDone
       [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
@@ -498,15 +504,10 @@ besidePaused run withConn opening closing beside = do
   withAsync pausing $ \pausingDone -> releasing proceed $ do
     holder <- takeMVar paused
     withAsync (tryAny (run beside)) $ \besideDone -> releasing proceed $ do
-      awaitBlockedBy withConn holder
+      awaitBlockedBy withConn holder 1
       putMVar proceed ()
       outcomes <- (,) <$> wait pausingDone <*> wait besideDone
       [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
-  where
-    backendPid :: sm Int
-    backendPid =
-      fmap (fromIntegral . sum) . MA.executeQuery . rows (col "pid" CInt8) $
-        mkQuery [Lit "SELECT pg_backend_pid()::bigint AS pid"] [] (pure ())
 
 -- | A rollup's next spawn round, against a delete of its dead-lettered child. A held parent
 -- row stops the spawn after it takes the parent lock and before it detaches the child.
@@ -538,18 +539,18 @@ respawnDLQDeleteLockOrder run schema table withConn reset = do
               (Only (jobKey parent))
               :: IO [Only Int]
           )
-        putMVar held ()
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar held . fromOnly)
         takeMVar release
         PG.commit conn
       spawner = tryAny (run (void (HL.spawnChildren parent (smChildren Nothing "sm respawn" 1))))
       deleter = tryAny (run (void (Admin.deleteDLQJob @SMPayload (DLQId dlqId))))
   withAsync holder $ \holding -> do
     link holding
-    takeMVar held
+    holderPid <- takeMVar held
     withAsync spawner $ \spawnDone -> releasing release $ do
-      awaitLockWaiters withConn 1
+      awaitBlockedBy withConn holderPid 1
       withAsync deleter $ \deleteDone -> releasing release $ do
-        awaitLockWaiters withConn 2
+        awaitBlockedBy withConn holderPid 2
         putMVar release ()
         outcomes <- (,) <$> wait spawnDone <*> wait deleteDone
         [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
@@ -582,18 +583,18 @@ retryDLQDeleteLockOrder run schema table withConn reset = do
               (toQuery ("SELECT 1 FROM " <> jobQueueTable schema table <> " WHERE parent_id IS NULL FOR UPDATE"))
               :: IO [Only Int]
           )
-        putMVar held ()
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar held . fromOnly)
         takeMVar release
         PG.commit conn
       deleter = tryAny (run (void (Admin.deleteDLQJob @SMPayload (DLQId dlqId))))
       retrier = tryAny (run (void (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload)))))
   withAsync holder $ \holding -> do
     link holding
-    takeMVar held
+    holderPid <- takeMVar held
     withAsync deleter $ \deleteDone -> releasing release $ do
-      awaitLockWaiters withConn 1
+      awaitBlockedBy withConn holderPid 1
       withAsync retrier $ \retryDone -> releasing release $ do
-        awaitLockWaiters withConn 2
+        awaitBlockedBy withConn holderPid 2
         putMVar release ()
         outcomes <- (,) <$> wait deleteDone <*> wait retryDone
         [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
@@ -624,18 +625,18 @@ retryDLQCancelLockOrder run schema table withConn reset = do
   let holder = withConn $ \conn -> do
         PG.begin conn
         lockConcurrencyKey conn (arbiterConcurrencyTable schema) "cap-a:s"
-        putMVar held ()
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar held . fromOnly)
         takeMVar release
         PG.commit conn
       canceller = tryAny (run (void (HL.cancelJobCascade @SMPayload (primaryKey live))))
       retrier = tryAny (run (void (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload)))))
   withAsync holder $ \holding -> do
     link holding
-    takeMVar held
+    holderPid <- takeMVar held
     withAsync canceller $ \cancelDone -> releasing release $ do
-      awaitLockWaiters withConn 1
+      awaitBlockedBy withConn holderPid 1
       withAsync retrier $ \retryDone -> releasing release $ do
-        awaitLockWaiters withConn 2
+        awaitBlockedBy withConn holderPid 2
         putMVar release ()
         outcomes <- (,) <$> wait cancelDone <*> wait retryDone
         [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
@@ -814,20 +815,20 @@ claimLockOrder size lockCase run schema table withConn reset = do
 sideClaimSize :: Int
 sideClaimSize = 10
 
--- | Takes the lock that stops the first claim of 'claimsSideBySide'.
-pauseLock :: Text
-pauseLock = "pg_advisory_xact_lock(7219)::text"
+-- | Takes the lock that stops the first claim of 'claimsSideBySide'. Each schema has its own.
+pauseLock :: Text -> Text
+pauseLock schema = "pg_advisory_xact_lock(7219, hashtext('" <> schema <> "'))::text"
 
 -- | Stops a claim after it reserved its jobs and before it locks them.
-beforeRowLocks :: Text -> Text
-beforeRowLocks = T.replace anchor (anchor <> " AND (SELECT " <> pauseLock <> ") IS NOT NULL")
+beforeRowLocks :: Text -> Text -> Text
+beforeRowLocks schema = T.replace anchor (anchor <> " AND (SELECT " <> pauseLock schema <> ") IS NOT NULL")
   where
     anchor = "AND job.group_key IS NOT DISTINCT FROM selected.expected_group"
 
 -- | Stops a claim after it chose its jobs and before it reserves them. The pause sits in the
 -- lock's argument, because PostgreSQL runs a filter without columns before the scan.
-beforeReservation :: Text -> Text
-beforeReservation = T.replace anchor (anchor <> "length((SELECT " <> pauseLock <> ")) + ")
+beforeReservation :: Text -> Text -> Text
+beforeReservation schema = T.replace anchor (anchor <> "length((SELECT " <> pauseLock schema <> ")) + ")
   where
     anchor = "pg_try_advisory_xact_lock("
 
@@ -836,8 +837,8 @@ beforeReservation = T.replace anchor (anchor <> "length((SELECT " <> pauseLock <
 claimsSideBySide
   :: forall sm
    . (ArbiterC sm)
-  => (Text -> Text)
-  -- ^ Puts the pause in the claim's text
+  => (Text -> Text -> Text)
+  -- ^ Puts the pause of a schema in the claim's text
   -> (Int -> Maybe Text)
   -- ^ Group of the nth job
   -> (forall a. sm a -> IO a)
@@ -853,14 +854,14 @@ claimsSideBySide pause groupOf run schema table withConn reset = do
   resume <- newEmptyMVar
   let holder = withConn $ \conn -> do
         PG.begin conn
-        void (PG.query_ conn (toQuery ("SELECT 1 FROM (SELECT " <> pauseLock <> ") paused")) :: IO [Only Int])
-        putMVar isHeld ()
+        void (PG.query_ conn (toQuery ("SELECT 1 FROM (SELECT " <> pauseLock schema <> ") paused")) :: IO [Only Int])
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar isHeld . fromOnly)
         takeMVar resume
         PG.commit conn
   (first, second) <- withAsync holder $ \holding -> releasing resume $ do
-    takeMVar isHeld
+    holderPid <- takeMVar isHeld
     withAsync (run pausedClaim) $ \paused -> releasing resume $ do
-      awaitLockWaiters withConn 1
+      awaitBlockedBy withConn holderPid 1
       second <- run (HL.claimNextVisibleJobs (type SMPayload) sideClaimSize 60)
       putMVar resume ()
       wait holding
@@ -870,7 +871,7 @@ claimsSideBySide pause groupOf run schema table withConn reset = do
   filter (`elem` first) second `shouldBe` []
   where
     pausing = \case
-      Lit literal -> Lit (pause literal)
+      Lit literal -> Lit (pause schema literal)
       hole -> hole
     pausedClaim :: sm [JobId SMPayload]
     pausedClaim =
@@ -1043,14 +1044,14 @@ besideHolder withConn heldSql reachedSql statement = do
       holder = withConn $ \conn -> do
         PG.begin conn
         lockRow conn heldSql
-        putMVar isHeld ()
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar isHeld . fromOnly)
         takeMVar reach
         lockRow conn reachedSql
         PG.commit conn
   withAsync (tryAny holder) $ \holding -> releasing reach $ do
-    takeMVar isHeld
+    holderPid <- takeMVar isHeld
     withAsync (tryAny statement) $ \running -> releasing reach $ do
-      awaitLockWaiters withConn 1
+      awaitBlockedBy withConn holderPid 1
       putMVar reach ()
       heldOutcome <- wait holding
       outcome <- wait running
@@ -1250,7 +1251,7 @@ replacedRowLockOrder settle run schema table withConn reset = do
     link holding
     holderPid <- takeMVar held
     withAsync settler $ \settleDone -> releasing release $ do
-      awaitBlockedBy withConn holderPid
+      awaitBlockedBy withConn holderPid 1
       putMVar release ()
       settled <- wait settleDone
       survived <- countQuery withConn ("SELECT count(*) FROM " <> tbl <> " WHERE id = " <> lowId)
@@ -1291,7 +1292,7 @@ movedGroupLockOrder run schema table withConn reset = do
     link holding
     holderPid <- takeMVar held
     withAsync locker $ \lockDone -> releasing done . releasing release $ do
-      awaitBlockedBy withConn holderPid
+      awaitBlockedBy withConn holderPid 1
       putMVar release ()
       takeMVar locked
       grabbed <-
@@ -1355,7 +1356,7 @@ parentRowLockOrder move run schema table withConn reset = do
     link holding
     holderPid <- takeMVar held
     withAsync mover $ \moveDone -> releasing release $ do
-      awaitBlockedBy withConn holderPid
+      awaitBlockedBy withConn holderPid 1
       putMVar release ()
       took <- takeMVar grabbed
       wait moveDone
@@ -1410,6 +1411,6 @@ ancestorSpawnLockOrder shared run schema table withConn reset = do
         if shared
           then wait spawnDone
           else do
-            awaitBlockedBy withConn holderPid
+            awaitBlockedBy withConn holderPid 1
             putMVar release ()
             wait spawnDone
