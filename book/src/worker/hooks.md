@@ -1,16 +1,15 @@
 # Observability Hooks
 
 ```haskell
-{-# LANGUAGE OverloadedRecordDot #-}
-
 -- Job duration, DLQ alerts and running time
 myHooks = Arb.defaultObservabilityHooks
   { Arb.onJobSuccess = \_job event ->
-      liftIO $ recordHistogram "jobs.duration" (diffUTCTime event.finishedAt event.startedAt)
+      liftIO $ recordHistogram "jobs.duration" (diffUTCTime (Arb.successFinishedAt event) (Arb.successStartedAt event))
   , Arb.onJobFailedAndMovedToDLQ = \job event ->
-      liftIO $ sendAlert (Arb.primaryKey job) event.errorMessage
+      liftIO $ sendAlert (Arb.primaryKey job) (Arb.deadLetterError event)
   , Arb.onJobHeartbeat = \_job event ->
-      liftIO $ recordGauge "jobs.running_duration" (realToFrac $ diffUTCTime event.extendedAt event.startedAt)
+      liftIO $ recordGauge "jobs.running_duration" $
+        realToFrac (diffUTCTime (Arb.heartbeatExtendedAt event) (Arb.heartbeatStartedAt event))
   }
 
 config <- Worker.transactionalWorkerConfig 5 handler

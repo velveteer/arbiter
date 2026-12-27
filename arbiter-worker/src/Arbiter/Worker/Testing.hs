@@ -1,4 +1,3 @@
-{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeAbstractions #-}
 
@@ -23,8 +22,8 @@ import Arbiter.Core.Exceptions (JobForceCancelled (..), throwParsing)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.Job.Types
-  ( CancelEvent (errorMessage)
-  , DeadLetterEvent (errorMessage)
+  ( CancelEvent (cancelReason)
+  , DeadLetterEvent (deadLetterError)
   , JobRead
   , ObservabilityHooks (..)
   , RetryEvent (retryDelay)
@@ -115,9 +114,9 @@ drainQueue poolConfig = do
             -- A job that waits for its children is still in the queue.
             waiting <- Arb.jobExists (primaryKey job)
             record ref job (if waiting then Spawned else Completed)
-        , onJobRetry = \job event -> record ref job (Retrying event.retryDelay)
-        , onJobFailedAndMovedToDLQ = \job event -> record ref job (DeadLettered event.errorMessage)
-        , onJobCancelled = \job event -> record ref job (Cancelled event.errorMessage)
+        , onJobRetry = \job event -> record ref job (Retrying (retryDelay event))
+        , onJobFailedAndMovedToDLQ = \job event -> record ref job (DeadLettered (deadLetterError event))
+        , onJobCancelled = \job event -> record ref job (Cancelled (cancelReason event))
         }
     record ref job settled = atomicModifyIORef' ref (\seen -> ((job, settled) : seen, ()))
 

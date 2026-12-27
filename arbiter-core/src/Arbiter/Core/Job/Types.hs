@@ -1,4 +1,3 @@
-{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Job records, the enqueue setters, and the lifecycle hook types.
@@ -92,14 +91,14 @@ module Arbiter.Core.Job.Types
   , defaultObservabilityHooks
   , hoistObservabilityHooks
   , andThen
-  , ClaimEvent (startedAt)
-  , SuccessEvent (startedAt, finishedAt)
-  , FailureEvent (errorMessage, startedAt, finishedAt)
+  , ClaimEvent (claimStartedAt)
+  , SuccessEvent (successStartedAt, successFinishedAt)
+  , FailureEvent (failureError, failureStartedAt, failureFinishedAt)
   , RetryEvent (retryDelay)
-  , DeadLetterEvent (errorMessage)
-  , CancelEvent (errorMessage)
-  , UnavailableEvent (errorMessage)
-  , HeartbeatEvent (startedAt, extendedAt)
+  , DeadLetterEvent (deadLetterError)
+  , CancelEvent (cancelReason)
+  , UnavailableEvent (unavailableReason)
+  , HeartbeatEvent (heartbeatStartedAt, heartbeatExtendedAt)
 
     -- * Internal
 
@@ -453,13 +452,12 @@ data ObservabilityHooks m payload = ObservabilityHooks
   -- call for the same job and run after the handler has finished.
   }
 
--- | No-op hooks. Override fields to add observability. The example needs
--- @OverloadedRecordDot@:
+-- | No-op hooks. Override fields to add observability:
 --
 -- @
 -- myHooks = defaultObservabilityHooks
 --   { onJobSuccess = \\job event -> do
---       let duration = diffUTCTime event.finishedAt event.startedAt
+--       let duration = diffUTCTime (successFinishedAt event) (successStartedAt event)
 --       logInfo $ "Job " \<\> show (primaryKey job) \<\> " took " \<\> show duration
 --   }
 -- @

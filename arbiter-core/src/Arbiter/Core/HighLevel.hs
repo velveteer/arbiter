@@ -1,5 +1,4 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE RequiredTypeArguments #-}
 
 -- | Job queue operations over the registry. A payload operation gets its table from the

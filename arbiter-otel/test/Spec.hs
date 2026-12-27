@@ -1,5 +1,4 @@
 {-# LANGUAGE DeriveAnyClass #-}
-{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The three signals against a real Postgres (ARBITER_TEST_CONN_STRING).
@@ -327,11 +326,11 @@ spec = do
         instrumented <- Otel.instrumentConfig tel <$> transactionalWorkerConfig 1 noopHandler
         let hooks = observabilityHooks instrumented
         runSimpleDb plainEnv $ do
-          onJobClaimed hooks job ClaimEvent {startedAt = now}
-          onJobSuccess hooks job SuccessEvent {startedAt = now, finishedAt = now}
-          onJobFailedAndMovedToDLQ hooks job DeadLetterEvent {errorMessage = "boom"}
-          onJobCancelled hooks job CancelEvent {errorMessage = "cancelled"}
-          onJobUnavailable hooks job UnavailableEvent {errorMessage = "no longer available"}
+          onJobClaimed hooks job ClaimEvent {claimStartedAt = now}
+          onJobSuccess hooks job SuccessEvent {successStartedAt = now, successFinishedAt = now}
+          onJobFailedAndMovedToDLQ hooks job DeadLetterEvent {deadLetterError = "boom"}
+          onJobCancelled hooks job CancelEvent {cancelReason = "cancelled"}
+          onJobUnavailable hooks job UnavailableEvent {unavailableReason = "no longer available"}
         runSimpleDb plainEnv $
           onMaintenance (workerPoolsMaintenance (Otel.instrumentPools tel instrumented)) SweepExhaustedJobs 3
 
