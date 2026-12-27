@@ -197,6 +197,17 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> otherDLQ)) ()
         remaining `shouldBe` [Only (0 :: Int64)]
 
+      it "purges a queue beside one whose purge fails" $ \env -> do
+        let other = table <> "_ext"
+            setOther = runM env . Ops.setQueueDLQRetention schema other
+        addQueueTable connStr schema other False
+        deadLetterAged env "dlq-beside-failure"
+        runM env (Admin.setQueueDLQRetention (type payload) (Just 3600))
+        flip finally (setOther Nothing) $ do
+          setOther (Just unrepresentableRetention)
+          void $ runM env (runMaintenancePass silentLogConfig everyPass)
+          dlqPayloads env `shouldReturn` []
+
       it "prunes rate-limit buckets the caller's registry does not declare" $ \env -> do
         let policies = RL.arbiterRateLimitPoliciesTable schema
             buckets = RL.arbiterRateLimitsTable schema
@@ -409,20 +420,12 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
         config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult handler))
         let cfg = config {workerCount = 1, gracefulShutdownTimeout = Just 10}
-            claimWaiting =
-              withConn connStr $ \conn -> do
-                [Only waiting] <-
-                  query
-                    conn
-                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%ready_groups%'"
-                    ()
-                pure (waiting > (0 :: Int64))
 
         withConn connStr $ \lockConn -> do
           PG.begin lockConn
           execute_ lockConn ("LOCK TABLE " <> queueTable <> " IN ACCESS EXCLUSIVE MODE")
           withLinkedAsync (runM env $ runWorkerPoolWithCron [idleCron] cfg) $ \worker -> do
-            waitUntil 10_000 claimWaiting
+            waitUntil 10_000 (claimWaitsOn lockConn)
             shutdownWorkerPool cfg
             threadDelay shutdownSignalMicros
             PG.commit lockConn
@@ -432,6 +435,37 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         remaining <- withConn connStr $ \conn ->
           query conn (toQuery ("SELECT count(*) FROM " <> queueTable)) ()
         remaining `shouldBe` [Only (0 :: Int64)]
+
+      it "graceful shutdown times out while a claim is blocked" $ \env -> do
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult (\_ -> pure ())))
+        let cfg = config {workerCount = 1, gracefulShutdownTimeout = Just 1}
+        withConn connStr $ \lockConn -> do
+          PG.begin lockConn
+          execute_ lockConn ("LOCK TABLE " <> Schema.jobQueueTable schema table <> " IN ACCESS EXCLUSIVE MODE")
+          withLinkedAsync (runM env $ runWorkerPoolWithCron [] cfg) $ \worker -> do
+            waitUntil 10_000 (claimWaitsOn lockConn)
+            shutdownWorkerPool cfg
+            -- The pool deregisters after its drain. A driver can hold the exit for longer.
+            let deregistered = notElem (workerId cfg) . map WR.workerId <$> runM env (Admin.listWorkers Nothing Nothing)
+            waitUntil blockedShutdownMillis deregistered `finally` PG.rollback lockConn
+            Async.wait worker
+
+    describe "Admin" $ do
+      it "getAllQueueStats covers the registered queue" $ \env -> do
+        void $ runM env (HL.insertJob (defaultJob (mkSimple "counted")))
+        overviews <- runM env Admin.getAllQueueStats
+        [Ops.totalJobs (Admin.overviewStats overview) | overview <- overviews, Admin.overviewQueue overview == table]
+          `shouldBe` [1]
+
+      it "requestCronRun reports what became of the request" $ \env -> do
+        let request = runM env . Admin.requestCronRun
+            upsert name = Ops.upsertCronDefault schema name table "0 3 1 1 *" AllowOverlap Nothing
+        void $ runM env (upsert "admin-run-on" True)
+        void $ runM env (upsert "admin-run-off" False)
+        request "admin-run-on" `shouldReturn` Admin.RunReqStamped
+        request "admin-run-on" `shouldReturn` Admin.RunReqPending
+        request "admin-run-off" `shouldReturn` Admin.RunReqDisabled
+        request "admin-run-absent" `shouldReturn` Admin.RunReqNotFound
 
     describe "cronEnabled" $
       it "leaves a requested schedule to a pool that has it on" $ \env -> do
@@ -1958,6 +1992,18 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
     withOpsTable :: IO a -> IO a
     withOpsTable = withTestOpsTable connStr schema
     opsCount = queryOpsCount connStr schema
+    -- Whether a claim waits on a lock that this connection holds. The check runs on a second
+    -- connection, because a transaction reads one snapshot of @pg_stat_activity@.
+    claimWaitsOn :: PG.Connection -> IO Bool
+    claimWaitsOn lockConn = do
+      [Only holder] <- PG.query_ lockConn "SELECT pg_backend_pid()"
+      withConn connStr $ \conn -> do
+        [Only waiting] <-
+          query
+            conn
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)) AND query LIKE '%ready_groups%')"
+            (Only (holder :: Int))
+        pure waiting
 
 -- | A handler run shorter than the graceful-shutdown timeout.
 inFlightJobMicros :: Int
@@ -1966,6 +2012,14 @@ inFlightJobMicros = 2_000_000
 -- | A handler run longer than the graceful-shutdown timeout.
 overrunJobMicros :: Int
 overrunJobMicros = 10_000_000
+
+-- | Past the graceful-shutdown timeout of a pool with a blocked claim.
+blockedShutdownMillis :: Int
+blockedShutdownMillis = 5_000
+
+-- | A DLQ retention older than the earliest timestamp PostgreSQL holds.
+unrepresentableRetention :: NominalDiffTime
+unrepresentableRetention = 3e11
 
 -- | A pause for the shutdown signal to reach the dispatcher.
 shutdownSignalMicros :: Int

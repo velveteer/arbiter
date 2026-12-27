@@ -193,7 +193,7 @@ purgeArchives
   => SchemaName -> [TableName] -> m (Int64, [(Text, Text)])
 purgeArchives =
   sweepQueues $ \schemaName queue ->
-    withDbTransaction (MA.executeStatement (Tmpl.purgeArchiveSQL schemaName queue archivePurgeBatch))
+    MA.executeStatement (Tmpl.purgeArchiveSQL schemaName queue archivePurgeBatch)
 
 -- | Per-queue cap on archived jobs purged in one reaper pass.
 archivePurgeBatch :: Int

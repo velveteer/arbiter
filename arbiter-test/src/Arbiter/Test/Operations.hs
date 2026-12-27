@@ -3402,6 +3402,46 @@ operationsSpec mkMessage mkResult runM = do
       found <- getJob env (JobId absentJobId)
       found `shouldBe` Nothing
 
+    it "getJobByDedupKey returns the job that holds the key" $ \env -> do
+      Inserted held <-
+        runM env (HL.insertJob (setDedupKey (Just (IgnoreDuplicate "lookup-key")) (defaultJob (mkMessage "Keyed"))))
+      runM env (HL.getJobByDedupKey (type payload) "lookup-key") `shouldReturn` Just held
+      runM env (HL.getJobByDedupKey (type payload) "absent-key") `shouldReturn` Nothing
+
+    it "lists jobs in a given order, with their status" $ \env -> do
+      Inserted low <- runM env (HL.insertJob (setPriority 5 (defaultJob (mkMessage "low"))))
+      Inserted high <- runM env (HL.insertJob (setPriority 1 (defaultJob (mkMessage "high"))))
+      Inserted middle <- runM env (HL.insertJob (setPriority 3 (defaultJob (mkMessage "middle"))))
+      runM env (Admin.listJobsFilteredOrdered (type payload) [] (Just Admin.JsPriority) (Just Admin.SortAsc) 10 0)
+        `shouldReturn` [high, middle, low]
+      runM env (Admin.listJobsWithStatus (type payload) [] (Just Admin.JsPriority) (Just Admin.SortAsc) 10 0)
+        `shouldReturn` [(job, Ready) | job <- [high, middle, low]]
+
+    it "lists DLQ and archived jobs in a given order" $ \env -> do
+      let keep = setArchiveFor (Just 3600)
+      Inserted first <- runM env (HL.insertJob (keep (defaultJob (mkMessage "first"))))
+      Inserted second <- runM env (HL.insertJob (keep (defaultJob (mkMessage "second"))))
+      dead <- claimJobs env 2
+      runM env (HL.moveToDLQBatch [(job, "boom") | job <- dead]) >>= (`shouldMatchList` map primaryKey [first, second])
+      deadIds <- runM env (Admin.listDLQFilteredOrdered (type payload) [] (Just Admin.DlqJobId) (Just Admin.SortAsc) 10 0)
+      map (primaryKey . DLQ.jobSnapshot) deadIds `shouldBe` map primaryKey [first, second]
+
+      Inserted third <- runM env (HL.insertJob (keep (defaultJob (mkMessage "third"))))
+      Inserted fourth <- runM env (HL.insertJob (keep (defaultJob (mkMessage "fourth"))))
+      claimJobs env 2 >>= traverse_ (runM env . HL.ackJob)
+      archived <-
+        runM env (Admin.listArchiveFilteredOrdered (type payload) [] (Just Admin.ArchiveJobId) (Just Admin.SortAsc) 10 0)
+      map (primaryKey . Archive.jobSnapshot) archived `shouldBe` map primaryKey [third, fourth]
+
+    it "listGroups pages the open groups, largest first" $ \env -> do
+      for_ ["groups-big", "groups-big", "groups-small"] $ \key ->
+        void $ runM env (HL.insertJob (defaultGroupedJob key (mkMessage key)))
+      groups <- runM env (Admin.listGroups (type payload) Nothing 10 0)
+      map (\summary -> (Admin.gsGroupKey summary, Admin.gsJobCount summary)) groups
+        `shouldBe` [("groups-big", 2), ("groups-small", 1)]
+      runM env (Admin.countGroups (type payload) Nothing) `shouldReturn` 2
+      runM env (Admin.countGroups (type payload) (Just "groups-small")) `shouldReturn` 1
+
     it "listJobsByGroup returns jobs filtered by group key" $ \env -> do
       -- Insert jobs in different groups
       for_ [1 .. 3 :: Int] $ \index ->
@@ -4924,6 +4964,31 @@ operationsSpec mkMessage mkResult runM = do
       -- isRollup stays True
       Just updatedParent <- getJob env (primaryKey parent)
       isRollup updatedParent `shouldBe` True
+
+    describe "replacing a rollup that collected child results" $ do
+      let rollupKey = "replace-rollup"
+          keyed name = setDedupKey (Just (ReplaceDuplicate rollupKey)) (defaultJob (mkMessage name))
+          keyedTree name child = keyed name <~~ (defaultJob (mkMessage child) :| [])
+          clearsResults label replace =
+            it ("clears them through " <> label) $ \env -> do
+              Right (parent :| [child]) <- runM env (HL.insertJobTree (keyedTree "first" "first-child"))
+              runM env (HL.insertResultUnsafe @payload (primaryKey parent) (primaryKey child) (Aeson.Number 100))
+                `shouldReturn` 1
+              runM env (HL.cancelJob @payload (primaryKey child)) `shouldReturn` 1
+
+              () <- runM env replace
+
+              Just replaced <- getJob env (primaryKey parent)
+              payload replaced `shouldBe` mkMessage "second"
+              runM env (HL.getResultsByParent @payload (primaryKey parent)) `shouldReturn` Map.empty
+
+      clearsResults "insertJob" $ void (HL.insertJob (keyed "second"))
+      clearsResults "insertJobsBatch" $ void (HL.insertJobsBatch [keyed "second"])
+      clearsResults "insertJobsBatch_" $ void (HL.insertJobsBatch_ [keyed "second"])
+      clearsResults "insertJobsBatch_ beside a dedup window" $
+        void
+          (HL.insertJobsBatch_ [keyed "second", setDedupKey (Just (IgnoreWithin 60 "windowed")) (defaultJob (mkMessage "other"))])
+      clearsResults "insertJobTree" $ void (HL.insertJobTree (keyedTree "second" "second-child"))
 
     it "isRollup is False for regular jobs" $ \env -> do
       Inserted job <- runM env $ HL.insertJob (defaultJob (mkMessage "EitherNone"))

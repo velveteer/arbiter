@@ -12,7 +12,7 @@ import Data.Text (Text)
 import UnliftIO (tryAny)
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.MonadArbiter (MonadArbiter, withDbTransaction)
+import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.DLQ (DLQMoveTarget (..), moveTreeToDLQFields)
 import Arbiter.Core.Operations.Lifecycle (CancelledScope (..), deleteCancelledJobs)
@@ -30,15 +30,15 @@ sweepExhaustedJobs
   -> m (Int64, [(Text, Text)])
 sweepExhaustedJobs = sweepQueues sweepExhaustedForQueue
 
--- | Move each exhausted job to the DLQ via the tree-aware 'moveTreeToDLQFields'. One
--- transaction for the pass, taking every parent and every tree the moves will touch
+-- | Move each exhausted job to the DLQ via the tree-aware 'moveTreeToDLQFields'. Run it
+-- in a transaction, which it holds for the pass, taking every parent and every tree the moves will touch
 -- up front. Counts every row moved, the descendants a rollup takes with it included.
 sweepExhaustedForQueue
   :: (MonadArbiter m)
   => SchemaName
   -> TableName
   -> m Int64
-sweepExhaustedForQueue schemaName tableName = withDbTransaction $ do
+sweepExhaustedForQueue schemaName tableName = do
   exhausted <- MA.executeQuery (Tmpl.selectExhaustedJobsSQL schemaName tableName exhaustedSweepBatch)
   held <- lockJobsParentsAndTrees schemaName tableName [(jobId, mParentId) | (jobId, _, mParentId) <- exhausted]
   sum <$> traverse (moveOne held) exhausted

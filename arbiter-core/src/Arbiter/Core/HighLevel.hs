@@ -45,6 +45,7 @@ module Arbiter.Core.HighLevel
 
     -- * Job lookup, cancel and schedule
   , getJobById
+  , getJobByDedupKey
   , jobExists
   , cancelJob
   , cancelJobsBatch
@@ -502,6 +503,19 @@ getJobById
 getJobById jobId =
   onQueue @payload $ \schemaName tableName ->
     Ops.getJobById schemaName tableName (unJobId jobId) >>= traverse Ops.typedRow
+
+-- | Fetch the queued job that holds a dedup key. 'Nothing' when no job holds it, also
+-- while a dedup window is open for it.
+getJobByDedupKey
+  :: forall payload
+  ->forall m
+   . (QueueOperation m payload)
+  => Text
+  -- ^ Dedup key
+  -> m (Maybe (JobRead payload))
+getJobByDedupKey payload key =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.getJobByDedupKey schemaName tableName key >>= traverse Ops.typedRow
 
 -- | Whether a job with the given id exists in this payload's queue table.
 jobExists

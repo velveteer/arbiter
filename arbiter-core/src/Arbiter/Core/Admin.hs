@@ -32,10 +32,14 @@ module Arbiter.Core.Admin
   , Ops.ArchiveSortColumn (..)
   , Ops.SortDir (..)
   , listJobsFiltered
+  , listJobsFilteredOrdered
+  , listJobsWithStatus
   , countJobsFiltered
   , listDLQFiltered
+  , listDLQFilteredOrdered
   , countDLQFiltered
   , listArchiveFiltered
+  , listArchiveFilteredOrdered
   , countArchiveFiltered
 
     -- * Dead-letter queue
@@ -62,9 +66,12 @@ module Arbiter.Core.Admin
 
     -- * Queues
   , getQueueStats
+  , getAllQueueStats
   , Ops.QueueStats (..)
   , Ops.QueueOverview (..)
   , Ops.GroupSummary (..)
+  , listGroups
+  , countGroups
   , ensureQueue
   , setQueuePaused
   , setQueueDLQRetention
@@ -86,6 +93,8 @@ module Arbiter.Core.Admin
   , listCronSchedules
   , getCronScheduleByName
   , updateCronScheduleUnchecked
+  , requestCronRun
+  , Ops.RunRequestOutcome (..)
   , CronScheduleRow (..)
   , CronScheduleUpdate (patchExpression, patchOverlap, patchTimezone, patchEnabled)
   , unchangedCronSchedule
@@ -136,10 +145,10 @@ import Arbiter.Core.CronSchedule
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Id (ArchiveId (..), DLQId (..), JobId (..))
-import Arbiter.Core.Job.Types (JobRead, kindsFor)
+import Arbiter.Core.Job.Types (JobRead, JobStatus, kindsFor)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
-import Arbiter.Core.QueueRegistry (RegistryTables)
+import Arbiter.Core.QueueRegistry (RegistryTables, registryQueueKinds)
 import Arbiter.Core.QueueScope
 import Arbiter.Core.Queues (QueueRow (..))
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyUpdate (..), RateLimitPolicyView)
@@ -319,6 +328,47 @@ listJobsFiltered payload filters limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listJobsFiltered schemaName tableName filters limit offset >>= traverse Ops.typedRow
 
+-- | 'listJobsFiltered' in a given order.
+listJobsFilteredOrdered
+  :: forall payload
+  ->forall m
+   . (QueueOperation m payload)
+  => [Ops.JobFilter payload]
+  -- ^ Composable filters
+  -> Maybe Ops.JobSortColumn
+  -- ^ Sort column (defaults to 'Ops.JsId')
+  -> Maybe Ops.SortDir
+  -- ^ Sort direction (defaults to 'Ops.SortDesc')
+  -> Int
+  -- ^ Limit
+  -> Int
+  -- ^ Offset
+  -> m [JobRead payload]
+listJobsFilteredOrdered payload filters sortBy sortDir limit offset =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.listJobsFilteredOrdered schemaName tableName filters sortBy sortDir limit offset >>= traverse Ops.typedRow
+
+-- | 'listJobsFilteredOrdered' that also returns each job's derived status.
+listJobsWithStatus
+  :: forall payload
+  ->forall m
+   . (QueueOperation m payload)
+  => [Ops.JobFilter payload]
+  -- ^ Composable filters
+  -> Maybe Ops.JobSortColumn
+  -- ^ Sort column (defaults to 'Ops.JsId')
+  -> Maybe Ops.SortDir
+  -- ^ Sort direction (defaults to 'Ops.SortDesc')
+  -> Int
+  -- ^ Limit
+  -> Int
+  -- ^ Offset
+  -> m [(JobRead payload, JobStatus)]
+listJobsWithStatus payload filters sortBy sortDir limit offset =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.listJobsWithStatus schemaName tableName filters sortBy sortDir limit offset
+      >>= traverse (\(job, status) -> (,status) <$> Ops.typedRow job)
+
 -- | Count filtered jobs.
 countJobsFiltered
   :: forall payload
@@ -348,6 +398,26 @@ listDLQFiltered payload filters limit offset =
   onQueue @payload $ \schemaName tableName ->
     Ops.listDLQFiltered schemaName tableName filters limit offset
 
+-- | 'listDLQFiltered' in a given order.
+listDLQFilteredOrdered
+  :: forall payload
+  ->forall m
+   . (QueueOperation m payload)
+  => [Ops.JobFilter payload]
+  -- ^ Composable filters
+  -> Maybe Ops.DLQSortColumn
+  -- ^ Sort column (defaults to 'Ops.DlqFailedAt')
+  -> Maybe Ops.SortDir
+  -- ^ Sort direction (defaults to 'Ops.SortDesc')
+  -> Int
+  -- ^ Limit
+  -> Int
+  -- ^ Offset
+  -> m [DLQ.DLQJob payload]
+listDLQFilteredOrdered payload filters sortBy sortDir limit offset =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.listDLQFilteredOrdered schemaName tableName filters sortBy sortDir limit offset
+
 -- | Count filtered DLQ jobs.
 countDLQFiltered
   :: forall payload
@@ -372,6 +442,27 @@ listArchiveFiltered
   -> m [Archive.ArchiveJob payload]
 listArchiveFiltered payload filters limit offset = onQueue @payload $ \schemaName tableName ->
   Ops.listArchiveFiltered schemaName tableName filters limit offset >>= traverse Ops.typedArchiveRow
+
+-- | 'listArchiveFiltered' in a given order.
+listArchiveFilteredOrdered
+  :: forall payload
+  ->forall m
+   . (QueueOperation m payload)
+  => [Ops.JobFilter payload]
+  -- ^ Composable filters
+  -> Maybe Ops.ArchiveSortColumn
+  -- ^ Sort column (defaults to 'Ops.ArchiveCompletedAt')
+  -> Maybe Ops.SortDir
+  -- ^ Sort direction (defaults to 'Ops.SortDesc')
+  -> Int
+  -- ^ Limit
+  -> Int
+  -- ^ Offset
+  -> m [Archive.ArchiveJob payload]
+listArchiveFilteredOrdered payload filters sortBy sortDir limit offset =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.listArchiveFilteredOrdered schemaName tableName filters sortBy sortDir limit offset
+      >>= traverse Ops.typedArchiveRow
 
 -- | Count filtered archived jobs.
 countArchiveFiltered
@@ -613,6 +704,42 @@ getQueueStats
   => m Ops.QueueStats
 getQueueStats payload = onQueue @payload $ \schemaName tableName -> Ops.getQueueStats schemaName tableName (kindsFor payload)
 
+-- | Every registered queue's stats, pause state and worker counts, in one query.
+getAllQueueStats
+  :: forall m
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  => m [Ops.QueueOverview]
+getAllQueueStats = onSchema $ \schemaName ->
+  Ops.getAllQueueStats schemaName (registryQueueKinds (RegistryOf m))
+
+-- | A page of the queue's open groups, largest first.
+listGroups
+  :: forall payload
+  ->forall m
+   . (QueueOperation m payload)
+  => Maybe Text
+  -- ^ Group key. 'Nothing' lists every group.
+  -> Int
+  -- ^ Limit
+  -> Int
+  -- ^ Offset
+  -> m [Ops.GroupSummary]
+listGroups payload groupKey limit offset =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.listGroups schemaName tableName groupKey limit offset
+
+-- | Count the open groups that 'listGroups' lists.
+countGroups
+  :: forall payload
+  ->forall m
+   . (QueueOperation m payload)
+  => Maybe Text
+  -- ^ Group key. 'Nothing' counts every group.
+  -> m Int64
+countGroups payload groupKey =
+  onQueue @payload $ \schemaName tableName ->
+    Ops.countGroups schemaName tableName groupKey
+
 -- | Count every job in the queue.
 countJobs
   :: forall payload
@@ -759,3 +886,13 @@ updateCronScheduleUnchecked
 updateCronScheduleUnchecked scheduleName upd =
   onSchema $ \schemaName ->
     Ops.updateCronSchedule schemaName scheduleName upd
+
+-- | Ask the schedule's workers to run it now. The run fires apart from the schedule's
+-- own times. A disabled schedule or one with a run already pending is refused.
+requestCronRun
+  :: forall m
+   . (MonadArbiter m)
+  => Text
+  -- ^ Schedule name
+  -> m Ops.RunRequestOutcome
+requestCronRun scheduleName = onSchema $ \schemaName -> Ops.requestCronRun schemaName scheduleName

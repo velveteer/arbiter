@@ -42,12 +42,12 @@ Only `payload` is required.
 
 ```json
 // POST jobs
-{"outcome": "inserted", "job": {"id": 7, ...}}
+{"outcome": "inserted", "job": {"primaryKey": 7, ...}}
 
 // POST jobs/batch, in request order
 {"results": [
-  {"outcome": "inserted", "job": {"id": 7, ...}, "holderId": null, "windowEnds": null},
-  {"outcome": "replaced", "job": {"id": 4, ...}, "holderId": null, "windowEnds": null},
+  {"outcome": "inserted", "job": {"primaryKey": 7, ...}, "holderId": null, "windowEnds": null},
+  {"outcome": "replaced", "job": {"primaryKey": 4, ...}, "holderId": null, "windowEnds": null},
   {"outcome": "skipped", "job": null, "holderId": 3, "windowEnds": null},
   {"outcome": "skipped", "job": null, "holderId": null, "windowEnds": "2027-01-15T09:00:00Z"}
 ]}

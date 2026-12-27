@@ -62,6 +62,13 @@ Worker.updateCronScheduleChecked "nightly-report"
   Admin.unchangedCronSchedule {Admin.patchExpression = Just (Just expression)}
 ```
 
+## Run a Schedule Now
+
+```haskell
+-- RunReqStamped. A disabled schedule returns RunReqDisabled.
+outcome <- Admin.requestCronRun "nightly-report"
+```
+
 ## Removing a Schedule
 
 Delete it from the instance. No worker fires it then.

@@ -12,6 +12,7 @@ import UnliftIO (MonadUnliftIO, tryAny)
 
 import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
+import Arbiter.Core.MonadArbiter (MonadArbiter, withDbTransaction)
 
 -- | Run a per-queue sweep over every queue, returning what each one swept and the
 -- queues whose sweep threw, with what they threw.
@@ -27,12 +28,16 @@ sweepEachQueue sweepOne schemaName queues = do
   where
     run queue = bimap ((queue,) . displayEx) (queue,) <$> tryAny (sweepOne schemaName queue)
 
--- | 'sweepEachQueue' for a sweep reporting the rows it touched, totalled.
+-- | 'sweepEachQueue' for a sweep reporting the rows it touched, totalled. Each queue runs
+-- in its own transaction, or in a savepoint inside the caller's, so a failure leaves the
+-- rest.
 sweepQueues
-  :: (MonadUnliftIO m)
+  :: (MonadArbiter m)
   => (SchemaName -> TableName -> m Int64)
   -> SchemaName
   -> [TableName]
   -> m (Int64, [(Text, Text)])
 sweepQueues sweepOne schemaName queues =
-  first (sum . map snd) <$> sweepEachQueue sweepOne schemaName queues
+  first (sum . map snd) <$> sweepEachQueue inTransaction schemaName queues
+  where
+    inTransaction schema queue = withDbTransaction (sweepOne schema queue)

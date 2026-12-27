@@ -53,7 +53,6 @@ import UnliftIO
   , registerDelay
   , takeTMVar
   , tryAny
-  , waitAnyCatch
   , writeTVar
   )
 import UnliftIO.Async qualified as Async
@@ -86,7 +85,9 @@ poolSpanShape :: WorkerConfig m payload -> ConsumeShape
 poolSpanShape = toConsumeShape . handlerBatchSize
 
 -- | Run a worker pool until 'shutdownWorkerPool', then drain within
--- 'gracefulShutdownTimeout'. Throws 'WorkerConfigException' for an invalid config.
+-- 'gracefulShutdownTimeout'. A blocked claim does not extend the drain, but the return
+-- waits for a running statement that the driver cannot cancel.
+-- Throws 'WorkerConfigException' for an invalid config.
 -- When a pool thread dies while the pool runs, the pool drains the same way, then throws
 -- 'WorkerPoolCrashed'. A thread that dies during the drain is only logged.
 -- A config can run again after its run returns. Runs no reaper. A run through
@@ -185,8 +186,12 @@ runWorkerPoolWithCron schedules cfg = do
 
       let threads = dispatcher : jobGuard : heartbeat : crons <> workers
           logDeath = either (tryLog (logConfig config) Error . ("Thread pool exception: " <>) . displayEx) pure
-      (firstEnded, res) <- waitAnyCatch threads
-      lift $ logDeath res
+          shutdownRequested = isShuttingDown (workerStateVar config) >>= checkSTM
+      -- A blocked claim keeps every thread alive, so the shutdown signal also starts the drain.
+      firstEnded <-
+        atomically $
+          (Just <$> Async.waitAnyCatchSTM threads) `orElse` (Nothing <$ shutdownRequested)
+      lift $ traverse_ (logDeath . snd) firstEnded
 
       lift $
         shutdownPool
@@ -195,8 +200,8 @@ runWorkerPoolWithCron schedules cfg = do
           workQueue
           (void (Async.waitCatchSTM dispatcher))
           (traverse_ Async.waitCatchSTM workers)
-      lift $ traverse_ (Async.poll >=> traverse_ logDeath) (filter (/= firstEnded) threads)
-      either (liftIO . E.throwIO . WorkerPoolCrashed) pure res
+      lift $ traverse_ (Async.poll >=> traverse_ logDeath) (filter ((/= fmap fst firstEnded) . Just) threads)
+      traverse_ (either (liftIO . E.throwIO . WorkerPoolCrashed) pure . snd) firstEnded
 
 -- | The pool's NOTIFY channel names and their handlers. The cron run channel is
 -- subscribed only when the pool has cron jobs.
@@ -267,28 +272,30 @@ shutdownPool config schemaName workQueue claimsStopped workersDead = do
   shutdownWorkerPool config
   let wid = workerId config
       logCfg = logConfig config
-  tryWarn logCfg "Failed to mark worker shutting down" (Ops.markWorkerShuttingDown schemaName wid)
-  drainPool logCfg (gracefulShutdownTimeout config) workQueue claimsStopped workersDead
+      markShuttingDown = tryWarn logCfg "Failed to mark worker shutting down" (Ops.markWorkerShuttingDown schemaName wid)
+  drainPool logCfg (gracefulShutdownTimeout config) markShuttingDown workQueue claimsStopped workersDead
   tryWarn logCfg "Failed to deregister worker" (Ops.deregisterWorker schemaName wid)
 
 -- | How often an unbounded drain logs its progress.
 drainProgressInterval :: NominalDiffTime
 drainProgressInterval = 10
 
--- | Wait for the dispatcher to stop, the work queue to drain and all worker threads to go idle,
--- optionally bounded by a timeout. Stops waiting once every worker thread has died. Logs
--- the entry, progress every 'drainProgressInterval' when no timeout is set, and the result.
+-- | Run @announce@, then wait for the dispatcher to stop, the work queue to drain and all
+-- worker threads to go idle, optionally bounded by a timeout. Stops waiting once every
+-- worker thread has died. Logs the entry, progress every 'drainProgressInterval' when no
+-- timeout is set, and the result.
 drainPool
   :: (MonadUnliftIO m)
   => LogConfig
   -> Maybe NominalDiffTime
+  -> m ()
   -> WorkQueue a
   -> STM ()
   -> STM ()
   -> m ()
-drainPool logCfg mTimeout workQueue claimsStopped workersDead = do
+drainPool logCfg mTimeout announce workQueue claimsStopped workersDead = do
   tryLog logCfg Info "Starting graceful shutdown. Draining in-flight jobs..."
-  result <- Async.race (maybe (forever logProgress) (threadDelay . micros) mTimeout) waitForDrain
+  result <- Async.race (maybe (forever logProgress) (threadDelay . micros) mTimeout) (announce *> waitForDrain)
   case result of
     Right True -> tryLog logCfg Info "All workers are now idle. Graceful shutdown complete."
     Right False ->

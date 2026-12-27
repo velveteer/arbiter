@@ -55,7 +55,7 @@ extra-deps:
 **Shared** - the payload and the registry, imported by both sides:
 
 ```haskell
-{-# LANGUAGE DataKinds, DerivingVia #-}
+{-# LANGUAGE DataKinds, DerivingVia, OverloadedStrings #-}
 
 import Arbiter.Core (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)

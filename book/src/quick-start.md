@@ -5,7 +5,7 @@
 Each payload has a `QueuePayload` instance. Every method is optional, and each feature has a page: [kinds](features/kinds.md), [rate limits](features/rate-limiting.md), [concurrency](features/concurrency-limiting.md) and [cron](features/cron.md).
 
 ```haskell
-{-# LANGUAGE DataKinds, DerivingVia #-}
+{-# LANGUAGE DataKinds, DerivingVia, OverloadedStrings #-}
 
 import Arbiter.Core (QueuePayload (..))
 import Data.Aeson (FromJSON, ToJSON)

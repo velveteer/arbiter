@@ -32,6 +32,9 @@ Arb.insertJob sync >>= \case
 
 mJob <- Arb.insertedJob <$> Arb.insertJob sync     -- Nothing when skipped
 results <- Arb.insertJobsBatch [charge, sync]      -- one result per job, in order
+
+-- The queued job that holds a key
+holder <- Arb.getJobByDedupKey SyncPayload ("sync-" <> accountIdText)
 ```
 
 ## One Strategy per Key

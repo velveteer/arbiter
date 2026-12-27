@@ -12,7 +12,7 @@ module Arbiter.Core.Operations.Insert
   , insertJobsBatch_
   ) where
 
-import Control.Monad (void, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (Value)
 import Data.Foldable (find, toList)
@@ -123,7 +123,7 @@ insertJobSource schemaName tableName source = do
         | otherwise = Tmpl.insertJobSQL schemaName tableName valuesFrag
 
   withDbTransaction $ do
-    inserted <- withDedupWindows schemaName tableName insertedRow [job] (const (MA.executeQuery query))
+    inserted <- writeRows schemaName tableName insertedRow [job] (const (MA.executeQuery query))
     let row = (\raw -> raw {payload = JT.payload job}) <$> listToMaybe inserted
     results <- insertResults schemaName tableName [(job, row)]
     maybe (throwInternal "insertJob: no result") pure (listToMaybe results)
@@ -191,8 +191,26 @@ insertBatchRows schemaName tableName stamp parent jobs =
   inserted >>= traverse (traverse (traverse typedRow)) . matchRows jobs
   where
     inserted =
-      withDedupWindows schemaName tableName insertedRow jobs $
+      writeRows schemaName tableName insertedRow jobs $
         MA.executeQuery . Tmpl.insertJobsBatchSQL schemaName tableName . batchSource schemaName tableName stamp parent
+
+-- | Insert jobs under their dedup windows, returning the rows that @insert@ returns. A
+-- replaced rollup loses the results its old children stored. Run it in a transaction.
+writeRows
+  :: (MonadArbiter m)
+  => SchemaName
+  -> TableName
+  -> (row -> InsertedRow)
+  -> [JobWrite payload]
+  -> ([JobWrite payload] -> m [row])
+  -> m [row]
+writeRows schemaName tableName describe jobs insert = do
+  rows <- withDedupWindows schemaName tableName describe jobs insert
+  let replaced = [rowId row | row <- map describe rows, not (rowIsNew row)]
+  unless (null replaced)
+    $ void
+    $ MA.executeStatement (Tmpl.deleteResultsByParentsSQL schemaName tableName replaced)
+  pure rows
 
 -- | Each job with the row it wrote, if any, in the order of the jobs. The rows with no key
 -- are already in order.
@@ -291,7 +309,7 @@ spawnChildren schemaName tableName job children = withDbTransaction $ do
     $ MA.executeStatement (Tmpl.lockGroupKeysSQL schemaName tableName (Set.toAscList groups))
   -- A job with no previous round has no children, so neither statement can match.
   when (isRollup job) $ do
-    void $ MA.executeStatement (Tmpl.deleteResultsByParentSQL schemaName tableName jobId)
+    void $ MA.executeStatement (Tmpl.deleteResultsByParentsSQL schemaName tableName [jobId])
     void $ MA.executeStatement (Tmpl.detachDLQChildrenSQL schemaName tableName jobId)
   stamp <- traceStamp
   inserted <- mapMaybe snd <$> insertBatchRows schemaName tableName stamp (Just jobId) (toList children)
@@ -363,13 +381,14 @@ insertJobsBatch_ _ _ [] = pure 0
 insertJobsBatch_ schemaName tableName jobs =
   traceStamp >>= \stamp ->
     withDbTransaction $
-      if any (isJust . windowOf) jobs
+      if any needsRows jobs
         then
-          fmap (fromIntegral . length) . withDedupWindows schemaName tableName keysRow jobs $
+          fmap (fromIntegral . length) . writeRows schemaName tableName keysRow jobs $
             MA.executeQuery . Tmpl.insertJobsBatchKeysSQL schemaName tableName . source stamp
         else MA.executeStatement (Tmpl.insertJobsBatchSQL_ schemaName tableName (source stamp jobs))
   where
     source stamp = batchSource schemaName tableName stamp Nothing
+    needsRows job = isJust (windowOf job) || isReplaceDuplicate (JT.dedupKey job)
     keysRow (jobId, key, sequenceNo) = InsertedRow {rowId = jobId, rowKey = key, rowIsNew = isNewRow sequenceNo}
 
 -- | Collapse a batch's own dedup keys in input order, matching sequential 'insertJob'

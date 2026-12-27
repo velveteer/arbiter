@@ -34,7 +34,7 @@ module Arbiter.Core.Sql.Tree
   , insertResultSQL
   , insertResultsBatchSQL
   , getResultsByParentSQL
-  , deleteResultsByParentSQL
+  , deleteResultsByParentsSQL
   , detachDLQChildrenSQL
   , getDLQChildErrorsByParentSQL
   , persistParentStateSQL
@@ -577,11 +577,11 @@ getResultsByParentSQL schemaName tableName parentId =
         SELECT @{child_id :: CInt8}, @{result :: CJsonb} FROM ${resultsTbl} WHERE parent_id = #{parentId :: CInt8}
       |]
 
--- | Drop a parent's stored child results.
-deleteResultsByParentSQL :: SchemaName -> TableName -> Int64 -> Query ()
-deleteResultsByParentSQL schemaName tableName parentId =
+-- | Drop the stored child results of each parent.
+deleteResultsByParentsSQL :: SchemaName -> TableName -> [Int64] -> Query ()
+deleteResultsByParentsSQL schemaName tableName parentIds =
   let resultsTbl = jobQueueResultsTable schemaName tableName
-   in [sql|DELETE FROM ${resultsTbl} WHERE parent_id = #{parentId :: CInt8}|]
+   in [sql|DELETE FROM ${resultsTbl} WHERE parent_id = ANY(#{parentIds :: [CInt8]})|]
 
 -- | Detach a parent's DLQ children.
 detachDLQChildrenSQL :: SchemaName -> TableName -> Int64 -> Query ()

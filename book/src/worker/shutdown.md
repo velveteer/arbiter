@@ -14,6 +14,8 @@ Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) workers
 
 - Claiming stops at once. `runWorkerPoolsIn` returns when in-flight jobs finish
   or after `gracefulShutdownTimeout` (default `Just 30`, `Nothing` waits indefinitely).
+- `arbiter-orville`, and `arbiter-hasql` with `pqi-ffi`, cannot cancel a running SQL statement.
+  The return also waits for it. Set the PostgreSQL `statement_timeout` to limit the wait.
 - A job still running at the timeout is redelivered after its lease expires.
 - If a worker thread or the reaper dies, every pool drains and `runWorkerPoolsIn`
   throws `WorkerPoolCrashed`.
