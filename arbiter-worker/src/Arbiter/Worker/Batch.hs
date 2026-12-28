@@ -66,7 +66,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
 
-import Arbiter.Worker.Heartbeat.Guard (Batch (..), HeartbeatGuard, guardBatch, guardKey, trySync)
+import Arbiter.Worker.Heartbeat.Guard (Batch (..), HeartbeatGuard, guardBatch, guardKey, linkedFailure, trySync)
 import Arbiter.Worker.Logger (LogLevel (..))
 
 -- ---------------------------------------------------------------------------
@@ -328,15 +328,12 @@ runBatch
 runBatch effects guard mode handoff jobs = do
   let startTime = handoffStart handoff
       run = ambientRun effects handoff
-      -- Rethrown as it came.
-      onForceCancel exc@(JobForceCancelled cancelledIds goneIds) = do
-        finalizeForceCancelled run jobs cancelledIds goneIds
-        throwIO exc
   -- The span covers the claim hooks, the outcome report and the force-cancel
-  -- finalizer.
-  effectSpan effects $ \inherit -> (`catch` onForceCancel) $ do
-    result <-
-      trySync
+  -- finalizer. The mask keeps the handler's result until its report starts.
+  effectSpan effects $ \inherit -> mask $ \restore -> do
+    finished <-
+      try @_ @JobForceCancelled
+        . trySync
         $ guardBatch
           guard
           Batch
@@ -346,11 +343,26 @@ runBatch effects guard mode handoff jobs = do
             , batchStart = startTime
             , batchInherit = inherit
             }
+        $ restore
         $ do
           traverse_ (reportClaimed run) jobs
           mode jobs (callbacks run jobs startTime)
     endTime <- getCurrentTime
-    reportBatchOutcome run jobs startTime endTime result
+    case finished of
+      Right result -> untilUndisturbed run jobs (restore (reportBatchOutcome run jobs startTime endTime result))
+      Left exc@(JobForceCancelled cancelledIds goneIds) -> do
+        untilUndisturbed run jobs (finalizeForceCancelled run jobs cancelledIds goneIds)
+        -- Rethrown as it came.
+        throwIO exc
+
+-- | Run a report that settles the batch, and run it again when the late failure of an async
+-- that the handler linked interrupts it. A second run skips what the first settled.
+untilUndisturbed :: (MonadCatch n) => Run n ctx job kids stored -> NonEmpty job -> n () -> n ()
+untilUndisturbed run jobs settling =
+  tryJust linkedFailure settling >>= either (\failure -> untilUndisturbed run jobs (logLate failure *> settling)) pure
+  where
+    logLate failure =
+      logAt run Warning (toList jobs) ("A linked async failed after the handler ended: " <> displayEx failure)
 
 -- ---------------------------------------------------------------------------
 -- Settling

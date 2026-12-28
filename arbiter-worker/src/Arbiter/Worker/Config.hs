@@ -166,8 +166,8 @@ newtype WorkerConfigException = WorkerConfigException Text
 
 -- | A pool thread or the reaper died with this exception. Every pool it ran with drained
 -- and shut down before it was rethrown. Synchronous even when the cause is asynchronous, such as a
--- 'Control.Exception.StackOverflow' raised in a handler or the failure of an async the
--- handler linked.
+-- 'Control.Exception.StackOverflow' raised in a handler. The failure of an async that a
+-- handler linked fails only its job, if the async ends with the handler.
 newtype WorkerPoolCrashed = WorkerPoolCrashed SomeException
   deriving stock (Show)
   deriving anyclass (Exception)

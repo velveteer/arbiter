@@ -78,6 +78,7 @@ library
   build-depends:
     , aeson                 >=2.2  && <2.4
     , arbiter-core          >=0.1  && <0.2
+    , async                 >=2.2  && <2.3
     , base                  >=4.20 && <5
     , bytestring            >=0.10.12 && <0.13
     , containers            >=0.6  && <0.9
@@ -118,6 +119,7 @@ test-suite arbiter-worker-tests
     , aeson                 >=2.2  && <2.4
     , arbiter-core          >=0.1  && <0.2
     , arbiter-worker
+    , async                 >=2.2  && <2.3
     , base                  >=4.20 && <5
     , containers            >=0.6  && <0.9
     , cron                  >=0.7  && <0.9

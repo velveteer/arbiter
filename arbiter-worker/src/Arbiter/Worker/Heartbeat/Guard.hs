@@ -15,6 +15,7 @@ module Arbiter.Worker.Heartbeat.Guard
   , guardBatch
   , recheck
   , trySync
+  , linkedFailure
   , toDiffTime
   , minRetryPause
   , settleGrace
@@ -24,7 +25,7 @@ module Arbiter.Worker.Heartbeat.Guard
   ) where
 
 import Arbiter.Worker.Heartbeat.Guard.Loop (runHeartbeatGuard, trySync)
-import Arbiter.Worker.Heartbeat.Guard.Signal (guardBatch, recheck)
+import Arbiter.Worker.Heartbeat.Guard.Signal (guardBatch, linkedFailure, recheck)
 import Arbiter.Worker.Heartbeat.Guard.State
   ( Batch (..)
   , GuardConfig (..)

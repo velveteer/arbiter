@@ -31,6 +31,7 @@ import Arbiter.Core.HighLevel (SetVisibilityResult (..))
 import Control.Concurrent.Class.MonadSTM (MonadSTM, STM, TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Control.Monad (when)
 import Control.Monad.Class.MonadFork (MonadThread (..))
+import Control.Monad.Class.MonadThrow (SomeException)
 import Control.Monad.Class.MonadTime.SI (DiffTime, Time, UTCTime)
 import Data.Fixed (Fixed (..))
 import Data.Int (Int64)
@@ -136,8 +137,8 @@ data Status n = Status
   -- ^ The lease lapsed and the batch gets no further extend. The fence writes it.
   , deadlineSent :: !Bool
   -- ^ The deadline signal went out. The fence writes it.
-  , signalledAt :: !(Maybe Time)
-  -- ^ When the last signal went out. Signal writes it.
+  , signalled :: !(Maybe (Time, SomeException))
+  -- ^ The last signal and when it went out. Signal writes it.
   , goneSeen :: !(Set Int64)
   -- ^ Pending jobs the last settled extend found gone. Settle writes it.
   , couriers :: !(Maybe [ThreadId n])

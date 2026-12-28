@@ -10,7 +10,7 @@ module Arbiter.Test.Worker.Lifecycle
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Codec (Col (..), pval)
 import Arbiter.Core.CronSchedule qualified as CS
-import Arbiter.Core.Exceptions (throwCancelBranch, throwCancelTree, throwRetry)
+import Arbiter.Core.Exceptions (JobDeadLetterException (..), throwCancelBranch, throwCancelTree, throwRetry)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
@@ -27,6 +27,7 @@ import Arbiter.Core.Job.Types
   , decodeStored
   , defaultJob
   , defaultObservabilityHooks
+  , lastError
   , payload
   , primaryKey
   , setGroupKey
@@ -71,7 +72,7 @@ import Arbiter.Worker.Pool (runWorkerPool, runWorkerPoolWithCron)
 import Arbiter.Worker.Reaper (runReaperOp)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (AsyncException (StackOverflow), SomeException, finally, throwIO, try)
+import Control.Exception (AsyncException (StackOverflow), SomeException, finally, throwIO, toException, try)
 import Control.Monad (replicateM, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson qualified as Aeson
@@ -578,6 +579,29 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
           timeout 30_000_000 . try @WorkerPoolCrashed . runM env $
             runWorkerPool config {pollInterval = 0.1, gracefulShutdownTimeout = Nothing}
         fmap (either (const True) (const False)) result `shouldBe` Just True
+
+      it "fails only the job whose linked async failed" $ \env -> do
+        finished <- newIORef (0 :: Int)
+        let linking failure = withAsync (throwIO failure) $ \helper -> do
+              Async.link helper
+              threadDelay stuckHandlerMicros
+            crashing = mkSimple "linked-crash"
+            refusing = mkSimple "linked-refusal"
+            handler :: JobRead payload -> m ()
+            handler job
+              | payload job == crashing = liftIO (linking (toException (userError "helper failed")))
+              | payload job == refusing = liftIO (linking (toException (JobDeadLetterException "helper refused")))
+              | otherwise = liftIO (bumpRef finished)
+        void . runM env $
+          HL.insertJobsBatch
+            [setMaxAttempts (Just 1) (defaultJob crashing), defaultJob refusing, defaultJob (mkSimple "linked-bystander")]
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
+        withLinkedAsync (runM env $ runWorkerPool config {pollInterval = 0.1}) $ \_ -> do
+          waitUntil 10_000 $ (== 1) <$> readIORef finished
+          waitUntil 5_000 $ (== 2) . length <$> runM env (Admin.listDLQJobs (type payload) 10 0)
+        dead <- runM env (Admin.listDLQJobs (type payload) 10 0)
+        map (lastError . DLQ.jobSnapshot) dead
+          `shouldMatchList` [Just "user error (helper failed)", Just "helper refused"]
 
       it "throws once the reaper dies, after draining the pools" $ \env -> do
         slowStarted <- newEmptyMVar
@@ -1489,6 +1513,31 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
           -- No DLQ entries from the cancel.
           dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
           dlqJobs `shouldBe` []
+
+      it "hands a sibling's attempt back when a linked async fails during the cancel" $ \env -> do
+        started <- newIORef False
+        reruns <- newIORef []
+        let batchHandler jobs cbs = do
+              first <- liftIO (atomicModifyIORef' started (True,))
+              if first
+                then do
+                  liftIO (writeIORef reruns [(attempts job, lastError job) | job <- toList jobs])
+                  ackAll cbs (toList jobs)
+                else liftIO . withAsync (threadDelay stuckHandlerMicros `finally` throwIO (userError "cleanup failed")) $ \helper ->
+                  Async.link helper >> threadDelay stuckHandlerMicros
+            grouped name = setGroupKey (Just "linked-cancel") (defaultJob (mkSimple name))
+        inserted <-
+          runM env $ mapMaybe insertedJob <$> HL.insertJobsBatch [grouped "linked-cancel-1", grouped "linked-cancel-2"]
+        config :: WorkerConfig m payload <- batchedWorkerConfig 1 10 batchHandler
+        withLinkedAsync
+          (runM env $ runWorkerPool config {pollInterval = 0.1, visibilityTimeout = 2, jobHeartbeatInterval = 0.5})
+          $ \_ -> do
+            waitUntil 5_000 $ readIORef started
+            threadDelay cancelPropagateMicros
+            runM env (Ops.forceCancelJob schema table (jobKey (head inserted))) `shouldReturn` 1
+            waitUntil 10_000 $ not . null <$> readIORef reruns
+        readIORef reruns `shouldReturn` [(1, Nothing)]
+        runM env (Admin.listDLQJobs (type payload) 10 0) `shouldReturn` []
 
       it "interrupts a running handler in poll-only mode via the flag" $ \env -> do
         let pollEnv = pollOnly env
