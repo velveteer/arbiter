@@ -6,7 +6,6 @@
 -- | The database primitives every backend implements.
 module Arbiter.Core.MonadArbiter
   ( MonadArbiter (..)
-  , JobHandler
   , HasRegistry
   , getSchema
   , ResultOf
@@ -52,7 +51,6 @@ import Arbiter.Core.Codec
   , runCodec
   )
 import Arbiter.Core.Job.Schema (SchemaName)
-import Arbiter.Core.Job.Types (JobRead)
 import Arbiter.Core.Job.Types.Internal (Stored (..), storedBytes)
 import Arbiter.Core.Listen (Listener)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistrySchema, ResultFor, registrySchema)
@@ -78,10 +76,6 @@ class (KnownSymbol (RegistrySchema (RegistryOf m)), MonadUnliftIO m) => MonadArb
             ':<>: 'Text " = YourRegistry"
         )
 
-  -- | Backend-specific handler shape (for example @Connection -> job -> m result@).
-  -- 'JobHandler' instantiates it at one queue's job and result types.
-  type Handler m job result :: Type
-
   -- | Run a query and decode the result rows. The text, its parameters, and the
   -- decoder travel together in the 'Query'.
   executeQuery :: Query a -> m [a]
@@ -106,21 +100,12 @@ class (KnownSymbol (RegistrySchema (RegistryOf m)), MonadUnliftIO m) => MonadArb
   -- connection.
   withHeldConnection :: m a -> m a
 
-  -- | Run a job handler in the backend's handler shape.
-  runHandlerWithConnection
-    :: JobHandler m payload (ResultOf m payload)
-    -> JobRead payload
-    -> m (ResultOf m payload)
-
   -- | The env's shared LISTEN\/NOTIFY listener, or 'Nothing' for poll-only.
   getListener :: m (Maybe Listener)
 
 -- | The schema name for this monad's arbiter tables.
 getSchema :: forall m. (MonadArbiter m) => m SchemaName
 getSchema = pure (registrySchema (RegistryOf m))
-
--- | A handler for @payload@'s queue. @result@ is what its registry entry declares.
-type JobHandler m (payload :: Type) result = Handler m (JobRead payload) result
 
 -- | 'MonadArbiter' with the registry named, for signatures that mention it.
 type HasRegistry m (registry :: JobPayloadRegistry) =

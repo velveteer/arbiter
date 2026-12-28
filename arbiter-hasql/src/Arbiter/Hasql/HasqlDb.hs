@@ -97,7 +97,6 @@ import Arbiter.Hasql.MonadArbiter
   ( hasqlExecuteQuery
   , hasqlExecuteQueryPrepared
   , hasqlExecuteStatement
-  , hasqlRunHandlerWithConnection
   , hasqlWithDbTransaction
   , hasqlWithHeldConnection
   )
@@ -142,13 +141,11 @@ instance MonadTrans (HasqlDb registry) where
 
 instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m) => MonadArbiter (HasqlDb registry m) where
   type RegistryOf (HasqlDb registry m) = registry
-  type Handler (HasqlDb registry m) job result = Hasql.Connection -> job -> HasqlDb registry m result
   executeQuery = hasqlExecuteQuery
   executeQueryPrepared query = asks (preparedStatements . driverConfig) >>= (`hasqlExecuteQueryPrepared` query)
   executeStatement = hasqlExecuteStatement
   withDbTransaction = hasqlWithDbTransaction
   withHeldConnection = hasqlWithHeldConnection
-  runHandlerWithConnection = hasqlRunHandlerWithConnection
   getListener = asks listener
 
 -- | Close the idle connections in the env's pool. Connections in use stay open and go

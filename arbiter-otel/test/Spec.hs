@@ -17,7 +17,8 @@ import Arbiter.Core.Job.Id (DLQId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
 import Arbiter.Core.Job.Kind (constructorKinds)
 import Arbiter.Core.Job.Types
-  ( ObservabilityHooks (..)
+  ( JobRead
+  , ObservabilityHooks (..)
   , TraceContext (..)
   , defaultJob
   , defaultObservabilityHooks
@@ -27,7 +28,6 @@ import Arbiter.Core.Job.Types
   , setTraceContext
   , traceContext
   )
-import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Core.QueuePayload (QueuePayload (..))
@@ -161,8 +161,8 @@ queue :: Text
 queue = "greetings"
 
 -- | A handler that does nothing.
-noopHandler :: JobHandler (SimpleDb Reg IO) Greeting ()
-noopHandler _conn _job = pure ()
+noopHandler :: JobRead Greeting -> SimpleDb Reg IO ()
+noopHandler _job = pure ()
 
 -- | A known-good W3C header.
 sampleTraceparent :: ByteString

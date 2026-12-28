@@ -7,10 +7,10 @@ description:
 
   Provides @HasqlDb@, a @MonadArbiter@ monad over a hasql connection pool, with
   savepoint-based nested transactions and prepared statements for the hot path
-  (on by default). Single-job handlers receive the connection of the worker
+  (on by default). @withConn@ gives a handler the connection of the
   transaction that acks the job. @inTransaction@ runs Arbiter operations in a
   transaction the application already opened. The query, statement,
-  transaction, and handler primitives in "Arbiter.Hasql.MonadArbiter" are for
+  transaction, and connection primitives in "Arbiter.Hasql.MonadArbiter" are for
   applications that write their own instance.
 
 license:         MIT

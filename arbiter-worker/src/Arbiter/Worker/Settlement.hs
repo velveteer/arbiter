@@ -126,7 +126,8 @@ poolEffects config statements consumeSpan = do
             hook job "onJobFailedAndMovedToDLQ" $
               Job.onJobFailedAndMovedToDLQ hooks job Event.DeadLetterEvent {Event.deadLetterError = errorMsg}
       Cancelled job reason -> fireCancelled config job reason
-      Unavailable job reason -> hook job "onJobUnavailable" $ Job.onJobUnavailable hooks job Event.UnavailableEvent {Event.unavailableReason = reason}
+      Unavailable job reason ->
+        hook job "onJobUnavailable" $ Job.onJobUnavailable hooks job Event.UnavailableEvent {Event.unavailableReason = reason}
 
 -- | How a pool runs a batch.
 type PoolMode m payload = Mode IO (UnliftIO m) (Job.JobRead payload) (NonEmpty (Job.JobWrite payload)) Value
@@ -143,16 +144,10 @@ poolMode
 poolMode config statements = do
   UnliftIO run <- askUnliftIO
   pure $ case handlerMode config of
-    SingleJobMode handler ->
-      SingleMode $ \job ->
-        run $ withDbTransaction $ do
-          handlerResult <- runHandlerWithConnection handler job
-          ackOrGone statements job
-          storeJobResult job handlerResult
     OutcomeMode handler ->
-      BatchedMode $ \(job :| _) callbacks -> run (handler job >>= settleOutcome statements callbacks job)
+      \(job :| _) callbacks -> run (handler job >>= settleOutcome statements callbacks job)
     BatchedJobsMode _ handler ->
-      BatchedMode $ \jobs callbacks -> run (handler jobs (batchCallbacks callbacks))
+      \jobs callbacks -> run (handler jobs (batchCallbacks callbacks))
 
 -- | Settle a job as its handler's outcome says.
 settleOutcome

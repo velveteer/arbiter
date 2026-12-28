@@ -14,8 +14,7 @@ module Test.Arbiter.Simple.Worker
   ) where
 
 import Arbiter.Core.HighLevel qualified as HL
-import Arbiter.Core.Job.Types (attempts, defaultJob, setGroupKey)
-import Arbiter.Core.MonadArbiter (JobHandler)
+import Arbiter.Core.Job.Types (JobRead, attempts, defaultJob, setGroupKey)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueWithResult, RegistrySchema, registrySchema)
 import Arbiter.Test.Fixtures (QueueAPayload (..), QueueBPayload (..), WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil, withLinkedAsync)
@@ -82,7 +81,6 @@ simpleBackend connStr pool env =
     , pollOnly = disableListener
     , mkFreshEnv = emptied >> createSimpleEnv registry connStr
     , destroyEnv = destroySimpleEnv
-    , mkHandler = TestKit.plainHandler
     , runCommand = TestKit.statementCommand
     , runM = runSimpleDb
     }
@@ -129,8 +127,8 @@ poolWaitSpec connStr =
       pool <- createPoolOf 1 connStr
       env <- disableListener <$> createSimpleEnvWithPool ListenTestRegistry pool
       ran <- newIORef []
-      let handler :: JobHandler (SimpleDb ListenTestRegistry IO) WorkerTestPayload ()
-          handler _conn job = liftIO $ modifyIORef' ran (attempts job :)
+      let handler :: JobRead WorkerTestPayload -> SimpleDb ListenTestRegistry IO ()
+          handler job = liftIO $ modifyIORef' ran (attempts job :)
       config <- transactionalWorkerConfig 1 handler
       let workerConfig = config {pollInterval = 0.1, visibilityTimeout = 1, jobHeartbeatInterval = 0.5}
       insertEnv <- createSimpleEnv ListenTestRegistry connStr
@@ -152,8 +150,8 @@ dedicatedListenerSpec connStr =
       pool <- createPoolOf 1 connStr
       env <- useDedicatedListener connStr =<< createSimpleEnvWithPool ListenTestRegistry pool
       ref <- newIORef (0 :: Int)
-      let handler :: JobHandler (SimpleDb ListenTestRegistry IO) WorkerTestPayload ()
-          handler _conn _job = liftIO $ bumpRef ref
+      let handler :: JobRead WorkerTestPayload -> SimpleDb ListenTestRegistry IO ()
+          handler _job = liftIO $ bumpRef ref
       config <- transactionalWorkerConfig 1 handler
       let workerConfig = config {workerCount = 1, pollInterval = 300}
       withLinkedAsync (runSimpleDb env $ runWorkerPool workerConfig) $ \_ -> do
@@ -186,7 +184,7 @@ mqTableB = "mq_listen_b"
 multiQueueSpec :: ByteString -> Spec
 multiQueueSpec connStr =
   beforeAll (setupOnce connStr mqSchema mqTableA True >> addQueueTable connStr mqSchema mqTableB True) $
-    TestKit.multiQueueListenerSpec backend mqTableB QueueBPayload TestKit.plainHandler
+    TestKit.multiQueueListenerSpec backend mqTableB QueueBPayload
   where
     backend =
       TestKit.TestBackend
@@ -199,7 +197,6 @@ multiQueueSpec connStr =
         , pollOnly = disableListener
         , mkFreshEnv = freshEnv
         , destroyEnv = destroySimpleEnv
-        , mkHandler = TestKit.plainHandler
         , runCommand = TestKit.statementCommand
         , runM = runSimpleDb
         }

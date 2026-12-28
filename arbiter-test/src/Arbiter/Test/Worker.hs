@@ -16,7 +16,6 @@ module Arbiter.Test.Worker
   , connectionRecoverySpec
   , lifecycleSpec
   , TestBackend (..)
-  , plainHandler
   , statementCommand
   ) where
 
@@ -82,8 +81,7 @@ import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.JobTree qualified as JT
 import Arbiter.Core.Listen qualified as Listen
 import Arbiter.Core.MonadArbiter
-  ( JobHandler
-  , MonadArbiter
+  ( MonadArbiter
   , RegistryOf
   , ResultOf
   , executeStatement
@@ -216,10 +214,6 @@ reconnectMicros = 3_000_000
 strayWakeMicros :: Int
 strayWakeMicros = 500_000
 
--- | A backend handler that ignores the connection argument.
-plainHandler :: (job -> m r) -> conn -> job -> m r
-plainHandler handler _conn job = handler job
-
 -- | Run a command through 'executeStatement' and discard its row count.
 statementCommand :: (MonadArbiter m) => Text -> m ()
 statementCommand = void . executeStatement . raw
@@ -235,7 +229,7 @@ workerSpec
      )
   => TestBackend payload m env
   -> Spec
-workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mkEnv $ do
+workerSpec TestBackend {mkSimple, mkFailing, mkEnv, runM} = before mkEnv $ do
   describe "Worker Pool" $ do
     it "processes jobs successfully" $ \env -> do
       completedRef <- newIORef []
@@ -474,7 +468,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
 
     it "archives the row but stores no result for a Nothing result" $ \env -> do
       cfg :: WorkerConfig m payload <-
-        transactionalWorkerConfig 1 (mkHandler (\_job -> pure (Nothing :: Maybe [Text])))
+        transactionalWorkerConfig 1 (\_job -> pure (Nothing :: Maybe [Text]))
       void $ runM env $ HL.insertJob (setArchiveFor (Just dayRetention) $ defaultJob (mkSimple "null-result"))
 
       withAsync (runM env $ runWorkerPool cfg {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
@@ -484,7 +478,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
 
     it "stores the wrapped value for a Just result" $ \env -> do
       cfg :: WorkerConfig m payload <-
-        transactionalWorkerConfig 1 (mkHandler (\_job -> pure (Just ["kept"] :: Maybe [Text])))
+        transactionalWorkerConfig 1 (\_job -> pure (Just ["kept"] :: Maybe [Text]))
       void $ runM env $ HL.insertJob (setArchiveFor (Just dayRetention) $ defaultJob (mkSimple "just-result"))
 
       withAsync (runM env $ runWorkerPool cfg {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
@@ -497,7 +491,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       cfg :: WorkerConfig m payload <-
         transactionalWorkerConfig
           1
-          (mkHandler (\_job -> liftIO (writeIORef doneRef True) >> pure (Just ["unkept"] :: Maybe [Text])))
+          (\_job -> liftIO (writeIORef doneRef True) >> pure (Just ["unkept"] :: Maybe [Text]))
       void $ runM env $ HL.insertJob (defaultJob (mkSimple "no-arch-result"))
 
       withAsync (runM env $ runWorkerPool cfg {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
@@ -508,7 +502,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
 
     it "stores a child's result in the tree and leaves its archive row bare" $ \env -> do
       cfg :: WorkerConfig m payload <-
-        transactionalWorkerConfig 1 (mkHandler (\_job -> pure (Just ["child-result"] :: Maybe [Text])))
+        transactionalWorkerConfig 1 (\_job -> pure (Just ["child-result"] :: Maybe [Text]))
       let child = setArchiveFor (Just dayRetention) $ defaultJob (mkSimple "arch-child")
       void $ runM env $ HL.insertJobTree $ defaultJob (mkSimple "arch-root") <~~ (child :| [])
 
@@ -540,7 +534,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
 
     it "preserves a child's parent linkage on its archived row" $ \env -> do
       cfg :: WorkerConfig m payload <-
-        transactionalWorkerConfig 1 (mkHandler (\_job -> pure (Just ["ok"] :: Maybe [Text])))
+        transactionalWorkerConfig 1 (\_job -> pure (Just ["ok"] :: Maybe [Text]))
       let child = setArchiveFor (Just dayRetention) $ defaultJob (mkSimple "pl-child")
           root = setArchiveFor (Just dayRetention) $ defaultJob (mkSimple "pl-root")
       void $ runM env $ HL.insertJobTree $ root <~~ (child :| [])
@@ -2448,7 +2442,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       traverse_ (\treePayload -> map (storedPayload . DLQ.jobSnapshot) dlqJobs `shouldNotContain` [treePayload]) allPayloads
   where
     mkConfig :: (JobRead payload -> m ()) -> IO (WorkerConfig m payload)
-    mkConfig action = transactionalWorkerConfig 10 (mkHandler (\job -> action job >> pure (Nothing :: Maybe [Text])))
+    mkConfig action = transactionalWorkerConfig 10 (\job -> action job >> pure (Nothing :: Maybe [Text]))
     archived :: env -> IO [Archive.ArchiveJob payload]
     archived env = runM env (Admin.listArchiveJobs (type payload) 100 0)
     archivedNamed :: env -> Text -> IO (Maybe (Archive.ArchiveJob payload))
@@ -2473,12 +2467,12 @@ listenerSpec
      )
   => TestBackend payload m env
   -> Spec
-listenerSpec TestBackend {schema, connStr, mkSimple, mkEnv, pollOnly, mkHandler, runM} =
+listenerSpec TestBackend {schema, connStr, mkSimple, mkEnv, pollOnly, runM} =
   describe "listener" $ do
     before mkEnv $ do
       it "wakes the dispatcher on NOTIFY under a high poll interval" $ \env -> do
         ref <- newIORef (0 :: Int)
-        config :: WorkerConfig m payload <- runM env $ transactionalWorkerConfig 1 (mkHandler (bumping ref))
+        config :: WorkerConfig m payload <- runM env $ transactionalWorkerConfig 1 (bumping ref)
         let workerConfig = config {workerCount = 1, pollInterval = 300}
         withAsync (runM env $ runWorkerPool workerConfig) $ \_ -> do
           threadDelay listenerStartMicros
@@ -2488,7 +2482,7 @@ listenerSpec TestBackend {schema, connStr, mkSimple, mkEnv, pollOnly, mkHandler,
 
       it "re-subscribes after a reconnect under a high poll interval" $ \env -> do
         ref <- newIORef (0 :: Int)
-        config :: WorkerConfig m payload <- runM env $ transactionalWorkerConfig 1 (mkHandler (bumping ref))
+        config :: WorkerConfig m payload <- runM env $ transactionalWorkerConfig 1 (bumping ref)
         let workerConfig = config {workerCount = 1, pollInterval = 300}
         withAsync (runM env $ runWorkerPool workerConfig) $ \_ -> do
           threadDelay listenerStartMicros
@@ -2547,7 +2541,7 @@ listenerSpec TestBackend {schema, connStr, mkSimple, mkEnv, pollOnly, mkHandler,
     before (pollOnly <$> mkEnv) $
       it "processes jobs poll-only when the listener is disabled" $ \env -> do
         ref <- newIORef (0 :: Int)
-        config :: WorkerConfig m payload <- runM env $ transactionalWorkerConfig 1 (mkHandler (bumping ref))
+        config :: WorkerConfig m payload <- runM env $ transactionalWorkerConfig 1 (bumping ref)
         let workerConfig = config {workerCount = 1, pollInterval = 0.2}
         withAsync (runM env $ runWorkerPool workerConfig) $ \_ -> do
           runM env $ void $ HL.insertJob $ setGroupKey (Just "g1") $ defaultJob (mkSimple "poll")
@@ -2588,19 +2582,17 @@ multiQueueListenerSpec
   -- ^ Queue B table name, also its LISTEN channel prefix.
   -> (Text -> payloadB)
   -- ^ Construct a queue B payload.
-  -> ((JobRead payloadB -> m ()) -> JobHandler m payloadB ())
-  -- ^ Adapt a queue B job action into the backend's handler shape.
   -> Spec
-multiQueueListenerSpec TestBackend {table = tableA, connStr, mkSimple = mkPayloadA, mkFreshEnv, destroyEnv, mkHandler, runM} tableB mkPayloadB mkHandlerB =
+multiQueueListenerSpec TestBackend {table = tableA, connStr, mkSimple = mkPayloadA, mkFreshEnv, destroyEnv, runM} tableB mkPayloadB =
   around (bracket mkFreshEnv destroyEnv) $
     describe "multi-queue listener" $ do
       it "wakes each pool only for its own queue's jobs under a high poll interval" $ \env -> do
         refA <- newIORef (0 :: Int)
         refB <- newIORef (0 :: Int)
         cfgA :: WorkerConfig m payloadA <-
-          runM env $ transactionalWorkerConfig 1 (mkHandler (bumping refA :: JobRead payloadA -> m ()))
+          runM env $ transactionalWorkerConfig 1 (bumping refA :: JobRead payloadA -> m ())
         cfgB :: WorkerConfig m payloadB <-
-          runM env $ transactionalWorkerConfig 1 (mkHandlerB (bumping refB :: JobRead payloadB -> m ()))
+          runM env $ transactionalWorkerConfig 1 (bumping refB :: JobRead payloadB -> m ())
         let poolA = cfgA {workerCount = 1, pollInterval = 300}
             poolB = cfgB {workerCount = 1, pollInterval = 300}
         withAsync (runM env $ runWorkerPool poolA) $ \_ ->

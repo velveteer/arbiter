@@ -69,7 +69,6 @@ import UnliftIO (MonadUnliftIO)
 import Arbiter.Simple.MonadArbiter
   ( simpleExecuteQuery
   , simpleExecuteStatement
-  , simpleRunHandlerWithConnection
   , simpleWithDbTransaction
   , simpleWithHeldConnection
   )
@@ -103,12 +102,10 @@ instance MonadTrans (SimpleDb registry) where
 
 instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m) => MonadArbiter (SimpleDb registry m) where
   type RegistryOf (SimpleDb registry m) = registry
-  type Handler (SimpleDb registry m) job result = Connection -> job -> SimpleDb registry m result
   executeQuery = simpleExecuteQuery
   executeStatement = simpleExecuteStatement
   withDbTransaction = simpleWithDbTransaction
   withHeldConnection = simpleWithHeldConnection
-  runHandlerWithConnection = simpleRunHandlerWithConnection
   getListener = asks listener
 
 -- | Close the idle connections in the env's pool. Connections in use stay open and go

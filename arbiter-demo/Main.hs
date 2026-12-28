@@ -346,7 +346,7 @@ simpleWorker
   -> IO (Worker.WorkerConfig DemoM payload)
 simpleWorker tuning = do
   cfg <-
-    Worker.transactionalWorkerConfig (tuneWorkers tuning) (\_conn _job -> liftIO $ simulateWork (tuneMeanWork tuning))
+    Worker.transactionalWorkerConfig (tuneWorkers tuning) (\_job -> liftIO $ simulateWork (tuneMeanWork tuning))
   pure (polling (tunePoll tuning) cfg)
 
 -- | Poll at @interval@ seconds with no liveness file.
@@ -377,7 +377,7 @@ mkPipelineWorker = do
   cfg <- Worker.transactionalWorkerConfig (tuneWorkers pipelineTuning) handler
   pure (polling (tunePoll pipelineTuning) cfg)
   where
-    handler _conn job = case Arb.payload job of
+    handler job = case Arb.payload job of
       ProcessChunk chunkName -> do
         liftIO $ simulateWork (tuneMeanWork pipelineTuning)
         pure (chunkFindings chunkName)

@@ -630,13 +630,17 @@ act rows recorder guard move = case move of
     recorder (Acted move)
     for_ swept $ \job -> recorder (Landed job Swept)
 
--- | Single mode is the pool's transaction: the handler, then the ack.
+-- | Commit the first job with a transaction that runs the handler, then the ack.
+commitFirst :: (Job -> IOSim s ()) -> Mode (IOSim s) () Job () ()
+commitFirst transaction (job :| _) callbacks = callbackCommit callbacks () job (transaction job)
+
+-- | Single mode commits its job's transaction. Otherwise the handler runs the plan's steps.
 modeFor :: Rows s -> Recorder s Event -> NonEmpty Job -> Plan -> Mode (IOSim s) () Job () ()
 modeFor rows recorder jobs plan = case planSingle plan of
-  Just single -> SingleMode $ \job -> case single of
+  Just single -> commitFirst $ \job -> case single of
     Right runFor -> threadDelay runFor >> ackOrGone rows recorder job
     Left thrown -> throwIO (thrownException jobs thrown)
-  Nothing -> BatchedMode $ \batch callbacks -> for_ (planSteps plan) $ \step -> case step of
+  Nothing -> \batch callbacks -> for_ (planSteps plan) $ \step -> case step of
     AckOne index -> callbackAck callbacks () (pick batch index) Nothing
     AckMany indexes -> callbackAckAll callbacks () [(pick batch index, Nothing) | index <- indexes]
     FailOne kind index -> callbackFail callbacks () ("failed", kind) (pick batch index)
@@ -948,7 +952,7 @@ expiredOnArrivalScenario = do
   threadDelay leaseTimeout
   guard <- startGuard (guardConfigFor rows recorder script Nothing)
   let batch = Job 1 1 1 :| [Job 2 1 1]
-  worker (modelEffects rows recorder) guard (SingleMode (ackOrGone rows recorder)) claimedAt batch recorder
+  worker (modelEffects rows recorder) guard (commitFirst (ackOrGone rows recorder)) claimedAt batch recorder
   events
 
 -- | The claim hook runs before user processing but already owns a database lease.
@@ -966,5 +970,5 @@ claimHookScenario deadline reply hookDelay = do
               Claimed _ _ -> threadDelay hookDelay
               _ -> effectReport base ctx report
           }
-  worker effects guard (SingleMode (ackOrGone rows recorder)) (Time 0) (Job 1 1 1 :| []) recorder
+  worker effects guard (commitFirst (ackOrGone rows recorder)) (Time 0) (Job 1 1 1 :| []) recorder
   events

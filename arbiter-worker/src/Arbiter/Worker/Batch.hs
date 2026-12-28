@@ -14,7 +14,7 @@ module Arbiter.Worker.Batch
   , FailureKind (..)
   , FailureOutcome (..)
   , cancelsTree
-  , Mode (..)
+  , Mode
   , Callbacks (..)
 
     -- * Running a batch
@@ -141,12 +141,9 @@ data Effects n ctx job kids stored = Effects
   -- ^ The pool log, with the jobs in context.
   }
 
--- | How the pool runs a batch's handler.
-data Mode n ctx job kids stored
-  = -- | One transaction that runs the handler, acks the job and stores its result.
-    SingleMode (job -> n ())
-  | -- | The handler settles each job through the callbacks, in its context at the call.
-    BatchedMode (NonEmpty job -> Callbacks n ctx job kids stored -> n ())
+-- | How the pool runs a batch's handler. It settles each job through the callbacks, in its
+-- context at the call.
+type Mode n ctx job kids stored = NonEmpty job -> Callbacks n ctx job kids stored -> n ()
 
 -- | The settle operations a batch handler drives its jobs through.
 data Callbacks n ctx job kids stored = Callbacks
@@ -316,7 +313,6 @@ runBatch
 runBatch effects guard mode handoff jobs = do
   let startTime = handoffStart handoff
       run = ambientRun effects handoff
-      (firstJob :| _) = jobs
       -- Rethrown as it came.
       onForceCancel exc@(JobForceCancelled cancelledIds goneIds) = do
         finalizeForceCancelled run jobs cancelledIds goneIds
@@ -337,9 +333,7 @@ runBatch effects guard mode handoff jobs = do
             }
         $ do
           traverse_ (reportClaimed run) jobs
-          case mode of
-            SingleMode transaction -> settleTransaction run startTime firstJob (transaction firstJob)
-            BatchedMode handler -> handler jobs (callbacks run jobs startTime)
+          mode jobs (callbacks run jobs startTime)
     endTime <- getCurrentTime
     reportBatchOutcome run jobs startTime endTime result
 

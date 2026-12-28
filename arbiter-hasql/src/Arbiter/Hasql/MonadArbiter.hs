@@ -2,31 +2,25 @@
 
 -- | hasql primitives for writing a custom 'Arbiter.Core.MonadArbiter.MonadArbiter' instance.
 --
--- Handlers receive a @Hasql.Connection.Connection@ for running typed hasql
--- queries inside the worker transaction:
+-- A handler runs its own typed queries on the current transaction's connection with
+-- 'Arbiter.Hasql.HasqlDb.withConn':
 --
 -- @
 -- import Arbiter.Core qualified as Arb
 -- import Arbiter.Hasql qualified as ArbH
--- import Hasql.Connection qualified as Hasql
 --
 -- instance Arb.MonadArbiter MyApp where
 --   type RegistryOf MyApp = MyRegistry
---   type Handler MyApp job result = Hasql.Connection -> job -> MyApp result
 --   executeQuery             = ArbH.hasqlExecuteQuery
 --   executeQueryPrepared     = ArbH.hasqlExecuteQueryPrepared True
 --   executeStatement         = ArbH.hasqlExecuteStatement
 --   withDbTransaction        = ArbH.hasqlWithDbTransaction
 --   withHeldConnection       = ArbH.hasqlWithHeldConnection
---   runHandlerWithConnection = ArbH.hasqlRunHandlerWithConnection
 --   getListener              = asks appListener
 -- @
 --
 -- The primitives also need a @HasPoolState Hasql.Connection MyApp@ instance. See
 -- 'Arbiter.Hasql.HasqlDb.HasPoolState'.
---
--- Write a handler's own signature as @JobHandler MyApp MyPayload MyResult@, which is
--- 'Arbiter.Core.MonadArbiter.Handler' at that queue's job and declared result types.
 module Arbiter.Hasql.MonadArbiter
   ( -- * MonadArbiter implementation
     hasqlExecuteQuery
@@ -34,7 +28,6 @@ module Arbiter.Hasql.MonadArbiter
   , hasqlExecuteStatement
   , hasqlWithDbTransaction
   , hasqlWithHeldConnection
-  , hasqlRunHandlerWithConnection
   ) where
 
 import Arbiter.Core.Backend (HasPoolState, pinConnection, withConn, withSavepointTransaction)
@@ -108,13 +101,3 @@ beginCommitOrRollback conn action = mask $ \restore -> do
 -- | Run an action on one connection, with no transaction of its own.
 hasqlWithHeldConnection :: (HasPoolState Hasql.Connection m, MonadUnliftIO m) => m a -> m a
 hasqlWithHeldConnection = pinConnection
-
--- | Run a handler on the pinned connection, or on a borrowed pool connection when none
--- is pinned.
-hasqlRunHandlerWithConnection
-  :: (HasPoolState Hasql.Connection m, MonadUnliftIO m)
-  => (Hasql.Connection -> job -> m result)
-  -> job
-  -> m result
-hasqlRunHandlerWithConnection handler job =
-  withConn $ \conn -> handler conn job

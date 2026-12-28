@@ -14,8 +14,9 @@ module Test.Arbiter.Hasql.Worker
   ) where
 
 import Arbiter.Core.Exceptions (InternalException (..))
+import Arbiter.Core.Job.Types (JobRead)
 import Arbiter.Core.Listen (withChannels)
-import Arbiter.Core.MonadArbiter (JobHandler, getListener, withDbTransaction)
+import Arbiter.Core.MonadArbiter (getListener, withDbTransaction)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueWithResult, RegistrySchema, registrySchema)
 import Arbiter.Test.Fixtures (QueueAPayload (..), QueueBPayload (..), WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil)
@@ -118,8 +119,8 @@ dedicatedListenerSpec connStr =
       env <-
         useDedicatedListener (testConnect blackHoleConnStr)
           =<< createHasqlEnvWithPool HasqlListenRegistry pool
-      let handler :: JobHandler (HasqlDb HasqlListenRegistry IO) WorkerTestPayload ()
-          handler _conn _job = pure ()
+      let handler :: JobRead WorkerTestPayload -> HasqlDb HasqlListenRegistry IO ()
+          handler _job = pure ()
       config <- transactionalWorkerConfig 1 handler
       worker <- async (runHasqlDb env (runWorkerPool config))
       threadDelay workerStartMicros
@@ -175,7 +176,7 @@ type HasqlMultiQRegistry =
 multiQueueSpec :: ByteString -> Spec
 multiQueueSpec connStr =
   beforeAll (setupOnce connStr mqSchema mqTableA True >> addQueueTable connStr mqSchema mqTableB True) $
-    TestKit.multiQueueListenerSpec backend mqTableB QueueBPayload TestKit.plainHandler
+    TestKit.multiQueueListenerSpec backend mqTableB QueueBPayload
   where
     backend =
       TestKit.TestBackend
@@ -188,7 +189,6 @@ multiQueueSpec connStr =
         , pollOnly = disableListener
         , mkFreshEnv = freshEnv
         , destroyEnv = destroyHasqlEnv
-        , mkHandler = TestKit.plainHandler
         , runCommand = runHasqlCommand
         , runM = runHasqlDb
         }
@@ -232,7 +232,6 @@ hasqlBackend connStr env =
     , pollOnly = disableListener
     , mkFreshEnv = cleanupOnce connStr schema schema >> createHasqlEnv registry (testConnect connStr)
     , destroyEnv = destroyHasqlEnv
-    , mkHandler = TestKit.plainHandler
     , runCommand = runHasqlCommand
     , runM = runHasqlDb
     }

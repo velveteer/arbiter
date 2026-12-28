@@ -45,7 +45,7 @@ connectionRecoverySpec
      )
   => TestBackend payload m env
   -> Spec
-connectionRecoverySpec TestBackend {schema, connStr, mkSimple, mkFreshEnv, destroyEnv, mkHandler, runM} =
+connectionRecoverySpec TestBackend {schema, connStr, mkSimple, mkFreshEnv, destroyEnv, runM} =
   around (bracket ((,) <$> mkFreshEnv <*> mkFreshEnv) (\(env, spare) -> destroyEnv env >> destroyEnv spare)) $
     describe "Connection Recovery" $ do
       it "processes jobs inserted before and after a connection kill" $ \(env, spare) -> do
@@ -63,7 +63,7 @@ connectionRecoverySpec TestBackend {schema, connStr, mkSimple, mkFreshEnv, destr
           )
           [1 :: Int .. 3]
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 handler
         let workerConfig =
               config
                 { workerCount = 1
@@ -111,7 +111,7 @@ connectionRecoverySpec TestBackend {schema, connStr, mkSimple, mkFreshEnv, destr
           $ setGroupKey (Just "g1")
           $ defaultJob (mkSimple "slow")
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 handler
         let workerConfig =
               config
                 { workerCount = 1

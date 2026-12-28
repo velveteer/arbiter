@@ -348,7 +348,7 @@ spec connStr =
   where
     spawningModes :: [(String, TaskDb (WorkerConfig TaskDb Task))]
     spawningModes =
-      [ ("spawnChildren", transactionalWorkerConfig 1 (\_conn job -> "" <$ for_ (childOf job) (HL.spawnChildren job)))
+      [ ("spawnChildren", transactionalWorkerConfig 1 (\job -> "" <$ for_ (childOf job) (HL.spawnChildren job)))
       ,
         ( "the spawn callback"
         , batchedWorkerConfig 1 1 (\jobs cbs -> for_ jobs (\job -> maybe (ack cbs job) (spawn cbs job) (childOf job)))
@@ -361,7 +361,7 @@ spec connStr =
     settlingModes =
       [ ("Done", \result -> workerConfig 1 (pure . Done . result))
       , ("Commit", \result -> workerConfig 1 (pure . Commit . pure . result))
-      , ("a transactional handler", \result -> transactionalWorkerConfig 1 (\_conn -> pure . result))
+      , ("a transactional handler", \result -> transactionalWorkerConfig 1 (pure . result))
       ,
         ( "ackWith"
         , \result -> batchedWorkerConfig 1 1 (\jobs callbacks -> for_ jobs (\job -> ackWith callbacks job (result job)))

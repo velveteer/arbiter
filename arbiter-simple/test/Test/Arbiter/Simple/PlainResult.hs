@@ -21,7 +21,6 @@ import Arbiter.Core.Job.Types
   )
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.JobTree qualified as JT
-import Arbiter.Core.MonadArbiter (JobHandler)
 import Arbiter.Core.QueuePayload (QueuePayload)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueWithResult, registrySchema)
 import Arbiter.Test.Poll (waitUntil, withLinkedAsync)
@@ -132,8 +131,8 @@ spec connStr =
       it "stores a non-Maybe result on the archive row" $ do
         cleanup connStr
         withEnv $ \env -> do
-          let handler :: JobHandler (SimpleDb PlainRegistry IO) PlainResultPayload [Text]
-              handler _conn _job = pure ["alpha", "beta"]
+          let handler :: JobRead PlainResultPayload -> SimpleDb PlainRegistry IO [Text]
+              handler _job = pure ["alpha", "beta"]
           cfg <- transactionalWorkerConfig 1 handler
           void
             $ runSimpleDb env

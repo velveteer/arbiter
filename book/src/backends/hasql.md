@@ -22,8 +22,8 @@ _ <- ArbH.inTransaction AppRegistry conn $
   Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 _ <- Hasql.use conn (Session.script "COMMIT")
 
--- Your own sessions inside Worker.Commit. orThrowHasql rolls back on a Left, with no
--- parameter values in the error text.
+-- Your own sessions inside Worker.Commit or a transactional handler. orThrowHasql rolls
+-- back on a Left, with no parameter values in the error text.
 ArbH.withConn $ \conn ->
   liftIO $ Hasql.use conn (insertOrder orderId) >>= ArbH.orThrowHasql
 

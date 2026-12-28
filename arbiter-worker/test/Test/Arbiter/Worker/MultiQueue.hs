@@ -84,14 +84,12 @@ data PacedWorkers = PacedWorkers
 
 instance MonadArbiter FailingDb where
   type RegistryOf FailingDb = FailingRegistry
-  type Handler FailingDb job result = job -> FailingDb result
 
   executeQuery _ = throwIO PoolFailure
   executeQueryPrepared _ = throwIO PoolFailure
   executeStatement _ = throwIO PoolFailure
   withDbTransaction = id
   withHeldConnection = id
-  runHandlerWithConnection handler job = handler job
   getListener = throwIO PoolFailure
 
 -- | A database with no jobs. Its pools run until stopped.
@@ -100,14 +98,12 @@ newtype IdleDb a = IdleDb {runIdleDb :: IO a}
 
 instance MonadArbiter IdleDb where
   type RegistryOf IdleDb = FailingRegistry
-  type Handler IdleDb job result = job -> IdleDb result
 
   executeQuery _ = pure []
   executeQueryPrepared _ = pure []
   executeStatement _ = pure 0
   withDbTransaction = id
   withHeldConnection = id
-  runHandlerWithConnection handler job = handler job
   getListener = pure Nothing
 
 -- | Run with @ARBITER_ENABLED_QUEUES@ set to the value.

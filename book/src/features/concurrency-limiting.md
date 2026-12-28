@@ -47,8 +47,8 @@ data VendorJob = RefreshSeats
 instance QueuePayload VendorJob where
   cronSchedules = [Arb.schedule "refresh-vendor-seats" "*/5 * * * *" (\_ -> Arb.defaultJob RefreshSeats)]
 
-refreshSeats :: Arb.JobHandler (ArbS.SimpleDb AppRegistry IO) VendorJob ()
-refreshSeats _conn _job = do
+refreshSeats :: Arb.JobRead VendorJob -> ArbS.SimpleDb AppRegistry IO ()
+refreshSeats _job = do
   seats <- liftIO fetchVendorSeats
   void $ setConcurrencyLimit exportPolicy {cpLimit = seats}
 ```

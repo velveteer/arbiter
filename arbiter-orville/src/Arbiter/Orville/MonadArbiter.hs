@@ -11,26 +11,20 @@
 --
 -- instance Arb.MonadArbiter MyApp where
 --   type RegistryOf MyApp = MyRegistry
---   type Handler MyApp job result = job -> MyApp result
 --   executeQuery             = ArbO.orvilleExecuteQuery
 --   executeStatement         = ArbO.orvilleExecuteStatement
 --   withDbTransaction        = ArbO.orvilleWithDbTransaction
 --   withHeldConnection       = ArbO.orvilleWithHeldConnection
---   runHandlerWithConnection = ArbO.orvilleRunHandlerWithConnection
 --   getListener              = asks appListener
 -- @
 --
 -- The primitives also need a @MonadOrville MyApp@ instance.
---
--- Write a handler's own signature as @JobHandler MyApp MyPayload MyResult@, which is
--- 'Arbiter.Core.MonadArbiter.Handler' at that queue's job and declared result types.
 module Arbiter.Orville.MonadArbiter
   ( -- * MonadArbiter implementation
     orvilleExecuteQuery
   , orvilleExecuteStatement
   , orvilleWithDbTransaction
   , orvilleWithHeldConnection
-  , orvilleRunHandlerWithConnection
   ) where
 
 import Arbiter.Core.Enum (showText)
@@ -122,10 +116,6 @@ orvilleWithDbTransaction action =
 -- | Run an action on one connection, with no transaction of its own.
 orvilleWithHeldConnection :: (O.MonadOrville m) => m a -> m a
 orvilleWithHeldConnection = O.withConnection_
-
--- | Run a handler. Orville manages its own connection.
-orvilleRunHandlerWithConnection :: (job -> m result) -> job -> m result
-orvilleRunHandlerWithConnection = id
 
 someParamToSqlValue :: SomeParam -> Either Text SqlValue
 someParamToSqlValue (SomeParam (PScalar col) value) =

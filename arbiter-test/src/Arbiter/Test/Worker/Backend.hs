@@ -1,8 +1,6 @@
 -- | The backend record the worker suites run over.
 module Arbiter.Test.Worker.Backend (TestBackend (..)) where
 
-import Arbiter.Core.Job.Types (JobRead)
-import Arbiter.Core.MonadArbiter (JobHandler, ResultOf)
 import Data.ByteString (ByteString)
 import Data.Text (Text)
 
@@ -25,8 +23,6 @@ data TestBackend payload m env = TestBackend
   -- ^ An env over a pool of its own and an emptied queue table.
   , destroyEnv :: env -> IO ()
   -- ^ Release a fresh env's pool.
-  , mkHandler :: (JobRead payload -> m (ResultOf m payload)) -> JobHandler m payload (ResultOf m payload)
-  -- ^ Adapt a plain job action into the backend's 'JobHandler' shape.
   , runCommand :: Text -> m ()
   -- ^ Run one SQL command, such as @COMMIT@, on the monad's current connection.
   , runM :: forall a. env -> m a -> IO a

@@ -24,7 +24,7 @@ import Arbiter.Core.Job.Types
   , setGroupKey
   , setMaxAttempts
   )
-import Arbiter.Core.MonadArbiter (JobHandler, ResultOf)
+import Arbiter.Core.MonadArbiter (ResultOf)
 import Arbiter.Core.Trace (capturingContextIO)
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
@@ -151,13 +151,13 @@ deadlineSpec
      )
   => TestBackend payload m env
   -> Spec
-deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, runM} =
+deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
   before mkEnv $ do
     describe "Guard registration" $ do
       it "interrupts a blocked claim hook at the duration deadline before the handler starts" $ \env -> do
         handlerCalls <- newIORef (0 :: Int)
         hookCalls <- newIORef (0 :: Int)
-        let handler = mkHandler $ \_ -> liftIO $ bumpRef handlerCalls
+        let handler _ = liftIO $ bumpRef handlerCalls
             hooks =
               defaultObservabilityHooks
                 { onJobClaimed = \_ _ -> liftIO $ do
@@ -200,8 +200,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         finishedRef <- newIORef ([] :: [Int64])
         reasonsRef <- newIORef ([] :: [(Int64, Text)])
         beatsRef <- newIORef ([] :: [(Int64, Double)])
-        let handler :: JobHandler m payload ()
-            handler = mkHandler $ \job -> liftIO $ do
+        let handler :: JobRead payload -> m ()
+            handler job = liftIO $ do
               atomicModifyIORef' startedRef (\started -> (jobKey job : started, ()))
               threadDelay siblingRunMicros
               atomicModifyIORef' finishedRef (\finished -> (jobKey job : finished, ()))
@@ -270,8 +270,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
       it "beats a batch while a sibling batch's row is locked" $ \env -> do
         startedRef <- newIORef ([] :: [Int64])
         beatsRef <- newIORef ([] :: [(Int64, Double)])
-        let handler :: JobHandler m payload ()
-            handler = mkHandler $ \job -> liftIO $ do
+        let handler :: JobRead payload -> m ()
+            handler job = liftIO $ do
               atomicModifyIORef' startedRef (\started -> (jobKey job : started, ()))
               threadDelay handlerSleepMicros
             hooks :: ObservabilityHooks m payload
@@ -298,8 +298,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
       it "extends a grouped job whose handler enqueued into its group" $ \env -> do
         loggedRef <- newIORef ([] :: [Text])
         finishedRef <- newIORef (0 :: Int)
-        let handler :: JobHandler m payload ()
-            handler = mkHandler $ \job ->
+        let handler :: JobRead payload -> m ()
+            handler job =
               when (payload job == mkSimple "slow") $ do
                 void (HL.insertJob (setGroupKey (Just "shared") (defaultJob (mkSimple "child"))))
                 liftIO (threadDelay groupedHandlerMicros)
@@ -326,8 +326,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
       it "interrupts a handler that outruns the maximum job duration" $ \env -> do
         startedRef <- newIORef (0 :: Int)
         finishedRef <- newIORef (0 :: Int)
-        let handler :: JobHandler m payload ()
-            handler = mkHandler $ \_job -> liftIO $ do
+        let handler :: JobRead payload -> m ()
+            handler _job = liftIO $ do
               bumpRef startedRef
               threadDelay handlerSleepMicros
               bumpRef finishedRef
@@ -353,8 +353,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
 
       it "fences a batch on time while another batch's heartbeat hook is slow" $ \env -> do
         startedRef <- newIORef ([] :: [(Int64, Double)])
-        let handler :: JobHandler m payload ()
-            handler = mkHandler $ \job -> liftIO $ do
+        let handler :: JobRead payload -> m ()
+            handler job = liftIO $ do
               now <- getMonotonicTime
               atomicModifyIORef' startedRef (\started -> ((jobKey job, now) : started, ()))
               threadDelay handlerSleepMicros
@@ -423,8 +423,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         startedRef <- newIORef (Nothing :: Maybe Double)
         finishedRef <- newIORef (0 :: Int)
         beatsRef <- newIORef ([] :: [Double])
-        let handler :: JobHandler m payload ()
-            handler = mkHandler $ \_job -> liftIO $ do
+        let handler :: JobRead payload -> m ()
+            handler _job = liftIO $ do
               getMonotonicTime >>= writeIORef startedRef . Just
               uninterruptibleMask_ (threadDelay maskedMicros)
               threadDelay handlerSleepMicros
@@ -457,8 +457,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
       it "interrupts a handler that catches sync exceptions" $ \env -> do
         startedRef <- newIORef (0 :: Int)
         finishedRef <- newIORef (0 :: Int)
-        let handler :: JobHandler m payload ()
-            handler = mkHandler $ \_job -> liftIO $ do
+        let handler :: JobRead payload -> m ()
+            handler _job = liftIO $ do
               bumpRef startedRef
               void (tryAny (threadDelay handlerSleepMicros))
               bumpRef finishedRef
@@ -484,8 +484,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         finishedRef <- newIORef (0 :: Int)
         beatsRef <- newIORef ([] :: [Double])
         reasonsRef <- newIORef ([] :: [Text])
-        let handler :: JobHandler m payload ()
-            handler = mkHandler $ \_job ->
+        let handler :: JobRead payload -> m ()
+            handler _job =
               liftIO
                 ( do
                     getMonotonicTime >>= writeIORef startedRef . Just
@@ -533,8 +533,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
         startedRef <- newIORef (0 :: Int)
         finishedRef <- newIORef (0 :: Int)
         reasonsRef <- newIORef ([] :: [Text])
-        let handler :: JobHandler m payload ()
-            handler = mkHandler $ \_job -> liftIO $ do
+        let handler :: JobRead payload -> m ()
+            handler _job = liftIO $ do
               bumpRef startedRef
               threadDelay handlerSleepMicros
               bumpRef finishedRef
@@ -572,8 +572,8 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, mkHandler, ru
     insertedPlainId env = jobKey <$> inserted env (defaultJob (mkSimple "slow"))
     insertedId :: env -> IO Int64
     insertedId env = jobKey <$> inserted env (setMaxAttempts (Just 1) (defaultJob (mkSimple "slow")))
-    idleHandler :: JobHandler m payload ()
-    idleHandler = mkHandler (\_job -> pure ())
+    idleHandler :: JobRead payload -> m ()
+    idleHandler _job = pure ()
     listDLQ :: env -> IO [DLQJob payload]
     listDLQ env = runM env (Admin.listDLQJobs (type payload) 10 0)
 

@@ -66,7 +66,6 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
       let claimSingles = fmap (map (:| [])) <$> Ops.claimJobsCached statements freeWorkers
       eJobs <- tryReported (logConfig config) Error claimGate "Dispatcher claim" . timedClaim $
         case handlerMode config of
-          SingleJobMode _ -> claimSingles
           OutcomeMode _ -> claimSingles
           BatchedJobsMode _ _ -> Ops.claimJobsBatchedCached statements freeWorkers
       case eJobs of

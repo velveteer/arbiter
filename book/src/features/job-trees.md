@@ -25,9 +25,9 @@ for_ (NE.nonEmpty (chunksOf 1000 rowIds)) $ \chunks -> do
     Left conflict -> liftIO (logConflict conflict)
     Right _ -> pure ()
 
-handler conn job = case Arb.payload job of
+handler job = case Arb.payload job of
   MigrateChunk ids -> do
-    rowCount <- migrateRows conn ids
+    rowCount <- migrateRows ids
     pure (Sum rowCount)
   -- Runs once every child is acked or dead-lettered
   MigrationComplete -> do
@@ -49,7 +49,7 @@ tree = rollup (Arb.defaultJob Aggregate)
              (leaf (Arb.defaultJob (ProcessChunk "2a")) :| []) ]
   )
 
-handler _conn job = case Arb.payload job of
+handler job = case Arb.payload job of
   ProcessChunk name -> pure ["processed: " <> name]
   -- Returns the value for the level above
   AggregateSection name -> do
@@ -76,7 +76,7 @@ Arb.throwCancelBranch "section bad"
 ```haskell
 -- Discover chunks while the job runs, then run again once they finish.
 -- Return mempty from a round that spawns. Each spawn deletes the previous round's results.
-handler _conn job = do
+handler job = do
   (results, _) <- Worker.mergedChildResults job
   chunks <- discoverChunks (Arb.payload job) results
   case NE.nonEmpty chunks of

@@ -12,8 +12,8 @@ instance Semigroup SyncReport where
 
 type SyncRegistry = Registry "arbiter" '[ QueueWithResult "sync_queue" SyncPayload (Maybe SyncReport) ]
 
-syncHandler :: Arb.JobHandler (ArbS.SimpleDb SyncRegistry IO) SyncPayload (Maybe SyncReport)
-syncHandler _conn job = do
+syncHandler :: Arb.JobRead SyncPayload -> ArbS.SimpleDb SyncRegistry IO (Maybe SyncReport)
+syncHandler job = do
   report <- runSync (Arb.payload job)
   pure $ if rowsChanged report == 0 then Nothing else Just report  -- Nothing stores nothing
 
