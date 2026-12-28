@@ -41,7 +41,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (UTCTime)
-import UnliftIO (MonadUnliftIO, UnliftIO (..), askUnliftIO)
+import UnliftIO (MonadUnliftIO (..), UnliftIO (..), askUnliftIO)
 
 import Arbiter.Worker.Batch
 import Arbiter.Worker.BatchCallbacks (BatchCallbacks (..))
@@ -161,10 +161,11 @@ settleOutcome statements callbacks job = \case
   Done result -> ackWith settling job result
   Commit action -> do
     ctx@(UnliftIO run) <- askUnliftIO
-    liftIO . callbackCommit callbacks ctx job . run . withDbTransaction $ do
-      result <- action
-      ackOrGone statements job
-      storeJobResult job result
+    liftIO $ callbackCommit callbacks ctx job $ \restore ->
+      run . withDbTransaction $ withRunInIO $ \inTransaction -> restore . inTransaction $ do
+        result <- action
+        ackOrGone statements job
+        storeJobResult job result
   Spawn children -> spawn settling job children
   Retry msg -> retry settling job msg
   RetryAfter delay msg -> retryAfter settling job delay msg

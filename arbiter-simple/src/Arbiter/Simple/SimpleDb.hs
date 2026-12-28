@@ -61,6 +61,7 @@ import Control.Monad.Reader (MonadReader, asks)
 import Control.Monad.Trans.Class (MonadTrans (..))
 import Data.ByteString (ByteString)
 import Data.Pool (Pool)
+import Database.PostgreSQL.LibPQ qualified as PQ
 import Database.PostgreSQL.Simple (Connection, close, connectPostgreSQL)
 import Database.PostgreSQL.Simple.Internal (withConnection)
 import GHC.TypeLits (KnownSymbol)
@@ -77,7 +78,12 @@ import Arbiter.Simple.MonadArbiter
 type SimpleEnv = Env Connection ()
 
 simpleDriver :: Driver Connection ()
-simpleDriver = Driver {withListenConn = \conn action -> withConnection conn (action . libPQListenConn), initialConfig = ()}
+simpleDriver =
+  Driver
+    { withListenConn = \conn action -> withConnection conn (action . libPQListenConn)
+    , isIdle = \conn -> (== PQ.TransIdle) <$> withConnection conn PQ.transactionStatus
+    , initialConfig = ()
+    }
 
 -- | The postgresql-simple database monad.
 newtype SimpleDb (registry :: JobPayloadRegistry) m a = SimpleDb

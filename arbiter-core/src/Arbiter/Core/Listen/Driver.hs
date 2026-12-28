@@ -95,10 +95,10 @@ data QueryDriver conn result = QueryDriver
 -- interrupts the wait. The command's last result decides the outcome.
 interruptibleExec
   :: QueryDriver conn result
-  -> (Maybe result -> IO (Either Text ()))
+  -> (Maybe result -> IO (Either Text a))
   -> conn
   -> ByteString
-  -> IO (Either Text ())
+  -> IO (Either Text a)
 interruptibleExec driver outcome conn sql = do
   sent <- querySend driver conn sql
   if sent

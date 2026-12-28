@@ -54,6 +54,7 @@ import Test.Arbiter.Hasql.TestHelpers
   , nativeConnect
   , refusingCancelConnect
   , runHasqlCommand
+  , stalledExecConnect
   , testConnect
   )
 
@@ -112,6 +113,18 @@ dedicatedListenerSpec connStr =
       Just listener <- runHasqlDb env getListener
       withChannels listener quietHubLog [("arbiter_hasql_next_host", \_ -> pure ())] $ \ready ->
         timeout stopTimeoutMicros (atomically (ready >>= check)) `shouldReturn` Just ()
+      destroyHasqlEnv env
+    it "reads a NOTIFY without a blocking call" $ do
+      pool <- createHasqlPool 1 connStr
+      env <-
+        useDedicatedListener (stalledExecConnect connStr)
+          =<< createHasqlEnvWithPool HasqlListenRegistry pool
+      Just listener <- runHasqlDb env getListener
+      received <- newIORef (0 :: Int)
+      withChannels listener quietHubLog [("arbiter_hasql_stalled_exec", \_ -> bumpRef received)] $ \ready -> do
+        waitUntil 5_000 (atomically ready)
+        withConn connStr $ \conn -> execute_ conn "NOTIFY arbiter_hasql_stalled_exec"
+        waitUntil 5_000 $ (== 1) <$> readIORef received
       destroyHasqlEnv env
     it "lets pool shutdown interrupt a connect in progress" $ do
       cleanupOnce connStr listenSchema listenSchema

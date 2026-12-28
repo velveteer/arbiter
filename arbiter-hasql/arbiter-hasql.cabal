@@ -62,7 +62,7 @@ library
     , base           >=4.20 && <5
     , bytestring     >=0.10.12 && <0.13
     , exceptions     >=0.10 && <0.11
-    , hasql          >=2.0  && <2.3
+    , hasql          >=2.1  && <2.3
     , mtl            >=2.2  && <2.4
     , pqi            >=1.0  && <1.2
     , resource-pool  >=0.4  && <0.6
@@ -92,7 +92,7 @@ test-suite arbiter-hasql-tests
     , arbiter-worker     >=0.1     && <0.2
     , base               >=4.20    && <5
     , bytestring         >=0.10.12 && <0.13
-    , hasql              >=2.0     && <2.3
+    , hasql              >=2.1     && <2.3
     , hspec              >=2.8     && <2.12
     , postgresql-simple  >=0.6     && <0.8
     , pqi                >=1.0     && <1.2

@@ -29,7 +29,7 @@ module Arbiter.Simple.MonadArbiter
   , simpleWithHeldConnection
   ) where
 
-import Arbiter.Core.Backend (HasPoolState, pinConnection, withConn, withSavepointTransaction)
+import Arbiter.Core.Backend (HasPoolState, awaitCommit, pinConnection, withConn, withSavepointTransaction)
 import Arbiter.Core.MonadArbiter
   ( Col (..)
   , NullCol (..)
@@ -41,7 +41,7 @@ import Arbiter.Core.MonadArbiter
   , storedBytes
   )
 import Arbiter.Core.MonadArbiter qualified as MA
-import Control.Exception (catch, throwIO)
+import Control.Exception (IOException, catch, mask, onException, throwIO)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
@@ -55,7 +55,7 @@ import Database.PostgreSQL.Simple.FromField (FromField (..), ResultError (..), r
 import Database.PostgreSQL.Simple.FromRow (RowParser, field)
 import Database.PostgreSQL.Simple.Internal (withConnection)
 import Database.PostgreSQL.Simple.ToField (Action (..), ToField (..), toField)
-import Database.PostgreSQL.Simple.Transaction (IsolationLevel (ReadCommitted), withTransactionLevel)
+import Database.PostgreSQL.Simple.Transaction (IsolationLevel (ReadCommitted), beginLevel, commit, rollback)
 import Database.PostgreSQL.Simple.TypeInfo.Static qualified as TI
 import Database.PostgreSQL.Simple.Types (PGArray (..), Query (..))
 import UnliftIO (MonadUnliftIO)
@@ -115,9 +115,18 @@ simpleWithDbTransaction =
   withSavepointTransaction
     (\conn sql -> void (PG.execute_ conn (Query sql)))
     isAborted
-    (withTransactionLevel ReadCommitted)
+    beginCommitOrRollback
   where
     isAborted conn = (== PQ.TransInError) <$> withConnection conn PQ.transactionStatus
+
+beginCommitOrRollback :: Connection -> IO a -> IO a
+beginCommitOrRollback conn action = mask $ \restore -> do
+  beginLevel ReadCommitted conn
+  result <- restore action `onException` rollbackSafely
+  awaitCommit (commit conn)
+  pure result
+  where
+    rollbackSafely = rollback conn `catch` \(_ :: IOException) -> pure ()
 
 -- | Run an action on one connection, with no transaction of its own.
 simpleWithHeldConnection :: (HasPoolState Connection m, MonadUnliftIO m) => m a -> m a

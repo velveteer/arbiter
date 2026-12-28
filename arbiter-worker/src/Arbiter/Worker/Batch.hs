@@ -24,7 +24,8 @@ module Arbiter.Worker.Batch
   ) where
 
 import Arbiter.Core.Exceptions
-  ( JobCancelBranchException (..)
+  ( CommitUnanswered (..)
+  , JobCancelBranchException (..)
   , JobCancelTreeException (..)
   , JobDeadLetterException (..)
   , JobDeadlineExceeded (..)
@@ -52,6 +53,7 @@ import Control.Monad (unless, void, when)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (Exception (..), MonadCatch (..), MonadMask (..), MonadThrow (..), SomeException)
 import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime, MonadTime (..), Time, UTCTime)
+import Data.Bifunctor (first)
 import Data.Foldable (asum, toList, traverse_)
 import Data.Int (Int64)
 import Data.List (partition, sortOn)
@@ -151,8 +153,9 @@ data Callbacks n ctx job kids stored = Callbacks
   -- ^ Ack one job and store its result.
   , callbackAckAll :: ctx -> [(job, Maybe stored)] -> n ()
   -- ^ Ack in bulk, storing each result.
-  , callbackCommit :: ctx -> job -> n () -> n ()
-  -- ^ Run a transaction that acks one job, and settle the job when it commits.
+  , callbackCommit :: ctx -> job -> ((forall x. n x -> n x) -> n ()) -> n ()
+  -- ^ Run a transaction that acks one job, and settle the job when it commits. The
+  -- transaction runs masked, and unmasks its body with the function it receives.
   , callbackFail :: ctx -> Failure -> job -> n ()
   -- ^ Write one job's failure.
   , callbackFailAll :: ctx -> Failure -> [job] -> n ()
@@ -389,13 +392,13 @@ settle
   => Run n ctx job kids stored -> Settled job -> n a -> (Run n ctx job kids stored -> a -> n ()) -> n a
 settle run settled commit = settleWith run (\_ -> commit) (const settled)
 
--- | Settle a job by a transaction that runs the handler's code and acks the job. The
--- transaction stays interruptible.
+-- | Settle a job by a transaction that runs the handler's code and acks the job. Only the
+-- transaction's body is interruptible, so no signal lands between its commit and the record.
 settleTransaction
   :: (MonadMask n, MonadSTM n, MonadTime n)
-  => Run n ctx job kids stored -> UTCTime -> job -> n () -> n ()
+  => Run n ctx job kids stored -> UTCTime -> job -> ((forall x. n x -> n x) -> n ()) -> n ()
 settleTransaction run startTime job transaction =
-  settleWith run (\restore -> restore transaction) (const (finalized [job])) $ \at () ->
+  settleWith run transaction (const (finalized [job])) $ \at () ->
     reportSuccess at startTime job
 
 -- | Mark a job in one of the progress sets. Whether it was unmarked.
@@ -673,17 +676,21 @@ reportBatchOutcome run jobs startTime endTime outcome = do
           let failure@(reason, _) = classifyException exc
           when (null unhandled) $
             logAt run Warning (toList jobs) ("Handler stopped with its jobs already finalized: " <> reason)
-          failJobs failure unhandled
+          case fromException exc of
+            Just (CommitUnanswered msg) -> failJobsWith (const (msg <> ", so the job may have completed")) failure unhandled
+            Nothing -> failJobs failure unhandled
   where
     handoff = runHandoff run
-    failJobs failure@(reason, kind) targets = do
+    failJobs = failJobsWith id
+    -- @unwritten@ gives the reason for a job whose failure found no row.
+    failJobsWith unwritten failure@(reason, kind) targets = do
       -- A tree or branch cancel acts on the whole tree.
       unowned <- if cancelsTree kind then unownedJobs handoff jobs else pure []
       void
         $ settle
           run
           (finalized targets)
-          (effect effectFailAll run failure targets unowned)
+          (map (fmap (first unwritten)) <$> effect effectFailAll run failure targets unowned)
         $ \committed outcomes -> do
           traverse_ (reportOne committed reason) outcomes
           settleUnwritten committed outcomes

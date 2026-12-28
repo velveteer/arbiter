@@ -200,7 +200,8 @@ data WorkerConfig m payload = WorkerConfig
   -- Must be less than 'visibilityTimeout'. Default: @30@.
   , maxJobDuration :: Maybe NominalDiffTime
   -- ^ Interrupt a batch whose claim hooks and handler run longer than this many seconds.
-  -- Its unfinalized jobs fail for retry. 'Nothing' sets no bound. Default: @Nothing@.
+  -- Its unfinalized jobs fail for retry. A commit in progress finishes first, within 30
+  -- seconds. 'Nothing' sets no bound. Default: @Nothing@.
   , workerHeartbeatInterval :: NominalDiffTime
   -- ^ Minimum gap in seconds between beats. A beat bumps the worker registry heartbeat,
   -- touches the optional liveness file, and reconciles pause state from the DB.

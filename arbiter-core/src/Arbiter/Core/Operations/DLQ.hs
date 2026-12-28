@@ -1,3 +1,4 @@
+{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Dead-letter moves, retries, queries and deletes.
@@ -23,6 +24,7 @@ module Arbiter.Core.Operations.DLQ
   , countDLQChildrenBatch
   ) where
 
+import Control.Exception (Exception)
 import Control.Monad (unless, void, when)
 import Data.Aeson (Value)
 import Data.Foldable (for_)
@@ -33,6 +35,7 @@ import Data.Maybe (catMaybes)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (UTCTime)
+import UnliftIO.Exception (throwIO, try)
 
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
@@ -262,11 +265,26 @@ retryFromDLQEditing
   -> Int64
   -> Maybe RowEdit
   -> m (Maybe (StoredJob payload))
-retryFromDLQEditing schemaName tableName dlqId edit = withDbTransaction $ do
-  lockGrowthAncestors schemaName tableName =<< MA.executeQuery (Tmpl.dlqRetryParentSQL schemaName tableName dlqId)
-  void (MA.executeQuery (Tmpl.lockDLQRetryParentSQL schemaName tableName dlqId))
-  void (MA.executeStatement (Tmpl.lockDLQRetryGroupsSQL schemaName tableName dlqId))
-  MA.queryMaybe (Tmpl.retryFromDLQSQL schemaName tableName dlqId edit)
+retryFromDLQEditing schemaName tableName dlqId edit =
+  try attempt >>= \case
+    Left RetryParentChanged -> retryFromDLQEditing schemaName tableName dlqId edit
+    Right restored -> pure restored
+  where
+    -- The advisory locks name the parent read before them. A rollback releases them.
+    attempt = withDbTransaction $ do
+      parent <- MA.executeQuery (Tmpl.dlqRetryParentSQL schemaName tableName dlqId)
+      lockGrowthAncestors schemaName tableName parent
+      locked <- MA.executeQuery (Tmpl.lockDLQRetryParentSQL schemaName tableName dlqId)
+      when (locked /= parent) $ throwIO RetryParentChanged
+      void (MA.executeStatement (Tmpl.lockDLQRetryGroupsSQL schemaName tableName dlqId))
+      -- A delete of a tree member finishes before the restore takes its snapshot.
+      void (MA.executeQuery (Tmpl.lockDLQRetryTreeSQL schemaName tableName dlqId))
+      MA.queryMaybe (Tmpl.retryFromDLQSQL schemaName tableName dlqId edit)
+
+-- | Aborts a DLQ retry whose main-queue parent changed before it was locked.
+data RetryParentChanged = RetryParentChanged
+  deriving stock (Show)
+  deriving anyclass (Exception)
 
 -- | 'retryFromDLQ' over several DLQ rows, each tree in its own transaction. A row
 -- restored with an earlier row's tree is skipped. Returns the number of rows whose

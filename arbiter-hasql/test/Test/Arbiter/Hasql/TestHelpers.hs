@@ -7,10 +7,13 @@ module Test.Arbiter.Hasql.TestHelpers
   , testConnect
   , nativeConnect
   , refusingCancelConnect
+  , stalledExecConnect
   ) where
 
 import Arbiter.Core.Backend (withConn)
 import Arbiter.Test.Setup (createPoolWith)
+import Control.Concurrent (threadDelay)
+import Control.Exception (uninterruptibleMask_)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BS8
@@ -46,6 +49,16 @@ refusingCancelConnect = toHasqlConnect refusingCancelAdapter
         , PQ.connectStart = fmap refuseCancel . PQ.connectStart Ffi.adapter
         }
     refuseCancel conn = conn {PQ.getCancel = pure (Just PQ.Cancel {PQ.cancel = pure (Left "cancel refused")})}
+
+-- | The libpq adapter whose blocking exec never returns and cannot be interrupted.
+stalledExecConnect :: ByteString -> HasqlConnect
+stalledExecConnect = toHasqlConnect Ffi.adapter {PQ.connectStart = fmap stallExec . PQ.connectStart Ffi.adapter}
+  where
+    stallExec conn = conn {PQ.exec = \_ -> uninterruptibleMask_ (threadDelay stallMicros) >> pure Nothing}
+
+-- | How long a stalled exec holds its thread.
+stallMicros :: Int
+stallMicros = 8_000_000
 
 createHasqlPool :: Int -> ByteString -> IO (Pool Hasql.Connection)
 createHasqlPool = createHasqlPoolWith testConnect

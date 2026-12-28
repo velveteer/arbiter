@@ -85,6 +85,7 @@ import Arbiter.Hasql.Compat
   ( HasqlConnect
   , HasqlSettings
   , acquireConnect
+  , connectionIdle
   , hasqlSettings
   , toHasqlConnect
   , withDedicatedListenConn
@@ -116,7 +117,12 @@ newtype HasqlConfig = HasqlConfig
   }
 
 hasqlDriver :: Driver Hasql.Connection HasqlConfig
-hasqlDriver = Driver {withListenConn = withHasqlListenConn, initialConfig = HasqlConfig {preparedStatements = True}}
+hasqlDriver =
+  Driver
+    { withListenConn = withHasqlListenConn
+    , isIdle = connectionIdle
+    , initialConfig = HasqlConfig {preparedStatements = True}
+    }
 
 -- | The hasql database monad.
 newtype HasqlDb (registry :: JobPayloadRegistry) m a = HasqlDb

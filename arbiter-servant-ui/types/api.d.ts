@@ -577,7 +577,7 @@ export interface paths {
         post?: never;
         /**
          * Cancel a job and its descendants
-         * @description Deletes the job and every descendant, also the jobs in flight. The handler of a job in flight continues, and its ack finds no job. Use force-cancel to stop the handler.
+         * @description Deletes the job and every descendant, also the jobs in flight. A worker stops the handler of a job in flight after a later lease renewal. Use force-cancel to stop it at once.
          */
         delete: operations["queueDeleteJobsById"];
         options?: never;
@@ -676,7 +676,7 @@ export interface paths {
         put?: never;
         /**
          * Move a job to the DLQ
-         * @description A rollup takes its descendants with it. A job in flight is moved too. Its handler continues, and its ack finds no job.
+         * @description A rollup takes its descendants with it. A job in flight is moved too. A worker stops its handler after a later lease renewal.
          */
         post: operations["queuePostJobsByIdMoveToDlq"];
         delete?: never;

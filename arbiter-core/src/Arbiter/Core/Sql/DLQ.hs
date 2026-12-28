@@ -14,6 +14,7 @@ module Arbiter.Core.Sql.DLQ
   , dlqRetryParentSQL
   , lockDLQRetryParentSQL
   , lockDLQRetryGroupsSQL
+  , lockDLQRetryTreeSQL
   , dlqJobExistsSQL
   , moveToDLQBatchSQL
   , deleteDLQJobsBatchSQL
@@ -286,6 +287,20 @@ lockDLQRetryGroupsSQL schemaName tableName dlqId =
         WHERE group_key IS NOT NULL AND (SELECT val FROM can_retry)
         ORDER BY group_key
         ${lockGroupKeyOnConflictSQL}
+      |]
+
+-- | Lock the DLQ rows of the tree a DLQ retry restores, by ascending id.
+lockDLQRetryTreeSQL :: SchemaName -> TableName -> Int64 -> Query Int64
+lockDLQRetryTreeSQL schemaName tableName dlqId =
+  let dlqTbl = jobQueueDLQTable schemaName tableName
+      tbl = jobQueueTable schemaName tableName
+      walk = dlqRetryTreeCte dlqTbl tbl dlqId
+   in [sql|
+        ${walk}
+        SELECT @{id :: CInt8} FROM ${dlqTbl}
+        WHERE id IN (SELECT dlq_id FROM tree)
+        ORDER BY id
+        FOR UPDATE
       |]
 
 -- | An edited column, taken from the edit on the target row and kept on the others.

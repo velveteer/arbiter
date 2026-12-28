@@ -11,6 +11,7 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ (DLQJob (..))
 import Arbiter.Core.Job.Id (JobId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
+import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
   ( JobRead
   , JobWrite
@@ -28,12 +29,14 @@ import Arbiter.Core.MonadArbiter (ResultOf)
 import Arbiter.Core.Trace (capturingContextIO)
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
+  , Outcome (..)
   , WorkerConfig (..)
   , ackAll
   , batchedWorkerConfig
   , transactionalWorkerConfig
   , workerId
   )
+import Arbiter.Worker.Config qualified as Config
 import Arbiter.Worker.Heartbeat (PoolGuard, newHeartbeatGuard)
 import Arbiter.Worker.Heartbeat.Guard (Batch (..), guardBatch, leaseExpiredReason, reclaimedReason, runHeartbeatGuard)
 import Arbiter.Worker.Logger (LogConfig (..), LogDestination (..), defaultLogConfig, silentLogConfig)
@@ -43,8 +46,9 @@ import Control.Exception (SomeException, fromException, uninterruptibleMask_)
 import Control.Monad (void, when)
 import Control.Monad.Class.MonadTime.SI qualified as SI
 import Control.Monad.IO.Class (MonadIO, liftIO)
+import Data.ByteString (ByteString)
 import Data.Either (isRight)
-import Data.Foldable (toList)
+import Data.Foldable (for_, toList, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import Data.List (partition)
@@ -55,11 +59,12 @@ import Data.Text qualified as T
 import Data.Time (UTCTime, getCurrentTime)
 import GHC.Clock (getMonotonicTime)
 import Test.Hspec (Spec, before, describe, it, shouldBe, shouldReturn, shouldSatisfy)
-import UnliftIO (MonadUnliftIO, finally, mask_, tryAny, withRunInIO)
+import UnliftIO (MonadUnliftIO, bracket_, finally, mask_, tryAny, withRunInIO)
 import UnliftIO.Async (async, poll, waitCatch, withAsync)
 
 import Arbiter.Test.Ids (jobKey)
 import Arbiter.Test.Poll (bumpRef, waitUntil)
+import Arbiter.Test.Setup (execute_, withConn)
 import Arbiter.Test.Worker.Backend (TestBackend (..))
 import Arbiter.Test.Worker.Rows (flagCancelled, holdRowLock, reclaimJob, releaseRow, rowCount, takeClaimHolder)
 
@@ -127,6 +132,23 @@ slowWaitMillis = 15_000
 -- | 'waitMillis' for a DLQ move.
 dlqWaitMillis :: Int
 dlqWaitMillis = 20_000
+
+-- | Make a transaction that deletes a job sleep two seconds in its commit.
+withSlowCommit :: Text -> Text -> ByteString -> IO a -> IO a
+withSlowCommit schema table connStr = bracket_ (statements install) (statements remove)
+  where
+    statements sqls = withConn connStr $ \conn -> traverse_ (execute_ conn) sqls
+    function = schema <> ".slow_commit()"
+    install =
+      [ "CREATE FUNCTION "
+          <> function
+          <> " RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(2); RETURN NULL; END $$"
+      , "CREATE CONSTRAINT TRIGGER slow_commit AFTER DELETE ON "
+          <> jobQueueTable schema table
+          <> " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "
+          <> function
+      ]
+    remove = ["DROP FUNCTION " <> function <> " CASCADE"]
 
 -- | Run @action@ with the batch registered with the guard, as the pool does.
 withJobsHeartbeat
@@ -350,6 +372,33 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           finished `shouldBe` 0
           map (lastError . jobSnapshot) dlq
             `shouldBe` [Just "claim hooks and handler ran past the maximum job duration of 1s"]
+
+      for_
+        [ ("in its handler's transaction", transactionalWorkerConfig 1 (\_ -> pure ()))
+        , ("after its handler", Config.workerConfig 1 (\_ -> pure (Done ())))
+        ]
+        $ \(label, mkConfig) ->
+          it ("reports success for a job acked " <> label <> " when the deadline passes during the commit") $ \env -> do
+            outcomes <- newIORef []
+            let note outcome = liftIO (atomicModifyIORef' outcomes (\seen -> (outcome : seen, ())))
+                hooks =
+                  defaultObservabilityHooks
+                    { onJobSuccess = \_ _ -> note "success"
+                    , onJobUnavailable = \_ _ -> note "unavailable"
+                    , onJobRetry = \_ _ -> note "retry"
+                    }
+            void (insertedId env)
+            config :: WorkerConfig m payload <- mkConfig
+            let slowConfig =
+                  config
+                    { pollInterval = 0.2
+                    , maxJobDuration = Just 1
+                    , observabilityHooks = hooks
+                    , logConfig = silentLogConfig
+                    }
+            withSlowCommit schema table connStr . withAsync (runM env $ runWorkerPool slowConfig) $ \_ ->
+              waitUntil waitMillis $ not . null <$> readIORef outcomes
+            readIORef outcomes `shouldReturn` ["success" :: Text]
 
       it "fences a batch on time while another batch's heartbeat hook is slow" $ \env -> do
         startedRef <- newIORef ([] :: [(Int64, Double)])

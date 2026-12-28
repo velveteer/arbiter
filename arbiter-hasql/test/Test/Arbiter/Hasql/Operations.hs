@@ -22,12 +22,16 @@ import Data.Foldable (for_, traverse_)
 import Data.Int (Int64)
 import Data.Pool (withResource)
 import Data.Text (Text)
+import Data.Text.Encoding qualified as TE
+import GHC.Clock (getMonotonicTime)
 import Hasql.Connection qualified as Hasql
+import System.Timeout (timeout)
 import Test.Hspec
 
 import Arbiter.Hasql.Compat qualified as Compat
 import Arbiter.Hasql.HasqlDb
   ( HasqlDb
+  , HasqlError (sqlMessage, sqlState)
   , createHasqlEnvWithPool
   , inTransaction
   , inTransactionWith
@@ -36,7 +40,7 @@ import Arbiter.Hasql.HasqlDb
   , withHasqlDb
   , withoutPreparedStatements
   )
-import Test.Arbiter.Hasql.TestHelpers (createHasqlPool, testConnect)
+import Test.Arbiter.Hasql.TestHelpers (createHasqlPool, nativeConnect, testConnect)
 
 testSchema :: Text
 testSchema = registrySchema HasqlOpsTestRegistry
@@ -72,6 +76,34 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
           rendered `shouldNotContain` "secret-payload"
           rendered `shouldNotContain` "SELECT"
           rendered `shouldContain` "division by zero"
+
+    describe "Commit" $ do
+      for_ [("libpq", testConnect), ("native", nativeConnect)] $ \(transport, connect) -> do
+        let withDeferred :: Text -> (Hasql.Connection -> IO a) -> IO a
+            withDeferred body action =
+              bracket (Compat.acquireConnect (connect connStr) >>= either fail pure) Hasql.release $ \conn -> do
+                traverse_
+                  (Compat.runSQL conn . TE.encodeUtf8)
+                  [ "CREATE TEMP TABLE slow_commit (id INT)"
+                  , "CREATE FUNCTION pg_temp.slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN " <> body <> "; RETURN NULL; END $$"
+                  , "CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON slow_commit DEFERRABLE INITIALLY DEFERRED"
+                      <> " FOR EACH ROW EXECUTE FUNCTION pg_temp.slow_commit()"
+                  , "BEGIN"
+                  , "INSERT INTO slow_commit VALUES (1)"
+                  ]
+                action conn
+
+        it ("stops waiting for a commit when interrupted over the " <> transport <> " transport") $ \_ ->
+          withDeferred "PERFORM pg_sleep(3)" $ \conn -> do
+            start <- getMonotonicTime
+            timeout 200_000 (Compat.commitSQL conn) `shouldReturn` Nothing
+            finish <- getMonotonicTime
+            finish - start `shouldSatisfy` (< 2)
+
+        it ("carries the server's error from a failed commit over the " <> transport <> " transport") $ \_ ->
+          withDeferred "RAISE EXCEPTION 'refused' USING ERRCODE = '23503'" $ \conn -> do
+            Compat.commitSQL conn `shouldThrow` \err -> (sqlState err, sqlMessage err) == (Just "23503", "refused")
+            Compat.connectionIdle conn `shouldReturn` True
 
     describe "Transaction Participation (inTransaction)" $ do
       it "commits job insertion within user transaction" $ \env -> do

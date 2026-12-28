@@ -6,7 +6,8 @@
 module Test.Arbiter.Worker.BatchSim (spec) where
 
 import Arbiter.Core.Exceptions
-  ( JobCancelBranchException (..)
+  ( CommitUnanswered (..)
+  , JobCancelBranchException (..)
   , JobCancelTreeException (..)
   , JobDeadLetterException (..)
   , JobException (..)
@@ -21,7 +22,14 @@ import Control.Concurrent.Class.MonadSTM (TVar, atomically, newTVarIO, readTVarI
 import Control.Monad (unless, when)
 import Control.Monad.Class.MonadFork (MonadFork (..))
 import Control.Monad.Class.MonadTest (exploreRaces)
-import Control.Monad.Class.MonadThrow (MonadCatch (..), MonadThrow (..), SomeException, fromException, toException)
+import Control.Monad.Class.MonadThrow
+  ( MonadCatch (..)
+  , MonadMask (..)
+  , MonadThrow (..)
+  , SomeException
+  , fromException
+  , toException
+  )
 import Control.Monad.Class.MonadTime.SI (DiffTime, Time (..), addTime, getMonotonicTime)
 import Control.Monad.Class.MonadTimer.SI (threadDelay)
 import Control.Monad.IOSim (IOSim)
@@ -630,15 +638,16 @@ act rows recorder guard move = case move of
     recorder (Acted move)
     for_ swept $ \job -> recorder (Landed job Swept)
 
--- | Commit the first job with a transaction that runs the handler, then the ack.
-commitFirst :: (Job -> IOSim s ()) -> Mode (IOSim s) () Job () ()
-commitFirst transaction (job :| _) callbacks = callbackCommit callbacks () job (transaction job)
+-- | Commit the first job with a transaction that runs a body, then commits.
+commitFirst :: (Job -> IOSim s ()) -> (Job -> IOSim s ()) -> Mode (IOSim s) () Job () ()
+commitFirst body commit (job :| _) callbacks =
+  callbackCommit callbacks () job (\restore -> restore (body job) >> uninterruptibleMask_ (commit job))
 
 -- | Single mode commits its job's transaction. Otherwise the handler runs the plan's steps.
 modeFor :: Rows s -> Recorder s Event -> NonEmpty Job -> Plan -> Mode (IOSim s) () Job () ()
 modeFor rows recorder jobs plan = case planSingle plan of
-  Just single -> commitFirst $ \job -> case single of
-    Right runFor -> threadDelay runFor >> ackOrGone rows recorder job
+  Just single -> flip commitFirst (ackOrGone rows recorder) . const $ case single of
+    Right runFor -> threadDelay runFor
     Left thrown -> throwIO (thrownException jobs thrown)
   Nothing -> \batch callbacks -> for_ (planSteps plan) $ \step -> case step of
     AckOne index -> callbackAck callbacks () (pick batch index) Nothing
@@ -725,6 +734,8 @@ judgePlan (plan, events, table) =
             and [any (< index) claims | (index, _) <- reports]
         , counterexample ("job " <> show job <> " was reported successful without its ack landing") $
             SuccessK `notElem` kinds || landed job Acked || landed job Spawned
+        , counterexample ("job " <> show job <> " was reported unavailable after its ack landed") $
+            not (landed job Acked) || null [() | UnavailableK _ <- kinds]
         , counterexample ("job " <> show job <> " was reported retried without its retry landing") $
             RetryK `notElem` kinds || landed job Retried
         , counterexample ("job " <> show job <> " was reported dead-lettered without the move landing") $
@@ -876,6 +887,12 @@ spec = describe "Batch simulation" $ do
             ]
       )
       (claimHookScenario (Just 0.5) Extends 10)
+  it "reports success when the duration deadline passes during a commit" $
+    exploreScenario (\events -> map snd (reportedKinds events 1) === [SuccessK]) (commitPastDeadlineScenario (pure ()))
+  it "says that a job whose commit got no answer may have completed" $
+    exploreScenario
+      (\events -> map snd (reportedKinds events 1) === [UnavailableK "no answer, so the job may have completed"])
+      (commitPastDeadlineScenario (throwIO (CommitUnanswered "no answer")))
   it "fences a blocked claim hook when renewal fails" $
     exploreScenario
       ( \events ->
@@ -952,7 +969,26 @@ expiredOnArrivalScenario = do
   threadDelay leaseTimeout
   guard <- startGuard (guardConfigFor rows recorder script Nothing)
   let batch = Job 1 1 1 :| [Job 2 1 1]
-  worker (modelEffects rows recorder) guard (commitFirst (ackOrGone rows recorder)) claimedAt batch recorder
+  worker
+    (modelEffects rows recorder)
+    guard
+    (commitFirst (const (pure ())) (ackOrGone rows recorder))
+    claimedAt
+    batch
+    recorder
+  events
+
+-- | A transaction whose commit is still in progress at the duration deadline, and then
+-- ends as given.
+commitPastDeadlineScenario :: IOSim s () -> IOSim s [Event]
+commitPastDeadlineScenario ending = do
+  exploreRaces
+  (recorder, events) <- newRecorder
+  rows <- newTVarIO (Map.singleton 1 (Row 1 (Just Us) (Just (Time leaseTimeout)) False 1 False))
+  script <- newTVarIO [Extends]
+  guard <- startGuard (guardConfigFor rows recorder script (Just 0.5))
+  let commit job = ackOrGone rows recorder job >> threadDelay 1 >> ending
+  worker (modelEffects rows recorder) guard (commitFirst (const (pure ())) commit) (Time 0) (Job 1 1 1 :| []) recorder
   events
 
 -- | The claim hook runs before user processing but already owns a database lease.
@@ -970,5 +1006,5 @@ claimHookScenario deadline reply hookDelay = do
               Claimed _ _ -> threadDelay hookDelay
               _ -> effectReport base ctx report
           }
-  worker effects guard (commitFirst (ackOrGone rows recorder)) (Time 0) (Job 1 1 1 :| []) recorder
+  worker effects guard (commitFirst (const (pure ())) (ackOrGone rows recorder)) (Time 0) (Job 1 1 1 :| []) recorder
   events

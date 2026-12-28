@@ -55,6 +55,7 @@ import Data.UUID.Types qualified as UUID
 import GHC.TypeLits (KnownSymbol)
 import System.Timeout (timeout)
 import Test.Hspec
+import UnliftIO (withRunInIO)
 import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (throwIO, try, tryAny)
 
@@ -70,6 +71,10 @@ pastHalfSecondLeaseMicros = 600_000
 -- | Past a 1 s lease.
 pastLeaseMicros :: Int
 pastLeaseMicros = 1_100_000
+
+-- | Shorter than the half-second statement it interrupts.
+interruptMicros :: Int
+interruptMicros = 100_000
 
 -- | An id that no job row has.
 absentJobId :: Int64
@@ -264,6 +269,12 @@ operationsSpec mkMessage mkResult runM = do
       runM env (MA.withHeldConnection (withDbTransaction (insertThenThrow "inside"))) `shouldThrow` anyIOException
       runM env (withDbTransaction (MA.withHeldConnection (insertThenThrow "outside"))) `shouldThrow` anyIOException
       claimJobs env 10 `shouldReturn` []
+
+    it "keeps a connection with an interrupted statement out of the pool" $ \env -> do
+      let slowQuery = execQuery "SELECT 1 AS one FROM pg_sleep(0.5)" [] (col "one" CInt4)
+      interrupted <- runM env . MA.withHeldConnection $ withRunInIO (\run -> timeout interruptMicros (run slowQuery))
+      interrupted `shouldBe` Nothing
+      runM env connectionPid >>= (`shouldSatisfy` (== 1) . length)
 
   describe "NUL in text" $ do
     it "stores a failure message with its NUL replaced" $ \env -> do

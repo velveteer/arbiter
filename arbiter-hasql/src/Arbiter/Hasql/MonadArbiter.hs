@@ -30,7 +30,7 @@ module Arbiter.Hasql.MonadArbiter
   , hasqlWithHeldConnection
   ) where
 
-import Arbiter.Core.Backend (HasPoolState, pinConnection, withConn, withSavepointTransaction)
+import Arbiter.Core.Backend (HasPoolState, awaitCommit, pinConnection, withConn, withSavepointTransaction)
 import Arbiter.Core.MonadArbiter (Query (..), refuseNul)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -41,7 +41,7 @@ import Hasql.Session qualified as Session
 import Hasql.Statement qualified as S
 import UnliftIO (MonadUnliftIO, mask, onException, tryAny)
 
-import Arbiter.Hasql.Compat (connectionAborted, connectionInTransaction, runSQL)
+import Arbiter.Hasql.Compat (commitSQL, connectionAborted, connectionInTransaction, runSQL)
 import Arbiter.Hasql.Decode qualified as Decode
 import Arbiter.Hasql.Encode qualified as Encode
 import Arbiter.Hasql.Error (orThrowHasql)
@@ -90,7 +90,7 @@ beginCommitOrRollback :: Hasql.Connection -> IO a -> IO a
 beginCommitOrRollback conn action = mask $ \restore -> do
   runSQL conn "BEGIN ISOLATION LEVEL READ COMMITTED"
   result <- restore action `onException` rollbackSafely
-  runSQL conn "COMMIT"
+  awaitCommit (commitSQL conn)
   pure result
   where
     rollbackSafely :: IO ()

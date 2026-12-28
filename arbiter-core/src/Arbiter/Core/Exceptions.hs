@@ -21,6 +21,7 @@ module Arbiter.Core.Exceptions
   , JobScopedFailure (..)
   , JobForceCancelled (..)
   , JobDeadlineExceeded (..)
+  , CommitUnanswered (..)
 
     -- * Helpers
   , throwRetry
@@ -178,6 +179,13 @@ newtype JobDeadlineExceeded = JobDeadlineExceeded Text
 instance Exception JobDeadlineExceeded where
   backtraceDesired _ = False
   displayException (JobDeadlineExceeded msg) = T.unpack msg
+
+-- | A commit got no answer in time. The transaction may have committed.
+newtype CommitUnanswered = CommitUnanswered Text
+  deriving stock (Eq, Generic, Show)
+
+instance Exception CommitUnanswered where
+  displayException (CommitUnanswered msg) = T.unpack msg
 
 -- | Fail the job and let it retry.
 throwRetry :: (MonadIO m) => Text -> m a

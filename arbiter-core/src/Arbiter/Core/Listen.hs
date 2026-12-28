@@ -117,7 +117,8 @@ data ListenConn = ListenConn
   , listenSocket :: IO (Maybe Fd)
   -- ^ The connection's socket. 'Nothing' fails the connection, and the hub reconnects.
   , listenConsumeInput :: IO Bool
-  -- ^ Read input from the socket. 'False' fails the connection, and the hub reconnects.
+  -- ^ Read input from the socket. 'False' fails the connection, and the hub reconnects. An
+  -- asynchronous exception must be able to interrupt it.
   , listenExec :: ByteString -> IO (Either Text ())
   -- ^ Run a command. A failure comes back as its reason.
   , listenEscapeIdentifier :: ByteString -> IO (Maybe ByteString)
@@ -299,8 +300,8 @@ connectionLoop hub conn onReady = do
               getMonotonicTime >>= writeIORef lastActive
               loop lastActive changed idle
     consume lastActive = do
-      consumed <- listenConsumeInput conn
-      unless consumed $ throwInternal "consumeInput failed"
+      consumed <- timeout pingTimeoutMicros (listenConsumeInput conn)
+      unless (or consumed) . throwInternal $ maybe "read timed out" (const "consumeInput failed") consumed
       getMonotonicTime >>= writeIORef lastActive
     nextIdle lastActive = do
       quiet <- (-) <$> getMonotonicTime <*> readIORef lastActive
@@ -316,7 +317,7 @@ data Wake = Readable | Changed | Idle
 pingIdleMicros :: Int
 pingIdleMicros = 30 * microsPerSecond
 
--- | How long a ping may run before the hub drops the connection, in microseconds.
+-- | How long a ping or a read may run before the hub drops the connection, in microseconds.
 pingTimeoutMicros :: Int
 pingTimeoutMicros = 10 * microsPerSecond
 

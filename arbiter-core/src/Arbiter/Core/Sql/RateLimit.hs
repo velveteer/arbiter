@@ -9,6 +9,7 @@ module Arbiter.Core.Sql.RateLimit
   ( defaultThrottleWaitSeconds
   , addRateLimitTokensSQL
   , seedRateLimitBucketSQL
+  , seedRateLimitBucketsSQL
   , pruneRateLimitBucketsSQL
   , resetRateLimitBucketsSQL
   , wakeThrottledJobsSQL
@@ -33,7 +34,7 @@ import Arbiter.Core.Admission (effectivePolicyCol)
 import Arbiter.Core.Codec (rateLimitBucketCodec, rateLimitPolicyViewCodec)
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueTable)
-import Arbiter.Core.RateLimit.Schema (arbiterRateLimitPoliciesTable, arbiterRateLimitsTable)
+import Arbiter.Core.RateLimit.Schema (arbiterRateLimitPoliciesTable, arbiterRateLimitsTable, bucketSeedInsert)
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyView)
 import Arbiter.Core.Sql.Jobs (throttledPredicateSQL, unionAllOverQueueTables)
 import Arbiter.Core.Sql.QQ (sql)
@@ -78,6 +79,19 @@ seedRateLimitBucketSQL schemaName prefix key =
         FROM ${policies} policy
         WHERE policy.prefix_id = #{prefix :: CText}
         ON CONFLICT (rate_limit_key) DO NOTHING
+      |]
+
+-- | Create a full bucket for each missing key of the given @(key, prefix)@ pairs, in key
+-- order. A prefix without a policy gets none.
+seedRateLimitBucketsSQL :: SchemaName -> [(Text, Text)] -> Query ()
+seedRateLimitBucketsSQL schemaName pairs =
+  let (keys, prefixes) = unzip pairs
+      seed = bucketSeedInsert (arbiterRateLimitsTable schemaName) (arbiterRateLimitPoliciesTable schemaName) "seeds n" "TRUE"
+   in [sql|
+        WITH seeds (rate_limit_key, rate_limit_prefix) AS (
+          SELECT * FROM unnest(#{keys :: [CText]}::text[], #{prefixes :: [CText]}::text[])
+        )
+        ${seed}
       |]
 
 -- | Delete idle buckets that have refilled to max.

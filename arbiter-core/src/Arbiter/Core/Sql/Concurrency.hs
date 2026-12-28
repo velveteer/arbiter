@@ -7,6 +7,7 @@
 -- Concurrency SQL templates.
 module Arbiter.Core.Sql.Concurrency
   ( updateConcurrencyPolicyOverridesSQL
+  , seedConcurrencyCountsSQL
   , lockDeadConcurrencyKeysSQL
   , pruneLockedConcurrencyKeysSQL
   , tryLockDeadConcurrencyAdvisorySQL
@@ -32,6 +33,7 @@ import Arbiter.Core.Concurrency.Schema
   ( arbiterConcurrencyPoliciesTable
   , arbiterConcurrencyTable
   , concurrencyAdvisoryLockExpr
+  , countSeedInsert
   )
 import Arbiter.Core.Concurrency.Stats (ConcurrencyKeyView, ConcurrencyPolicyView)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
@@ -52,6 +54,18 @@ updateConcurrencyPolicyOverridesSQL schemaName mLimit prefix =
                                THEN #{limit :: Maybe CInt4}::int
                                ELSE override_limit END
         WHERE prefix_id = #{prefix :: CText}
+      |]
+
+-- | Create the missing count rows of the given @(key, prefix)@ pairs, in key order.
+seedConcurrencyCountsSQL :: SchemaName -> [(Text, Text)] -> Query ()
+seedConcurrencyCountsSQL schemaName pairs =
+  let (keys, prefixes) = unzip pairs
+      seed = countSeedInsert (arbiterConcurrencyTable schemaName) "seeds n"
+   in [sql|
+        WITH seeds (concurrency_key, concurrency_prefix) AS (
+          SELECT * FROM unnest(#{keys :: [CText]}::text[], #{prefixes :: [CText]}::text[])
+        )
+        ${seed}
       |]
 
 -- | Every concurrency_key held by a live job, unioned across the queue tables.

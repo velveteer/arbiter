@@ -47,6 +47,7 @@ import Arbiter.Core.Sql.Tree (lockJobTreesFromRootSQL)
 import Arbiter.Core.Sql.Workers (workerColumnList)
 import Arbiter.Core.Worker (WorkerHealth (Live), workerHealthFromText)
 import Test.Arbiter.Core.Backoff qualified as Backoff
+import Test.Arbiter.Core.Commit qualified as Commit
 
 -- | A short tag per parameter. Tests assert the encoders and their order.
 paramTags :: [SomeParam] -> [Text]
@@ -188,6 +189,7 @@ noGates = ClaimAdmission {admitRateLimited = False, admitConcurrent = False}
 main :: IO ()
 main = hspec $ do
   Backoff.spec
+  Commit.spec
 
   describe "DedupKey windows" $ do
     let stored = uncurry dedupFromParts . dedupParts . Just
