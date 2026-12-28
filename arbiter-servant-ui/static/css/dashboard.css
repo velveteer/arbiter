@@ -326,9 +326,14 @@ label.queue-sort-label,
 
 /* Theme toggle button */
 .nav-theme-toggle {
-  font-size: 1.1rem;
-  line-height: 1;
-  padding: 0.25rem 0.4rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  font-size: 1.15rem;
   border: none;
   background: transparent;
   color: var(--arb-text-muted);
@@ -603,9 +608,16 @@ label.queue-sort-label,
   min-width: 4.2em;
 }
 
-/* Spinning refresh glyph while a poll is in flight. */
+/* Sized by the font size of the text around it. */
+.icon {
+  width: 1em;
+  height: 1em;
+  flex-shrink: 0;
+  vertical-align: -0.125em;
+}
+
+/* Spinning refresh icon while a poll is in flight. */
 .spin {
-  display: inline-block;
   animation: spin 0.8s linear infinite;
 }
 

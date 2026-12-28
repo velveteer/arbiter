@@ -51,7 +51,7 @@ const App = {
           </span>
           <button class="btn btn-sm nav-theme-toggle" @click="toggleTheme"
             :title="themeLabel" :aria-label="themeLabel"
-            >{{ app.theme === 'dark' ? '\\u263c' : '\\u263d' }}</button>
+            ><icon :name="app.theme === 'dark' ? 'sun' : 'moon'"/></button>
         </div>
       </div>
     </nav>
