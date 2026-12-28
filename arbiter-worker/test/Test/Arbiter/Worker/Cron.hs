@@ -251,31 +251,36 @@ spec = do
     it "normal case: 15s before next minute" $ do
       -- 12:34:45 → next minute is 12:35:00 → 15s = 15_000_000 µs
       let tick = mkTime 2025 6 15 12 34 45
-      computeDelayMicros tick `shouldBe` 15_000_000
+      computeDelayMicros tick tick `shouldBe` 15_000_000
 
     it "on a minute boundary: returns 60s" $ do
       -- 12:34:00 → next minute is 12:35:00 → 60s = 60_000_000 µs
       let tick = mkTime 2025 6 15 12 34 0
-      computeDelayMicros tick `shouldBe` 60_000_000
+      computeDelayMicros tick tick `shouldBe` 60_000_000
 
     it "just past a minute: returns ~60s" $ do
       -- 12:34:01 → next minute is 12:35:00 → 59s = 59_000_000 µs
       let tick = mkTime 2025 6 15 12 34 1
-      computeDelayMicros tick `shouldBe` 59_000_000
+      computeDelayMicros tick tick `shouldBe` 59_000_000
 
     it "near next minute: returns ~0s" $ do
       -- 12:34:59 → next minute is 12:35:00 → 1s = 1_000_000 µs
       let tick = mkTime 2025 6 15 12 34 59
-      computeDelayMicros tick `shouldBe` 1_000_000
+      computeDelayMicros tick tick `shouldBe` 1_000_000
 
     it "half-minute mark: returns 30s" $ do
       let tick = mkTime 2025 6 15 12 34 30
-      computeDelayMicros tick `shouldBe` 30_000_000
+      computeDelayMicros tick tick `shouldBe` 30_000_000
 
     it "midnight boundary: 23:59:59 returns 1s" $ do
       -- 23:59:59 → next minute is 00:00:00 next day → 1s = 1_000_000 µs
       let tick = mkTime 2025 6 15 23 59 59
-      computeDelayMicros tick `shouldBe` 1_000_000
+      computeDelayMicros tick tick `shouldBe` 1_000_000
+
+    it "a pass that ends in the next minute leaves no wait for that minute" $ do
+      let evaluated = mkTime 2025 6 15 12 34 59
+          ended = mkTime 2025 6 15 12 35 1
+      computeDelayMicros evaluated ended `shouldBe` 0
 
   describe "enumMinutes" $ do
     it "returns empty list when start > end" $ do

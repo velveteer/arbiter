@@ -96,22 +96,23 @@ runCronScheduler logCfg stateVar runNowVar schemaName queueName jobs = do
   shuttingDown <- atomically (isShuttingDown stateVar)
   unless shuttingDown $ catchUp cronLog startupNow
   logCron cronLog Info $ "Cron scheduler started with " <> showText (length jobs) <> " schedule(s)"
-  loop cronLog
+  loop cronLog startupNow
   where
     catchUp cronLog now = do
       processRunRequests cronLog schemaName jobs now
       processCronCatchUp cronLog schemaName queueName jobs now
-    loop cronLog = do
+    loop cronLog evaluated = do
       now <- liftIO getCurrentTime
-      timerVar <- registerDelay (computeDelayMicros now)
+      timerVar <- registerDelay (computeDelayMicros evaluated now)
       serve cronLog timerVar
     serve cronLog timerVar = do
       wake <- waitForWake stateVar runNowVar timerVar
       case wake of
         WakeShutdown -> pure ()
         WakeMinute -> do
-          liftIO getCurrentTime >>= catchUp cronLog
-          loop cronLog
+          now <- liftIO getCurrentTime
+          catchUp cronLog now
+          loop cronLog now
         WakeRunNow -> do
           now <- liftIO getCurrentTime
           processRunRequests cronLog schemaName jobs now
@@ -357,11 +358,11 @@ skipOverlapKey jobName = "arbiter_cron:" <> jobName
 maxTickDelay :: NominalDiffTime
 maxTickDelay = 120
 
--- | Delay in microseconds until the next minute boundary, clamped to
--- zero through 'maxTickDelay'.
-computeDelayMicros :: UTCTime -> Int
-computeDelayMicros now =
-  let nextMinute = truncateToMinute (addUTCTime oneMinute now)
+-- | Delay in microseconds from @now@ until the minute after the evaluated one, clamped
+-- to zero through 'maxTickDelay'.
+computeDelayMicros :: UTCTime -> UTCTime -> Int
+computeDelayMicros evaluated now =
+  let nextMinute = truncateToMinute (addUTCTime oneMinute evaluated)
    in max 0 (min (micros maxTickDelay) (micros (diffUTCTime nextMinute now)))
 
 -- | Why the scheduler woke.
