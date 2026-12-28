@@ -147,6 +147,9 @@ insertJob job =
 -- | Insert a batch of jobs, with one result per job in input order. Jobs
 -- that share a dedup key within the batch collapse into one, and the others are
 -- 'Arbiter.Core.Job.Insert.HeldByJob' it. Use 'insertJobTree' for parent-child relationships.
+--
+-- Concurrent batches that mix 'Arbiter.Core.Job.Types.ReplaceDuplicate' jobs with new jobs
+-- in shared groups can deadlock. Retry the batch when Postgres reports one.
 insertJobsBatch
   :: forall payload m
    . (QueueOperation m payload)

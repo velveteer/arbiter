@@ -134,6 +134,8 @@ lockOrderSpec run schema table withConn reset = do
     withinSecs 30 (respawnDLQDeleteLockOrder @sm run schema table withConn reset)
   it "a DLQ retry re-suspending its parent does not deadlock with a delete of the same row" $
     withinSecs 30 (retryDLQDeleteLockOrder @sm run schema table withConn reset)
+  it "a DLQ retry of a tree with no parent does not deadlock with a batch delete of its rows" $
+    withinSecs 30 (retryDLQTreeDeleteLockOrder @sm run schema table withConn reset)
   it "a DLQ retry re-suspending its parent does not deadlock with a cancel waking the same parent" $
     withinSecs 30 (retryDLQCancelLockOrder @sm run schema table withConn reset)
   it "a DLQ retry restores nothing under a parent deleted while it waited" $
@@ -919,6 +921,58 @@ retryDLQDeleteLockOrder run schema table withConn reset = do
         putMVar release ()
         outcomes <- (,) <$> wait deleteDone <*> wait retryDone
         [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
+
+-- | A retry of a dead-lettered tree with no parent, against a batch delete of its rows. The
+-- held row has the lowest id and the last place in the heap, so a delete in heap order
+-- locks the other row first. The change of an indexed column gives that row a new index
+-- entry.
+retryDLQTreeDeleteLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+retryDLQTreeDeleteLockOrder run schema table withConn reset = do
+  reset
+  void (run (HL.insertJobTree @SMPayload (smJob Nothing "sm parent" <~~ smChildren Nothing "sm child" 1)))
+  child <- deadLetterNext
+  root <- deadLetterNext
+  let heldRow = " WHERE id = " <> T.pack (show child)
+  withConn $ \conn -> void (execute_ conn ("UPDATE " <> dlqTable <> " SET failed_at = failed_at + interval '1 second'" <> heldRow))
+  held <- newEmptyMVar
+  release <- newEmptyMVar
+  let holder = withConn $ \conn -> do
+        PG.begin conn
+        void (PG.query_ conn (toQuery ("SELECT 1 FROM " <> dlqTable <> heldRow <> " FOR UPDATE")) :: IO [Only Int])
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar held . fromOnly)
+        takeMVar release
+        PG.commit conn
+      retrier = tryAny (run (void (Admin.retryFromDLQ (DLQId root) :: sm (Maybe (JobRead SMPayload)))))
+      deleter = tryAny . run . withDbTransaction $ do
+        void . MA.executeQuery . rows (col "setting" CText) $
+          mkQuery [Lit "SELECT set_config('enable_indexscan', 'off', true) AS setting"] [] (pure ())
+        void (Admin.deleteDLQJobsBatch @SMPayload [DLQId child, DLQId root])
+  withAsync holder $ \holding -> do
+    link holding
+    holderPid <- takeMVar held
+    withAsync retrier $ \retryDone -> releasing release $ do
+      awaitBlockedBy withConn holderPid 1
+      withAsync deleter $ \deleteDone -> releasing release $ do
+        awaitBlockedBy withConn holderPid 2
+        putMVar release ()
+        outcomes <- (,) <$> wait retryDone <*> wait deleteDone
+        [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
+  countQuery withConn ("SELECT count(*) FROM " <> jobQueueTable schema table) `shouldReturn` 2
+  where
+    dlqTable = jobQueueDLQTable schema table
+    deadLetterNext = do
+      claimed <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+      job <- maybe (fail "no job to claim") pure (listToMaybe claimed)
+      void (run (HL.moveToDLQ "sm dlq" job))
+      lookupDlqId schema table withConn (jobKey job)
 
 -- | A retry of a dead-lettered child that re-suspends its parent, against a cancel of a
 -- live sibling that wakes the same parent. A held count row stops the cancel after it

@@ -357,6 +357,9 @@ insertJob schemaName tableName job =
 -- | 'insertJob' over a batch, returning one result per job in input order. It is one
 -- statement, plus one when a key refuses a job and more for dedup windows. Jobs
 -- sharing a dedup key within the batch collapse into one. The others are 'HeldByJob' it.
+--
+-- Concurrent batches that mix 'Arbiter.Core.Job.Types.ReplaceDuplicate' jobs with new jobs
+-- in shared groups can deadlock. Retry the batch when Postgres reports one.
 insertJobsBatch
   :: forall m payload
    . (MonadArbiter m, QueuePayload payload)
