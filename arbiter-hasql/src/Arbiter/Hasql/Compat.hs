@@ -32,7 +32,8 @@ import Arbiter.Core.Listen.Driver
   , interruptibleExec
   , withDriverListenConn
   )
-import Control.Exception (throwIO)
+import Control.Exception (mask_, throwIO)
+import Control.Monad (void)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.Either (fromRight, isRight)
@@ -43,6 +44,7 @@ import Hasql.Connection qualified as Hasql
 import Hasql.Connection.Settings qualified as Settings
 import Hasql.Session qualified as Session
 import Pqi qualified as PQ
+import System.Timeout (timeout)
 
 import Arbiter.Hasql.Connect (HasqlConnect (..), toHasqlConnect, withoutPreparedStatements)
 import Arbiter.Hasql.Error (HasqlError (..), orThrowHasql)
@@ -115,11 +117,12 @@ withHasqlListenConn conn action = do
   either (const (throwInternal "connection lost")) (action . toListenConn) result
 
 -- | A 'ListenConn' over a pqi connection. The native transport reads the socket only
--- inside a query, so an empty query drains it.
+-- inside a query, so an empty query drains it. The read can take a notification that follows
+-- the query's answer, which 'drainBuffered' then queues.
 toListenConn :: PQ.Connection -> ListenConn
 toListenConn conn =
   ListenConn
-    { listenNotifies = fmap (Notification <$> PQ.notifyRelname <*> PQ.notifyExtra) <$> PQ.notifies conn
+    { listenNotifies = fmap (Notification <$> PQ.notifyRelname <*> PQ.notifyExtra) <$> nextNotify
     , listenSocket = PQ.socket conn
     , listenConsumeInput = isRight <$> run PQ.EmptyQuery ""
     , listenExec = run PQ.CommandOk
@@ -127,6 +130,17 @@ toListenConn conn =
     }
   where
     run expected = interruptibleExec pqiQueryDriver (execOutcome expected PQ.resultStatus) conn
+    nextNotify = PQ.notifies conn >>= maybe (drainBuffered conn >> PQ.notifies conn) (pure . Just)
+
+-- | Queue the notifications that the native transport holds in its read buffer. Outside a copy,
+-- its copy read parses each buffered message, then waits for more until the timeout. The mask
+-- lets the timeout interrupt only that wait. The libpq transport refuses the read at once.
+drainBuffered :: PQ.Connection -> IO ()
+drainBuffered conn = void . mask_ $ timeout drainWaitMicros (PQ.getCopyData conn True)
+
+-- | How long 'drainBuffered' waits on an empty buffer, in microseconds.
+drainWaitMicros :: Int
+drainWaitMicros = 1_000
 
 pqiQueryDriver :: QueryDriver PQ.Connection PQ.Result
 pqiQueryDriver =

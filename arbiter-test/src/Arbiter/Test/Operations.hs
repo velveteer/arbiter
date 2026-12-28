@@ -772,6 +772,20 @@ operationsSpec connStr mkMessage mkResult runM = do
       attempts rereadA `shouldBe` 0
       attempts rereadB `shouldBe` 2
 
+  it "counts a retry or release delay from the call, not from the start of the transaction" $ \env -> do
+    void $ runM env (HL.insertJobsBatch (map (defaultJob . mkMessage) ["delay-retry", "delay-release", "delay-batch"]))
+    [retried, released, batched] <- claimJobs env 3
+    called <- runM env . withDbTransaction $ do
+      liftIO (threadDelay 1_000_000)
+      calledAt <- liftIO getCurrentTime
+      void (HL.retryJobAfter 3600 "busy" retried)
+      void (HL.releaseJobAfter 3600 released)
+      void (HL.releaseJobsBatchAfter 3600 [batched])
+      pure calledAt
+    for_ [retried, released, batched] $ \job -> do
+      Just reread <- getJob env (primaryKey job)
+      notVisibleUntil reread `shouldSatisfy` maybe False (> addUTCTime 3599.5 called)
+
   describe "releaseJobAfter" $ do
     it "parks the job for the delay and refunds the attempt" $ \env -> do
       Inserted inserted <- runM env (HL.insertJob (defaultJob (mkMessage "release-after")))
@@ -908,6 +922,15 @@ operationsSpec connStr mkMessage mkResult runM = do
         schemaName <- getSchema
         void (Ops.refreshGroupsForQueue schemaName (HL.queueTable (type payload) m) 10 Nothing)
       groupCount env key `shouldReturn` Just 1
+
+    it "returns a group's retried job before a more urgent new one" $ \env -> do
+      let grouped name rank = setPriority rank (defaultGroupedJob "grp-retried-first" (mkMessage name))
+          claimBatch = runM env (HL.claimNextVisibleJobsBatched (type payload) 3 1 60)
+      void $ runM env (HL.insertJob (grouped "retried" 5))
+      [held :| []] <- claimBatch
+      runM env (HL.retryJobAfter 0 "boom" held) `shouldReturn` 1
+      void $ runM env (HL.insertJobsBatch [grouped "normal" 1, grouped "urgent" 0])
+      map (map payload . NE.toList) <$> claimBatch `shouldReturn` [map mkMessage ["retried", "urgent", "normal"]]
 
     it "keeps the latest live lease as a group's in-flight deadline" $ \env -> do
       let key = "grp-latest-lease"

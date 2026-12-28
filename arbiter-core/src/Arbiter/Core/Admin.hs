@@ -145,6 +145,7 @@ import Arbiter.Core.CronSchedule
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Id (ArchiveId (..), DLQId (..), JobId (..))
+import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types (JobRead, JobStatus, kindsFor)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
@@ -286,7 +287,7 @@ pruneConcurrencyKeys
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))
   => m Int64
-pruneConcurrencyKeys = onRegistry Ops.pruneConcurrencyKeys
+pruneConcurrencyKeys = onSchemaQueues Ops.pruneConcurrencyKeys
 
 -- | Recompute the concurrency counts from live jobs, repairing any trigger drift.
 -- Returns the rows repaired.
@@ -294,7 +295,7 @@ reconcileConcurrencyCounts
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))
   => m Int64
-reconcileConcurrencyCounts = onRegistry Ops.reconcileConcurrencyCounts
+reconcileConcurrencyCounts = onSchemaQueues Ops.reconcileConcurrencyCounts
 
 -- | Rebuild the concurrency counts when a crash truncated the UNLOGGED table. Returns the
 -- rows repaired.
@@ -302,7 +303,7 @@ reconcileConcurrencyCountsIfStale
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))
   => m Int64
-reconcileConcurrencyCountsIfStale = onRegistry Ops.reconcileConcurrencyCountsIfStale
+reconcileConcurrencyCountsIfStale = onSchemaQueues Ops.reconcileConcurrencyCountsIfStale
 
 -- | Reconcile then prune. Skipped when no concurrency key exists. Returns the rows
 -- repaired plus the rows pruned.
@@ -310,7 +311,17 @@ reconcileAndPruneConcurrency
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))
   => m Int64
-reconcileAndPruneConcurrency = onRegistry Ops.reconcileAndPruneConcurrency
+reconcileAndPruneConcurrency = onSchemaQueues Ops.reconcileAndPruneConcurrency
+
+-- | Run an operation against the schema and every queue in it. A concurrency key can span
+-- queues that the registry does not name.
+onSchemaQueues
+  :: forall m a
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  => (SchemaName -> [TableName] -> m a)
+  -> m a
+onSchemaQueues operation = onRegistry $ \schemaName queues ->
+  Ops.schemaQueues schemaName queues >>= operation schemaName
 
 -- | List filtered jobs, newest first.
 listJobsFiltered
@@ -847,7 +858,7 @@ setQueueDLQRetention :: forall payload -> forall m. (QueueOperation m payload) =
 setQueueDLQRetention payload retention =
   onQueue @payload $ \schemaName tableName -> Ops.setQueueDLQRetention schemaName tableName retention
 
--- | Get the queue's row. 'Nothing' when no setting has created one.
+-- | Get the queue's row. 'Nothing' when the queue has none. Migrations add one per queue.
 getQueue :: forall payload -> forall m. (QueueOperation m payload) => m (Maybe QueueRow)
 getQueue payload = onQueue @payload Ops.getQueue
 

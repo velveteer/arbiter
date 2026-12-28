@@ -184,10 +184,11 @@ test-suite arbiter-core-tests
     Test.Arbiter.Core.Commit
 
   build-depends:
-    , aeson         >=2.2  && <2.4
+    , aeson         >=2.2     && <2.4
     , arbiter-core
-    , base          >=4.20 && <5
-    , hspec         >=2.8  && <2.12
-    , text          >=1.2  && <2.2
-    , time          >=1.12 && <1.17
-    , uuid-types    >=1.0  && <1.1
+    , base          >=4.20    && <5
+    , bytestring    >=0.10.12 && <0.13
+    , hspec         >=2.8     && <2.12
+    , text          >=1.2     && <2.2
+    , time          >=1.12    && <1.17
+    , uuid-types    >=1.0     && <1.1

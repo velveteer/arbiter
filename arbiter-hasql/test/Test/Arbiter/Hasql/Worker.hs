@@ -32,11 +32,12 @@ import Data.ByteString.Char8 qualified as BS8
 import Data.IORef (newIORef, readIORef)
 import Data.Maybe (isJust)
 import Data.Text (Text, pack)
+import GHC.Clock (getMonotonicTime)
 import GHC.TypeLits (KnownSymbol)
 import System.Timeout (timeout)
 import Test.Hspec
 import UnliftIO.Async (async, cancel)
-import UnliftIO.Exception (tryAny)
+import UnliftIO.Exception (throwIO, tryAny)
 
 import Arbiter.Hasql.HasqlDb
   ( HasqlDb
@@ -49,12 +50,14 @@ import Arbiter.Hasql.HasqlDb
   , useDedicatedListener
   )
 import Test.Arbiter.Hasql.TestHelpers
-  ( createHasqlPool
+  ( coalescedNotifyConnect
+  , createHasqlPool
   , createHasqlPoolWith
   , nativeConnect
   , refusingCancelConnect
   , runHasqlCommand
   , stalledExecConnect
+  , stalledRollbackConnect
   , testConnect
   )
 
@@ -153,6 +156,25 @@ transportListenerSpec connStr =
         waitUntil 5_000 (atomically ready)
         withConn connStr $ \conn -> execute_ conn "NOTIFY arbiter_hasql_native_listen"
         waitUntil 5_000 $ (== 1) <$> readIORef received
+      destroyHasqlEnv env
+    it "delivers a NOTIFY that arrives with the answer to the read before it" $ do
+      let chan = "arbiter_hasql_coalesced"
+          notify = withConn connStr $ \conn -> execute_ conn "NOTIFY arbiter_hasql_coalesced"
+      env <- createHasqlEnv HasqlListenRegistry =<< coalescedNotifyConnect notify connStr
+      Just listener <- runHasqlDb env getListener
+      received <- newIORef (0 :: Int)
+      withChannels listener quietHubLog [(chan, \_ -> bumpRef received)] $ \ready -> do
+        waitUntil 5_000 (atomically ready)
+        notify
+        waitUntil 5_000 $ (== 2) <$> readIORef received
+      destroyHasqlEnv env
+    it "lets an interrupt end a rollback that gets no answer" $ do
+      env <- createHasqlEnv HasqlListenRegistry (stalledRollbackConnect connStr)
+      started <- getMonotonicTime
+      timeout 500_000 (runHasqlDb env (withDbTransaction (throwIO (userError "handler"))))
+        `shouldReturn` (Nothing :: Maybe ())
+      ended <- getMonotonicTime
+      ended - started `shouldSatisfy` (< 4)
       destroyHasqlEnv env
     it "refuses to commit an aborted transaction over the native transport" $ do
       env <- createHasqlEnv HasqlListenRegistry (nativeConnect connStr)

@@ -282,9 +282,10 @@ updateJobForRetrySQL schemaName tableName finalizers backoff errorMsg jobId cseq
   let tbl = jobQueueTable schemaName tableName
       storedError = storableText errorMsg
       waiting = awaitsChildren tbl finalizers
+      parkedUntil = delayDeadline (Just backoff)
    in [sql|
         UPDATE ${tbl} job
-        SET not_visible_until = NOW() + (#{backoff :: CInt8} * interval '1 second'),
+        SET not_visible_until = ${parkedUntil},
             suspended = ${waiting},
             last_error = #{storedError :: CText},
             updated_at = NOW(),
@@ -300,11 +301,12 @@ releaseJobSQL :: SchemaName -> TableName -> [Int64] -> Maybe Int64 -> Int64 -> I
 releaseJobSQL schemaName tableName finalizers delay jobId cseq att =
   let tbl = jobQueueTable schemaName tableName
       waiting = awaitsChildren tbl finalizers
+      parkedUntil = delayDeadline delay
    in [sql|
         UPDATE ${tbl} job
         SET suspended = ${waiting},
             attempts = LEAST(GREATEST(#{att :: CInt4} - 1, attempts - 1, 0), attempts),
-            not_visible_until = COALESCE(NOW() + (#{delay :: Maybe CInt8}::bigint * interval '1 second'), not_visible_until),
+            not_visible_until = COALESCE(${parkedUntil}, not_visible_until),
             claimed_by = NULL,
             updated_at = NOW()
         WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8} AND NOT suspended
@@ -318,6 +320,7 @@ releaseJobsBatchSQL schemaName tableName finalizers delay ids cseqs atts =
   let tbl = jobQueueTable schemaName tableName
       locked = lockedByIdsCte tbl ids
       waiting = awaitsChildren tbl finalizers
+      parkedUntil = delayDeadline delay
    in [sql|
         WITH input AS (
           SELECT unnest(#{ids :: [CInt8]}::bigint[]) AS in_id,
@@ -328,7 +331,7 @@ releaseJobsBatchSQL schemaName tableName finalizers delay ids cseqs atts =
         UPDATE ${tbl} job
         SET suspended = ${waiting},
             attempts = LEAST(GREATEST(input_row.att - 1, job.attempts - 1, 0), job.attempts),
-            not_visible_until = COALESCE(NOW() + (#{delay :: Maybe CInt8}::bigint * interval '1 second'), job.not_visible_until),
+            not_visible_until = COALESCE(${parkedUntil}, job.not_visible_until),
             claimed_by = NULL,
             updated_at = NOW()
         FROM input input_row
@@ -378,3 +381,9 @@ rescheduleJobSQL schemaName tableName jobId runAt =
 leaseDeadline :: Double -> Query ()
 leaseDeadline secs =
   [sql|CASE WHEN #{secs :: CFloat8}::double precision <= 0 THEN NULL ELSE clock_timestamp() + (#{secs :: CFloat8}::double precision * interval '1 second') END|]
+
+-- | The time @delay@ seconds from now, or NULL without a delay. Reads the clock, as
+-- 'leaseDeadline' does.
+delayDeadline :: Maybe Int64 -> Query ()
+delayDeadline delay =
+  [sql|clock_timestamp() + (#{delay :: Maybe CInt8}::bigint * interval '1 second')|]

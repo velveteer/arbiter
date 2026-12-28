@@ -32,7 +32,8 @@ import Data.IntMap qualified as IntMap
 import Data.List (partition, unfoldr)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
+import Data.Ord (Down (..))
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -194,7 +195,15 @@ claimJobsBatchedCached statements maxBatches
   | maxBatches < 1 = pure (decodeClaimed [] $> [])
   | otherwise = fmap batches . decodeClaimed <$> MA.executeQueryPrepared (claimFor statements maxBatches)
   where
-    batches = concatMap (chunksOfNE (claimBatchSize statements)) . NE.groupAllWith groupKey
+    batches = concatMap (chunksOfNE (claimBatchSize statements) . inClaimOrder) . NE.groupAllWith groupKey
+
+-- | Put a group's jobs in the order that the claim takes them, which starts with a retried job.
+-- Ungrouped jobs keep the order of the rows.
+inClaimOrder :: NonEmpty (JobRead payload) -> NonEmpty (JobRead payload)
+inClaimOrder jobs@(job :| _)
+  | isJust (groupKey job) =
+      NE.sortOn (\member -> (Down (JT.attempts member), JT.priority member, JT.primaryKey member)) jobs
+  | otherwise = jobs
 
 -- | Split a NonEmpty list into chunks of at most @size@ elements.
 chunksOfNE :: Int -> NonEmpty a -> [NonEmpty a]
