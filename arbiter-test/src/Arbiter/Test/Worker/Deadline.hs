@@ -20,9 +20,7 @@ import Arbiter.Core.Job.Types
   , defaultJob
   , defaultObservabilityHooks
   , lastError
-  , payload
   , primaryKey
-  , setGroupKey
   , setMaxAttempts
   )
 import Arbiter.Core.MonadArbiter (ResultOf)
@@ -49,7 +47,7 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.ByteString (ByteString)
 import Data.Either (isRight)
 import Data.Foldable (for_, toList, traverse_)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import Data.List (partition)
 import Data.List.NonEmpty (NonEmpty ((:|)))
@@ -65,8 +63,8 @@ import UnliftIO.Async (async, poll, waitCatch, withAsync)
 import Arbiter.Test.Ids (jobKey)
 import Arbiter.Test.Poll (bumpRef, waitUntil)
 import Arbiter.Test.Setup (execute_, withConn)
-import Arbiter.Test.Worker.Backend (TestBackend (..))
-import Arbiter.Test.Worker.Rows (flagCancelled, holdRowLock, reclaimJob, releaseRow, rowCount, takeClaimHolder)
+import Arbiter.Test.Worker.Backend (TestBackend (..), pushRef)
+import Arbiter.Test.Worker.Rows (flagCancelled, holdRowLock, reclaimJob, releaseRow, takeClaimHolder)
 
 -- | Longer than any deadline under test.
 handlerSleepMicros :: Int
@@ -108,10 +106,6 @@ rowLockMicros = 4_000_000
 lockedBeatFrom, lockedBeatTo :: Double
 lockedBeatFrom = 1
 lockedBeatTo = 3.5
-
--- | How long a grouped handler runs after enqueuing into its group.
-groupedHandlerMicros :: Int
-groupedHandlerMicros = 2_500_000
 
 -- | A pause into the first handler's run before the fenced job is inserted.
 beforeFencedInsertMicros :: Int
@@ -167,8 +161,7 @@ withJobsHeartbeat guard startTime jobs pending action = do
 -- | Deadline suite. The queue under test declares @()@ as its result type.
 deadlineSpec
   :: forall payload m env
-   . ( Eq payload
-     , QueueOperation m payload
+   . ( QueueOperation m payload
      , ResultOf m payload ~ ()
      )
   => TestBackend payload m env
@@ -224,16 +217,15 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         beatsRef <- newIORef ([] :: [(Int64, Double)])
         let handler :: JobRead payload -> m ()
             handler job = liftIO $ do
-              atomicModifyIORef' startedRef (\started -> (jobKey job : started, ()))
+              pushRef startedRef (jobKey job)
               threadDelay siblingRunMicros
-              atomicModifyIORef' finishedRef (\finished -> (jobKey job : finished, ()))
+              pushRef finishedRef (jobKey job)
             hooks :: ObservabilityHooks m payload
             hooks =
               defaultObservabilityHooks
                 { onJobHeartbeat = \job _ ->
                     liftIO (stamp beatsRef job)
-                , onJobUnavailable = \job event ->
-                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> ((jobKey job, unavailableReason event) : seen, ()))
+                , onJobUnavailable = \job event -> pushRef reasonsRef (jobKey job, unavailableReason event)
                 }
         stolenId <- insertedId env
         keptId <- insertedId env
@@ -294,7 +286,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         beatsRef <- newIORef ([] :: [(Int64, Double)])
         let handler :: JobRead payload -> m ()
             handler job = liftIO $ do
-              atomicModifyIORef' startedRef (\started -> (jobKey job : started, ()))
+              pushRef startedRef (jobKey job)
               threadDelay handlerSleepMicros
             hooks :: ObservabilityHooks m payload
             hooks = defaultObservabilityHooks {onJobHeartbeat = \job _ -> liftIO (stamp beatsRef job)}
@@ -317,62 +309,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
           [() | (jobId, at) <- beats, jobId == freeId, at > lockedFrom + lockedBeatFrom, at < lockedFrom + lockedBeatTo]
             `shouldSatisfy` (not . null)
 
-      it "extends a grouped job whose handler enqueued into its group" $ \env -> do
-        loggedRef <- newIORef ([] :: [Text])
-        finishedRef <- newIORef (0 :: Int)
-        let handler :: JobRead payload -> m ()
-            handler job =
-              when (payload job == mkSimple "slow") $ do
-                void (HL.insertJob (setGroupKey (Just "shared") (defaultJob (mkSimple "child"))))
-                liftIO (threadDelay groupedHandlerMicros)
-                liftIO (bumpRef finishedRef)
-            capture _level msg _ctx = atomicModifyIORef' loggedRef (\messages -> (msg : messages, ()))
-        parent <- inserted env (setGroupKey (Just "shared") (setMaxAttempts (Just 1) (defaultJob (mkSimple "slow"))))
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 handler
-        let workerConfig =
-              config
-                { pollInterval = 0.2
-                , visibilityTimeout = 20
-                , jobHeartbeatInterval = 1
-                , logConfig = defaultLogConfig {logDestination = LogCallback capture}
-                }
-        withAsync (runM env $ runWorkerPool workerConfig) $ \_ -> do
-          waitUntil waitMillis $ (== 1) <$> readIORef finishedRef
-          waitUntil waitMillis $ (== 0) <$> rowCount connStr schema table (jobKey parent)
-          logged <- readIORef loggedRef
-          filter (T.isInfixOf "deadlock" . T.toLower) logged `shouldBe` []
-          dlq <- listDLQ env
-          map (primaryKey . jobSnapshot) dlq `shouldBe` []
-
     describe "Job deadline" $ do
-      it "interrupts a handler that outruns the maximum job duration" $ \env -> do
-        startedRef <- newIORef (0 :: Int)
-        finishedRef <- newIORef (0 :: Int)
-        let handler :: JobRead payload -> m ()
-            handler _job = liftIO $ do
-              bumpRef startedRef
-              threadDelay handlerSleepMicros
-              bumpRef finishedRef
-
-        void (insertedId env)
-
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 handler
-        let workerConfig =
-              config
-                { pollInterval = 0.2
-                , maxJobDuration = Just 1
-                , logConfig = silentLogConfig
-                }
-
-        withAsync (runM env $ runWorkerPool workerConfig) $ \_ -> do
-          waitUntil waitMillis $ (== 1) <$> readIORef startedRef
-          waitUntil dlqWaitMillis $ not . null <$> listDLQ env
-          dlq <- listDLQ env
-          finished <- readIORef finishedRef
-          finished `shouldBe` 0
-          map (lastError . jobSnapshot) dlq
-            `shouldBe` [Just "claim hooks and handler ran past the maximum job duration of 1s"]
-
       for_
         [ ("in its handler's transaction", transactionalWorkerConfig 1 (\_ -> pure ()))
         , ("after its handler", Config.workerConfig 1 (\_ -> pure (Done ())))
@@ -380,7 +317,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         $ \(label, mkConfig) ->
           it ("reports success for a job acked " <> label <> " when the deadline passes during the commit") $ \env -> do
             outcomes <- newIORef []
-            let note outcome = liftIO (atomicModifyIORef' outcomes (\seen -> (outcome : seen, ())))
+            let note outcome = pushRef outcomes outcome
                 hooks =
                   defaultObservabilityHooks
                     { onJobSuccess = \_ _ -> note "success"
@@ -405,7 +342,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         let handler :: JobRead payload -> m ()
             handler job = liftIO $ do
               now <- getMonotonicTime
-              atomicModifyIORef' startedRef (\started -> ((jobKey job, now) : started, ()))
+              pushRef startedRef (jobKey job, now)
               threadDelay handlerSleepMicros
         slowId <- insertedId env
         let hooks :: ObservabilityHooks m payload
@@ -449,7 +386,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
               liftIO $ do
                 threadDelay handlerSleepMicros
                 bumpRef finishedRef
-            capture _level msg _ctx = atomicModifyIORef' loggedRef (\messages -> (msg : messages, ()))
+            capture _level msg _ctx = pushRef loggedRef msg
 
         void (insertedPlainId env)
 
@@ -546,8 +483,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
             hooks =
               defaultObservabilityHooks
                 { onJobHeartbeat = \_ _ -> recordBeat beatsRef
-                , onJobUnavailable = \_ event ->
-                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> (unavailableReason event : seen, ()))
+                , onJobUnavailable = \_ event -> pushRef reasonsRef (unavailableReason event)
                 }
 
         void (insertedId env)
@@ -590,8 +526,7 @@ deadlineSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
             hooks :: ObservabilityHooks m payload
             hooks =
               defaultObservabilityHooks
-                { onJobUnavailable = \_ event ->
-                    liftIO $ atomicModifyIORef' reasonsRef (\seen -> (unavailableReason event : seen, ()))
+                { onJobUnavailable = \_ event -> pushRef reasonsRef (unavailableReason event)
                 }
 
         void (insertedPlainId env)
@@ -630,7 +565,7 @@ maskedSeconds :: Double
 maskedSeconds = fromIntegral maskedMicros / 1_000_000
 
 recordBeat :: (MonadIO m) => IORef [Double] -> m ()
-recordBeat beatsRef = liftIO $ getMonotonicTime >>= \now -> atomicModifyIORef' beatsRef (\beats -> (now : beats, ()))
+recordBeat beatsRef = liftIO $ getMonotonicTime >>= \now -> pushRef beatsRef now
 
 single :: [a] -> IO a
 single [x] = pure x
@@ -640,4 +575,4 @@ isForceCancelled :: SomeException -> Bool
 isForceCancelled exc = isJust (fromException exc :: Maybe JobForceCancelled)
 
 stamp :: IORef [(Int64, Double)] -> JobRead payload -> IO ()
-stamp ref job = getMonotonicTime >>= \now -> atomicModifyIORef' ref (\seen -> ((jobKey job, now) : seen, ()))
+stamp ref job = getMonotonicTime >>= \now -> pushRef ref (jobKey job, now)

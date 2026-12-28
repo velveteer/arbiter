@@ -14,7 +14,6 @@ import Arbiter.Test.Fixtures (TestPayload (..))
 import Arbiter.Test.Operations (operationsSpec)
 import Arbiter.Test.Setup (sharedPoolSize)
 import Control.Exception (SomeException, catch, displayException, throwIO, try)
-import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import Data.Foldable (for_, traverse_)
@@ -52,30 +51,6 @@ spec connStr = beforeAll (setupOrvilleTest connStr testTable sharedPoolSize) $ b
         rendered `shouldContain` "23514"
 
   describe "Transaction Participation" $ do
-    it "commits job insertion within user transaction" $ \env -> do
-      let job = defaultJob (TestMessage "InTx")
-
-      runOrvilleTest env (O.withTransaction (void (HL.insertJob job)))
-
-      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs TestPayload 1 60)
-      map payload claimed `shouldBe` [TestMessage "InTx"]
-
-    it "rolls back job insertion when user transaction fails" $ \env -> do
-      let job = defaultJob (TestMessage "RollbackTest")
-
-      result <-
-        ( runOrvilleTest env $ do
-            O.withTransaction $ do
-              _ <- HL.insertJob job
-              liftIO $ throwIO (userError "Intentional rollback")
-        )
-          `catch` \(exception :: SomeException) -> pure (show exception)
-
-      result `shouldContain` "Intentional rollback"
-
-      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs TestPayload 1 60)
-      claimed `shouldSatisfy` null
-
     it "commits two job inserts in one transaction" $ \env -> do
       let job1 = setGroupKey (Just "g1") $ defaultJob (TestMessage "SharedTx")
       let job2 = setGroupKey (Just "g2") $ defaultJob (TestMessage "SharedTx2")

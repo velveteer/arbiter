@@ -336,9 +336,7 @@ listJobsFiltered
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobsFiltered payload filters limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobsFiltered schemaName tableName filters limit offset >>= traverse Ops.typedRow
+listJobsFiltered payload filters = listJobsFilteredOrdered payload filters Nothing Nothing
 
 -- | 'listJobsFiltered' in a given order.
 listJobsFilteredOrdered
@@ -406,9 +404,7 @@ listDLQFiltered
   -> Int
   -- ^ Offset
   -> m [DLQ.DLQJob payload]
-listDLQFiltered payload filters limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listDLQFiltered schemaName tableName filters limit offset
+listDLQFiltered payload filters = listDLQFilteredOrdered payload filters Nothing Nothing
 
 -- | 'listDLQFiltered' in a given order.
 listDLQFilteredOrdered
@@ -452,8 +448,7 @@ listArchiveFiltered
   -> Int
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
-listArchiveFiltered payload filters limit offset = onQueue @payload $ \schemaName tableName ->
-  Ops.listArchiveFiltered schemaName tableName filters limit offset >>= traverse Ops.typedArchiveRow
+listArchiveFiltered payload filters = listArchiveFilteredOrdered payload filters Nothing Nothing
 
 -- | 'listArchiveFiltered' in a given order.
 listArchiveFilteredOrdered
@@ -499,9 +494,7 @@ listDLQJobs
   -> Int
   -- ^ Offset
   -> m [DLQ.DLQJob payload]
-listDLQJobs payload limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listDLQJobs schemaName tableName limit offset
+listDLQJobs payload = listDLQFiltered payload []
 
 -- | Retry the whole DLQ tree that holds a DLQ row, with a fresh attempt count. The dedup
 -- key is left behind. Returns the restored job for that row. 'Nothing' when the row is
@@ -588,9 +581,7 @@ listArchiveJobs
   -> Int
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
-listArchiveJobs payload limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listArchiveJobs schemaName tableName limit offset >>= traverse Ops.typedArchiveRow
+listArchiveJobs payload = listArchiveFiltered payload []
 
 -- | Fetch a single archived job by its original job id.
 getArchiveJobById
@@ -615,9 +606,7 @@ listArchiveJobsByGroup
   -> Int
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
-listArchiveJobsByGroup payload groupKey limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listArchiveJobsByGroup schemaName tableName groupKey limit offset >>= traverse Ops.typedArchiveRow
+listArchiveJobsByGroup payload groupKey = listArchiveFiltered payload [Ops.FilterGroupKey groupKey]
 
 -- | Delete one archived job by its archive primary key. Returns rows deleted.
 deleteArchiveJob
@@ -673,9 +662,7 @@ listJobs
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobs payload limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobs schemaName tableName limit offset >>= traverse Ops.typedRow
+listJobs payload = listJobsFiltered payload []
 
 -- | A page of a group's jobs, newest first.
 listJobsByGroup
@@ -689,9 +676,7 @@ listJobsByGroup
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobsByGroup payload groupKey limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobsByGroup schemaName tableName groupKey limit offset >>= traverse Ops.typedRow
+listJobsByGroup payload groupKey = listJobsFiltered payload [Ops.FilterGroupKey groupKey]
 
 -- | List a parent's children, newest first.
 listJobsByParent
@@ -704,9 +689,7 @@ listJobsByParent
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobsByParent pid limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobsByParent schemaName tableName (unJobId pid) limit offset >>= traverse Ops.typedRow
+listJobsByParent pid = listJobsFiltered payload [Ops.FilterParentId pid]
 
 -- | A queue's per-status counts and backlog ages.
 getQueueStats
@@ -758,7 +741,7 @@ countJobs
   ->forall m
    . (QueueOperation m payload)
   => m Int64
-countJobs payload = onQueue @payload Ops.countJobs
+countJobs payload = countJobsFiltered payload []
 
 -- | Count a group's jobs.
 countJobsByGroup
@@ -768,9 +751,7 @@ countJobsByGroup
   => Text
   -- ^ Group key
   -> m Int64
-countJobsByGroup payload groupKey =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.countJobsByGroup schemaName tableName groupKey
+countJobsByGroup payload groupKey = countJobsFiltered payload [Ops.FilterGroupKey groupKey]
 
 -- | Count a parent's children.
 countJobsByParent
@@ -779,9 +760,7 @@ countJobsByParent
   => JobId payload
   -- ^ Parent id
   -> m Int64
-countJobsByParent pid =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.countJobsByParent schemaName tableName (unJobId pid)
+countJobsByParent pid = countJobsFiltered payload [Ops.FilterParentId pid]
 
 -- | Count the queue's DLQ jobs.
 countDLQJobs
@@ -789,7 +768,7 @@ countDLQJobs
   ->forall m
    . (QueueOperation m payload)
   => m Int64
-countDLQJobs payload = onQueue @payload Ops.countDLQJobs
+countDLQJobs payload = countDLQFiltered payload []
 
 -- | Child counts as @(total, suspended)@ per parent id, over a batch. Parents with none
 -- are absent.

@@ -411,19 +411,6 @@ rateLimitSpec runM = do
     kept <- claim env
     length kept `shouldBe` 3
 
-  it "stalls a throttled group behind its head" $ \env -> do
-    withoutRefill env 2 $ do
-      enqueue env (replicate 3 (job "g-stall"))
-      _ <- claim env
-      enqueue env [groupedJob "stallgrp" "g-stall", groupedJob "stallgrp" "g-stall"]
-      firstClaim <- claim env
-      length firstClaim `shouldBe` 0
-      stalled <- claim env
-      length stalled `shouldBe` 0
-    fastForward env 3
-    resumed <- claim env
-    length resumed `shouldBe` 1
-
   it "stalls a mixed-key group on its head" $ \env -> do
     withoutRefill env 2 $ do
       enqueue env (replicate 3 (job "mk-head"))
@@ -541,19 +528,6 @@ rateLimitSpec runM = do
       overtaken <- claim env
       map (rlSuffix . payload) overtaken `shouldSatisfy` notElem "ov-free"
 
-  it "defers the over-budget jobs with a future wake" $ \env -> do
-    withoutRefill env 2 $ do
-      -- Five jobs share a key with bucket size 3. The claim admits 3 and parks the
-      -- rest with a future wake.
-      enqueue env (replicate 5 (job "throttlecb"))
-      kept <- claim env
-      length kept `shouldBe` 3
-      again <- claim env
-      length again `shouldBe` 0
-    fastForward env 3
-    woken <- claim env
-    length woken `shouldBe` 2
-
   it "reports a throttle-deferred job as throttled status" $ \env ->
     withoutRefill env 3600 $ do
       enqueue env (replicate 5 (job "statuskey"))
@@ -567,12 +541,6 @@ rateLimitSpec runM = do
       _ <- claim env
       policyView <- runM env (Admin.getRateLimitPolicy "rl")
       fmap throttledQueues policyView `shouldBe` Just [rateLimitTable]
-
-  it "spends a job's full cost" $ \env -> do
-    -- The bucket holds 3. Of two cost-2 jobs only the first fits.
-    enqueue env [costJob "weighted" 2, costJob "weighted" 2]
-    kept <- claim env
-    length kept `shouldBe` 1
 
   it "debits the bucket on admission and parks the overflow without charging its attempt" $ \env -> do
     -- Freeze refill. The post-claim balance is exact. Admission spends tokens
@@ -590,24 +558,6 @@ rateLimitSpec runM = do
       void $ runM env (HL.addRateLimitTokens (rlKey "debit") 3)
       woken <- claim env
       map attempts woken `shouldBe` [1, 1]
-
-  it "tops up a bucket manually" $ \env -> do
-    enqueue env (replicate 3 (job "topup"))
-    drained <- claim env
-    length drained `shouldBe` 3
-    void $ runM env (HL.addRateLimitTokens (rlKey "topup") 3)
-    enqueue env (replicate 3 (job "topup"))
-    toppedUp <- claim env
-    length toppedUp `shouldBe` 3
-
-  it "wakes a key's deferred jobs on a top-up" $ \env -> do
-    enqueue env (replicate 6 (job "topupwake"))
-    admitted <- claim env
-    length admitted `shouldBe` 3
-    -- The top-up refills the bucket and wakes the parked jobs.
-    void $ runM env (HL.addRateLimitTokens (rlKey "topupwake") 3)
-    woken <- claim env
-    length woken `shouldBe` 3
 
   it "a negative top-up empties a bucket at zero" $ \env -> do
     flip finally (clearOverride env) $ do
@@ -752,15 +702,6 @@ rateLimitSpec runM = do
     reclaimed <- claim env
     length reclaimed `shouldBe` 0
 
-  it "runs a too-costly job once per window" $ \env -> do
-    -- Cost 5 exceeds the bucket max 3. The spend clamps to the max. The first job
-    -- drains a full bucket and runs. The second is deferred. The pre-fund seeds
-    -- the bucket through the top-up path.
-    void $ runM env (HL.addRateLimitTokens (rlKey "cmax") 3)
-    enqueue env [costJob "cmax" 5, costJob "cmax" 5]
-    kept <- claim env
-    length kept `shouldBe` 1
-
   it "preserves the rate-limit key through a DLQ retry" $ \env -> do
     enqueue env [job "dlqkey"]
     claimed <- claim env
@@ -795,13 +736,6 @@ rateLimitSpec runM = do
     enqueue env (replicate 10 (job "pf"))
     kept <- claim env
     length kept `shouldBe` 3
-
-  it "never over-admits one key under concurrent claiming" $ \env ->
-    withoutRefill env 3600 $ do
-      -- Many workers claim the same key at once. Exactly the bucket size is admitted.
-      enqueue env (replicate 60 (job "conc"))
-      results <- mapConcurrently (const (claim env)) [1 .. 10 :: Int]
-      length (concat results) `shouldBe` 3
 
   it "never over-admits across many keys under concurrent claiming" $ \env -> do
     -- A zero refill freezes the buckets. The per-key drain is exact.

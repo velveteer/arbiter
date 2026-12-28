@@ -107,7 +107,6 @@ module Arbiter.Core.Operations
   , retryFromDLQ
   , retryFromDLQWithPayload
   , dlqJobExists
-  , listDLQJobs
   , deleteDLQJob
   , deleteDLQJobsBatch
   , purgeDLQ
@@ -115,11 +114,8 @@ module Arbiter.Core.Operations
   , retryDLQFiltered
 
     -- * Archive operations
-  , listArchiveJobs
-  , listArchiveFiltered
   , listArchiveFilteredOrdered
   , getArchiveJobById
-  , listArchiveJobsByGroup
   , countArchiveFiltered
   , purgeArchives
   , purgeDedupWindows
@@ -142,23 +138,17 @@ module Arbiter.Core.Operations
   , Tmpl.ArchiveSortColumn (..)
   , Tmpl.archiveSortColumnName
   , Tmpl.buildWhereClause
-  , listJobsFiltered
   , listJobsFilteredOrdered
   , listJobsWithStatus
   , countJobsFiltered
-  , listDLQFiltered
   , listDLQFilteredOrdered
   , countDLQFiltered
 
     -- * Admin operations
-  , listJobs
   , getJobById
   , getJobByIdWithStatus
   , getJobByDedupKey
-  , listJobsByGroup
   , jobExists
-  , listJobsByParent
-  , countJobsByParent
   , cancelJob
   , cancelJobsBatch
   , promoteJob
@@ -174,9 +164,6 @@ module Arbiter.Core.Operations
   , countGroups
 
     -- * Count operations
-  , countJobs
-  , countJobsByGroup
-  , countDLQJobs
 
     -- * Parent-child operations
   , countChildrenBatch

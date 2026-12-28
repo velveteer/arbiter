@@ -343,13 +343,15 @@ jobsServer table config =
     , insertJob = insertJobHandler @payload table config
     , insertJobsBatch = insertJobsBatchHandler @payload table config
     , getJob = getJobHandler @payload table config
-    , cancelJob = cancelJobHandler table config
-    , forceCancelJob = forceCancelJobHandler table config
+    , cancelJob = \jobId ->
+        mutateOr404 config jobNotFound $ \schemaName -> genericLength <$> Ops.cancelJobCascade schemaName table jobId
+    , forceCancelJob = \jobId ->
+        mutateOr404 config jobNotFound $ \schemaName -> Ops.forceCancelJob schemaName table jobId
     , promoteJob = promoteJobHandler table config
     , rescheduleJob = rescheduleJobHandler table config
     , moveToDLQ = moveToDLQHandler table config
-    , pauseChildren = pauseChildrenHandler table config
-    , resumeChildren = resumeChildrenHandler table config
+    , pauseChildren = \jobId -> mutateChildren table config jobId Ops.pauseChildren
+    , resumeChildren = \jobId -> mutateChildren table config jobId Ops.resumeChildren
     , suspendJob = suspendJobHandler table config
     , resumeJob = resumeJobHandler table config
     , ackClaimedJob = ackClaimedJobHandler @result table config
@@ -482,29 +484,6 @@ getJobHandler tableName config jobId =
   (\(found, jobStatus) -> JobResponse {job = ApiJobWithStatus {ajwsJob = found, ajwsStatus = jobStatus}})
     <$> orNotFound config jobNotFound (Ops.getJobByIdWithStatus (serverSchema config) tableName jobId)
 
--- | Cancel a job (delete it from the queue).
-cancelJobHandler
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -> ArbiterServerConfig m
-  -> Int64
-  -> Handler NoContent
-cancelJobHandler tableName config jobId =
-  mutateOr404 config jobNotFound $ \schemaName ->
-    genericLength <$> Ops.cancelJobCascade schemaName tableName jobId
-
--- | Cascade-cancel a job and async-cancel any in-flight handlers via NOTIFY.
-forceCancelJobHandler
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -> ArbiterServerConfig m
-  -> Int64
-  -> Handler NoContent
-forceCancelJobHandler tableName config jobId =
-  mutateOr404 config jobNotFound $ \schemaName -> Ops.forceCancelJob schemaName tableName jobId
-
 -- | Promote a job (make it immediately visible).
 promoteJobHandler
   :: forall m
@@ -562,28 +541,6 @@ moveToDLQHandler tableName config jobId =
       | rowsAffected > 0 = Right ()
       | otherwise = Left (conflict "Job was concurrently modified")
 
--- | Pause all children of a parent job.
-pauseChildrenHandler
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -> ArbiterServerConfig m
-  -> Int64
-  -> Handler NoContent
-pauseChildrenHandler tableName config jobId =
-  mutateChildren tableName config jobId Ops.pauseChildren
-
--- | Resume all suspended children of a parent job.
-resumeChildrenHandler
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -> ArbiterServerConfig m
-  -> Int64
-  -> Handler NoContent
-resumeChildrenHandler tableName config jobId =
-  mutateChildren tableName config jobId Ops.resumeChildren
-
 -- | Suspend a job (make it unclaimable).
 suspendJobHandler
   :: forall m
@@ -627,7 +584,8 @@ dlqServer table config =
   DLQAPI
     { listDLQ = listDLQHandler @payload table config
     , retryFromDLQ = retryFromDLQHandler @payload table config
-    , deleteDLQ = deleteDLQHandler table config
+    , deleteDLQ = \dlqId ->
+        mutateOr404 config dlqJobNotFound $ \schemaName -> Ops.deleteDLQJob schemaName table dlqId
     , deleteDLQBatch = deleteBatchHandler config (`Ops.deleteDLQJobsBatch` table)
     , retryDLQBatch = \(BatchRetryRequest dlqIds) ->
         retriedResponse config (\schemaName -> Ops.retryFromDLQBatch schemaName table dlqIds)
@@ -701,17 +659,6 @@ retryFromDLQHandler tableName config dlqId edit =
       | exists = Left (conflict "Cannot retry: parent job no longer exists (not in queue or DLQ)")
       | otherwise = Left dlqJobNotFound
 
--- | Delete a job from DLQ permanently.
-deleteDLQHandler
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -> ArbiterServerConfig m
-  -> Int64
-  -> Handler NoContent
-deleteDLQHandler tableName config dlqId =
-  mutateOr404 config dlqJobNotFound $ \schemaName -> Ops.deleteDLQJob schemaName tableName dlqId
-
 -- | Delete a batch of rows by primary key with this statement.
 deleteBatchHandler
   :: ArbiterServerConfig m
@@ -733,7 +680,8 @@ archiveServer table config =
   ArchiveAPI
     { listArchive = listArchiveHandler @payload table config
     , reEnqueueArchive = reEnqueueArchiveHandler @payload table config
-    , deleteArchive = deleteArchiveHandler table config
+    , deleteArchive = \archiveId ->
+        mutateOr404 config archivedJobNotFound $ \schemaName -> Ops.deleteArchiveJob schemaName table archiveId
     , deleteArchiveBatch = deleteBatchHandler config (`Ops.deleteArchiveJobsBatch` table)
     }
 
@@ -787,29 +735,6 @@ reEnqueueArchiveHandler tableName config archiveId edit = do
     either throwError pure =<< runRefusing config (withDbTransaction (reEnqueue >>= traverse (typedOrRefuse @payload)))
   maybe (throwError archivedJobNotFound) (pure . JobResponse) requeued
 
--- | Purge one archived job by its archive primary key.
-deleteArchiveHandler
-  :: forall m
-   . (MonadArbiter m)
-  => Text
-  -> ArbiterServerConfig m
-  -> Int64
-  -> Handler NoContent
-deleteArchiveHandler tableName config archiveId =
-  mutateOr404 config archivedJobNotFound $ \schemaName -> Ops.deleteArchiveJob schemaName tableName archiveId
-
--- | Stats API handler for a specific table.
-statsServer
-  :: forall payload m
-   . (MonadArbiter m, QueuePayload payload)
-  => Text
-  -> ArbiterServerConfig m
-  -> StatsAPI (AsServerT Handler)
-statsServer tableName config =
-  StatsAPI
-    { getStats = getStatsHandler tableName config (kindsFor payload)
-    }
-
 -- | Get queue statistics.
 getStatsHandler
   :: forall m
@@ -851,7 +776,7 @@ tableServer table config =
     , claimJobs = claimJobsHandler @payload table config
     , dlq = dlqServer @payload table config
     , archive = archiveServer @payload table config
-    , stats = statsServer @payload table config
+    , stats = StatsAPI {getStats = getStatsHandler table config (kindsFor payload)}
     , listKinds = pure KindsResponse {kinds = kindsFor payload}
     , listGroups = listGroupsHandler table config
     , getDetails = orNotFound config queueRowNotFound (Ops.getQueue (serverSchema config) table)
@@ -1047,14 +972,6 @@ withHeldJob tableName config jobId lease finalize =
       | Job.suspended job = conflict "Job is suspended"
       | otherwise = conflict "Lease no longer held"
 
--- | Maintenance API handler.
-maintenanceServer
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
-  => ArbiterServerConfig m
-  -> MaintenanceAPI (AsServerT Handler)
-maintenanceServer config = MaintenanceAPI {runMaintenance = maintenanceHandler config}
-
 -- | Run one maintenance pass. A worker pool's reaper does the same work. Operations
 -- exclude each other across callers. An operation another caller is running is
 -- skipped and absent from the response.
@@ -1241,9 +1158,13 @@ workersServer
 workersServer config =
   WorkersAPI
     { listWorkers = listWorkersHandler config
-    , pauseWorker = setWorkerPausedHandler config True
-    , resumeWorker = setWorkerPausedHandler config False
+    , pauseWorker = setPaused True
+    , resumeWorker = setPaused False
     }
+  where
+    -- The worker reconciles its local state on its next heartbeat.
+    setPaused flag workerId =
+      mutateOr404 config workerNotFound $ \schemaName -> Ops.setWorkerPaused schemaName workerId flag
 
 -- | List workers, optionally scoped to a queue and/or to recent heartbeats.
 listWorkersHandler
@@ -1258,18 +1179,6 @@ listWorkersHandler config mQueue mLiveSecs = do
   traverse_ (refuseLongAge "live") mLiveSecs
   rows <- runDb config $ Ops.listWorkers schemaName mQueue (realToFrac <$> mLiveSecs)
   pure $ WorkersResponse {workers = rows}
-
--- | Set a worker's @paused@ flag. The worker reconciles its local state on
--- the next heartbeat.
-setWorkerPausedHandler
-  :: forall m
-   . (MonadArbiter m)
-  => ArbiterServerConfig m
-  -> Bool
-  -> UUID
-  -> Handler NoContent
-setWorkerPausedHandler config pauseFlag workerId =
-  mutateOr404 config workerNotFound $ \schemaName -> Ops.setWorkerPaused schemaName workerId pauseFlag
 
 -- | Rate-limit management/observability handlers.
 rateLimitsServer
@@ -1610,7 +1519,7 @@ sharedServer
   -> ServerT SharedAPI Handler
 sharedServer config =
   queuesServer config
-    :<|> maintenanceServer config
+    :<|> MaintenanceAPI {runMaintenance = maintenanceHandler config}
     :<|> eventsServer config
     :<|> cronServer config
     :<|> workersServer config

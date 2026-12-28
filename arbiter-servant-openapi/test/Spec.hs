@@ -45,7 +45,7 @@ import Data.Text qualified as T
 import Data.Time (UTCTime (..), fromGregorian)
 import Data.UUID.Types qualified as UUID
 import Test.Tasty (defaultMain, testGroup)
-import Test.Tasty.HUnit (testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, testCase, (@?=))
 
 import Arbiter.Servant.OpenApi (openApiSpec)
 
@@ -61,35 +61,23 @@ main =
       , testCase "every operation has a summary" $
           [name | (name, op) <- operations twoQueues, not (KeyMap.member "summary" op)] @?= []
       , testCase "operation ids are present and unique across queues" $
-          let ids = [opId | (_, op) <- operations twoQueues, Just (String opId) <- [KeyMap.lookup "operationId" op]]
-           in (length ids, length (distinct ids)) @?= (length (operations twoQueues), length (operations twoQueues))
-      , testCase "operation ids keep queue names that differ only in case or separator apart" $
-          let doc =
-                openApiSpec
-                  (type (Registry "arbiter" '[Queue "fooBar" Int, Queue "foobar" Text, Queue "foo-bar" Bool, Queue "foo_bar" Double]))
-                  "test"
-              ids = [opId | (_, op) <- operations doc, Just (String opId) <- [KeyMap.lookup "operationId" op]]
-           in length (distinct ids) @?= length (operations doc)
-      , testCase "operation ids keep queue names that escape to the same hex digits apart" $
-          let doc =
-                openApiSpec
-                  (type (Registry "arbiter" '[Queue "-41" Int, Queue "\x2D41" Text, Queue "\tA" Bool, Queue "\x9A" Double]))
-                  "test"
-              ids = [opId | (_, op) <- operations doc, Just (String opId) <- [KeyMap.lookup "operationId" op]]
-           in length (distinct ids) @?= length (operations doc)
+          idsKeptApart twoQueues
+      , testCase "operation ids keep queue names that differ only in case or separator apart"
+          $ idsKeptApart
+          $ openApiSpec
+            (type (Registry "arbiter" '[Queue "fooBar" Int, Queue "foobar" Text, Queue "foo-bar" Bool, Queue "foo_bar" Double]))
+            "test"
+      , testCase "operation ids keep queue names that escape to the same hex digits apart"
+          $ idsKeptApart
+          $ openApiSpec
+            (type (Registry "arbiter" '[Queue "-41" Int, Queue "\x2D41" Text, Queue "\tA" Bool, Queue "\x9A" Double]))
+            "test"
       , testCase "operation ids are identifiers" $
           let doc = openApiSpec (type (Registry "arbiter" '[Queue "foo-bar" Int, Queue "foo.bar" Text, Queue "2fa" Bool])) "test"
-           in [opId | (_, op) <- operations doc, Just (String opId) <- [KeyMap.lookup "operationId" op], not (identifier opId)]
-                @?= []
+           in filter (not . identifier) (operationIds doc) @?= []
       , testCase "operation ids keep snake_case queue names readable" $
           let doc = openApiSpec (type (Registry "arbiter" '[Queue "email_queue" Int])) "test"
-           in [ opId
-              | (_, op) <- operations doc
-              , Just (String opId) <- [KeyMap.lookup "operationId" op]
-              , "email_queueGet" `T.isPrefixOf` opId
-              ]
-                /= []
-                @?= True
+           in any (T.isPrefixOf "email_queueGet") (operationIds doc) @?= True
       , testCase "a queue named after a shared section leaves the shared ids alone" $
           let shared = sharedIds twoQueues
            in [ entry
@@ -235,6 +223,17 @@ operations (Object doc)
       , (method, Object op) <- KeyMap.toList item
       ]
 operations _ = []
+
+-- | The operation ids that a document declares.
+operationIds :: Value -> [Text]
+operationIds doc = [opId | (_, op) <- operations doc, Just (String opId) <- [KeyMap.lookup "operationId" op]]
+
+-- | Every operation has an id, and no two ids are equal.
+idsKeptApart :: Value -> Assertion
+idsKeptApart doc = (length ids, length (distinct ids)) @?= (total, total)
+  where
+    ids = operationIds doc
+    total = length (operations doc)
 
 -- | The tags of one operation.
 operationTags :: Object -> [Text]

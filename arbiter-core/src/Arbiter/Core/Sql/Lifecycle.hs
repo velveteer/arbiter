@@ -11,7 +11,6 @@ module Arbiter.Core.Sql.Lifecycle
   , setVisibilityTimeoutSQL
   , setVisibilityTimeoutBatchSQL
   , updateJobForRetrySQL
-  , releaseJobSQL
   , releaseJobsBatchSQL
   , promoteJobSQL
   , rescheduleJobSQL
@@ -313,27 +312,10 @@ updateJobForRetrySQL schemaName tableName finalizers backoff errorMsg jobId cseq
           AND claimed_by IS NOT NULL
       |]
 
--- | Releases the claim and hands back the attempt it consumed, recording no
--- failure. A delay in seconds parks the job for that long. Without one,
--- @not_visible_until@ stands. Suspends a named finalizer that has children in the main queue.
-releaseJobSQL :: SchemaName -> TableName -> [Int64] -> Maybe Int64 -> Int64 -> Int64 -> Int32 -> Query ()
-releaseJobSQL schemaName tableName finalizers delay jobId cseq att =
-  let tbl = jobQueueTable schemaName tableName
-      waiting = awaitsChildren tbl finalizers
-      parkedUntil = delayDeadline delay
-   in [sql|
-        UPDATE ${tbl} job
-        SET suspended = ${waiting},
-            attempts = LEAST(GREATEST(#{att :: CInt4} - 1, attempts - 1, 0), attempts),
-            not_visible_until = COALESCE(${parkedUntil}, not_visible_until),
-            claimed_by = NULL,
-            updated_at = NOW()
-        WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8} AND NOT suspended
-          AND claimed_by IS NOT NULL
-      |]
-
--- | 'releaseJobSQL' over @unnest@ed @(id, claim_seq, attempts)@ arrays. Locks rows in
--- descending id order. Returns the ids released.
+-- | Release the claims of @unnest@ed @(id, claim_seq, attempts)@ arrays and hand back the
+-- attempts they consumed, recording no failure. A delay in seconds parks each job for that
+-- long. Without one, @not_visible_until@ stands. Suspends a named finalizer that has children
+-- in the main queue. Locks rows in descending id order. Returns the ids released.
 releaseJobsBatchSQL :: SchemaName -> TableName -> [Int64] -> Maybe Int64 -> [Int64] -> [Int64] -> [Int32] -> Query Int64
 releaseJobsBatchSQL schemaName tableName finalizers delay ids cseqs atts =
   let tbl = jobQueueTable schemaName tableName

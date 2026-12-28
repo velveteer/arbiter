@@ -1,7 +1,12 @@
--- | The backend record the worker suites run over.
-module Arbiter.Test.Worker.Backend (TestBackend (..)) where
+-- | The backend record the worker suites run over, and a recorder for their hooks.
+module Arbiter.Test.Worker.Backend
+  ( TestBackend (..)
+  , pushRef
+  ) where
 
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.ByteString (ByteString)
+import Data.IORef (IORef, atomicModifyIORef')
 import Data.Text (Text)
 
 -- | A backend's payloads, envs, and runner for the generic worker suites.
@@ -28,3 +33,7 @@ data TestBackend payload m env = TestBackend
   , runM :: forall a. env -> m a -> IO a
   -- ^ Run a backend action in 'IO'.
   }
+
+-- | Put an entry at the front of a list that several threads record in.
+pushRef :: (MonadIO m) => IORef [a] -> a -> m ()
+pushRef ref entry = liftIO $ atomicModifyIORef' ref (\entries -> (entry : entries, ()))

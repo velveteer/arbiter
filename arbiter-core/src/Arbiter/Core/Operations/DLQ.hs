@@ -13,14 +13,11 @@ module Arbiter.Core.Operations.DLQ
   , retryFromDLQBatch
   , retryDLQFiltered
   , dlqJobExists
-  , listDLQJobs
   , deleteDLQJob
   , deleteDLQJobsBatch
   , purgeDLQ
   , listDLQFilteredOrdered
-  , listDLQFiltered
   , countDLQFiltered
-  , countDLQJobs
   , countDLQChildrenBatch
   ) where
 
@@ -321,19 +318,6 @@ dlqJobExists
 dlqJobExists schemaName tableName dlqId =
   MA.queryAny (Tmpl.dlqJobExistsSQL schemaName tableName dlqId)
 
--- | List DLQ jobs, most recently failed first.
-listDLQJobs
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [DLQ.DLQJob payload]
-listDLQJobs schemaName tableName = listDLQFiltered schemaName tableName []
-
 -- | Delete a DLQ job, resuming its parent when no child of it is left in the main queue.
 deleteDLQJob
   :: (MonadArbiter m)
@@ -413,22 +397,6 @@ listDLQFilteredOrdered schemaName tableName filters mSortBy mSortDir limit offse
           (fromIntegral offset)
       )
 
--- | List filtered DLQ jobs, most recently failed first.
-listDLQFiltered
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> [Tmpl.JobFilter payload]
-  -- ^ Composable filters
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [DLQ.DLQJob payload]
-listDLQFiltered schemaName tableName filters =
-  listDLQFilteredOrdered schemaName tableName filters Nothing Nothing
-
 -- | Count DLQ jobs with composable filters.
 countDLQFiltered
   :: (MonadArbiter m)
@@ -449,12 +417,6 @@ toDLQRow (dlqId, dlqFailedAt, jobSnapshot) =
     , DLQ.failedAt = dlqFailedAt
     , DLQ.jobSnapshot = jobSnapshot
     }
-
--- | Count a queue's DLQ jobs.
-countDLQJobs
-  :: (MonadArbiter m)
-  => SchemaName -> TableName -> m Int64
-countDLQJobs schemaName tableName = countDLQFiltered schemaName tableName []
 
 -- | DLQ child counts per parent id, over a batch. Parents with none are absent.
 countDLQChildrenBatch

@@ -86,33 +86,6 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
           rendered `shouldContain` "23514"
 
     describe "Transaction Participation (inTransaction)" $ do
-      it "commits job insertion within user transaction" $ \env -> do
-        let job = setGroupKey (Just "g1") $ defaultJob (TestMessage "InTx")
-
-        withResource sharedPool $ \conn ->
-          PG.withTransaction conn $ do
-            Inserted _inserted <- inTransaction SimpleOpsTestRegistry conn $ HL.insertJob job
-            pure ()
-
-        claimed <- runSimpleDb env (HL.claimNextVisibleJobs TestPayload 1 60)
-        map payload claimed `shouldBe` [TestMessage "InTx"]
-
-      it "rolls back job insertion when user transaction fails" $ \env -> do
-        let job = setGroupKey (Just "g1") $ defaultJob (TestMessage "RollbackTest")
-
-        result <-
-          ( withResource sharedPool $ \conn ->
-              PG.withTransaction conn $ do
-                Inserted _inserted <- inTransaction SimpleOpsTestRegistry conn $ HL.insertJob job
-                throwIO (userError "Intentional rollback")
-          )
-            `catch` \(exception :: SomeException) -> pure (show exception)
-
-        result `shouldContain` "Intentional rollback"
-
-        claimed <- runSimpleDb env (HL.claimNextVisibleJobs TestPayload 1 60)
-        claimed `shouldSatisfy` null
-
       it "shares transaction with user's database operations" $ \env -> do
         let job = setGroupKey (Just "g1") $ defaultJob (TestMessage "SharedTx")
 

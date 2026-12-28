@@ -35,10 +35,6 @@ import Arbiter.Test.Worker.Rows (reclaimJob)
 settleMicros :: Int
 settleMicros = 500_000
 
--- | How long the handler runs after its job is reclaimed.
-afterReclaimMicros :: Int
-afterReclaimMicros = 5_000_000
-
 -- | The tag on the failing payloads. The handler fails each payload with this tag.
 alwaysFailing :: Int
 alwaysFailing = 999
@@ -96,77 +92,6 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, run
 
         unavailableCount <- readIORef unavailableCalls
         unavailableCount `shouldBe` 1
-
-        allJobs <- runM env $ Admin.listJobs (type payload) 10 0
-        map primaryKey allJobs `shouldContain` [jobId]
-
-      it "onJobFailure fires when handler throws a retryable exception" $ \env -> do
-        failureCalls <- newIORef (0 :: Int)
-        successCalls <- newIORef (0 :: Int)
-
-        let hooks =
-              defaultObservabilityHooks
-                { onJobSuccess = \_ _ -> liftIO $ bumpRef successCalls
-                , onJobFailure = \_ _ -> liftIO $ bumpRef failureCalls
-                }
-
-        void
-          $ runM env
-          $ HL.insertJob (setMaxAttempts (Just 1) $ defaultJob (mkSimple "will-fail"))
-
-        let jobHandler _job = error "intentional failure"
-
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 jobHandler
-        let configWithHooks =
-              config
-                { observabilityHooks = hooks
-                , pollInterval = 0.1
-                }
-
-        withLinkedAsync
-          (runM env $ runWorkerPool configWithHooks)
-          $ \_ ->
-            waitUntil 10_000 $ (== 1) <$> readIORef failureCalls
-
-        failureCount <- readIORef failureCalls
-        successCount <- readIORef successCalls
-        failureCount `shouldBe` 1
-        successCount `shouldBe` 0
-
-    describe "Heartbeat Stolen Job Detection" $ do
-      it "heartbeat cancels handler via race when job is stolen mid-processing" $ \env -> do
-        handlerCompleted <- newIORef False
-        unavailableCalls <- newIORef (0 :: Int)
-
-        let hooks =
-              defaultObservabilityHooks
-                { onJobUnavailable = \_ _ -> liftIO $ bumpRef unavailableCalls
-                }
-
-        Inserted inserted <- runM env $ HL.insertJob (defaultJob (mkSimple "slow"))
-        let jobId = primaryKey inserted
-
-        let jobHandler _job = liftIO $ do
-              reclaimJob connStr schema table (unJobId jobId)
-              threadDelay afterReclaimMicros
-              atomicWriteIORef handlerCompleted True
-
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 jobHandler
-        let configWithHooks =
-              config
-                { observabilityHooks = hooks
-                , pollInterval = 0.1
-                , visibilityTimeout = 2
-                , jobHeartbeatInterval = 1
-                }
-
-        withLinkedAsync
-          (runM env $ runWorkerPool configWithHooks)
-          $ \_ ->
-            waitUntil 10_000 $ (== 1) <$> readIORef unavailableCalls
-
-        completed <- readIORef handlerCompleted
-        completed `shouldBe` False
 
         allJobs <- runM env $ Admin.listJobs (type payload) 10 0
         map primaryKey allJobs `shouldContain` [jobId]

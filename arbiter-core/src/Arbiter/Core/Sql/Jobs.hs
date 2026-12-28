@@ -20,7 +20,6 @@ module Arbiter.Core.Sql.Jobs
   , jobStatusCaseSQL
   , claimablePred
   , visiblePred
-  , listJobsFilteredSQL
   , listJobsWithStatusSQL
   , countJobsFilteredSQL
   , getJobByIdWithStatusSQL
@@ -281,19 +280,6 @@ jobsWithStatusSubquery :: SchemaName -> TableName -> Text
 jobsWithStatusSubquery schemaName tableName =
   let tbl = jobQueueTable schemaName tableName
    in [text|(SELECT ${jobReadColumns}, ${jobStatusCaseSQL} AS status FROM ${tbl}) job|]
-
--- | List filtered jobs without the derived status.
-listJobsFilteredSQL :: SchemaName -> TableName -> Query () -> Text -> Int64 -> Int64 -> Query (StoredJob payload)
-listJobsFilteredSQL schemaName tableName whereFrag orderBy limit offset =
-  let tbl = jobQueueTable schemaName tableName
-   in rows
-        (jobRowCodec tableName)
-        [sql|
-          SELECT ${jobReadColumns}
-          FROM ${tbl}
-          ${whereFrag}
-          ORDER BY ${orderBy} LIMIT #{limit :: CInt8} OFFSET #{offset :: CInt8}
-        |]
 
 -- | List filtered jobs with @status@ as a trailing column. The caller attaches the row decoder.
 listJobsWithStatusSQL :: SchemaName -> TableName -> Query () -> Text -> Int64 -> Int64 -> Query ()

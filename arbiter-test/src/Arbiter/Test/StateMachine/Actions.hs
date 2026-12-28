@@ -8,6 +8,7 @@ module Arbiter.Test.StateMachine.Actions
   ( -- * Environment
     ArbiterC
   , Env (..)
+  , Harness (..)
   , withinSecs
 
     -- * Payload and fixtures
@@ -131,6 +132,16 @@ data Env = Env
   { envSchema :: Text
   , envTable :: Text
   , envWithConn :: WithConn
+  }
+
+-- | A backend runner over one queue, with a raw-connection accessor and an action that
+-- empties the tables.
+data Harness sm = Harness
+  { run :: forall a. sm a -> IO a
+  , schema :: Text
+  , table :: Text
+  , withConn :: WithConn
+  , reset :: IO ()
   }
 
 -- | The postconditions of one operation, run after it returns. Each message is a violation.

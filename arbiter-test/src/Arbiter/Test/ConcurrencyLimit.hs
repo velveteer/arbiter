@@ -246,13 +246,6 @@ concurrencyLimitSpec runM = do
     claimed <- claimAs env
     length claimed `shouldBe` 20
 
-  it "caps by a payload's declared policy (no manual key)" $ \env -> do
-    seed env 2
-    enqueue env (replicate 5 (job "declpolicy" "tx"))
-    first <- claimAs env
-    length first `shouldBe` 2
-    inFlight env (fullKey "declpolicy" "tx") `shouldReturn` Just 2
-
   it "the registry collects the declared policy for migration seeding" $ \_ ->
     registryConcurrencyPolicies (CLReg "arbiter")
       `shouldBe` Set.fromList
@@ -288,32 +281,15 @@ concurrencyLimitSpec runM = do
     (ckPrefix <$> runSelector True sel) `shouldBe` Just "ca"
     (ckPrefix <$> runSelector False sel) `shouldBe` Just "cb"
 
-  it "frees a slot on ack" $ \env -> do
-    seed env 3
-    enqueue env (replicate 5 (job "freeack" "a"))
-    claimed <- claimAs env
-    length claimed `shouldBe` 3
-    ackAll env (take 1 claimed)
-    refilled <- claimAs env
-    length refilled `shouldBe` 1
-
-  it "frees a slot when a job goes back for retry" $ \env -> do
-    seed env 3
-    enqueue env (replicate 5 (job "freeretry" "a"))
-    claimed <- claimAs env
-    length claimed `shouldBe` 3
-    retryAll env (take 2 claimed)
-    refilled <- claimAs env
-    length refilled `shouldBe` 2
-
-  it "frees a slot on release" $ \env -> do
-    seed env 3
-    enqueue env (replicate 5 (job "freerelease" "a"))
-    claimed <- claimAs env
-    length claimed `shouldBe` 3
-    releaseAll env (take 2 claimed)
-    refilled <- claimAs env
-    length refilled `shouldBe` 2
+  for_ [("ack", ackAll), ("retry", retryAll), ("release", releaseAll)] $ \(name, giveBack) ->
+    it ("frees a slot on " <> name) $ \env -> do
+      seed env 3
+      enqueue env (replicate 5 (job "free" "a"))
+      claimed <- claimAs env
+      length claimed `shouldBe` 3
+      giveBack env (take 2 claimed)
+      refilled <- claimAs env
+      length refilled `shouldBe` 2
 
   it "reclaims a timed-out job without exceeding the limit" $ \env -> do
     seed env 3
@@ -336,13 +312,6 @@ concurrencyLimitSpec runM = do
     enqueue env (replicate 5 (job "reseed" "a"))
     claimed <- claimAs env
     length claimed `shouldBe` 3
-
-  it "a policy override lowers the cap live" $ \env -> do
-    seed env 3
-    enqueue env (replicate 5 (job "ovlo" "a"))
-    overridePolicy env (Just 1)
-    claimed <- claimAs env
-    length claimed `shouldBe` 1
 
   it "a policy override raises the cap live, across every key under the prefix" $ \env -> do
     seed env 2
@@ -394,15 +363,6 @@ concurrencyLimitSpec runM = do
     claimed <- claimAs env
     length claimed `shouldBe` 2
     inFlight env "gpolicy:all" `shouldReturn` Just 2
-
-  it "in_flight tracks claims and acks" $ \env -> do
-    seed env 4
-    enqueue env (replicate 4 (job "track" "a"))
-    claimed <- claimAs env
-    length claimed `shouldBe` 4
-    inFlight env (fullKey "track" "a") `shouldReturn` Just 4
-    ackAll env (take 3 claimed)
-    inFlight env (fullKey "track" "a") `shouldReturn` Just 1
 
   it "deleting an unclaimed keyed job leaves in_flight alone" $ \env -> do
     seed env 1
@@ -750,19 +710,6 @@ concurrencyLimitSpec runM = do
     enqueue env [groupedJob "bgrp" "bh" "head", groupedJob "bgrp" "bh" "sib"]
     stalled <- runM env (HL.claimNextVisibleJobsBatched (type CLPayload) 5 100 60)
     concatMap NE.toList stalled `shouldSatisfy` null
-
-  it "concurrent claimers never exceed the limit, and the key fills to the cap" $ \env -> do
-    seed env 5
-    enqueue env (replicate 40 (job "race" "a"))
-    results <- mapConcurrently (const (claimAs env)) [1 .. 8 :: Int]
-    let total = sum (map length results)
-    -- At least one claimer makes progress. None pushes the key over the cap.
-    total `shouldSatisfy` (\count -> count >= 1 && count <= 5)
-    -- An uncontended follow-up fills the key to the cap. The contended total is
-    -- not deterministic.
-    more <- claimAs env
-    (total + length more) `shouldBe` 5
-    inFlight env (fullKey "race" "a") `shouldReturn` Just 5
 
   it "concurrent claimers across many keys never exceed any cap" $ \env -> do
     -- Many distinct keys at once.

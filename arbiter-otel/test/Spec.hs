@@ -312,7 +312,7 @@ spec = do
       stored <- withAttachedSpan sampleTraceparent $ insertRaw plainEnv (defaultJob (Greeting "dlq'd"))
       entry <- runSimpleDb plainEnv $ do
         void $ Ops.moveToDLQ Ops.TakeLocks schema queue "boom" stored
-        listToMaybe <$> Ops.listDLQJobs @_ @Greeting schema queue 1 0
+        listToMaybe <$> Ops.listDLQFilteredOrdered @_ @Greeting schema queue [] Nothing Nothing 1 0
       retried <- traverse (runSimpleDb plainEnv . Ops.retryFromDLQ @_ @Greeting schema queue . unDLQId . dlqPrimaryKey) entry
       fmap (fmap traceContext) retried `shouldBe` Just (Just (traceContext stored))
 

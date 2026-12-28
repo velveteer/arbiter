@@ -4,18 +4,11 @@
 module Arbiter.Core.Operations.Jobs
   ( listJobsFilteredOrdered
   , listJobsWithStatus
-  , listJobsFiltered
   , countJobsFiltered
-  , listJobs
   , getJobById
   , getJobByIdWithStatus
   , getJobByDedupKey
-  , listJobsByGroup
   , jobExists
-  , countJobs
-  , countJobsByGroup
-  , listJobsByParent
-  , countJobsByParent
   , countChildrenBatch
   ) where
 
@@ -27,7 +20,7 @@ import Data.Text (Text)
 import Arbiter.Core.Codec (Col (..), RowCodec, col, jobRowCodec)
 import Arbiter.Core.Exceptions (orThrowParsing)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobId (..), JobStatus (..), StoredJob, jobStatusFromText)
+import Arbiter.Core.Job.Types (JobStatus (..), StoredJob, jobStatusFromText)
 import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Rows (queryOne)
@@ -61,22 +54,8 @@ listJobsFilteredOrdered
   -> Int
   -- ^ Offset
   -> m [StoredJob payload]
-listJobsFilteredOrdered schemaName tableName filters mSortBy mSortDir limit offset
-  | any isStatusFilter filters =
-      map fst <$> listJobsWithStatus schemaName tableName filters mSortBy mSortDir limit offset
-  | otherwise =
-      MA.executeQuery $
-        Tmpl.listJobsFilteredSQL
-          schemaName
-          tableName
-          (Tmpl.buildWhereClause Tmpl.MainTable filters)
-          (Tmpl.buildJobsOrderBy mSortBy mSortDir)
-          (fromIntegral limit)
-          (fromIntegral offset)
-
-isStatusFilter :: Tmpl.JobFilter payload -> Bool
-isStatusFilter (Tmpl.FilterStatus _) = True
-isStatusFilter _ = False
+listJobsFilteredOrdered schemaName tableName filters mSortBy mSortDir limit offset =
+  map fst <$> listJobsWithStatus schemaName tableName filters mSortBy mSortDir limit offset
 
 -- | Decode a job row and its derived @status@ column. Validate the status after
 -- the backend codec runs. An unknown SQL value causes a parsing failure.
@@ -116,22 +95,6 @@ decodeJobStatusRow
   -> m (StoredJob payload, JobStatus)
 decodeJobStatusRow (job, rawStatus) = (,) job <$> orThrowParsing (jobStatusFromText rawStatus)
 
--- | List filtered jobs, newest first.
-listJobsFiltered
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> [Tmpl.JobFilter payload]
-  -- ^ Composable filters
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [StoredJob payload]
-listJobsFiltered schemaName tableName filters =
-  listJobsFilteredOrdered schemaName tableName filters Nothing Nothing
-
 -- | Count jobs with composable filters.
 countJobsFiltered
   :: (MonadArbiter m)
@@ -144,19 +107,6 @@ countJobsFiltered schemaName tableName filters =
   queryOne
     "countJobsFiltered"
     (Tmpl.countJobsFilteredSQL schemaName tableName (Tmpl.buildWhereClause Tmpl.MainTable filters))
-
--- | List jobs, newest first.
-listJobs
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [StoredJob payload]
-listJobs schemaName tableName = listJobsFiltered schemaName tableName []
 
 -- | Fetch a job by id.
 getJobById
@@ -194,62 +144,10 @@ getJobByDedupKey
 getJobByDedupKey schemaName tableName key =
   MA.queryMaybe (Tmpl.getJobByDedupKeySQL schemaName tableName key)
 
--- | A page of a group's jobs, newest first.
-listJobsByGroup
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> Text
-  -- ^ Group key
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [StoredJob payload]
-listJobsByGroup schemaName tableName key =
-  listJobsFiltered schemaName tableName [Tmpl.FilterGroupKey key]
-
 -- | Whether a job with the given id exists in the table, without decoding it.
 jobExists :: (MonadArbiter m) => SchemaName -> TableName -> Int64 -> m Bool
 jobExists schemaName tableName jobId =
   MA.queryAny (Tmpl.jobExistsSQL schemaName tableName jobId)
-
--- | Count every job in a table.
-countJobs
-  :: (MonadArbiter m)
-  => SchemaName -> TableName -> m Int64
-countJobs schemaName tableName = countJobsFiltered schemaName tableName []
-
--- | Count a group's jobs.
-countJobsByGroup
-  :: (MonadArbiter m)
-  => SchemaName -> TableName -> Text -> m Int64
-countJobsByGroup schemaName tableName key =
-  countJobsFiltered schemaName tableName [Tmpl.FilterGroupKey key]
-
--- | List jobs filtered by @parent_id@ with pagination.
-listJobsByParent
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> Int64
-  -- ^ Parent id
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [StoredJob payload]
-listJobsByParent schemaName tableName pid =
-  listJobsFiltered schemaName tableName [Tmpl.FilterParentId (JobId pid)]
-
--- | Count jobs matching a @parent_id@.
-countJobsByParent
-  :: (MonadArbiter m)
-  => SchemaName -> TableName -> Int64 -> m Int64
-countJobsByParent schemaName tableName pid =
-  countJobsFiltered schemaName tableName [Tmpl.FilterParentId (JobId pid)]
 
 -- | Child counts as @(total, suspended)@ per parent id, over a batch. Parents with none
 -- are absent.

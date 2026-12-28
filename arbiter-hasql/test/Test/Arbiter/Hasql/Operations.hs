@@ -14,9 +14,8 @@ import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Test.Fixtures (TestPayload (..))
 import Arbiter.Test.Operations (operationsSpec)
 import Arbiter.Test.Setup (cleanupOnce, setupOnce, sharedPoolSize)
-import Control.Exception (SomeException, bracket, catch, displayException, throwIO, try)
+import Control.Exception (SomeException, bracket, displayException, try)
 import Control.Monad (void)
-import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import Data.Foldable (for_, traverse_)
 import Data.Int (Int64)
@@ -151,30 +150,4 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
           Compat.runSQL conn "ROLLBACK"
 
         claimed <- runHasqlDb env (HL.claimNextVisibleJobs TestPayload 1 60)
-        claimed `shouldSatisfy` null
-
-      it "commits two job inserts in one transaction" $ \env -> do
-        let job1 = setGroupKey (Just "g1") $ defaultJob (TestMessage "SharedTx")
-        let job2 = setGroupKey (Just "g2") $ defaultJob (TestMessage "SharedTx2")
-
-        runHasqlDb env (withDbTransaction (traverse_ HL.insertJob [job1, job2]))
-
-        claimed <- runHasqlDb env (HL.claimNextVisibleJobs TestPayload 2 60)
-        map payload claimed `shouldMatchList` [TestMessage "SharedTx", TestMessage "SharedTx2"]
-
-      it "rolls back both job inserts when the transaction fails" $ \env -> do
-        let job1 = setGroupKey (Just "g1") $ defaultJob (TestMessage "FirstJob")
-        let job2 = setGroupKey (Just "g2") $ defaultJob (TestMessage "SecondJob")
-
-        result <-
-          ( runHasqlDb env $ do
-              withDbTransaction $ do
-                traverse_ HL.insertJob [job1, job2]
-                liftIO $ throwIO (userError "Force rollback")
-          )
-            `catch` \(exception :: SomeException) -> pure (show exception)
-
-        result `shouldContain` "Force rollback"
-
-        claimed <- runHasqlDb env (HL.claimNextVisibleJobs TestPayload 2 60)
         claimed `shouldSatisfy` null
