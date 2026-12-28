@@ -187,6 +187,8 @@ lockOrderSpec run schema table withConn reset = do
       withinSecs 30 (settleCountLockOrder @sm slots (const sweep) run schema table withConn reset)
     it ("a batch cancel with " <> order <> " keys locks its count rows ascending") $
       withinSecs 30 (settleCountLockOrder @sm slots cancelEach run schema table withConn reset)
+  it "a batch ack that suspends a job locks its count rows ascending" $
+    withinSecs 30 (suspendingAckLockOrder @sm (map keyedJob ["cap-b", "cap-c", "cap-b", "cap-c"]) run schema withConn reset)
   it "a throttle wake locks its rows descending" $
     withinSecs 30 (throttleWakeLockOrder @sm run schema table withConn reset)
   it "a finalizer's retry that waits for a DLQ retry sees the restored child" $
@@ -230,6 +232,8 @@ lockOrderSpec run schema table withConn reset = do
       (replacedRowLockOrder @sm (fmap genericLength . HL.moveToDLQBatch . map (,"sm dlq")) run schema table withConn reset)
   it "a tree lock holds the group a waited-on job moved to" $
     withinSecs 30 (movedGroupLockOrder @sm run schema table withConn reset)
+  it "a batch cancel of a job that moved to a new group does not deadlock with a multi-group insert" $
+    withinSecs 30 (newGroupMoveLockOrder @sm run schema table withConn reset)
   it "a dead-letter move of a child locks the parent row before the parent's group" $
     withinSecs 30 (parentRowLockOrder @sm (void . HL.moveToDLQ "sm dlq") run schema table withConn reset)
   it "a spawn under a grandchild waits on the advisory lock of its tree's root" $
@@ -757,6 +761,48 @@ giveBackAfterSpawn giveBack run reset = do
     putMVar proceed ()
     wait ackingDone
   fmap Job.suspended <$> run (HL.getJobById @SMPayload (primaryKey parent)) `shouldReturn` Just False
+
+-- | A batch ack that suspends one job and deletes another, against a batch ack that deletes two
+-- jobs under the same keys. A held count row stops both at the first key.
+suspendingAckLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => [Job.JobWrite SMPayload]
+  -> (forall a. sm a -> IO a)
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+suspendingAckLockOrder writes run schema withConn reset = do
+  resetSeeded reset schema withConn
+  void (run (HL.insertJobsBatch_ writes))
+  [parent, leaf, first, second] <- sortOn primaryKey <$> run (HL.claimNextVisibleJobs (type SMPayload) 4 60)
+  held <- newEmptyMVar
+  release <- newEmptyMVar
+  let holder = withConn $ \conn -> do
+        PG.begin conn
+        void
+          ( PG.query_
+              conn
+              (toQuery ("SELECT 1 FROM " <> arbiterConcurrencyTable schema <> " ORDER BY concurrency_key LIMIT 1 FOR UPDATE"))
+              :: IO [Only Int]
+          )
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar held . fromOnly)
+        takeMVar release
+        PG.commit conn
+      deleting = void (HL.ackJobsBatch [first, second])
+      suspending =
+        withDbTransaction (HL.spawnChildren parent (smChildren Nothing "sm child" 1) *> void (HL.ackJobsBatch [parent, leaf]))
+  withAsync holder $ \holding -> do
+    link holding
+    holderPid <- takeMVar held
+    withAsync (tryAny (run deleting)) $ \deleteDone -> releasing release $ do
+      awaitBlockedBy withConn holderPid 1
+      withAsync (tryAny (run suspending)) $ \suspendDone -> releasing release $ do
+        awaitBlockedBy withConn holderPid 2
+        putMVar release ()
+        outcomes <- (,) <$> wait deleteDone <*> wait suspendDone
+        [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
 
 -- | Run @opening@ and @closing@ in one transaction, with @beside@ waiting on its locks between
 -- them.
@@ -1697,6 +1743,59 @@ movedGroupLockOrder run schema table withConn reset = do
       putMVar done ()
       wait lockDone
       either (const (pure ())) (const (expectationFailure "the moved job's new group was not locked")) grabbed
+
+-- | A batch cancel that waits on a job while a replace moves it to a group with no row yet,
+-- against a batch insert across that group and the group of another cancelled job. A held
+-- middle group stops the insert between its two group locks.
+newGroupMoveLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+newGroupMoveLockOrder run schema table withConn reset = do
+  reset
+  void (run (mkInsert @sm id (Just "mm") Nothing 0 Nothing))
+  staying <- run (mkInsert @sm id (Just "zz") Nothing 0 Nothing)
+  run (mkDedup @sm "moved" True (Just "yy") 0)
+  Just moving <- firstId withConn ("SELECT id FROM " <> jobQueueTable schema table <> " WHERE group_key = 'yy'")
+  held <- newEmptyMVar
+  release <- newEmptyMVar
+  moved <- newEmptyMVar
+  commitMove <- newEmptyMVar
+  let holder = withConn $ \conn -> do
+        PG.begin conn
+        void
+          ( PG.query_
+              conn
+              (toQuery ("SELECT 1 FROM " <> jobQueueGroupsTable schema table <> " WHERE group_key = 'mm' FOR UPDATE"))
+              :: IO [Only Int]
+          )
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar held . fromOnly)
+        takeMVar release
+        PG.commit conn
+      mover = run . withDbTransaction $ do
+        mkDedup @sm "moved" True (Just "aa") 0
+        backendPid >>= liftIO . putMVar moved
+        liftIO (takeMVar commitMove)
+      canceller = tryAny (run (void (HL.cancelJobsBatch @SMPayload [JobId staying, JobId moving])))
+      inserter = tryAny (run (mkBatchInsert @sm [(Just "aa", 0), (Just "mm", 0), (Just "zz", 0)]))
+  withAsync holder $ \holding -> withAsync mover $ \movingDone -> releasing release . releasing commitMove $ do
+    traverse_ link [holding, movingDone]
+    holderPid <- takeMVar held
+    moverPid <- takeMVar moved
+    withAsync canceller $ \cancelDone -> releasing release . releasing commitMove $ do
+      awaitBlockedBy withConn moverPid 1
+      withAsync inserter $ \insertDone -> releasing release . releasing commitMove $ do
+        awaitBlockedBy withConn moverPid 2
+        putMVar commitMove ()
+        awaitBlockedBy withConn holderPid 2
+        putMVar release ()
+        outcomes <- (,) <$> wait insertDone <*> wait cancelDone
+        [show err | Left err <- [void (fst outcomes), void (snd outcomes)]] `shouldBe` []
 
 -- | A tree move of a child, against a transaction that holds the child's parent row and
 -- then takes the parent's group. The move locks the parent row before any group.

@@ -946,7 +946,7 @@ instance (ToSchema payload) => ToSchema (InsertResponse payload) where
   declareNamedSchema _ =
     carrying @payload
       $ closedSchema "InsertResponse"
-      $ InsertResponse @payload <$> prop @InsertOutcome "outcome" <*> prop @(JobRead payload) "job"
+      $ InsertResponse @payload <$> prop @InsertOutcome "outcome" <*> prop @(StoredJob payload) "job"
 
 instance (ToSchema payload) => ToSchema (BatchInsertResult payload) where
   declareNamedSchema _ =

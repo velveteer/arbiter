@@ -360,7 +360,7 @@ rateSpendCtes ClaimShape {admission, buckets} =
           RETURNING stored_bucket.rate_limit_key
         |]
     , -- Only a row that its own bucket denied gets a defer time, while this claim holds the
-      -- bucket. A row cut with its group waits for the row that cut it.
+      -- bucket. A defer holds the row's whole group, so only a group's first row takes one.
       cte
         "rl_deferred"
         [text|
@@ -370,7 +370,7 @@ rateSpendCtes ClaimShape {admission, buckets} =
           FROM (
             SELECT judged.id, LEAST(GREATEST(${tokenWait}, 0), ${maxWait}) AS wait
             FROM judged
-            WHERE NOT rl_room AND bucket_held${countRowHeld}
+            WHERE NOT rl_room AND bucket_held AND COALESCE(grp_rank, 1) = 1${countRowHeld}
           ) denied
         |]
     , cte

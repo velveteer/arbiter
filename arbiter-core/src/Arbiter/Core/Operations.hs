@@ -43,6 +43,7 @@ module Arbiter.Core.Operations
   , seedUnseededKeys
 
     -- * Row decoding
+  , decodeRow
   , typedRow
   , typedArchiveRow
 

@@ -59,7 +59,7 @@ import Arbiter.Core.Job.Schema
   )
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
-import Arbiter.Core.SqlLiterals (intLiteral, textLiteral)
+import Arbiter.Core.SqlLiterals (intLiteral, lockGroupKeyOnConflictSQL, textLiteral)
 
 -- | Suspend every unsuspended visible job in a parent's subtree, lapsed leases included.
 -- Moves each claim token, which voids a lapsed claim.
@@ -232,16 +232,17 @@ targetsCte tbl withParents jobIds =
     )
   |]
 
--- | CTE binding @tree_groups@ to the group summaries of the @locked@ rows, locked in key
--- order after the rows.
+-- | CTE that locks the group summaries of the @locked@ rows in key order, after the rows.
+-- A row whose lock was waited on can name a group newer than the statement's snapshot. A
+-- locking read does not see that group's summary. The insert conflicts with it and locks it.
 lockTreeGroupsCte :: Text -> Query ()
 lockTreeGroupsCte groupsTbl =
   [sql|
     tree_groups AS (
-      SELECT 1 FROM ${groupsTbl} tree_group
-      WHERE tree_group.group_key IN (SELECT group_key FROM locked)
-      ORDER BY tree_group.group_key
-      FOR UPDATE
+      INSERT INTO ${groupsTbl} (group_key)
+      SELECT DISTINCT group_key FROM locked WHERE group_key IS NOT NULL ORDER BY group_key
+      ${lockGroupKeyOnConflictSQL}
+      RETURNING 1
     )
   |]
 

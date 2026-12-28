@@ -603,6 +603,36 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
         map (lastError . DLQ.jobSnapshot) dead
           `shouldMatchList` [Just "user error (helper failed)", Just "helper refused"]
 
+      it "fails only the job whose handler waits for an async it cancelled" $ \env -> do
+        finished <- newIORef (0 :: Int)
+        let cancelling = mkSimple "cancelled-helper"
+            handler :: JobRead payload -> m ()
+            handler job
+              | payload job == cancelling =
+                  liftIO . withAsync (threadDelay stuckHandlerMicros) $ \helper -> Async.cancel helper >> Async.wait helper
+              | otherwise = liftIO (bumpRef finished)
+        void . runM env $
+          HL.insertJobsBatch
+            [setMaxAttempts (Just 1) (defaultJob cancelling), defaultJob (mkSimple "cancelled-helper-bystander")]
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
+        withLinkedAsync (runM env $ runWorkerPool config {pollInterval = 0.1}) $ \_ -> do
+          waitUntil 10_000 $ (== 1) <$> readIORef finished
+          waitUntil 5_000 $ (== 1) . length <$> runM env (Admin.listDLQJobs (type payload) 10 0)
+        dead <- runM env (Admin.listDLQJobs (type payload) 10 0)
+        map (lastError . DLQ.jobSnapshot) dead `shouldBe` [Just "AsyncCancelled"]
+
+      it "records no failure for a job whose pool is cancelled" $ \env -> do
+        started <- newEmptyMVar
+        let handler :: JobRead payload -> m ()
+            handler _ = liftIO (putMVar started () >> threadDelay stuckHandlerMicros)
+        Just job <- insertedJob <$> runM env (HL.insertJob (defaultJob (mkSimple "cancelled-pool")))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
+        withAsync (runM env $ runWorkerPool config {pollInterval = 0.1}) $ \pool -> do
+          takeMVar started
+          timeout 10_000_000 (Async.cancel pool) `shouldReturn` Just ()
+        after <- runM env (HL.getJobById @payload (primaryKey job))
+        (lastError <$> after) `shouldBe` Just Nothing
+
       it "throws once the reaper dies, after draining the pools" $ \env -> do
         slowStarted <- newEmptyMVar
         finished <- newIORef (0 :: Int)

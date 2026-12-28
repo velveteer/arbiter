@@ -565,15 +565,15 @@ instance FromJSON InsertOutcome where
 -- | Response body for a job insert.
 data InsertResponse payload = InsertResponse
   { irOutcome :: InsertOutcome
-  , irJob :: JobRead payload
+  , irJob :: StoredJob payload
   -- ^ The job in the queue. A skipped insert gives the job that holds the dedup key.
   }
   deriving stock (Eq, Show)
 
-instance (ToJSON payload) => ToJSON (InsertResponse payload) where
+instance ToJSON (InsertResponse payload) where
   toJSON response = object ["outcome" .= irOutcome response, "job" .= irJob response]
 
-instance (FromJSON payload) => FromJSON (InsertResponse payload) where
+instance FromJSON (InsertResponse payload) where
   parseJSON = withObject "InsertResponse" $ \obj -> InsertResponse <$> obj .: "outcome" <*> obj .: "job"
 
 -- | The outcome of one job of a batch insert.

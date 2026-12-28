@@ -46,6 +46,7 @@ import UnliftIO
   , atomically
   , checkSTM
   , finally
+  , mask
   , newTVarIO
   , orElse
   , readTVar
@@ -57,6 +58,7 @@ import UnliftIO
   )
 import UnliftIO.Async qualified as Async
 import UnliftIO.Concurrent (threadDelay)
+import UnliftIO.Exception (toSyncException)
 
 import Arbiter.Worker.ChannelHandlers
   ( handleCancelNotif
@@ -72,7 +74,7 @@ import Arbiter.Worker.Logger
 import Arbiter.Worker.Logger.Internal (tryWarn, tryWarnWith)
 import Arbiter.Worker.Processing (workerLoop)
 import Arbiter.Worker.Retry (spawnRetried)
-import Arbiter.Worker.Settlement (poolEffects, poolMode)
+import Arbiter.Worker.Settlement (PoolMode, poolEffects, poolMode)
 import Arbiter.Worker.WorkQueue (WorkQueue, busyCount, inFlight, newWorkQueue, queuedCount)
 import Arbiter.Worker.WorkerState (isShuttingDown)
 
@@ -132,7 +134,8 @@ runWorkerPoolWithCron schedules cfg = do
             workerCap
             (visibilityTimeout config)
             (workerId config)
-    mode <- poolMode config statements
+    leaving <- newTVarIO False
+    mode <- containCancelled leaving <$> poolMode config statements
     effectsFor <- poolEffects config statements consumeSpan
 
     tryWarnWith
@@ -175,7 +178,7 @@ runWorkerPoolWithCron schedules cfg = do
           runDispatcher config workerCap statements workQueue dispatcherNotifVar
       workers <-
         replicateM workerCap
-          $ spawn "Worker thread"
+          $ flaggingExit leaving (spawn "Worker thread")
           $ workerLoop config guard mode effectsFor workQueue
       crons <-
         sequence
@@ -202,6 +205,21 @@ runWorkerPoolWithCron schedules cfg = do
           (traverse_ Async.waitCatchSTM workers)
       lift $ traverse_ (Async.poll >=> traverse_ logDeath) (filter ((/= fmap fst firstEnded) . Just) threads)
       traverse_ (either (liftIO . E.throwIO . WorkerPoolCrashed) pure . snd) firstEnded
+
+-- | Spawn a thread, and set the flag before the end of the scope cancels it.
+flaggingExit :: (MonadUnliftIO m) => TVar Bool -> (m () -> ContT r m a) -> m () -> ContT r m a
+flaggingExit leaving spawn action =
+  ContT $ \continue -> mask $ \restore ->
+    runContT (spawn (restore action)) $ \thread ->
+      restore (continue thread) `finally` atomically (writeTVar leaving True)
+
+-- | Make an 'Async.AsyncCancelled' that the handler throws a failure of its job. The flag tells
+-- it from the pool's own cancel.
+containCancelled :: TVar Bool -> PoolMode m payload -> PoolMode m payload
+containCancelled leaving mode jobs callbacks =
+  mode jobs callbacks `E.catch` \Async.AsyncCancelled -> do
+    fromPool <- readTVarIO leaving
+    E.throwIO (if fromPool then E.toException Async.AsyncCancelled else toSyncException Async.AsyncCancelled)
 
 -- | The pool's NOTIFY channel names and their handlers. The cron run channel is
 -- subscribed only when the pool has cron jobs.

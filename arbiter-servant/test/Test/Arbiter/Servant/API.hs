@@ -11,7 +11,6 @@ import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, withJitter)
 import Arbiter.Core.Codec (maxAge)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyPoliciesTable)
 import Arbiter.Core.CronSchedule qualified as CS
-import Arbiter.Core.Exceptions (ParsingException (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive (ArchiveJob, archivePrimaryKey)
 import Arbiter.Core.Job.DLQ (DLQJob (..), dlqPrimaryKey)
@@ -363,7 +362,7 @@ spec connStr = do
       liftIO $ do
         body :: InsertResponse ServantTestPayload <- decodeBody postResp
         let returnedJob = irJob body
-        payload returnedJob `shouldBe` TestMessage "test message"
+        decodeStored (payload returnedJob) `shouldBe` Right (TestMessage "test message")
         groupKey returnedJob `shouldBe` Just "group1"
         dedupKey returnedJob `shouldBe` Just (IgnoreDuplicate "test-dedup-1")
 
@@ -395,7 +394,7 @@ spec connStr = do
       liftIO $ do
         body :: InsertResponse ServantTestPayload <- decodeBody postResp
         let returnedJob = irJob body
-        payload returnedJob `shouldBe` TestMessage "delayed"
+        decodeStored (payload returnedJob) `shouldBe` Right (TestMessage "delayed")
         notVisibleUntil returnedJob `shouldBe` Just futureTime
 
     it "POST /api/queues/arbiter_servant_test/jobs refuses a key inside its window with 409" $ do
@@ -438,7 +437,7 @@ spec connStr = do
       firstId <- liftIO $ do
         body :: InsertResponse ServantTestPayload <- decodeBody firstResp
         let returnedJob = irJob body
-        payload returnedJob `shouldBe` TestMessage "first"
+        decodeStored (payload returnedJob) `shouldBe` Right (TestMessage "first")
         pure (primaryKey returnedJob)
 
       dupResp <-
@@ -459,7 +458,20 @@ spec connStr = do
         let returnedJob = irJob body
         irOutcome body `shouldBe` JobSkipped
         primaryKey returnedJob `shouldBe` firstId
-        payload returnedJob `shouldBe` TestMessage "first"
+        decodeStored (payload returnedJob) `shouldBe` Right (TestMessage "first")
+
+    it "POST /api/queues/arbiter_servant_test/jobs returns a holder whose payload its type rejects" $ do
+      let keyed = setDedupKey (Just (IgnoreDuplicate "stale-holder")) (defaultJob (TestMessage "stale"))
+      holderId <- liftIO $ do
+        Inserted holder <- runSimpleDb mkEnv (HL.insertJob keyed)
+        corruptPayload (Schema.jobQueueTable testSchema testTable) "id" (jobKey holder)
+        pure (jobKey holder)
+      resp <- postJson "/api/queues/arbiter_servant_test/jobs" (encode (ApiJobWrite keyed))
+      liftIO $ do
+        Object body <- decodeBody resp
+        KM.lookup "outcome" body `shouldBe` Just (String "skipped")
+        Just (Object holder) <- pure (KM.lookup "job" body)
+        KM.lookup "primaryKey" holder `shouldBe` Just (toJSON holderId)
 
     it "POST /api/queues/arbiter_servant_test/jobs/batch inserts multiple jobs" $ do
       postResp <-
@@ -1041,6 +1053,9 @@ spec connStr = do
       postJson "/api/queues/arbiter_servant_test/jobs/1/reschedule" (encode (object ["runAt" .= farFuture]))
         `shouldRespondWith` 400
       get "/api/workers?live=1e300" `shouldRespondWith` 400
+      for_ ["completed_after", "completed_before"] $ \filterName ->
+        for_ ["0000-01-01T00:00:00Z", farFuture] $ \at ->
+          get (queuePath ("archive?" <> filterName <> "=" <> at)) `shouldRespondWith` 400
 
     it "POST /api/queues/arbiter_servant_test/dlq/:id/retry moves job back to main queue" $ do
       -- Insert a job, then move it to DLQ
@@ -1073,11 +1088,7 @@ spec connStr = do
         dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ Ops.listDLQJobs testSchema testTable 1 0
         pure $ dlqPrimaryKey (head dlqs)
 
-      liftIO $
-        runWaiSession
-          (post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/dlq/" <> T.pack (show dlqId) <> "/retry") "")
-          app
-          `shouldThrow` \ParsingException {} -> True
+      post (rowPath "dlq" (unDLQId dlqId) "retry") "" `shouldRespondWith` 409
 
       resp <- get "/api/queues/arbiter_servant_test/dlq"
       liftIO $ do
@@ -1098,11 +1109,7 @@ spec connStr = do
           runSimpleDb mkEnv $ Ops.getArchiveJobById testSchema testTable (jobKey jobRead)
         pure $ archivePrimaryKey archived
 
-      liftIO $
-        runWaiSession
-          (post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/archive/" <> T.pack (show archiveId) <> "/reenqueue") "")
-          app
-          `shouldThrow` \ParsingException {} -> True
+      post (rowPath "archive" (unArchiveId archiveId) "reenqueue") "" `shouldRespondWith` 409
 
       resp <- get "/api/queues/arbiter_servant_test/jobs"
       liftIO $ do

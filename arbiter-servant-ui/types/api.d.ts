@@ -2026,7 +2026,7 @@ export interface operations {
                     "application/json;charset=utf-8": components["schemas"]["ArchiveResponse_AnyJson"];
                 };
             };
-            /** @description Invalid `sort_dir` or `sort_by` or `completed_before` or `completed_after` or `payload` or `kind` or `group_key` or `job_id` or `parent_id` or `offset` or `limit` */
+            /** @description A completed time is not from year 1 to year 294276. Invalid `sort_dir` or `sort_by` or `completed_before` or `completed_after` or `payload` or `kind` or `group_key` or `job_id` or `parent_id` or `offset` or `limit`. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2124,6 +2124,13 @@ export interface operations {
             };
             /** @description `id` not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The payload type of the queue rejects the stored payload, and the request has no payload to replace it. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2408,7 +2415,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The parent of the job is gone from the queue and the DLQ. */
+            /** @description The parent of the job is gone from the queue and the DLQ. The payload type of the queue rejects the stored payload, and the request has no payload to replace it. */
             409: {
                 headers: {
                     [name: string]: unknown;

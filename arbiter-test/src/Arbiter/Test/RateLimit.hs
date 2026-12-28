@@ -474,17 +474,30 @@ rateLimitSpec runM = do
     resumed <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
     map (rlSuffix . payload) (concatMap NE.toList resumed) `shouldBe` ["bh-head", "bh-sib"]
 
+  it "keeps a retried head claimable ahead of a job with no tokens" $ \env ->
+    withoutRefill env 3600 $ do
+      enqueue env (replicate 3 (job "tail"))
+      _ <- claim env
+      enqueue env [groupedJob "tailgrp" "tail-head", groupedJob "tailgrp" "tail"]
+      granted <- concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
+      map (rlSuffix . payload) granted `shouldBe` ["tail-head"]
+      traverse_ (runM env . HL.retryJobAfter 0 "retry") granted
+      retried <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
+      map (rlSuffix . payload) (concatMap NE.toList retried) `shouldBe` ["tail-head"]
+
   it "releases a group when its throttled job's key gets a token" $ \env ->
     withoutRefill env 3600 $ do
-      -- One token left: the batch takes the head and throttles the second job. The third
-      -- job's own bucket is full.
+      -- One token left: the batch takes the head, and the second job waits for a token. The
+      -- third job's own bucket is full.
       enqueue env (replicate 2 (job "tu"))
       _ <- claim env
       enqueue env [groupedJob "tugrp" "tu", groupedJob "tugrp" "tu", groupedJob "tugrp" "tu-free"]
       granted <- concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
       map (rlSuffix . payload) granted `shouldBe` ["tu"]
       _ <- runM env (HL.ackJobsBatch granted)
-      runM env (HL.addRateLimitTokens (rlKey "tu") 1) `shouldReturn` 1
+      throttled <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
+      length throttled `shouldBe` 0
+      void (runM env (HL.addRateLimitTokens (rlKey "tu") 1))
       resumed <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
       map (rlSuffix . payload) (concatMap NE.toList resumed) `shouldBe` ["tu", "tu-free"]
 

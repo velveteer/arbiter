@@ -23,6 +23,7 @@ import Data.Time (UTCTime)
 import NeatInterpolation (text)
 
 import Arbiter.Core.Codec (storableText)
+import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueGroupsTable, jobQueueTable)
 import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
 import Arbiter.Core.Job.Types (JobId (..), JobRead, claimSeq, claimedBy, primaryKey)
@@ -73,19 +74,21 @@ smartAckJobSQL schemaName tableName archiveEnabled =
 -- whose last child completed. A finalizer acked with its last children is left ready
 -- instead. The wake check excludes acked children explicitly. Returns the ids acked,
 -- suspended or left ready. Gone, already acked or reclaimed jobs are absent. Locks rows in
--- descending id order. The caller holds the parent locks.
+-- descending id order. An ack that suspends a row then locks the group summaries and the
+-- concurrency count rows, each in key order. The caller holds the parent locks.
 smartAckJobsBatchSQL :: SchemaName -> TableName -> Bool -> [Int64] -> [Int64] -> Query Int64
 smartAckJobsBatchSQL schemaName tableName archiveEnabled =
   let tbl = jobQueueTable schemaName tableName
       returning = if archiveEnabled then "job.*" else "job.id, job.parent_id, job.group_key" :: Text
       archived = mwhen archiveEnabled (archiveAckCte schemaName tableName "ack")
       groupLocks = settleGroupLocksCte schemaName tableName "ack" ["suspend", "wake_parent"]
+      countsTbl = arbiterConcurrencyTable schemaName
    in [stmt|
         WITH input AS (
           SELECT unnest(#{ids :: [CInt8]}::bigint[]) AS id, unnest(#{cseqs :: [CInt8]}::bigint[]) AS cseq
         ),
         locked AS (
-          SELECT id FROM ${tbl} WHERE id = ANY(#{ids :: [CInt8]})
+          SELECT id, concurrency_key, claimed_by FROM ${tbl} WHERE id = ANY(#{ids :: [CInt8]})
           ORDER BY id DESC
           FOR UPDATE
         ),
@@ -125,9 +128,25 @@ smartAckJobsBatchSQL schemaName tableName archiveEnabled =
             )
           RETURNING parent.id, parent.group_key
         ),
-        ${groupLocks}
-        SELECT @{id :: CInt8} FROM (SELECT id FROM ack UNION SELECT id FROM suspend) settled
-        CROSS JOIN (SELECT count(*) FROM group_locks) held
+        ${groupLocks},
+        settled AS (
+          SELECT id FROM ack UNION SELECT id FROM suspend
+        ),
+        count_locks AS (
+          SELECT 1 FROM ${countsTbl} locked_count
+          WHERE EXISTS (SELECT 1 FROM suspend)
+            AND locked_count.concurrency_key = ANY(ARRAY(
+              SELECT locked.concurrency_key
+              FROM locked CROSS JOIN (SELECT count(*) FROM group_locks) grouped
+              WHERE locked.concurrency_key IS NOT NULL AND locked.claimed_by IS NOT NULL
+                AND locked.id IN (SELECT id FROM settled)
+            ))
+          ORDER BY locked_count.concurrency_key
+          FOR UPDATE
+        )
+        SELECT @{id :: CInt8} FROM settled
+        CROSS JOIN (SELECT count(*) FROM group_locks) held_groups
+        CROSS JOIN (SELECT count(*) FROM count_locks) held_counts
       |]
 
 -- | Whether a positive extension may push out the row: its deadline is still ahead, or has

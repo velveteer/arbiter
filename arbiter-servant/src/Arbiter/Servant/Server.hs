@@ -27,7 +27,7 @@ module Arbiter.Servant.Server
   ) where
 
 import Arbiter.Core.Admin qualified as Admin
-import Arbiter.Core.Codec (maxAge)
+import Arbiter.Core.Codec (maxAge, storableTime)
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (ConcurrencyPolicyUpdate))
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Health qualified as Health
@@ -87,9 +87,9 @@ import Control.Concurrent.STM
   , writeTChan
   )
 import Control.Exception (bracket_)
-import Control.Monad (forever, guard, join, mfilter, void, when)
+import Control.Monad (forever, guard, join, mfilter, unless, void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
-import Data.Aeson (encode)
+import Data.Aeson (FromJSON, encode)
 import Data.ByteString (ByteString)
 import Data.ByteString.Builder qualified as Builder
 import Data.ByteString.Lazy qualified as LBS
@@ -117,7 +117,7 @@ import Network.Wai.Handler.Warp (Port, defaultSettings, runSettings, setPort)
 import Servant
 import Servant.Server.Generic (AsServerT)
 import System.Timeout (timeout)
-import UnliftIO.Exception (SomeException, handleAny, tryAny)
+import UnliftIO.Exception (SomeException, handleAny, throwIO, try, tryAny)
 
 import Arbiter.Servant.API
   ( ArbiterAPI
@@ -227,6 +227,22 @@ refuseLongAge name seconds =
 -- | Answer a handler that decided its own error.
 noContentOr :: Either ServerError () -> Handler NoContent
 noContentOr = either throwError (const (pure NoContent))
+
+-- | The job with its payload decoded, or a thrown 409 that rolls back the caller's transaction.
+typedOrRefuse
+  :: forall payload m. (FromJSON payload, MonadArbiter m) => Job.StoredJob payload -> m (Job.JobRead payload)
+typedOrRefuse = either (const (throwIO refusal)) pure . Ops.decodeRow
+  where
+    refusal = conflict "The queue's payload type rejects the stored payload. Send a payload to replace it"
+
+-- | 'runDb' for an action that throws its error answer.
+runRefusing :: (MonadIO n) => ArbiterServerConfig m -> m a -> n (Either ServerError a)
+runRefusing config = liftIO . try . serverRun config
+
+-- | 400 for a time that PostgreSQL cannot hold.
+refuseUnstorable :: LBS.ByteString -> UTCTime -> Handler ()
+refuseUnstorable name at =
+  unless (storableTime at) $ throwError (badRequest (name <> " must be from year 1 to year 294276"))
 
 -- | Run a mutation. When it touches no row, answer what @probe@ finds.
 mutateOr
@@ -418,17 +434,18 @@ insertJobHandler tableName config (ApiJobWrite jobWrite) = do
   found <- runDb config $ withPublishSpan tableName [jobWrite] $ do
     result <- Ops.insertJob schemaName tableName jobWrite
     case result of
-      Inserted fresh -> pure (Right (InsertResponse JobInserted fresh))
-      Replaced fresh -> pure (Right (InsertResponse JobReplaced fresh))
+      Inserted fresh -> pure (Right (InsertResponse JobInserted (stored fresh)))
+      Replaced fresh -> pure (Right (InsertResponse JobReplaced (stored fresh)))
       Skipped (HeldByJob holder)
         | isReplaceDuplicate (Job.dedupKey jobWrite) -> pure (Left blocked)
         | otherwise ->
             maybe (Left vanished) (Right . InsertResponse JobSkipped)
-              <$> (Ops.getJobById schemaName tableName (Job.unJobId holder) >>= traverse Ops.typedRow)
+              <$> Ops.getJobById schemaName tableName (Job.unJobId holder)
       Skipped (HeldByWindow _) -> pure (Left windowOpen)
       Skipped HolderGone -> pure (Left vanished)
   either throwError pure found
   where
+    stored = Job.mapPayload Job.toStored
     windowOpen = conflict "The window of the dedup key is open, and its job is no longer in the queue"
     vanished = conflict "Duplicate job was deleted before it could be read"
     blocked =
@@ -662,7 +679,7 @@ retriedResponse :: ArbiterServerConfig m -> (Text -> m Int64) -> Handler BatchRe
 retriedResponse config retry = BatchRetryResponse <$> runDb config (retry (serverSchema config))
 
 -- | Retry a DLQ job back into the main queue, with its payload replaced when the
--- request carries one. 409 when its parent is gone.
+-- request carries one. 409 when its parent is gone, or when its payload does not decode.
 retryFromDLQHandler
   :: forall (payload :: Type) m
    . (MonadArbiter m, QueuePayload payload)
@@ -672,12 +689,12 @@ retryFromDLQHandler
   -> Maybe (PayloadEdit payload)
   -> Handler NoContent
 retryFromDLQHandler tableName config dlqId edit =
-  noContentOr =<< runDb config (withDbTransaction retried)
+  noContentOr . join =<< runRefusing config (withDbTransaction retried)
   where
     schemaName = serverSchema config
     retried =
       Ops.retryFromDLQWithPayload schemaName tableName dlqId (editPayload <$> edit)
-        >>= traverse (Ops.typedRow @payload)
+        >>= traverse (typedOrRefuse @payload)
         >>= maybe missing (const (pure (Right ())))
     missing = refuse <$> Ops.dlqJobExists schemaName tableName dlqId
     refuse exists
@@ -738,7 +755,9 @@ listArchiveHandler
   -> Maybe ArchiveSortColumn
   -> Maybe SortDir
   -> Handler (ArchiveResponse payload)
-listArchiveHandler tableName config mLimit mOffset mParentId mJobId mGroupKey mKind mPayload mCompletedAfter mCompletedBefore mSortBy mSortDir =
+listArchiveHandler tableName config mLimit mOffset mParentId mJobId mGroupKey mKind mPayload mCompletedAfter mCompletedBefore mSortBy mSortDir = do
+  traverse_ (refuseUnstorable "completed_after") mCompletedAfter
+  traverse_ (refuseUnstorable "completed_before") mCompletedBefore
   readPage config mLimit mOffset page (Ops.countArchiveFiltered schemaName tableName filters)
   where
     schemaName = serverSchema config
@@ -752,7 +771,7 @@ listArchiveHandler tableName config mLimit mOffset mParentId mJobId mGroupKey mK
              ]
 
 -- | Re-enqueue an archived job as a fresh job, with its payload replaced when the
--- request carries one. 404 if the archive row is gone.
+-- request carries one. 404 if the archive row is gone, and 409 when its payload does not decode.
 reEnqueueArchiveHandler
   :: forall (payload :: Type) m
    . (MonadArbiter m, QueuePayload payload)
@@ -764,8 +783,9 @@ reEnqueueArchiveHandler
 reEnqueueArchiveHandler tableName config archiveId edit = do
   let schemaName = serverSchema config
       reEnqueue = Ops.reEnqueueFromArchiveWithPayload schemaName tableName archiveId (editPayload <$> edit)
-  JobResponse
-    <$> orNotFound config archivedJobNotFound (withDbTransaction (reEnqueue >>= traverse (Ops.typedRow @payload)))
+  requeued <-
+    either throwError pure =<< runRefusing config (withDbTransaction (reEnqueue >>= traverse (typedOrRefuse @payload)))
+  maybe (throwError archivedJobNotFound) (pure . JobResponse) requeued
 
 -- | Purge one archived job by its archive primary key.
 deleteArchiveHandler
