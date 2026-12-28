@@ -390,7 +390,7 @@ rescheduleJobSQL schemaName tableName jobId runAt =
             updated_at = NOW()
         WHERE id = #{jobId :: CInt8}
           AND NOT suspended
-          AND (claimed_by IS NULL OR not_visible_until <= NOW())
+          AND (claimed_by IS NULL OR not_visible_until IS NULL OR not_visible_until <= NOW())
           AND cancel_requested_at IS NULL
           AND ${attemptsLeft}
       |]

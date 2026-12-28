@@ -2187,6 +2187,14 @@ operationsSpec connStr mkMessage mkResult runM = do
       now <- getCurrentTime
       runM env (HL.rescheduleJob @payload (primaryKey inserted) now) `shouldReturn` 0
 
+    it "reschedule moves a job whose lease was cleared" $ \env -> do
+      Inserted inserted <- runM env (HL.insertJob (defaultJob (mkMessage "pin-reschedule-cleared")))
+      [held] <- claimJobsAs env 1 UUID.nil
+      runM env (HL.setVisibilityTimeout 0 held) `shouldReturn` 1
+      later <- addUTCTime 3600 <$> getCurrentTime
+      runM env (HL.rescheduleJob @payload (primaryKey inserted) later) `shouldReturn` 1
+      runM env (HL.ackJob held) `shouldReturn` 0
+
     it "the cancelled sweep leaves an unflagged job whose lease lapsed" $ \env -> do
       Inserted inserted <- runM env (HL.insertJob (defaultJob (mkMessage "pin-sweep-unflagged")))
       [held] <- claimJobsAs env 1 UUID.nil
