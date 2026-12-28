@@ -47,9 +47,9 @@ Arb.insertJob (event & Arb.setDedupKey (Just (Arb.IgnoreWithin 3600 "evt-1")))  
 Arb.insertJob (event & Arb.setDedupKey (Just (Arb.IgnoreDuplicate "evt-1")))    -- Inserted
 ```
 
-- `ReplaceDuplicate` skips when the queued job is in flight, flagged for cancel, under
-  another parent, has children, or is a suspended finalizer.
-- A `ReplaceDuplicate` batch or a job tree with dedup keys can deadlock with a concurrent
-  transaction on the same jobs or groups. PostgreSQL aborts one of them with `40P01`.
 - Keys are scoped to one queue.
-- A job can run more than once after a crash. Make its handler idempotent.
+- `ReplaceDuplicate` skips when the queued job is in flight, flagged for cancel, under
+  another parent, or a parent itself.
+- A `ReplaceDuplicate` batch or a job tree with dedup keys can fail with `40P01` beside a
+  transaction on the same jobs or groups. Run it again.
+- A key does not stop a redelivery after a crash. Make the handler idempotent.

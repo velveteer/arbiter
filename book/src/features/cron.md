@@ -36,15 +36,21 @@ instance Arb.QueuePayload ReportPayload where
 | --- | --- |
 | Time zone | UTC |
 | Overlap | skip a tick while the last job is pending or running |
-| Backfill | none, missed ticks are dropped |
+| Backfill | none, a missed tick or a failed insert is not retried |
 
-- With no backfill, a tick whose insert fails is dropped, and other pools can skip that minute too. Set a backfill to retry it.
 - Run migrations before you deploy a new schedule. They write the row that a worker fires.
 - An invalid expression or time zone is a type error.
 - A name is unique in the schema. A repeated name fails the migration.
-- `SkipOverlap` replaces the [dedup key](deduplication.md) of the job with its own. `AllowOverlap` keeps a key that the builder sets.
-- DST: a skipped local time does not run. A repeated one runs once, or twice with `*` in the minute or hour.
+- Only `AllowOverlap` keeps a [dedup key](deduplication.md) that the builder sets.
 - The [REST API and admin UI](../rest-api.md) override a schedule at run time.
+
+## Daylight Saving Time
+
+| `America__New_York` | Clock skips 02:30 | Clock repeats 01:30 |
+| --- | --- | --- |
+| `"30 2 * * *"` | does not run that day | runs once |
+| `"30 1 * * *"` | runs once | runs once |
+| `"30 * * * *"` | runs in each hour that exists | runs in both 01:30s |
 
 ## A Worker That Fires No Schedules
 

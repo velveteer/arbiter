@@ -2,8 +2,6 @@
 
 ## Payload and Result Types
 
-Each payload has a `QueuePayload` instance. Every method is optional, and each feature has a page: [kinds](features/kinds.md), [rate limits](features/rate-limiting.md), [concurrency](features/concurrency-limiting.md) and [cron](features/cron.md).
-
 ```haskell
 {-# LANGUAGE DataKinds, DerivingVia, OverloadedStrings #-}
 
@@ -28,7 +26,7 @@ data ImagePayload
 
 instance QueuePayload ImagePayload
 
--- A handler result, stored for a parent rollup or the archive
+-- A handler result, stored for a parent job or the archive. See Job Results.
 data Score = Score
   { sharpness :: Double
   , sizeBytes :: Int
@@ -37,7 +35,8 @@ data Score = Score
   deriving (ToJSON, FromJSON) via (Generically Score)
 ```
 
-See [Job Results](features/results.md). Every payload method: [`QueuePayload` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-QueuePayload.html).
+Optional `QueuePayload` methods: [kinds](features/kinds.md), [rate limits](features/rate-limiting.md),
+[concurrency](features/concurrency-limiting.md) and [cron](features/cron.md). All of them: [`QueuePayload` Haddocks](https://arbiterq.dev/arbiter-core/Arbiter-Core-QueuePayload.html).
 
 ## Type-Level Registry
 
@@ -61,10 +60,14 @@ type AppIn schema = Registry schema '[ Queue "email_queue" EmailPayload ]
 ArbS.withSimpleDb (AppIn "arbiter_eu") connStr Arb.defaultPoolConfig $ \runDb -> ...
 ```
 
-Functions that need the registry or a payload type take it as an argument, such as
-`Admin.listDLQJobs EmailPayload 50 0`. If a constructor has the same name as its type, GHC
-reads the name as the constructor. Write `type` before it: `Admin.listDLQJobs (type EmailPayload) 50 0`.
-GHC2021 also needs the `ExplicitNamespaces` extension for this. GHC2024 includes it.
+Some functions take the registry or a payload type as an argument:
+
+```haskell
+Admin.listDLQJobs EmailPayload 50 0
+
+-- When a constructor has the same name as its type. GHC2021 needs ExplicitNamespaces.
+Admin.listDLQJobs (type SyncPayload) 50 0
+```
 
 ## Migrations
 
@@ -127,8 +130,15 @@ ArbS.withSimpleDb AppRegistry connStr Arb.defaultPoolConfig $ \runDb -> runDb $ 
 Enqueue in your own transaction: [arbiter-simple](backends/simple.md),
 [arbiter-hasql](backends/hasql.md), [arbiter-orville](backends/orville.md).
 
-`insertJob` returns `Inserted`. With a [dedup key](features/deduplication.md), also
-`Replaced` or `Skipped`.
+```haskell
+-- Replaced and Skipped need a dedup key
+Arb.insertJob job >>= \case
+  Arb.Inserted inserted -> ...
+  Arb.Replaced replaced -> ...
+  Arb.Skipped reason -> ...
+```
+
+See [Deduplication](features/deduplication.md).
 
 ## Processing Jobs
 
@@ -170,8 +180,7 @@ saveReceipt receipt = ArbS.withConn $ \conn ->
     (PG.Only (chargeId receipt))
 ```
 
-For database work, run the whole handler in the ack's transaction.
-`transactionalWorkerConfig` is a wrapper that returns `Commit` with the handler:
+For database work, run the whole handler in the ack's transaction:
 
 ```haskell
 import Control.Monad (void)

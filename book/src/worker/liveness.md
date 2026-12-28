@@ -9,11 +9,22 @@ livenessProbe:
   periodSeconds: 60
 ```
 
-- Each worker heartbeat touches `livenessFile`. The default is
-  `arbiter-worker-<uuid>` in the system temp directory. `Nothing` writes none.
-- Keep `grep -q .`. `find` alone exits 0 with no match.
-- A glob passes while any one file is fresh. With several pools in one process,
-  set each pool's `livenessFile` to a fixed path and probe each.
+```haskell
+-- Several pools in one process: give each a fixed path and probe each file. The glob above
+-- passes while any one file is fresh.
+emails {Worker.livenessFile = Just "/tmp/arbiter-emails"}
+images {Worker.livenessFile = Just "/tmp/arbiter-images"}
 
-For HTTP probes, the [REST API](../rest-api.md) serves `GET health` (readiness,
-queries the database) and `GET health/live` (liveness, does not).
+config {Worker.livenessFile = Nothing}  -- no file
+```
+
+- Each worker heartbeat touches the file.
+- Keep `grep -q .`. `find` alone exits 0 with no match.
+
+```yaml
+# With the REST API
+readinessProbe:  # queries the database
+  httpGet: {path: /arbiter/api/health, port: 8080}
+livenessProbe:   # does not
+  httpGet: {path: /arbiter/api/health/live, port: 8080}
+```
