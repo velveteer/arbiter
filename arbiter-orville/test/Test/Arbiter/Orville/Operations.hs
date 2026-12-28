@@ -39,7 +39,7 @@ failingInsert secret =
 
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOrvilleTest connStr testTable sharedPoolSize) $ beforeWith (\env -> cleanupOrvilleTest env >> pure env) $ do
-  operationsSpec @TestPayload TestMessage pure (runOrvilleTest @OrvilleOpsTestRegistry)
+  operationsSpec @TestPayload connStr TestMessage pure (runOrvilleTest @OrvilleOpsTestRegistry)
 
   describe "Statement errors" $ do
     it "leaves the row and the SQL out of a failed statement's text" $ \env -> do

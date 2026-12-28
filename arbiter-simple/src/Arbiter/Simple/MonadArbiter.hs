@@ -41,7 +41,7 @@ import Arbiter.Core.MonadArbiter
   , storedBytes
   )
 import Arbiter.Core.MonadArbiter qualified as MA
-import Control.Exception (IOException, catch, mask, onException, throwIO)
+import Control.Exception (catch, mask, onException, throwIO)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
@@ -58,7 +58,7 @@ import Database.PostgreSQL.Simple.ToField (Action (..), ToField (..), toField)
 import Database.PostgreSQL.Simple.Transaction (IsolationLevel (ReadCommitted), beginLevel, commit, rollback)
 import Database.PostgreSQL.Simple.TypeInfo.Static qualified as TI
 import Database.PostgreSQL.Simple.Types (PGArray (..), Query (..))
-import UnliftIO (MonadUnliftIO)
+import UnliftIO (MonadUnliftIO, tryAny)
 
 -- | Run a query, decoding rows.
 simpleExecuteQuery
@@ -126,7 +126,7 @@ beginCommitOrRollback conn action = mask $ \restore -> do
   awaitCommit (commit conn)
   pure result
   where
-    rollbackSafely = rollback conn `catch` \(_ :: IOException) -> pure ()
+    rollbackSafely = void (tryAny (rollback conn))
 
 -- | Run an action on one connection, with no transaction of its own.
 simpleWithHeldConnection :: (HasPoolState Connection m, MonadUnliftIO m) => m a -> m a

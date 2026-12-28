@@ -40,6 +40,7 @@ import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
+import Data.ByteString (ByteString)
 import Data.Foldable (for_, traverse_)
 import Data.Int (Int32, Int64)
 import Data.List (find, genericLength, nub, sort)
@@ -62,7 +63,7 @@ import UnliftIO.Exception (finally, throwIO, try, tryAny)
 import Arbiter.Test.Concurrency (findDuplicates)
 import Arbiter.Test.Ids (jobKey, storedPayload)
 import Arbiter.Test.Poll (waitUntil)
-import Arbiter.Test.Setup (execQuery, execStatement, truncateToMicros)
+import Arbiter.Test.Setup (execQuery, execStatement, execute_, truncateToMicros, withConn)
 
 -- | Past a 0.5 s lease.
 pastHalfSecondLeaseMicros :: Int
@@ -89,14 +90,16 @@ operationsSpec
      , HL.QueueOperation m payload
      , Show payload
      )
-  => (Text -> payload)
+  => ByteString
+  -- ^ PostgreSQL connection string
+  -> (Text -> payload)
   -- ^ Constructor for a test payload. Its 'Arbiter.Core.QueuePayload.jobKinds' must give a label.
   -> (Text -> ResultOf m payload)
   -- ^ Constructor for the queue's declared handler result
   -> (forall a. env -> m a -> IO a)
   -- ^ Runner for monad actions
   -> SpecWith env
-operationsSpec mkMessage mkResult runM = do
+operationsSpec connStr mkMessage mkResult runM = do
   -- Test helpers
   let claimJobs env count = runM env (HL.claimNextVisibleJobs (type payload) count 60) :: IO [JobRead payload]
       claimJobsAs env count worker = runM env (HL.claimNextVisibleJobsAs (type payload) count 60 worker) :: IO [JobRead payload]
@@ -2056,10 +2059,10 @@ operationsSpec mkMessage mkResult runM = do
     it "the exhausted sweep names the jobs it cannot move and moves the rest" $ \env -> do
       let table = HL.queueTable (type payload) m
           exhausted name = setMaxAttempts (Just 1) (defaultJob (mkMessage name))
-          alterDLQ change =
-            runM env $ do
-              schemaName <- getSchema
-              void $ execStatement ("ALTER TABLE " <> Schema.jobQueueDLQTable schemaName table <> " " <> change) []
+          alterDLQ change = do
+            schemaName <- runM env getSchema
+            withConn connStr $ \conn ->
+              execute_ conn ("ALTER TABLE " <> Schema.jobQueueDLQTable schemaName table <> " " <> change)
       Inserted stuck <- runM env (HL.insertJob (exhausted "pin-sweep-stuck"))
       Inserted _moved <- runM env (HL.insertJob (exhausted "pin-sweep-moved"))
       held <- claimJobsAs env 2 UUID.nil

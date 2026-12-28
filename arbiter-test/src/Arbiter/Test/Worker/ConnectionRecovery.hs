@@ -6,10 +6,13 @@ module Arbiter.Test.Worker.ConnectionRecovery (connectionRecoverySpec) where
 
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Codec (Col (CInt4), col)
+import Arbiter.Core.Exceptions (throwDeadLetter)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
+import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Types
   ( defaultJob
+  , lastError
   , payload
   , setGroupKey
   , setMaxAttempts
@@ -28,7 +31,7 @@ import UnliftIO (bracket)
 import UnliftIO.Async (withAsync)
 
 import Arbiter.Test.Poll (bumpRef, waitUntil)
-import Arbiter.Test.Setup (execQuery, terminateBackendsMatching, terminatePid)
+import Arbiter.Test.Setup (backendExists, execQuery, terminateBackendsMatching, terminatePid)
 import Arbiter.Test.Worker.Backend (TestBackend (..))
 
 -- | A pause for the workers to reconnect after the kill.
@@ -130,6 +133,23 @@ connectionRecoverySpec TestBackend {schema, connStr, mkSimple, mkFreshEnv, destr
 
           remaining <- remainingCount
           remaining `shouldBe` 0
+
+      it "keeps the handler's own failure when its connection is terminated" $ \(env, _) -> do
+        let handler _job = do
+              myPid <- execQuery "SELECT pg_backend_pid() AS pid" [] (col "pid" CInt4)
+              liftIO $ do
+                traverse_ (terminatePid connStr) myPid
+                traverse_ (waitUntil 10_000 . fmap not . backendExists connStr) myPid
+              throwDeadLetter "bad input"
+
+        runM env $ void $ HL.insertJob $ setMaxAttempts (Just 3) $ defaultJob (mkSimple "doomed")
+
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 handler
+
+        let deadLetters = runM env (Admin.listDLQJobs (type payload) 10 0)
+        withAsync (runM env $ runWorkerPool config {pollInterval = 0.2}) $ \_ ->
+          waitUntil 10_000 $ not . null <$> deadLetters
+        map (lastError . DLQ.jobSnapshot) <$> deadLetters `shouldReturn` [Just "bad input"]
   where
     insertJobsDirect :: env -> [payload] -> IO ()
     insertJobsDirect spare payloads =

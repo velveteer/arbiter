@@ -7,6 +7,7 @@ module Arbiter.Test.Setup
   , withConn
   , terminateBackendsMatching
   , terminatePid
+  , backendExists
   , listenerConnectionCount
   , execute_
   , toQuery
@@ -133,6 +134,12 @@ terminateBackendsMatching connStr queryLike =
 terminatePid :: ByteString -> Int32 -> IO ()
 terminatePid connStr pid =
   withConn connStr $ \conn -> void $ query @_ @(Only Bool) conn "SELECT pg_terminate_backend(?)" (Only pid)
+
+-- | Whether a backend with this pid is still connected.
+backendExists :: ByteString -> Int32 -> IO Bool
+backendExists connStr pid =
+  withConn connStr $ \conn ->
+    any fromOnly <$> query @_ @(Only Bool) conn "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = ?)" (Only pid)
 
 -- | Count distinct backends whose last query is a LISTEN that names this schema.
 listenerConnectionCount :: ByteString -> Text -> IO Int

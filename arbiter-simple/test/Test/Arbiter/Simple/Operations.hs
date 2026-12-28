@@ -55,7 +55,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createSharedPool connStr)
   sharedEnv <- runIO (createSimpleEnvWithPool SimpleOpsTestRegistry sharedPool)
   around (\action -> withResource sharedPool (cleanupData testSchema testTable) >> action sharedEnv) $ do
-    operationsSpec @TestPayload TestMessage pure runSimpleDb
+    operationsSpec @TestPayload connStr TestMessage pure runSimpleDb
 
     it "refuses a key without reading the window table for IgnoreDuplicate and ReplaceDuplicate" $ \env -> do
       let keyed dedup label = setDedupKey (Just (dedup "plain-key")) (defaultJob (TestMessage label))

@@ -1859,6 +1859,38 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, runM} = before mkEnv $ do
       readIORef unavailableRef `shouldReturn` []
       readIORef cancelledRef >>= (`shouldMatchList` [mkSimple "cts-c1", mkSimple "cts-c2"])
 
+    it "reports a sibling a scoped tree cancel deleted as cancelled" $ \env -> do
+      cancelledRef <- newIORef ([] :: [payload])
+      unavailableRef <- newIORef ([] :: [payload])
+      batchSizesRef <- newIORef ([] :: [Int])
+      let hooks =
+            defaultObservabilityHooks
+              { onJobUnavailable = \job _ ->
+                  liftIO $ atomicModifyIORef' unavailableRef $ \seen -> (payload job : seen, ())
+              , onJobCancelled = \job _ ->
+                  liftIO $ atomicModifyIORef' cancelledRef $ \seen -> (payload job : seen, ())
+              }
+          named name = find ((== mkSimple name) . payload)
+          batchHandler jobs _cbs = do
+            liftIO $ atomicModifyIORef' batchSizesRef (\sizes -> (length jobs : sizes, ()))
+            throwScopedFailure (JobCancelTree (JobCancelTreeException "abort")) (map jobKey (toList (named "sts-c1" jobs)))
+          child name = setGroupKey (Just "sts") $ defaultJob (mkSimple name)
+      Right _ <-
+        runM env
+          $ HL.insertJobTree
+          $ defaultJob (mkSimple "sts-root") <~~ (child "sts-c1" :| [child "sts-c2"])
+      config <- mkBatchedConfig 1 10 batchHandler
+
+      withAsync (runM env $ runWorkerPool config {pollInterval = 0.05, observabilityHooks = hooks}) $ \_ ->
+        waitUntil 10_000 $ do
+          cancelled <- readIORef cancelledRef
+          unavailable <- readIORef unavailableRef
+          pure (length cancelled + length unavailable >= 2)
+
+      readIORef batchSizesRef `shouldReturn` [2]
+      readIORef unavailableRef `shouldReturn` []
+      readIORef cancelledRef >>= (`shouldMatchList` [mkSimple "sts-c1", mkSimple "sts-c2"])
+
     it "cancelBranch callback deletes the job's branch" $ \env -> do
       Right (root :| _) <-
         runM env

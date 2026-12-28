@@ -66,7 +66,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createHasqlPool sharedPoolSize connStr)
   mkEnv <- runIO (createHasqlEnvWithPool HasqlOpsTestRegistry sharedPool)
   around (\action -> cleanupOnce connStr testSchema testTable >> action mkEnv) $ do
-    operationsSpec @TestPayload TestMessage pure runHasqlDb
+    operationsSpec @TestPayload connStr TestMessage pure runHasqlDb
 
     describe "Statement errors" $ do
       it "leaves the parameters and the SQL out of a failed statement's text" $ \env -> do

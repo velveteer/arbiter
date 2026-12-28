@@ -517,22 +517,24 @@ failJob
 failJob run jobs startTime failure@(msg, _) job = do
   endTime <- getCurrentTime
   pending <- pendingJobs (runHandoff run) jobs
-  let siblings = cancelledSiblings (runHandoff run) pending job
+  let siblings outcome = cancelledSiblings (runHandoff run) pending [(job, outcome)]
   void $
     settleWith run (\_ -> effect effectFail run failure job) (finalized . (job :) . siblings) $
       \at outcome -> do
         reportFailed at msg startTime endTime job outcome
-        traverse_ (\sibling -> reportOnce at sibling (report at (Cancelled sibling msg))) (siblings outcome)
+        reportCancelledSiblings at msg (siblings outcome)
         settleUnwritten at [(job, outcome)]
 
--- | The pending jobs a tree cancel deleted, other than the one it failed.
-cancelledSiblings :: Handoff n job -> [job] -> job -> Either Text FailureOutcome -> [job]
-cancelledSiblings handoff pending job = \case
-  Right (TreeCancelled deleted) ->
-    filter (\sibling -> hasIdIn handoff (Set.fromList deleted) sibling && key sibling /= key job) pending
-  _ -> []
+-- | The pending jobs that tree cancels deleted, other than the ones they failed.
+cancelledSiblings :: Handoff n job -> [job] -> [(job, Either Text FailureOutcome)] -> [job]
+cancelledSiblings handoff pending outcomes =
+  filter (hasIdIn handoff (deleted `Set.difference` failed)) pending
   where
-    key = handoffKey handoff
+    deleted = Set.fromList (concat [ids | (_, Right (TreeCancelled ids)) <- outcomes])
+    failed = Set.fromList (map (handoffKey handoff . fst) outcomes)
+
+reportCancelledSiblings :: (MonadMask n, MonadSTM n) => Run n ctx job kids stored -> Text -> [job] -> n ()
+reportCancelledSiblings run msg = traverse_ (\sibling -> reportOnce run sibling (report run (Cancelled sibling msg)))
 
 unownedReason :: Text
 unownedReason = "no longer claimed by this worker"
@@ -665,12 +667,12 @@ reportBatchOutcome run jobs startTime endTime outcome = do
           void (settleGoneJobs run reason jobsGone)
           when inBatch $ releaseOrWarn run interruptedSiblingWarning Nothing siblings
       | Just (JobScopedFailure inner scoped) <- fromException exc -> do
-          let (inBatch, theirs, siblings) = splitNamed scoped
+          let (inBatch, theirs, _) = splitNamed scoped
               failure = classifyException (toException inner)
           if inBatch
             then do
               failJobs failure theirs
-              releaseOrWarn run interruptedSiblingWarning Nothing siblings
+              pendingJobs handoff jobs >>= releaseOrWarn run interruptedSiblingWarning Nothing
             else failJobs failure unhandled
       | Just (JobReleaseException delay) <- fromException exc -> do
           -- Hand back the attempt the claim consumed for every job the handler
@@ -692,13 +694,16 @@ reportBatchOutcome run jobs startTime endTime outcome = do
     failJobsWith unwritten failure@(reason, kind) targets = do
       -- A tree or branch cancel acts on the whole tree.
       unowned <- if cancelsTree kind then unownedJobs handoff jobs else pure []
+      pending <- pendingJobs handoff jobs
+      let siblings = cancelledSiblings handoff pending
       void
-        $ settle
+        $ settleWith
           run
-          (finalized targets)
-          (map (fmap (first unwritten)) <$> effect effectFailAll run failure targets unowned)
+          (\_ -> map (fmap (first unwritten)) <$> effect effectFailAll run failure targets unowned)
+          (finalized . (targets <>) . siblings)
         $ \committed outcomes -> do
           traverse_ (reportOne committed reason) outcomes
+          reportCancelledSiblings committed reason (siblings outcomes)
           settleUnwritten committed outcomes
     reportOne at reason (job, write) =
       warnOn at [job] "Reporting a job's failure failed" () (reportFailed at reason startTime endTime job write)
