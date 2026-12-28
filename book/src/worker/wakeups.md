@@ -24,8 +24,9 @@ A dedicated listener does not read `connect_timeout` from the connection string.
 `listenReplyTimeout`. With `pqi-native` it limits the full connect.
 `arbiter-hasql` has the same function. For Orville, use `LibPQ.newLibPQListenerWithConfig`.
 
-A claim that comes back empty while the queue still holds work it could claim polls again
-after 50 ms, doubling up to `pollInterval`.
+A claim can come back empty while jobs are ready, because another transaction has them
+locked or a limit is full. No NOTIFY comes when that changes, so the worker polls again after
+50 ms and doubles the wait up to `pollInterval`.
 
 Orville runs poll-only unless its `OrvilleEnv` has a listener. See
 [arbiter-orville](../backends/orville.md).
