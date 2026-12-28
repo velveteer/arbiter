@@ -15,16 +15,18 @@ module Arbiter.Core.Operations.RateLimit
   , updateRateLimitPolicyOverrides
   ) where
 
-import Control.Monad (void)
+import Control.Monad (join, void)
+import Data.Foldable (traverse_)
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
 
+import Arbiter.Core.Exceptions (throwInternal)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Rows (queryOne)
-import Arbiter.Core.RateLimit.Spec (RateLimitKey (..), rateLimitKeyText)
+import Arbiter.Core.RateLimit.Spec (RateLimitKey (..), policyRangeError, rateLimitKeyText)
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyUpdate (..), RateLimitPolicyView)
 import Arbiter.Core.Sql.RateLimit qualified as Tmpl
 
@@ -93,8 +95,10 @@ listRateLimitBuckets schemaName prefix limit offset =
   MA.executeQuery
     (Tmpl.listRateLimitBucketsSQL schemaName prefix (fromIntegral limit) (fromIntegral offset))
 
--- | Set or clear a policy's override params. Returns rows affected (0 if absent).
+-- | Set or clear a policy's override params. Returns rows affected (0 if absent). Throws
+-- 'Arbiter.Core.Exceptions.InternalException' for a value out of range.
 updateRateLimitPolicyOverrides :: (MonadArbiter m) => SchemaName -> Text -> RateLimitPolicyUpdate -> m Int64
-updateRateLimitPolicyOverrides schemaName prefix RateLimitPolicyUpdate {patchMaxTokens = mMax, patchRefillAmount = mRefill, patchIntervalSeconds = mInterval} =
+updateRateLimitPolicyOverrides schemaName prefix RateLimitPolicyUpdate {patchMaxTokens = mMax, patchRefillAmount = mRefill, patchIntervalSeconds = mInterval} = do
+  traverse_ (throwInternal . ("rate-limit override " <>)) (policyRangeError (join mMax) (join mRefill) (join mInterval))
   MA.executeStatement
     (Tmpl.updateRateLimitPolicyOverridesSQL schemaName mMax mRefill mInterval prefix)

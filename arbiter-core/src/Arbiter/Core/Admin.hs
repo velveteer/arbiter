@@ -205,7 +205,8 @@ listRateLimitBuckets prefix limit offset =
     Ops.listRateLimitBuckets schemaName prefix limit offset
 
 -- | Set or clear a policy's override params and wake the prefix's throttled jobs. Returns
--- rows affected (0 if absent).
+-- rows affected (0 if absent). Throws 'Arbiter.Core.Exceptions.InternalException' for a
+-- value out of range.
 updateRateLimitPolicyOverrides
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))

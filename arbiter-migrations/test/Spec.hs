@@ -37,7 +37,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (for_, traverse_)
 import Data.Function ((&))
 import Data.Int (Int64)
-import Data.List (isInfixOf, sort)
+import Data.List (isInfixOf, isPrefixOf, sort)
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -461,11 +461,15 @@ migrationReconciliationTests connStr =
                 [("migration_reconciliation_q", allTableAdmission)]
                 triggerOn
                 noRegistrySeeds {seedRateLimitPolicies = [policy]}
-            refused = MigrationError "Arbiter rate-limit policy bad needs a finite non-negative size and refill, and a positive interval"
+            refused = \case
+              MigrationError reason -> "Arbiter rate-limit policy bad: " `isPrefixOf` reason
+              _ -> False
             unusable = 0 / 0
         withFreshSchema connStr reconciliationSchema $ \_ ->
-          for_ [(unusable, 1, 1), (1, unusable, 1), (1 / 0, 1, 1), (-1, 1, 1), (1, 1, 0)] $ \(size, refill, interval) ->
-            seeded (RateLimitPolicy "bad" size refill interval) >>= (@?= refused)
+          for_
+            [(unusable, 1, 1), (1, unusable, 1), (1 / 0, 1, 1), (-1, 1, 1), (1, 1, 0), (1e308, 1, 1), (1, 1e-300, 1), (1, 1, 1e300)]
+            $ \(size, refill, interval) ->
+              seeded (RateLimitPolicy "bad" size refill interval) >>= assertBool "refused" . refused
     , testCase "repairs an event trigger with stale arguments" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOn

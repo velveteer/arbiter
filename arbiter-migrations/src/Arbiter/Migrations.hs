@@ -175,6 +175,7 @@ import Arbiter.Core.RateLimit.Schema
 import Arbiter.Core.RateLimit.Spec
   ( Durability (..)
   , RateLimitPolicy (..)
+  , policyRangeError
   )
 import Arbiter.Core.SchemaTables (sharedArbiterTables)
 import Arbiter.Core.Sql.Workers (workerStaleSQL)
@@ -454,14 +455,10 @@ runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
   where
     tables = map fst tableAdmissions
     validatePolicies = traverse_ validatePolicy (seedRateLimitPolicies seeds)
-    validatePolicy policy
-      | all usable [policyMax policy, policyRefill policy] && policyInterval policy > 0 = Right ()
-      | otherwise =
-          Left $
-            "Arbiter rate-limit policy "
-              <> policyPrefix policy
-              <> " needs a finite non-negative size and refill, and a positive interval"
-    usable amount = amount >= 0 && not (isInfinite amount)
+    validatePolicy policy =
+      traverse_
+        (\problem -> Left ("Arbiter rate-limit policy " <> policyPrefix policy <> ": " <> problem))
+        (policyRangeError (Just (policyMax policy)) (Just (policyRefill policy)) (Just (realToFrac (policyInterval policy))))
     validateCron = case repeatedNames (map (declaredName . snd) (seedCronSchedules seeds)) of
       [] -> Right ()
       names -> Left ("Arbiter cron schedule names repeat: " <> T.intercalate ", " names)

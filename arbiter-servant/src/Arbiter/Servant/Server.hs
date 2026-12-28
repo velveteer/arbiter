@@ -52,7 +52,7 @@ import Arbiter.Core.QueueRegistry
   , registryTableNames
   )
 import Arbiter.Core.Queues qualified as Queues
-import Arbiter.Core.RateLimit.Spec (RateLimitKey (..))
+import Arbiter.Core.RateLimit.Spec (RateLimitKey (..), policyRangeError)
 import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (RateLimitPolicyUpdate))
 import Arbiter.Core.Sql.DLQ (DLQMove (MoveIfHeld))
 import Arbiter.Core.Sql.Jobs (ArchiveSortColumn, DLQSortColumn, JobFilter (..), JobSortColumn, SortDir)
@@ -1466,13 +1466,8 @@ updateRateLimitPolicyHandler
   -> RateLimitPolicyUpdate
   -> Handler RateLimitPolicyView
 updateRateLimitPolicyHandler config prefix upd@(RateLimitPolicyUpdate mMax mRefill mInterval) = do
-  let invalid
-        | any (< 0) (join mMax) = Just "override max tokens must be >= 0"
-        | any (< 0) (join mRefill) = Just "override refill amount must be >= 0"
-        | any (<= 0) (join mInterval) = Just "override interval must be > 0"
-        | any (any isInfinite . join) [mMax, mRefill, mInterval] = Just "an override must be finite"
-        | otherwise = Nothing
-  traverse_ (throwError . badRequest) invalid
+  let invalid = ("override " <>) <$> policyRangeError (join mMax) (join mRefill) (join mInterval)
+  traverse_ (throwError . badRequest . LBS.fromStrict . encodeUtf8) invalid
   -- An all-absent patch reads the view without rewriting the row.
   let update = when (any isJust [mMax, mRefill, mInterval]) (void (Admin.updateRateLimitPolicyOverrides prefix upd))
   invalidating (rateLimitPoliciesCache config) $

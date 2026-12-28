@@ -114,6 +114,7 @@ import Arbiter.Worker.Config
   )
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
+import Control.Exception qualified as E
 import Control.Monad (join, void, when)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Aeson (toJSON)
@@ -134,7 +135,7 @@ import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.Types (Identifier (..))
 import Test.Hspec
 import UnliftIO (atomically, bracket, newEmptyMVar, putMVar, takeMVar, throwIO, try)
-import UnliftIO.Async (concurrently_, race, wait, withAsync)
+import UnliftIO.Async (AsyncCancelled (..), concurrently_, race, wait, withAsync)
 
 import Arbiter.Test.Ids (jobKey, storedPayload)
 import Arbiter.Test.Poll (bumpRef, waitUntil)
@@ -2569,6 +2570,28 @@ listenerSpec TestBackend {schema, connStr, mkSimple, mkEnv, pollOnly, runM} =
             notifyChannel connStr goodName
             waitUntil 5_000 $ (== 1) <$> readIORef good
             readIORef good >>= (`shouldBe` 1)
+
+      it "keeps the hub running when a handler or its logger throws AsyncCancelled" $ \env ->
+        withSharedListener (runM env getListener) $ \listener -> do
+          good <- newIORef (0 :: Int)
+          warned <- newIORef (0 :: Int)
+          let cancelled = E.throwIO AsyncCancelled
+              hubLog = quietHubLog {Listen.hubWarn = \_ -> bumpRef warned >> cancelled}
+              goodName = schema <> "_cancelled_good"
+              badName = schema <> "_cancelled_bad"
+              lateName = schema <> "_cancelled_late"
+              handlers =
+                [ (TE.encodeUtf8 badName, const cancelled)
+                , (TE.encodeUtf8 goodName, bumpNotif good)
+                ]
+          Listen.withChannels listener hubLog handlers $ \ready -> do
+            waitUntil 5_000 (atomically ready)
+            notifyChannel connStr badName
+            waitUntil 5_000 $ (== 1) <$> readIORef warned
+            notifyChannel connStr goodName
+            waitUntil 5_000 $ (== 1) <$> readIORef good
+            Listen.withChannels listener quietHubLog [(TE.encodeUtf8 lateName, ignoreNotif)] $ \lateReady ->
+              waitUntil 5_000 (atomically lateReady)
 
     before (pollOnly <$> mkEnv) $
       it "processes jobs poll-only when the listener is disabled" $ \env -> do

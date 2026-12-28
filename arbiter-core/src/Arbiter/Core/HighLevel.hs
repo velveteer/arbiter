@@ -437,7 +437,8 @@ resetRateLimitBuckets
   -> m Int64
 resetRateLimitBuckets = resetRateLimitBucketsByPrefix . policyPrefixOf
 
--- | Override a policy with this shape, until it is cleared. Returns rows affected.
+-- | Override a policy with this shape, until it is cleared. Returns rows affected. Throws
+-- 'Arbiter.Core.Exceptions.InternalException' for a value out of range.
 setRateLimit :: (MonadArbiter m, RegistryTables (RegistryOf m)) => RateLimitPolicy -> m Int64
 setRateLimit policy =
   updateRateLimitPolicyOverrides (policyPrefixOf policy) $

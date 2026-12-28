@@ -2364,10 +2364,11 @@ spec connStr = do
       $ post "/api/rate-limits/prune" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 0}|]
 
     with (pacedCleanup >> pure (arbiterApp @PacedRegistry pacedConfig)) $ do
-      it "PATCH /rate-limits/:prefix refuses an infinite override" $
+      it "PATCH /rate-limits/:prefix refuses an override out of range" $
         for_ ["overrideMaxTokens", "overrideRefillAmount", "overrideIntervalSeconds"] $ \field ->
-          request "PATCH" "/api/rate-limits/rl" [("Content-Type", "application/json")] ("{\"" <> field <> "\":1e999}")
-            `shouldRespondWith` 400
+          for_ ["1e999", "1e300", "1e-300", "-1"] $ \value ->
+            request "PATCH" "/api/rate-limits/rl" [("Content-Type", "application/json")] ("{\"" <> field <> "\":" <> value <> "}")
+              `shouldRespondWith` 400
 
       it "POST /concurrency/prune reports the rows it deleted" $
         post "/api/concurrency/prune" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 0}|]

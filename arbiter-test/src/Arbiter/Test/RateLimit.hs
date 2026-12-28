@@ -13,6 +13,7 @@ module Arbiter.Test.RateLimit
 
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Codec (Col (CFloat8, CText), col)
+import Arbiter.Core.Exceptions (InternalException (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Insert (InsertResult (..))
@@ -66,7 +67,7 @@ import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
 import Data.Foldable (find, for_, traverse_)
 import Data.List.NonEmpty qualified as NE
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -667,6 +668,36 @@ rateLimitSpec runM = do
       enqueue env (replicate 10 (job "clearlimit"))
       restored <- claim env
       length restored `shouldBe` 3
+
+  it "setRateLimit refuses values that the bucket arithmetic cannot hold" $ \env ->
+    flip finally (void (runM env (HL.clearRateLimit rlPolicy))) $ do
+      let unusable =
+            [ rlPolicy {policyMax = 0 / 0}
+            , rlPolicy {policyMax = 1 / 0}
+            , rlPolicy {policyRefill = 1e308}
+            , rlPolicy {policyRefill = 1e-300}
+            , rlPolicy {policyRefill = -1}
+            , rlPolicy {policyInterval = 1e-10}
+            , rlPolicy {policyInterval = 1e300}
+            ]
+      for_ unusable $ \policy ->
+        runM env (HL.setRateLimit policy) `shouldThrow` \InternalException {} -> True
+      enqueue env (replicate 10 (job "unusable"))
+      admitted <- claim env
+      length admitted `shouldBe` 3
+
+  it "claims at every corner of the accepted policy range" $ \env ->
+    flip finally (void (runM env (HL.clearRateLimit rlPolicy))) $
+      for_ ((,,) <$> [1e-9, 1e15] <*> [1e-9, 1e15] <*> [1e-6, 1e15]) $ \(size, refill, interval) -> do
+        runM env (HL.setRateLimit rlPolicy {policyMax = size, policyRefill = refill, policyInterval = interval})
+          `shouldReturn` 1
+        enqueue env (replicate 2 (job "corner"))
+        claim env >>= (`shouldNotBe` [])
+        enqueue env [job "corner"]
+        void $ claim env
+        runM env (Admin.getRateLimitPolicy "rl") >>= (`shouldSatisfy` isJust)
+        deleteJobs env
+        deleteBuckets env
 
   it "seeds an absent bucket at full on a top-up" $ \env -> do
     -- An absent bucket is full. A top-up of 1 leaves it full.

@@ -33,7 +33,7 @@ import Control.Concurrent.STM
   , readTVarIO
   , writeTVar
   )
-import Control.Exception (bracket, uninterruptibleMask_)
+import Control.Exception (SomeException, bracket, throwIO, try, uninterruptibleMask_)
 import Control.Monad (unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
@@ -54,7 +54,7 @@ import System.Posix.Types (Fd)
 import System.Timeout (timeout)
 import UnliftIO (MonadUnliftIO, withRunInIO)
 import UnliftIO.Async qualified as Async
-import UnliftIO.Exception (tryAny)
+import UnliftIO.Exception (isAsyncException)
 
 import Arbiter.Core.Exceptions (displayEx, throwInternal)
 import Arbiter.Core.FailureGate
@@ -243,7 +243,7 @@ hubLoop listener hub = newFailureGate >>= go baseBackoff
       -- Set once the channels are subscribed.
       readyAt <- newIORef Nothing
       result <-
-        tryAny $
+        tryHub hub $
           listenerWithConn listener $ \conn ->
             connectionLoop hub conn $ do
               getMonotonicTime >>= writeIORef readyAt . Just
@@ -356,8 +356,19 @@ dispatch :: RunningHub -> Notification -> IO ()
 dispatch hub notification = do
   handlers <- Map.findWithDefault [] (notificationChannel notification) <$> readTVarIO (hubHandlers hub)
   for_ handlers $ \(_, logger, handler) ->
-    tryAny (handler notification)
-      >>= either (void . tryAny . hubWarn logger . ("channel handler exception: " <>) . displayEx) pure
+    tryHub hub (handler notification)
+      >>= either (void . tryHub hub . hubWarn logger . ("channel handler exception: " <>) . displayEx) pure
+
+-- | Run an action of the hub thread, and return what it throws. An async exception that it
+-- throws is a failure too. The hub's own cancel passes through. It comes only after the last
+-- registrant leaves.
+tryHub :: RunningHub -> IO a -> IO (Either SomeException a)
+tryHub hub action =
+  try action >>= \case
+    Left exception | isAsyncException exception -> do
+      refs <- readTVarIO (hubRefs hub)
+      if refs > 0 then pure (Left exception) else throwIO exception
+    result -> pure result
 
 -- | Report a hub event through the first registrant whose logger takes it. False
 -- when it reached no one.
@@ -366,7 +377,7 @@ logHub channel hub msg = hubLoggers hub >>= emitFirst
   where
     emitFirst [] = pure False
     emitFirst (logger : rest) =
-      tryAny (channel logger msg) >>= either (const (emitFirst rest)) (const (pure True))
+      tryHub hub (channel logger msg) >>= either (const (emitFirst rest)) (const (pure True))
 
 -- | One logger per registration.
 hubLoggers :: RunningHub -> IO [HubLog]

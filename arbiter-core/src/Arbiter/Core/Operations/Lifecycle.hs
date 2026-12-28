@@ -30,6 +30,7 @@ import Arbiter.Core.MonadArbiter (MonadArbiter, countOr0, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Tree
   ( deleteJobsResumingParents
+  , lockJobParents
   , lockJobTrees
   , lockParentAndSelf
   , lockParentsAndTrees
@@ -123,7 +124,9 @@ resumeChildren
   -> Int64
   -- ^ Parent job id
   -> m Int64
-resumeChildren schemaName tableName parentJobId =
+resumeChildren schemaName tableName parentJobId = withDbTransaction $ do
+  -- A restore or a spawn anywhere under the parent takes this lock too.
+  lockJobParents schemaName tableName [Just parentJobId]
   MA.executeStatement
     (Tmpl.resumeChildrenSQL schemaName tableName parentJobId)
 
@@ -258,6 +261,7 @@ resumeJob
   -> Int64
   -- ^ Job id
   -> m Int64
-resumeJob schemaName tableName jobId =
+resumeJob schemaName tableName jobId = withDbTransaction $ do
+  lockJobParents schemaName tableName [Just jobId]
   MA.executeStatement
     (Tmpl.resumeJobSQL schemaName tableName jobId)

@@ -4236,6 +4236,33 @@ operationsSpec connStr mkMessage mkResult runM = do
       secondSuspend <- runM env (HL.suspendJob @payload (primaryKey inserted))
       secondSuspend `shouldBe` 0
 
+    let suspendedOverDeadChild env = do
+          Right (root :| [parent, child]) <-
+            runM env
+              $ HL.insertJobTree
+              $ JT.rollup
+                (defaultJob (mkMessage "resume-race-root"))
+                ( JT.rollup (defaultJob (mkMessage "resume-race-parent")) (JT.leaf (defaultJob (mkMessage "resume-race-child")) :| [])
+                    :| []
+                )
+          [claimed] <- claimJobs env 1
+          primaryKey claimed `shouldBe` primaryKey child
+          runM env (HL.moveToDLQ "boom" claimed) `shouldReturn` 1
+          runM env (HL.suspendJob @payload (primaryKey parent)) `shouldReturn` 1
+          [dead] <- dlqAll env
+          let restore = length <$> (Admin.retryFromDLQ (DLQ.dlqPrimaryKey dead) :: m (Maybe (JobRead payload)))
+          pure (primaryKey root, primaryKey parent, restore)
+
+    it "resumeJob waits for a DLQ retry that restores a child of the finalizer" $ \env -> do
+      (_, parent, restore) <- suspendedOverDeadChild env
+      commitOnceWaitedOn env restore (HL.resumeJob @payload parent) `shouldReturn` (1, 0)
+      assertSuspended env parent
+
+    it "resumeChildren waits for a DLQ retry that restores a child further down" $ \env -> do
+      (root, parent, restore) <- suspendedOverDeadChild env
+      commitOnceWaitedOn env restore (HL.resumeChildren @payload root) `shouldReturn` (1, 0)
+      assertSuspended env parent
+
     it "resumeJob on non-suspended job returns 0" $ \env -> do
       Inserted inserted <- runM env (HL.insertJob (defaultJob (mkMessage "NotSuspended")))
       resumedRows <- runM env (HL.resumeJob @payload (primaryKey inserted))
