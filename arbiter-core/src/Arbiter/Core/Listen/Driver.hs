@@ -24,6 +24,7 @@ import Data.Foldable (traverse_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Time (NominalDiffTime)
 import System.Posix.Types (Fd)
 import System.Timeout (timeout)
 
@@ -138,7 +139,8 @@ withDriverListenConn config connector toConn connStr action =
 -- | Open a connection asynchronously. A teardown cancel interrupts the connect.
 interruptibleConnect :: ListenConfig -> ConnectDriver conn -> (conn -> IO (Maybe Fd)) -> ByteString -> IO conn
 interruptibleConnect config connector socketOf connStr = do
-  conn <- connectStart connector connStr
+  -- A driver can do the full connect in this one call.
+  conn <- awaitServer (connectStart connector connStr)
   st <- connectStatus connector conn
   case st of
     ConnBad -> pure conn
@@ -148,12 +150,14 @@ interruptibleConnect config connector socketOf connStr = do
   where
     finishing conn steps = (steps >> pure conn) `onException` connectFinish connector conn
     poll conn = connectPoll connector conn >>= traverse_ (\wait -> waitSocket conn wait >> poll conn) . waitFor
-    waitFor PollReading = Just awaitReply
+    waitFor PollReading = Just (awaitServer . threadWaitRead)
     waitFor PollWriting = Just threadWaitWrite
     waitFor PollDone = Nothing
-    awaitReply = maybe threadWaitRead awaitWithin (listenReplyTimeout config)
+    awaitServer :: IO b -> IO b
+    awaitServer = maybe id awaitWithin (listenReplyTimeout config)
+    awaitWithin :: NominalDiffTime -> IO b -> IO b
     awaitWithin limit =
-      maybe (throwInternal "server did not answer the connect") pure <=< timeout (micros (max 0 limit)) . threadWaitRead
+      maybe (throwInternal "server did not answer the connect") pure <=< timeout (micros (max 0 limit))
     waitSocket conn wait =
       socketOf conn >>= \case
         Just socketFd -> wait socketFd

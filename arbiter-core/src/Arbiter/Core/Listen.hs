@@ -101,7 +101,8 @@ data Listener = Listener
 newtype ListenConfig = ListenConfig
   { listenReplyTimeout :: Maybe NominalDiffTime
   -- ^ How long the server may take over each reply during a connect. After that the
-  -- connect fails, and the hub tries again. 'Nothing' waits forever.
+  -- connect fails, and the hub tries again. 'Nothing' waits forever. With @pqi-native@
+  -- the limit covers the full connect.
   }
   deriving stock (Eq, Show)
 

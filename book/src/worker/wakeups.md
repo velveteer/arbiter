@@ -21,7 +21,7 @@ The listener wakes workers at once for new jobs, pauses, force-cancels and cron
 run-nows. Without one they land on the next poll, heartbeat or cron minute.
 
 A dedicated listener does not read `connect_timeout` from the connection string. Use
-`listenReplyTimeout`.
+`listenReplyTimeout`. With `pqi-native` it limits the full connect.
 
 A claim that comes back empty while the queue still holds work it could claim polls again
 after 50 ms, doubling up to `pollInterval`.

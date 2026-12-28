@@ -6,7 +6,7 @@ module Test.Arbiter.Worker.Logging (spec) where
 import Arbiter.Core.Listen (HubLog (..), ListenConn (..))
 import Arbiter.Core.Listen qualified as Listen
 import Arbiter.Core.Listen.Driver (ConnStatus (..), ConnectDriver (..), Polling (..), withDriverListenConn)
-import Control.Concurrent (newEmptyMVar, putMVar, readMVar, threadDelay)
+import Control.Concurrent (newEmptyMVar, putMVar, readMVar, threadDelay, threadWaitRead)
 import Control.Exception (ErrorCall (..), throwIO)
 import Control.Monad (void, when)
 import Data.Either (isLeft)
@@ -83,19 +83,23 @@ listenerSpec = describe "Listener" $ do
       Listen.withChannels listener quiet [("arbiter_logging_test_e", const (pure ()))] subscribed
 
   it "gives up on a silent server after the reply timeout" $
-    connectToSilence (Just 0.2) >>= (`shouldSatisfy` maybe False isLeft)
+    connectToSilence (const (pure ())) (Just 0.2) >>= (`shouldSatisfy` maybe False isLeft)
+
+  it "gives up on a silent server when the driver connects in one call" $
+    connectToSilence (void . threadWaitRead) (Just 0.2) >>= (`shouldSatisfy` maybe False isLeft)
 
   it "waits for a silent server when the reply timeout is off" $
-    connectToSilence Nothing >>= (`shouldSatisfy` isNothing)
+    connectToSilence (const (pure ())) Nothing >>= (`shouldSatisfy` isNothing)
   where
-    -- Connect to a server that never answers. Nothing when the connect still waits.
-    connectToSilence limit = do
+    -- Connect to a server that never answers. The start step gets the silent socket.
+    -- Nothing when the connect still waits.
+    connectToSilence start limit = do
       -- The connect waits to write first, then to read.
       (silent, writable) <- createPipe
       opened <- newIORef False
       let connector =
             ConnectDriver
-              { connectStart = const (pure ())
+              { connectStart = const (start silent)
               , connectPoll = const (pure PollReading)
               , connectStatus = const (pure ConnPending)
               , connectFinish = const (pure ())

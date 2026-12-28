@@ -1027,7 +1027,7 @@ workerSpec TestBackend {mkSimple, mkFailing, mkEnv, mkHandler, runM} = before mk
       retryRef <- newIORef []
       let hooks =
             defaultObservabilityHooks
-              { onJobRetry = \_ event -> liftIO $ atomicModifyIORef' retryRef $ \seen -> (event.retryDelay : seen, ())
+              { onJobRetry = \_ event -> liftIO $ atomicModifyIORef' retryRef $ \seen -> (retryDelay event : seen, ())
               }
       config <- mkConfig $ \_job -> throwRetryAfter 1e13 "much later"
       Inserted inserted <- runM env $ HL.insertJob (setMaxAttempts (Just 3) $ defaultJob (mkSimple "retry-far"))
