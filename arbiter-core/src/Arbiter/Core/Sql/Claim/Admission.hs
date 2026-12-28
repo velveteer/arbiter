@@ -231,7 +231,7 @@ judgeCtes admission conc rate =
       [text|
         SELECT 0::bigint AS ord, '{}'::jsonb AS conc_used, '{}'::jsonb AS rl_used,
                NULL::text AS cut_group, FALSE AS cut_conc, FALSE AS cut_rl,
-               NULL::boolean AS conc_admit, NULL::boolean AS rl_admit
+               NULL::boolean AS conc_admit, NULL::boolean AS rl_admit, NULL::boolean AS rl_room
         UNION ALL
         SELECT step_row.ord,
                CASE WHEN verdict.conc_admit AND verdict.rl_admit AND ${concCounts}
@@ -245,7 +245,7 @@ judgeCtes admission conc rate =
                CASE WHEN refusal.first THEN step_row.group_key ELSE walk.cut_group END,
                CASE WHEN refusal.first THEN NOT room.conc_room ELSE walk.cut_conc END,
                CASE WHEN refusal.first THEN NOT room.rl_room ELSE walk.cut_rl END,
-               verdict.conc_admit, verdict.rl_admit
+               verdict.conc_admit, verdict.rl_admit, room.rl_room
         FROM judged_walk walk
         INNER JOIN judged_input step_row ON step_row.ord = walk.ord + 1
         CROSS JOIN LATERAL (
@@ -268,7 +268,7 @@ judgeCtes admission conc rate =
   , materialized
       "judged"
       [text|
-        SELECT judged_input.*, walk.conc_admit, walk.rl_admit${keyCost}
+        SELECT judged_input.*, walk.conc_admit, walk.rl_admit, walk.rl_room${keyCost}
         FROM judged_input
         INNER JOIN judged_walk walk ON walk.ord = judged_input.ord
       |]
@@ -359,7 +359,8 @@ rateSpendCtes ClaimShape {admission, buckets} =
           WHERE stored_bucket.rate_limit_key = spend.rate_limit_key AND spend.admitted_cost > 0
           RETURNING stored_bucket.rate_limit_key
         |]
-    , -- Only a denied row whose bucket this claim holds gets a defer time.
+    , -- Only a row that its own bucket denied gets a defer time, while this claim holds the
+      -- bucket. A row cut with its group waits for the row that cut it.
       cte
         "rl_deferred"
         [text|
@@ -369,7 +370,7 @@ rateSpendCtes ClaimShape {admission, buckets} =
           FROM (
             SELECT judged.id, LEAST(GREATEST(${tokenWait}, 0), ${maxWait}) AS wait
             FROM judged
-            WHERE NOT rl_admit AND bucket_held${countRowHeld}
+            WHERE NOT rl_room AND bucket_held${countRowHeld}
           ) denied
         |]
     , cte

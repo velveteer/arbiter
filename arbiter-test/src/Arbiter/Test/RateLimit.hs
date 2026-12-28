@@ -474,6 +474,20 @@ rateLimitSpec runM = do
     resumed <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
     map (rlSuffix . payload) (concatMap NE.toList resumed) `shouldBe` ["bh-head", "bh-sib"]
 
+  it "releases a group when its throttled job's key gets a token" $ \env ->
+    withoutRefill env 3600 $ do
+      -- One token left: the batch takes the head and throttles the second job. The third
+      -- job's own bucket is full.
+      enqueue env (replicate 2 (job "tu"))
+      _ <- claim env
+      enqueue env [groupedJob "tugrp" "tu", groupedJob "tugrp" "tu", groupedJob "tugrp" "tu-free"]
+      granted <- concatMap NE.toList <$> runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
+      map (rlSuffix . payload) granted `shouldBe` ["tu"]
+      _ <- runM env (HL.ackJobsBatch granted)
+      runM env (HL.addRateLimitTokens (rlKey "tu") 1) `shouldReturn` 1
+      resumed <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
+      map (rlSuffix . payload) (concatMap NE.toList resumed) `shouldBe` ["tu", "tu-free"]
+
   it "re-seeds a missing bucket before admitting" $ \env -> do
     -- A policied key whose bucket was pruned is limited again.
     enqueue env (replicate 10 (job "reseed"))

@@ -180,6 +180,13 @@ lockOrderSpec run schema table withConn reset = do
     withinSecs
       30
       (descendingSettleLockOrder @sm (void . HL.moveToDLQBatch . map (,"sm dlq")) run schema table withConn reset)
+  for_ [("ascending", ["cap-b", "cap-c"]), ("descending", ["cap-c", "cap-b"])] $ \(order, slots) -> do
+    it ("a batch of retries with " <> order <> " keys locks its count rows ascending") $
+      withinSecs 30 (settleCountLockOrder @sm slots retryEach run schema table withConn reset)
+    it ("an exhausted sweep with " <> order <> " keys locks its count rows ascending") $
+      withinSecs 30 (settleCountLockOrder @sm slots (const sweep) run schema table withConn reset)
+    it ("a batch cancel with " <> order <> " keys locks its count rows ascending") $
+      withinSecs 30 (settleCountLockOrder @sm slots cancelEach run schema table withConn reset)
   it "a throttle wake locks its rows descending" $
     withinSecs 30 (throttleWakeLockOrder @sm run schema table withConn reset)
   it "a finalizer's retry that waits for a DLQ retry sees the restored child" $
@@ -232,6 +239,12 @@ lockOrderSpec run schema table withConn reset = do
   where
     keyedJob slot = applyExtras (Extras (Just slot) Nothing) (smJob Nothing "sm keyed")
     bucketJob = applyExtras (Extras Nothing (Just "rk-1"))
+    -- One statement for each job, under one tree lock.
+    retryEach jobs = withDbTransaction $ do
+      void (Ops.lockJobTrees schema table (map jobKey jobs))
+      traverse_ (HL.retryJobAfter 0 "sm retry") jobs
+    sweep = Ops.sweepExhaustedJobs schema [table] >>= \swept -> liftIO (swept `shouldBe` (2, []))
+    cancelEach jobs = HL.cancelJobsBatch @SMPayload (map primaryKey jobs) >>= \n -> liftIO (n `shouldBe` 2)
     givesBack =
       [ ("retry", void . HL.retryJobAfter 0 "sm retry")
       , ("release", void . HL.releaseJobAfter 0)
@@ -379,6 +392,34 @@ descendingSettleLockOrder settle run schema table withConn reset = do
   claimed <- sortOn primaryKey <$> (run (HL.claimNextVisibleJobs (type SMPayload) 2 60) :: IO [JobRead SMPayload])
   [low, high] <- pure claimed
   descendingLockOrder run schema table withConn (low, high) (settle claimed)
+
+-- | A settle of two exhausted jobs with lapsed leases and different concurrency keys,
+-- against a transaction that locks the two count rows ascending.
+settleCountLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => [Text]
+  -> ([JobRead SMPayload] -> sm ())
+  -> (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+settleCountLockOrder slots settle run schema table withConn reset = do
+  resetSeeded reset schema withConn
+  let keyed slot = applyExtras (Extras (Just slot) Nothing) (smJob Nothing "sm keyed")
+      countRow slot =
+        "SELECT 1 FROM " <> arbiterConcurrencyTable schema <> " WHERE concurrency_key = '" <> slot <> ":s' FOR UPDATE"
+  void (run (HL.insertJobsBatch_ (map keyed slots)))
+  claimed <- sortOn primaryKey <$> (run (HL.claimNextVisibleJobs (type SMPayload) 2 60) :: IO [JobRead SMPayload])
+  length claimed `shouldBe` 2
+  withConn $ \conn ->
+    execute_ conn $
+      "UPDATE "
+        <> jobQueueTable schema table
+        <> " SET attempts = COALESCE(max_attempts, 1000), not_visible_until = NOW() - interval '1 second'"
+  besideHolder withConn (countRow "cap-b") (countRow "cap-c") (run (settle claimed))
 
 -- | A wake of two throttled jobs, against a transaction that locks them descending.
 throttleWakeLockOrder

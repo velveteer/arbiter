@@ -46,7 +46,6 @@ import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
-import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (NominalDiffTime)
 import GHC.Clock (getMonotonicTime)
@@ -300,7 +299,7 @@ connectionLoop hub conn onReady = do
               getMonotonicTime >>= writeIORef lastActive
               loop lastActive changed idle
     consume lastActive = do
-      consumed <- timeout pingTimeoutMicros (listenConsumeInput conn)
+      consumed <- timeout replyTimeoutMicros (listenConsumeInput conn)
       unless (or consumed) . throwInternal $ maybe "read timed out" (const "consumeInput failed") consumed
       getMonotonicTime >>= writeIORef lastActive
     nextIdle lastActive = do
@@ -317,16 +316,21 @@ data Wake = Readable | Changed | Idle
 pingIdleMicros :: Int
 pingIdleMicros = 30 * microsPerSecond
 
--- | How long a ping or a read may run before the hub drops the connection, in microseconds.
-pingTimeoutMicros :: Int
-pingTimeoutMicros = 10 * microsPerSecond
+-- | How long a command or a read may run before the hub drops the connection, in microseconds.
+replyTimeoutMicros :: Int
+replyTimeoutMicros = 10 * microsPerSecond
 
 -- | Run a command that changes none of the hub's subscriptions. A failure or a
 -- timeout fails the connection, and the hub reconnects.
 ping :: ListenConn -> IO ()
 ping conn =
-  timeout pingTimeoutMicros (listenExec conn "UNLISTEN arbiter_listener_ping")
-    >>= maybe (throwInternal "ping timed out") (either (throwInternal . ("ping " <>)) pure)
+  execWithin conn "ping" "UNLISTEN arbiter_listener_ping"
+
+-- | Run a command. A failure or a timeout throws, under the command's label.
+execWithin :: ListenConn -> Text -> ByteString -> IO ()
+execWithin conn label command =
+  timeout replyTimeoutMicros (listenExec conn command)
+    >>= maybe (throwInternal (label <> " timed out")) (either (throwInternal . ((label <> " ") <>)) pure)
 
 -- | Synchronize wire subscriptions with registered channels.
 reconcile :: RunningHub -> ListenConn -> IO (Set ByteString)
@@ -344,8 +348,7 @@ reconcile hub conn = do
     issue _ [] = pure ()
     issue verb chans = do
       escaped <- traverse escapeChannel chans
-      listenExec conn (BSC.intercalate "; " [verb <> " " <> ident | ident <- escaped])
-        >>= either (\reason -> throwInternal (T.pack (BSC.unpack verb) <> " " <> reason)) pure
+      execWithin conn (TE.decodeUtf8 verb) (BSC.intercalate "; " [verb <> " " <> ident | ident <- escaped])
     escapeChannel chan =
       fromMaybe (quoteChannel chan) <$> listenEscapeIdentifier conn chan
 

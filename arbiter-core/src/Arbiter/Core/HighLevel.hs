@@ -728,6 +728,8 @@ insertJobTree tree = onQueue @payload $ \schemaName tableName -> JT.insertJobTre
 -- 'Arbiter.Core.Exceptions.JobScopedFailure' with 'Arbiter.Core.Exceptions.JobRetry'
 -- on a dedup conflict or a second spawn in the same round. A retry cannot pass an open
 -- 'Arbiter.Core.Job.Dedup.IgnoreWithin' window, so do not spawn a child again inside one.
+-- Call it after all slow work. It locks the job's row, and the lease cannot be renewed until
+-- the transaction ends.
 spawnChildren
   :: forall payload m
    . (JobOperation m payload)

@@ -42,6 +42,10 @@ spec = do
 reportWaitMicros :: Int
 reportWaitMicros = 5_000_000
 
+-- | Longer than the hub waits for an answer to a command.
+replyWaitMicros :: Int
+replyWaitMicros = 15_000_000
+
 -- | How long a test watches a connect to a silent server.
 silentConnectMicros :: Int
 silentConnectMicros = 1_000_000
@@ -81,6 +85,14 @@ listenerSpec = describe "Listener" $ do
     Listen.withChannels listener quiet [("arbiter_logging_test_d", const (pure ()))] $ \first -> do
       subscribed first
       Listen.withChannels listener quiet [("arbiter_logging_test_e", const (pure ()))] subscribed
+
+  it "gives up on a subscribe that gets no answer" $ do
+    listener <- Listen.newListener ($ idleConn {listenExec = const (threadDelay maxBound >> pure (Right ()))})
+    seen <- newTVarIO []
+    Listen.withChannels listener (reportingTo seen) [("arbiter_logging_test_f", const (pure ()))] $ \ready -> do
+      timeout replyWaitMicros (atomically (readTVar seen >>= checkSTM . not . null)) `shouldReturn` Just ()
+      readTVarIO seen `shouldReturn` ["arbiter listener: LISTEN timed out"]
+      atomically ready `shouldReturn` False
 
   it "gives up on a silent server after the reply timeout" $
     connectToSilence (const (pure ())) (Just 0.2) >>= (`shouldSatisfy` maybe False isLeft)

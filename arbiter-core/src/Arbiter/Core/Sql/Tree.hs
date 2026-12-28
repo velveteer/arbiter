@@ -47,6 +47,7 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import Data.UUID.Types (UUID)
 
+import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.Job.Schema
   ( SchemaName
   , TableName
@@ -143,8 +144,7 @@ descendantsCte :: Text -> Int64 -> Query ()
 descendantsCte tbl jobId = descendantsFromCte tbl [sql|id = #{jobId :: CInt8}|]
 
 -- | CTE binding @locked@ to the rows @descendants@ names, locked children-first to
--- match ack and force-cancel. Each row's @group_key@ and @parent_id@ are those of the
--- version locked.
+-- match ack and force-cancel. Each row's columns are those of the version locked.
 lockDescendantsCte :: Text -> Query ()
 lockDescendantsCte tbl = lockRowsOfCte tbl "descendants"
 
@@ -153,7 +153,8 @@ lockRowsOfCte :: Text -> Text -> Query ()
 lockRowsOfCte tbl source =
   [sql|
     locked AS (
-      SELECT id, group_key, parent_id FROM ${tbl} WHERE id IN (SELECT id FROM ${source})
+      SELECT id, group_key, parent_id, concurrency_key, claimed_by FROM ${tbl}
+      WHERE id IN (SELECT id FROM ${source})
       ORDER BY id DESC
       FOR UPDATE
     )
@@ -196,7 +197,8 @@ descendantsOfCte tbl jobIds =
 
 -- | Lock the named jobs and all their descendants, several trees in one pass, plus the
 -- named jobs' parents when @withParents@ is set. Locks rows in descending id order. Then
--- lock the group summaries of the locked rows in key order. Returns the named ids locked.
+-- lock the group summaries of the locked rows in key order, and after them the concurrency
+-- count rows of the claimed ones. Returns the named ids locked.
 lockJobTreesSQL :: SchemaName -> TableName -> Bool -> [Int64] -> Query (Maybe Int64)
 lockJobTreesSQL schemaName tableName withParents jobIds =
   let tbl = jobQueueTable schemaName tableName
@@ -204,13 +206,16 @@ lockJobTreesSQL schemaName tableName withParents jobIds =
       targets = targetsCte tbl withParents jobIds
       locked = lockRowsOfCte tbl "targets"
       groups = lockTreeGroupsCte (jobQueueGroupsTable schemaName tableName)
+      counts = lockTreeCountsCte (arbiterConcurrencyTable schemaName)
    in [sql|
         ${cte},
         ${targets},
         ${locked},
-        ${groups}
+        ${groups},
+        ${counts}
         SELECT locked.id AS @{id :: Maybe CInt8}
-        FROM (SELECT count(*) FROM tree_groups) held
+        FROM (SELECT count(*) FROM tree_groups) held_groups
+        CROSS JOIN (SELECT count(*) FROM tree_counts) held_counts
         LEFT JOIN locked ON locked.id = ANY(#{jobIds :: [CInt8]})
       |]
 
@@ -240,6 +245,23 @@ lockTreeGroupsCte groupsTbl =
     )
   |]
 
+-- | CTE binding @tree_counts@ to the concurrency count rows of the claimed @locked@ rows,
+-- locked in key order after the groups. A settle of an unclaimed row writes no count.
+lockTreeCountsCte :: Text -> Query ()
+lockTreeCountsCte countsTbl =
+  [sql|
+    tree_counts AS (
+      SELECT 1 FROM ${countsTbl} tree_count
+      WHERE tree_count.concurrency_key = ANY(ARRAY(
+        SELECT locked.concurrency_key
+        FROM locked CROSS JOIN (SELECT count(*) FROM tree_groups) grouped
+        WHERE locked.concurrency_key IS NOT NULL AND locked.claimed_by IS NOT NULL
+      ))
+      ORDER BY tree_count.concurrency_key
+      FOR UPDATE
+    )
+  |]
+
 -- | Extend 'lockJobTreesSQL', parents included, to the complete tree of each named job.
 -- This locks all rows that tree cancellation can delete. The named identifiers also start
 -- the downward walk. An orphan locks its subtree. Returns the named ids locked.
@@ -251,14 +273,17 @@ lockJobTreesFromRootSQL schemaName tableName jobIds =
       targets = targetsCte tbl True jobIds
       locked = lockRowsOfCte tbl "targets"
       groups = lockTreeGroupsCte (jobQueueGroupsTable schemaName tableName)
+      counts = lockTreeCountsCte (arbiterConcurrencyTable schemaName)
    in [sql|
         ${cte},
         ${walk},
         ${targets},
         ${locked},
-        ${groups}
+        ${groups},
+        ${counts}
         SELECT locked.id AS @{id :: Maybe CInt8}
-        FROM (SELECT count(*) FROM tree_groups) held
+        FROM (SELECT count(*) FROM tree_groups) held_groups
+        CROSS JOIN (SELECT count(*) FROM tree_counts) held_counts
         LEFT JOIN locked ON locked.id = ANY(#{jobIds :: [CInt8]})
       |]
 
