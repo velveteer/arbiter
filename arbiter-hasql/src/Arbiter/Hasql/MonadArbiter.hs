@@ -17,6 +17,7 @@
 --   executeQueryPrepared     = ArbH.hasqlExecuteQueryPrepared True
 --   executeStatement         = ArbH.hasqlExecuteStatement
 --   withDbTransaction        = ArbH.hasqlWithDbTransaction
+--   withHeldConnection       = ArbH.hasqlWithHeldConnection
 --   runHandlerWithConnection = ArbH.hasqlRunHandlerWithConnection
 --   getListener              = asks appListener
 -- @
@@ -32,10 +33,11 @@ module Arbiter.Hasql.MonadArbiter
   , hasqlExecuteQueryPrepared
   , hasqlExecuteStatement
   , hasqlWithDbTransaction
+  , hasqlWithHeldConnection
   , hasqlRunHandlerWithConnection
   ) where
 
-import Arbiter.Core.Backend (HasPoolState, withConn, withSavepointTransaction)
+import Arbiter.Core.Backend (HasPoolState, pinConnection, withConn, withSavepointTransaction)
 import Arbiter.Core.MonadArbiter (Query (..), refuseNul)
 import Control.Monad (void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -102,6 +104,10 @@ beginCommitOrRollback conn action = mask $ \restore -> do
     rollbackSafely = do
       inTx <- connectionInTransaction conn
       when inTx $ void (tryAny (runSQL conn "ROLLBACK"))
+
+-- | Run an action on one connection, with no transaction of its own.
+hasqlWithHeldConnection :: (HasPoolState Hasql.Connection m, MonadUnliftIO m) => m a -> m a
+hasqlWithHeldConnection = pinConnection
 
 -- | Run a handler on the pinned connection, or on a borrowed pool connection when none
 -- is pinned.

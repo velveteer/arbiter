@@ -17,6 +17,7 @@
 --   executeQuery             = ArbS.simpleExecuteQuery
 --   executeStatement         = ArbS.simpleExecuteStatement
 --   withDbTransaction        = ArbS.simpleWithDbTransaction
+--   withHeldConnection       = ArbS.simpleWithHeldConnection
 --   runHandlerWithConnection = ArbS.simpleRunHandlerWithConnection
 --   getListener              = asks appListener
 -- @
@@ -31,10 +32,11 @@ module Arbiter.Simple.MonadArbiter
     simpleExecuteQuery
   , simpleExecuteStatement
   , simpleWithDbTransaction
+  , simpleWithHeldConnection
   , simpleRunHandlerWithConnection
   ) where
 
-import Arbiter.Core.Backend (HasPoolState, withConn, withSavepointTransaction)
+import Arbiter.Core.Backend (HasPoolState, pinConnection, withConn, withSavepointTransaction)
 import Arbiter.Core.MonadArbiter
   ( Col (..)
   , NullCol (..)
@@ -123,6 +125,10 @@ simpleWithDbTransaction =
     (withTransactionLevel ReadCommitted)
   where
     isAborted conn = (== PQ.TransInError) <$> withConnection conn PQ.transactionStatus
+
+-- | Run an action on one connection, with no transaction of its own.
+simpleWithHeldConnection :: (HasPoolState Connection m, MonadUnliftIO m) => m a -> m a
+simpleWithHeldConnection = pinConnection
 
 -- | Run a handler on the pinned connection, or on a borrowed pool connection when none is pinned.
 simpleRunHandlerWithConnection

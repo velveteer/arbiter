@@ -101,6 +101,11 @@ class (KnownSymbol (RegistrySchema (RegistryOf m)), MonadUnliftIO m) => MonadArb
   -- together can both miss the other and leave their parent job suspended.
   withDbTransaction :: m a -> m a
 
+  -- | Run an action on one connection, with no transaction of its own. Every statement in
+  -- the action uses that connection. Inside a transaction, it is the transaction's
+  -- connection.
+  withHeldConnection :: m a -> m a
+
   -- | Run a job handler in the backend's handler shape.
   runHandlerWithConnection
     :: JobHandler m payload (ResultOf m payload)

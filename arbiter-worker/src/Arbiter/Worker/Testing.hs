@@ -35,7 +35,6 @@ import Arbiter.Core.MonadArbiter (ResultOf, getSchema)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Trace (consumeSpanFor, toConsumeShape)
 import Control.Monad (unless)
-import Control.Monad.Class.MonadTime.SI (getMonotonicTime)
 import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (traverse_)
 import Data.Text (Text)
@@ -45,6 +44,7 @@ import UnliftIO.Async (withAsync)
 
 import Arbiter.Worker.Batch (newHandoff, runBatch)
 import Arbiter.Worker.Config (WorkerConfig (..), handlerBatchSize, withHooks, workerId)
+import Arbiter.Worker.Dispatcher (timedClaim)
 import Arbiter.Worker.Heartbeat (newHeartbeatGuard, runHeartbeatGuard)
 import Arbiter.Worker.Pool (throwIfInvalid)
 import Arbiter.Worker.Settlement (poolEffects, poolMode)
@@ -101,8 +101,8 @@ drainQueue poolConfig = do
         handoff <- newHandoff guard claimedAt
         runBatch (effectsFor jobs) guard mode handoff jobs
       drain = do
-        claimedAt <- liftIO getMonotonicTime
-        Ops.Claimed {claimedJobs = batches, rejectedRows, unseededKeys} <- Ops.claimJobsBatchedCached statements oneBatch
+        (claimedAt, Ops.Claimed {claimedJobs = batches, rejectedRows, unseededKeys}) <-
+          timedClaim (Ops.claimJobsBatchedCached statements oneBatch)
         traverse_ (throwParsing . snd) rejectedRows
         traverse_ (runJobs claimedAt) batches
         Ops.seedUnseededKeys unseededKeys

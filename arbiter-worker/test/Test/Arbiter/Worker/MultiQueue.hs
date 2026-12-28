@@ -90,6 +90,7 @@ instance MonadArbiter FailingDb where
   executeQueryPrepared _ = throwIO PoolFailure
   executeStatement _ = throwIO PoolFailure
   withDbTransaction = id
+  withHeldConnection = id
   runHandlerWithConnection handler job = handler job
   getListener = throwIO PoolFailure
 
@@ -105,6 +106,7 @@ instance MonadArbiter IdleDb where
   executeQueryPrepared _ = pure []
   executeStatement _ = pure 0
   withDbTransaction = id
+  withHeldConnection = id
   runHandlerWithConnection handler job = handler job
   getListener = pure Nothing
 

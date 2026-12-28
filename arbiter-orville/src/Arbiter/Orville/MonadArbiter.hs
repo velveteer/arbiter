@@ -15,6 +15,7 @@
 --   executeQuery             = ArbO.orvilleExecuteQuery
 --   executeStatement         = ArbO.orvilleExecuteStatement
 --   withDbTransaction        = ArbO.orvilleWithDbTransaction
+--   withHeldConnection       = ArbO.orvilleWithHeldConnection
 --   runHandlerWithConnection = ArbO.orvilleRunHandlerWithConnection
 --   getListener              = asks appListener
 -- @
@@ -28,6 +29,7 @@ module Arbiter.Orville.MonadArbiter
     orvilleExecuteQuery
   , orvilleExecuteStatement
   , orvilleWithDbTransaction
+  , orvilleWithHeldConnection
   , orvilleRunHandlerWithConnection
   ) where
 
@@ -116,6 +118,10 @@ orvilleWithDbTransaction action =
     pure result
   where
     beginReadCommitted = Expr.beginTransaction (Just (Expr.isolationLevel Expr.readCommitted))
+
+-- | Run an action on one connection, with no transaction of its own.
+orvilleWithHeldConnection :: (O.MonadOrville m) => m a -> m a
+orvilleWithHeldConnection = O.withConnection_
 
 -- | Run a handler. Orville manages its own connection.
 orvilleRunHandlerWithConnection :: (job -> m result) -> job -> m result

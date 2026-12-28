@@ -26,6 +26,7 @@ module Arbiter.Core.Backend
   , PoolState (..)
   , HasPoolState (..)
   , withConn
+  , pinConnection
   , withSavepointTransaction
   ) where
 
@@ -187,6 +188,15 @@ withConn action = do
     (Just conn, _) -> action conn
     (Nothing, Just connPool) -> withRunInIO $ \run -> withResource connPool (run . action)
     (Nothing, Nothing) -> throwInternal noConnection
+
+-- | Run an action with one connection pinned, outside a transaction. A connection that is
+-- already pinned stays, with its transaction.
+pinConnection :: (HasPoolState conn m, MonadUnliftIO m) => m a -> m a
+pinConnection action = do
+  st <- getPoolState
+  case pinned st of
+    Just _ -> action
+    Nothing -> withConn $ \conn -> localPoolState (\s -> s {pinned = Just (conn, noTransactionDepth)}) action
 
 -- | Transaction bracket over the backend's own statement runner, aborted check and
 -- bracket. Nests via savepoints. Fails when the action caught the error of a statement

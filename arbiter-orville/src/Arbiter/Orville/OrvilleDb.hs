@@ -47,6 +47,7 @@ import Arbiter.Orville.MonadArbiter
   ( orvilleExecuteQuery
   , orvilleExecuteStatement
   , orvilleWithDbTransaction
+  , orvilleWithHeldConnection
   )
 
 -- | An optional LISTEN\/NOTIFY listener.
@@ -92,6 +93,7 @@ instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m, O.MonadOrville
   executeQuery = orvilleExecuteQuery
   executeStatement = orvilleExecuteStatement
   withDbTransaction = orvilleWithDbTransaction
+  withHeldConnection = orvilleWithHeldConnection
   runHandlerWithConnection handler = lift . handler
   getListener = OrvilleDb $ asks listener
 

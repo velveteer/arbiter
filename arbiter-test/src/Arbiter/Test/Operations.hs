@@ -42,7 +42,7 @@ import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Foldable (for_, traverse_)
 import Data.Int (Int32, Int64)
-import Data.List (find, genericLength, sort)
+import Data.List (find, genericLength, nub, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
@@ -242,6 +242,28 @@ operationsSpec mkMessage mkResult runM = do
         pure nested
       nested `shouldSatisfy` either refusedCommit (const False)
       map payload <$> claimJobs env 10 `shouldReturn` [mkMessage "after-nested"]
+
+  describe "held connection" $ do
+    let connectionPid = execQuery "SELECT pg_backend_pid() AS pid" [] (col "pid" CInt4)
+        transactionId = execQuery "SELECT pg_current_xact_id()::text AS xid" [] (col "xid" CText)
+
+    it "runs every statement on one connection, with no transaction" $ \env -> do
+      (pids, xids) <- runM env . MA.withHeldConnection $ do
+        first <- connectionPid
+        firstXid <- transactionId
+        second <- withDbTransaction connectionPid
+        secondXid <- transactionId
+        pure ([first, second], [firstXid, secondXid])
+      length (nub pids) `shouldBe` 1
+      length (nub xids) `shouldBe` 2
+
+    it "starts a real transaction inside, and keeps an outer one" $ \env -> do
+      let insertThenThrow name = do
+            void (HL.insertJob (defaultJob (mkMessage name)))
+            throwIO (userError "stop")
+      runM env (MA.withHeldConnection (withDbTransaction (insertThenThrow "inside"))) `shouldThrow` anyIOException
+      runM env (withDbTransaction (MA.withHeldConnection (insertThenThrow "outside"))) `shouldThrow` anyIOException
+      claimJobs env 10 `shouldReturn` []
 
   describe "NUL in text" $ do
     it "stores a failure message with its NUL replaced" $ \env -> do

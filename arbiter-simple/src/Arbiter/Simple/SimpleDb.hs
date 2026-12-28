@@ -71,6 +71,7 @@ import Arbiter.Simple.MonadArbiter
   , simpleExecuteStatement
   , simpleRunHandlerWithConnection
   , simpleWithDbTransaction
+  , simpleWithHeldConnection
   )
 
 -- | The 'Env' for 'SimpleDb'.
@@ -106,6 +107,7 @@ instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m) => MonadArbite
   executeQuery = simpleExecuteQuery
   executeStatement = simpleExecuteStatement
   withDbTransaction = simpleWithDbTransaction
+  withHeldConnection = simpleWithHeldConnection
   runHandlerWithConnection = simpleRunHandlerWithConnection
   getListener = asks listener
 

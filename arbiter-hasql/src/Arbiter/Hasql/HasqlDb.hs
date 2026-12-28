@@ -99,6 +99,7 @@ import Arbiter.Hasql.MonadArbiter
   , hasqlExecuteStatement
   , hasqlRunHandlerWithConnection
   , hasqlWithDbTransaction
+  , hasqlWithHeldConnection
   )
 
 -- | Thrown when a new hasql connection cannot be opened.
@@ -146,6 +147,7 @@ instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m) => MonadArbite
   executeQueryPrepared query = asks (preparedStatements . driverConfig) >>= (`hasqlExecuteQueryPrepared` query)
   executeStatement = hasqlExecuteStatement
   withDbTransaction = hasqlWithDbTransaction
+  withHeldConnection = hasqlWithHeldConnection
   runHandlerWithConnection = hasqlRunHandlerWithConnection
   getListener = asks listener
 
