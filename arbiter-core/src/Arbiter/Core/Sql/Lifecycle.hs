@@ -268,15 +268,24 @@ setVisibilityTimeoutBatchSQL schemaName tableName secs jobs =
         LEFT JOIN ${tbl} job ON job.id = input_job.id
       |]
 
+-- | Whether the row at alias @job@ is one of the finalizers and has a child in the main
+-- queue. The caller holds the advisory locks of the finalizers from an earlier statement, so
+-- the children it sees are current. Without the lock, a row can wait for a child that is gone.
+awaitsChildren :: Text -> [Int64] -> Query ()
+awaitsChildren tbl finalizers =
+  [sql|(job.id = ANY(#{finalizers :: [CInt8]}::bigint[]) AND EXISTS (SELECT 1 FROM ${tbl} child WHERE child.parent_id = job.id))|]
+
 -- | Park a failed job for its retry backoff. Matches on the claim token of a claim
--- that is not released.
-updateJobForRetrySQL :: SchemaName -> TableName -> Int64 -> Text -> Int64 -> Int64 -> Query ()
-updateJobForRetrySQL schemaName tableName backoff errorMsg jobId cseq =
+-- that is not released. Suspends a named finalizer that has children in the main queue.
+updateJobForRetrySQL :: SchemaName -> TableName -> [Int64] -> Int64 -> Text -> Int64 -> Int64 -> Query ()
+updateJobForRetrySQL schemaName tableName finalizers backoff errorMsg jobId cseq =
   let tbl = jobQueueTable schemaName tableName
       storedError = storableText errorMsg
+      waiting = awaitsChildren tbl finalizers
    in [sql|
-        UPDATE ${tbl}
+        UPDATE ${tbl} job
         SET not_visible_until = NOW() + (#{backoff :: CInt8} * interval '1 second'),
+            suspended = ${waiting},
             last_error = #{storedError :: CText},
             updated_at = NOW(),
             claimed_by = NULL
@@ -286,13 +295,15 @@ updateJobForRetrySQL schemaName tableName backoff errorMsg jobId cseq =
 
 -- | Releases the claim and hands back the attempt it consumed, recording no
 -- failure. A delay in seconds parks the job for that long. Without one,
--- @not_visible_until@ stands.
-releaseJobSQL :: SchemaName -> TableName -> Maybe Int64 -> Int64 -> Int64 -> Int32 -> Query ()
-releaseJobSQL schemaName tableName delay jobId cseq att =
+-- @not_visible_until@ stands. Suspends a named finalizer that has children in the main queue.
+releaseJobSQL :: SchemaName -> TableName -> [Int64] -> Maybe Int64 -> Int64 -> Int64 -> Int32 -> Query ()
+releaseJobSQL schemaName tableName finalizers delay jobId cseq att =
   let tbl = jobQueueTable schemaName tableName
+      waiting = awaitsChildren tbl finalizers
    in [sql|
-        UPDATE ${tbl}
-        SET attempts = LEAST(GREATEST(#{att :: CInt4} - 1, attempts - 1, 0), attempts),
+        UPDATE ${tbl} job
+        SET suspended = ${waiting},
+            attempts = LEAST(GREATEST(#{att :: CInt4} - 1, attempts - 1, 0), attempts),
             not_visible_until = COALESCE(NOW() + (#{delay :: Maybe CInt8}::bigint * interval '1 second'), not_visible_until),
             claimed_by = NULL,
             updated_at = NOW()
@@ -302,10 +313,11 @@ releaseJobSQL schemaName tableName delay jobId cseq att =
 
 -- | 'releaseJobSQL' over @unnest@ed @(id, claim_seq, attempts)@ arrays. Locks rows in
 -- descending id order. Returns the ids released.
-releaseJobsBatchSQL :: SchemaName -> TableName -> Maybe Int64 -> [Int64] -> [Int64] -> [Int32] -> Query Int64
-releaseJobsBatchSQL schemaName tableName delay ids cseqs atts =
+releaseJobsBatchSQL :: SchemaName -> TableName -> [Int64] -> Maybe Int64 -> [Int64] -> [Int64] -> [Int32] -> Query Int64
+releaseJobsBatchSQL schemaName tableName finalizers delay ids cseqs atts =
   let tbl = jobQueueTable schemaName tableName
       locked = lockedByIdsCte tbl ids
+      waiting = awaitsChildren tbl finalizers
    in [sql|
         WITH input AS (
           SELECT unnest(#{ids :: [CInt8]}::bigint[]) AS in_id,
@@ -314,7 +326,8 @@ releaseJobsBatchSQL schemaName tableName delay ids cseqs atts =
         ),
         ${locked}
         UPDATE ${tbl} job
-        SET attempts = LEAST(GREATEST(input_row.att - 1, job.attempts - 1, 0), job.attempts),
+        SET suspended = ${waiting},
+            attempts = LEAST(GREATEST(input_row.att - 1, job.attempts - 1, 0), job.attempts),
             not_visible_until = COALESCE(NOW() + (#{delay :: Maybe CInt8}::bigint * interval '1 second'), job.not_visible_until),
             claimed_by = NULL,
             updated_at = NOW()

@@ -134,6 +134,14 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
             executeQuery preparedCountSQL
         prepared `shouldBe` [0]
 
+      it "prepares one claim for every visibility timeout" $ \_ -> do
+        let connect = testConnect connStr
+        prepared <- withHasqlDb HasqlOpsTestRegistry connect defaultPoolConfig {poolSize = 1} $ \run ->
+          run . withDbTransaction $ do
+            for_ [10, 20, 30] $ \lease -> HL.claimNextVisibleJobs TestPayload 1 lease :: HasqlOpsDb [JobRead TestPayload]
+            executeQuery preparedCountSQL
+        prepared `shouldBe` [1]
+
       it "rolls back job insertion when user transaction fails" $ \env -> do
         let job = defaultJob (TestMessage "RollbackTest")
 

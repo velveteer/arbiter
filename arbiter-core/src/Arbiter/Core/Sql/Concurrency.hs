@@ -227,14 +227,19 @@ concurrencyHasAnyPolicySQL schemaName =
   let policies = arbiterConcurrencyPoliciesTable schemaName
    in [sql|SELECT EXISTS (SELECT 1 FROM ${policies}) AS @{present :: CBool}|]
 
--- | Whether a crash truncated the count table (a live keyed job has no count row).
+-- | Whether a crash truncated the count table: a live key has no count row, or its row
+-- counts fewer jobs than are claimed.
 concurrencyCountsStaleSQL :: SchemaName -> [TableName] -> Query Bool
 concurrencyCountsStaleSQL schemaName tableNames =
   let concTbl = arbiterConcurrencyTable schemaName
-      keyed = liveConcurrencyKeysUnion schemaName tableNames
+      keyed = unionAllOverQueueTables schemaName tableNames $ \_ table ->
+        [text|SELECT concurrency_key, claimed_by FROM ${table} WHERE concurrency_key IS NOT NULL|]
    in [sql|
         SELECT EXISTS (
-          SELECT 1 FROM ( ${keyed} ) live_key
-          WHERE NOT EXISTS (SELECT 1 FROM ${concTbl} counts WHERE counts.concurrency_key = live_key.concurrency_key)
+          SELECT 1 FROM (
+            SELECT concurrency_key, COUNT(claimed_by) AS claimed FROM ( ${keyed} ) job GROUP BY concurrency_key
+          ) live_key
+          LEFT JOIN ${concTbl} counts ON counts.concurrency_key = live_key.concurrency_key
+          WHERE counts.concurrency_key IS NULL OR counts.in_flight < live_key.claimed
         ) AS @{stale :: CBool}
       |]

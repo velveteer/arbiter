@@ -120,6 +120,9 @@ registryNameTests =
   , testCase "rejects a queue name owned by a schema-wide table" $
       validateRegistryNames "arbiter" ["arbiter_gates"]
         @?= Left "Arbiter queue name generates a reserved arbiter table: arbiter_gates"
+  , testCase "rejects a queue named after the migration history table" $
+      validateRegistryNames "arbiter" ["schema_migrations"]
+        @?= Left "Arbiter queue name generates a reserved arbiter table: schema_migrations"
   , testCase "rejects a queue named after the cron table" $
       validateRegistryNames "arbiter" ["cron_schedules"]
         @?= Left "Arbiter queue name generates a reserved arbiter table: cron_schedules"

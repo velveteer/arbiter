@@ -20,6 +20,7 @@ import Arbiter.Core.HighLevel (SetVisibilityResult (..))
 import Arbiter.Core.Operations (cancelTokenBump)
 import Control.Concurrent.Class.MonadSTM (TVar, atomically, newTVarIO, readTVarIO, stateTVar)
 import Control.Monad (unless, when)
+import Control.Monad.Class.MonadAsync (concurrently_)
 import Control.Monad.Class.MonadFork (MonadFork (..))
 import Control.Monad.Class.MonadTest (exploreRaces)
 import Control.Monad.Class.MonadThrow
@@ -448,6 +449,8 @@ data Step
   | SpawnOne Int
   | Sleep DiffTime
   | Throw Thrown
+  | -- | Two steps on threads of their own. The handler waits for both.
+    Both Step Step
   deriving stock (Show)
 
 -- | What a handler throws.
@@ -649,15 +652,17 @@ modeFor rows recorder jobs plan = case planSingle plan of
   Just single -> flip commitFirst (ackOrGone rows recorder) . const $ case single of
     Right runFor -> threadDelay runFor
     Left thrown -> throwIO (thrownException jobs thrown)
-  Nothing -> \batch callbacks -> for_ (planSteps plan) $ \step -> case step of
-    AckOne index -> callbackAck callbacks () (pick batch index) Nothing
-    AckMany indexes -> callbackAckAll callbacks () [(pick batch index, Nothing) | index <- indexes]
-    FailOne kind index -> callbackFail callbacks () ("failed", kind) (pick batch index)
-    ReleaseOne index -> callbackRelease callbacks () Nothing (pick batch index)
-    SpawnOne index -> callbackSpawn callbacks () (pick batch index) ()
-    Sleep delay -> threadDelay delay
-    Throw thrown -> throwIO (thrownException batch thrown)
+  Nothing -> \batch callbacks -> for_ (planSteps plan) (runStep batch callbacks)
   where
+    runStep batch callbacks = \case
+      AckOne index -> callbackAck callbacks () (pick batch index) Nothing
+      AckMany indexes -> callbackAckAll callbacks () [(pick batch index, Nothing) | index <- indexes]
+      FailOne kind index -> callbackFail callbacks () ("failed", kind) (pick batch index)
+      ReleaseOne index -> callbackRelease callbacks () Nothing (pick batch index)
+      SpawnOne index -> callbackSpawn callbacks () (pick batch index) ()
+      Sleep delay -> threadDelay delay
+      Throw thrown -> throwIO (thrownException batch thrown)
+      Both one other -> concurrently_ (runStep batch callbacks one) (runStep batch callbacks other)
     pick batch index = toList batch !! (index - 1)
 
 -- ---------------------------------------------------------------------------
@@ -734,6 +739,8 @@ judgePlan (plan, events, table) =
             and [any (< index) claims | (index, _) <- reports]
         , counterexample ("job " <> show job <> " was reported successful without its ack landing") $
             SuccessK `notElem` kinds || landed job Acked || landed job Spawned
+        , counterexample ("job " <> show job <> " was not reported after its ack landed") $
+            not (landed job Acked) || SuccessK `elem` kinds
         , counterexample ("job " <> show job <> " was reported unavailable after its ack landed") $
             not (landed job Acked) || null [() | UnavailableK _ <- kinds]
         , counterexample ("job " <> show job <> " was reported retried without its retry landing") $
@@ -813,6 +820,12 @@ unwrittenThenLateCancel =
 -- spawn.
 spawnThenForceCancel :: Plan
 spawnThenForceCancel = Plan 2 Nothing [Sleep 1, Sleep 0.5, SpawnOne 1] [(1.5 - recheckLag, Flag 2)] [Extends] Nothing
+
+-- | Two settles run together, and a force-cancel of another sibling lands inside the hooks
+-- of the bulk ack.
+concurrentAcksThenCancel :: Plan
+concurrentAcksThenCancel =
+  Plan 4 Nothing [Sleep 1, Sleep 0.5, Both (AckMany [1]) (AckMany [2, 3])] [(1.4925, Flag 4)] [Extends] Nothing
 
 -- | Later callbacks cannot overwrite a job the handler already finalized.
 repeatedCallbacksAfter :: Step -> Plan
@@ -934,6 +947,9 @@ spec = describe "Batch simulation" $ do
   it "reports an acked sibling when a force-cancel interrupts the report" $
     scenario ackThenSiblingCancel "the cancel landed after the ack" reportInterruptedTarget $ \(_, events, _) ->
       batchThrew events && SuccessK `elem` map snd (reportedKinds events 1)
+  it "reports every acked sibling when a force-cancel interrupts concurrent settles" $
+    scenario concurrentAcksThenCancel "the cancel landed after the acks" reportInterruptedTarget $ \(_, events, _) ->
+      batchThrew events && all (\job -> landedOp events job Acked) [1, 2, 3]
   it "reports a stolen sibling when a force-cancel interrupts the resolution" $
     scenario unwrittenThenSiblingCancel "the cancel landed inside the resolution" resolutionInterruptedTarget $ \(_, events, _) ->
       batchThrew events && UnavailableK unwrittenRetry `elem` map snd (reportedKinds events 3)

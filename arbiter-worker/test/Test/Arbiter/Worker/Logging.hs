@@ -10,11 +10,11 @@ import Control.Concurrent (newEmptyMVar, putMVar, readMVar, threadDelay, threadW
 import Control.Exception (ErrorCall (..), throwIO)
 import Control.Monad (void, when)
 import Data.Either (isLeft)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (isNothing)
 import Data.Text (Text)
-import System.Posix.IO (createPipe)
+import System.Posix.IO (FdOption (NonBlockingRead), createPipe, fdWrite, setFdOption)
 import System.Timeout (timeout)
 import Test.Hspec
 import UnliftIO.Exception (tryAny)
@@ -88,6 +88,15 @@ listenerSpec = describe "Listener" $ do
   it "gives up on a silent server when the driver connects in one call" $
     connectToSilence (void . threadWaitRead) (Just 0.2) >>= (`shouldSatisfy` maybe False isLeft)
 
+  for_ [("first", pure PollReading), ("later", pure PollWriting)] $ \(step, polled) ->
+    it ("gives up after the reply timeout when the " <> step <> " write to the server waits") $ do
+      (_, full) <- createPipe
+      fillPipe full
+      (_, writable) <- createPipe
+      opened <- newIORef (step == "first")
+      let nextWait = atomicModifyIORef' opened (\again -> (True, if again then full else writable))
+      connectWaiting (pure ()) polled nextWait (Just 0.2) >>= (`shouldSatisfy` maybe False isLeft)
+
   it "waits for a silent server when the reply timeout is off" $
     connectToSilence (const (pure ())) Nothing >>= (`shouldSatisfy` isNothing)
   where
@@ -97,18 +106,26 @@ listenerSpec = describe "Listener" $ do
       -- The connect waits to write first, then to read.
       (silent, writable) <- createPipe
       opened <- newIORef False
+      let nextWait = atomicModifyIORef' opened (\again -> (True, if again then silent else writable))
+      connectWaiting (start silent) (pure PollReading) nextWait limit
+    -- Connect over the sockets that each wait takes in turn.
+    connectWaiting start polled nextWait limit = do
       let connector =
             ConnectDriver
-              { connectStart = const (start silent)
-              , connectPoll = const (pure PollReading)
+              { connectStart = const start
+              , connectPoll = const polled
               , connectStatus = const (pure ConnPending)
               , connectFinish = const (pure ())
               , connectErrorMessage = const (pure Nothing)
               }
-          nextWait = atomicModifyIORef' opened (\again -> (True, if again then silent else writable))
           config = Listen.defaultListenConfig {Listen.listenReplyTimeout = limit}
           connect = withDriverListenConn config connector (const idleConn {listenSocket = Just <$> nextWait}) "" (const (pure ()))
       timeout silentConnectMicros (tryAny connect)
+    -- Write until the pipe takes no more.
+    fillPipe fd = do
+      setFdOption fd NonBlockingRead True
+      let fill = tryAny (fdWrite fd (replicate 4096 'x')) >>= either (const (pure ())) (const fill)
+      fill
     -- A connection with nothing to deliver.
     idleConn =
       ListenConn

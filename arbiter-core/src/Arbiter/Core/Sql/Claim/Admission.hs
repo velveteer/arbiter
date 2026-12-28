@@ -392,12 +392,13 @@ rateSpendCtes ClaimShape {admission, buckets} =
     countRowHeld =
       mwhen (admitConcurrent admission) " AND (claimed_by IS NULL OR concurrency_key IS NULL OR pool_held)"
     -- Time to accrue the token deficit when the policy refills, else one
-    -- interval, else the fallback.
+    -- interval, else the fallback. The deficit is at least one token, or the job's
+    -- whole cost when that is less, so the wait is never 0.
     tokenWait =
       [text|
         CASE WHEN judged.refill_amount > 0 AND judged.refill_interval > 0 AND judged.max_tokens > 0
              THEN (judged.refill_interval / judged.refill_amount)
-                  * GREATEST(1.0, judged.clamped_cost - (judged.available - judged.key_admitted_cost))
+                  * GREATEST(LEAST(1.0, NULLIF(judged.clamped_cost, 0)), judged.clamped_cost - (judged.available - judged.key_admitted_cost))
              ELSE COALESCE(NULLIF(judged.refill_interval, 0), ${fallback})
         END
       |]

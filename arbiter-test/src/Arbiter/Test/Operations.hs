@@ -57,7 +57,7 @@ import System.Timeout (timeout)
 import Test.Hspec
 import UnliftIO (withRunInIO)
 import UnliftIO.Async (concurrently, wait, withAsync)
-import UnliftIO.Exception (throwIO, try, tryAny)
+import UnliftIO.Exception (finally, throwIO, try, tryAny)
 
 import Arbiter.Test.Concurrency (findDuplicates)
 import Arbiter.Test.Ids (jobKey, storedPayload)
@@ -2052,6 +2052,27 @@ operationsSpec mkMessage mkResult runM = do
         `shouldReturn` (0, [])
       isJust <$> getJob env (primaryKey inserted) `shouldReturn` True
       dlqAll env `shouldReturn` []
+
+    it "the exhausted sweep names the jobs it cannot move and moves the rest" $ \env -> do
+      let table = HL.queueTable (type payload) m
+          exhausted name = setMaxAttempts (Just 1) (defaultJob (mkMessage name))
+          alterDLQ change =
+            runM env $ do
+              schemaName <- getSchema
+              void $ execStatement ("ALTER TABLE " <> Schema.jobQueueDLQTable schemaName table <> " " <> change) []
+      Inserted stuck <- runM env (HL.insertJob (exhausted "pin-sweep-stuck"))
+      Inserted _moved <- runM env (HL.insertJob (exhausted "pin-sweep-moved"))
+      held <- claimJobsAs env 2 UUID.nil
+      for_ held $ \job -> runM env (HL.setVisibilityTimeout 0 job) `shouldReturn` 1
+      alterDLQ ("ADD CONSTRAINT refuse_stuck CHECK (job_id <> " <> T.pack (show (jobKey stuck)) <> ") NOT VALID")
+      (swept, failures) <-
+        runM env (getSchema >>= \schemaName -> Ops.sweepExhaustedJobs schemaName [table])
+          `finally` alterDLQ "DROP CONSTRAINT refuse_stuck"
+
+      swept `shouldBe` 1
+      map fst failures `shouldBe` [table]
+      map (storedPayload . DLQ.jobSnapshot) <$> dlqAll env `shouldReturn` [mkMessage "pin-sweep-moved"]
+      isJust <$> getJob env (primaryKey stuck) `shouldReturn` True
 
     it "the exhausted sweep leaves a suspended job on its last attempt" $ \env -> do
       Inserted inserted <- runM env (HL.insertJob (setMaxAttempts (Just 1) (defaultJob (mkMessage "pin-sweep-suspended"))))
@@ -4563,6 +4584,45 @@ operationsSpec mkMessage mkResult runM = do
 
       map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey parent]
 
+    for_
+      [ ("retry", void . HL.retryJobAfter 0 "parent failed")
+      , ("release", void . HL.releaseJobAfter 0)
+      , ("batch release", void . HL.releaseJobsBatchAfter 0 . pure)
+      ]
+      $ \(kind, giveBack) ->
+        it ("a finalizer's " <> kind <> " after a DLQ retry waits for the restored child") $ \env -> do
+          Right (parent :| _) <-
+            runM env
+              $ HL.insertJobTree
+              $ JT.rollup
+                (defaultJob (mkMessage "GiveBackFinalizer"))
+                (JT.leaf (defaultJob (mkMessage "GiveBackChild")) :| [])
+          [child] <- claimJobs env 1
+          runM env (HL.moveToDLQ "child failed" child) `shouldReturn` 1
+          [claimedParent] <- claimJobs env 1
+          [dlqChild] <- dlqAll env
+          Just _ <- runM env (Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey dlqChild))
+
+          runM env (giveBack claimedParent)
+          assertSuspended env (primaryKey parent)
+          [restored] <- claimJobs env 10
+          primaryKey restored `shouldBe` primaryKey child
+          runM env (HL.ackJob restored) `shouldReturn` 1
+          map primaryKey <$> claimJobs env 10 `shouldReturn` [primaryKey parent]
+
+    it "a finalizer's retry with no child left stays claimable" $ \env -> do
+      Right (parent :| _) <-
+        runM env
+          $ HL.insertJobTree
+          $ JT.rollup
+            (defaultJob (mkMessage "ChildlessFinalizer"))
+            (JT.leaf (defaultJob (mkMessage "ChildlessChild")) :| [])
+      [child] <- claimJobs env 1
+      runM env (HL.ackJob child) `shouldReturn` 1
+      [claimedParent] <- claimJobs env 1
+      runM env (HL.retryJobAfter 0 "parent failed" claimedParent) `shouldReturn` 1
+      map primaryKey <$> claimJobs env 1 `shouldReturn` [primaryKey parent]
+
     it "retryFromDLQ auto-retries parent from DLQ when retrying child" $ \env -> do
       Right (parent :| _children) <-
         runM env
@@ -5461,6 +5521,14 @@ operationsSpec mkMessage mkResult runM = do
       runM env (HL.getResultsByParent @payload (primaryKey parent))
         `shouldReturn` Map.singleton (primaryKey fresh) (Aeson.toJSON (mkResult "fresh"))
 
+    it "ackJobsBatchWith takes the last result of a job named twice" $ \env -> do
+      Right (parent :| _) <- insertFamily env
+      child : _ <- claimJobs env 10
+      runM env (HL.ackJobsBatchWith [(child, mkResult "first"), (child, mkResult "last")])
+        `shouldReturn` [primaryKey child]
+      runM env (HL.getResultsByParent @payload (primaryKey parent))
+        `shouldReturn` Map.singleton (primaryKey child) (Aeson.toJSON (mkResult "last"))
+
   describe "Results Table" $ do
     it "insertResult encodes the queue's declared result type" $ \env -> do
       Right (parent :| [child]) <-
@@ -6165,6 +6233,25 @@ operationsSpec mkMessage mkResult runM = do
       purge env (Just 3600) `shouldReturn` (3, [])
       dlqAll env `shouldReturn` []
 
+    it "keeps an expired child while its parent is in the main queue" $ \env -> do
+      Right (parent :| [child]) <-
+        runM env
+          $ HL.insertJobTree
+          $ JT.rollup (defaultJob (mkMessage "dlq-purge-live-parent")) (JT.leaf (defaultJob (mkMessage "dlq-purge-failed")) :| [])
+      [claimed] <- claimJobs env 1
+      void $ runM env (HL.moveToDLQ "boom" claimed)
+      runM env (HL.suspendJob @payload (primaryKey parent)) `shouldReturn` 1
+      backdateDLQ env (jobKey child)
+
+      purge env (Just 3600) `shouldReturn` (0, [])
+      map (primaryKey . DLQ.jobSnapshot) <$> dlqAll env `shouldReturn` [primaryKey child]
+      assertSuspended env (primaryKey parent)
+
+      runM env (HL.resumeJob @payload (primaryKey parent)) `shouldReturn` 1
+      [round1] <- claimJobs env 1
+      runM env (HL.ackJob round1) `shouldReturn` 1
+      purge env (Just 3600) `shouldReturn` (1, [])
+
     it "keeps the DLQ of a queue without a retention" $ \env -> do
       Inserted old <- runM env (HL.insertJob (defaultJob (mkMessage "dlq-purge-kept")))
       [claimed] <- claimJobs env 1
@@ -6179,6 +6266,13 @@ operationsSpec mkMessage mkResult runM = do
       (>>= Admin.dlqRetention) <$> runM env (Admin.getQueue (type payload)) `shouldReturn` Just 86400
       runM env (Admin.setQueueDLQRetention (type payload) Nothing)
       (>>= Admin.dlqRetention) <$> runM env (Admin.getQueue (type payload)) `shouldReturn` Nothing
+
+    it "purges nothing under a retention past the longest age" $ \env -> do
+      Inserted old <- runM env (HL.insertJob (defaultJob (mkMessage "dlq-purge-huge")))
+      [claimed] <- claimJobs env 1
+      void $ runM env (HL.moveToDLQ "boom" claimed)
+      backdateDLQ env (jobKey old)
+      for_ [1e12, 18446744073709556e3] $ \retention -> purge env (Just retention) `shouldReturn` (0, [])
 
     it "rejects a retention that is not positive" $ \env ->
       runM env (Admin.setQueueDLQRetention (type payload) (Just 0)) `shouldThrow` anyException

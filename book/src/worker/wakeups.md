@@ -21,7 +21,8 @@ The listener wakes workers at once for new jobs, pauses, force-cancels and cron
 run-nows. Without one they land on the next poll, heartbeat or cron minute.
 
 A dedicated listener does not read `connect_timeout` from the connection string. Use
-`listenReplyTimeout`. With `pqi-native` it limits the full connect.
+`listenReplyTimeout`. It limits each step, from the TCP connection on. With `pqi-native` it
+limits the full connect.
 `arbiter-hasql` has the same function. For Orville, use `LibPQ.newLibPQListenerWithConfig`.
 
 A claim can come back empty while jobs are ready, because another transaction has them

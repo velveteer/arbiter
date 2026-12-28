@@ -180,6 +180,15 @@ lockOrderSpec run schema table withConn reset = do
     withinSecs
       30
       (descendingSettleLockOrder @sm (void . HL.moveToDLQBatch . map (,"sm dlq")) run schema table withConn reset)
+  it "a throttle wake locks its rows descending" $
+    withinSecs 30 (throttleWakeLockOrder @sm run schema table withConn reset)
+  it "a finalizer's retry that waits for a DLQ retry sees the restored child" $
+    withinSecs 30 (retryAfterDLQRetry @sm run schema table withConn reset)
+  it "a finalizer's retry that waits for its last child's ack stays claimable" $
+    withinSecs 30 (retryAfterLastAck @sm run schema table withConn reset)
+  for_ givesBack $ \(kind, giveBack) ->
+    it ("a " <> kind <> " after a committed spawn stays claimable beside its last child's ack") $
+      withinSecs 30 (giveBackAfterSpawn @sm giveBack run reset)
   it "concurrent spawns, dead-letter moves and cascade cancels never deadlock" $
     withinSecs 150 (spawnDeadlockGuard @sm run schema table withConn reset)
   for_ [("single", 1), ("batched", 3)] $ \(mode, size) ->
@@ -223,6 +232,11 @@ lockOrderSpec run schema table withConn reset = do
   where
     keyedJob slot = applyExtras (Extras (Just slot) Nothing) (smJob Nothing "sm keyed")
     bucketJob = applyExtras (Extras Nothing (Just "rk-1"))
+    givesBack =
+      [ ("retry", void . HL.retryJobAfter 0 "sm retry")
+      , ("release", void . HL.releaseJobAfter 0)
+      , ("batch release", void . HL.releaseJobsBatchAfter 0 . pure)
+      ]
     newKeys = [("concurrency", Extras (Just "cap-b") Nothing), ("rate limit", Extras Nothing (Just "rk-1"))]
 
 -- | Test for the cross-group trigger deadlock. Two actors repeatedly run
@@ -364,6 +378,42 @@ descendingSettleLockOrder settle run schema table withConn reset = do
   void (run (HL.insertJobsBatch_ [smJob Nothing "sm low", smJob Nothing "sm high"]))
   claimed <- sortOn primaryKey <$> (run (HL.claimNextVisibleJobs (type SMPayload) 2 60) :: IO [JobRead SMPayload])
   [low, high] <- pure claimed
+  descendingLockOrder run schema table withConn (low, high) (settle claimed)
+
+-- | A wake of two throttled jobs, against a transaction that locks them descending.
+throttleWakeLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+throttleWakeLockOrder run schema table withConn reset = do
+  resetSeeded reset schema withConn
+  let keyed = applyExtras (Extras Nothing (Just "rk-1"))
+  void (run (HL.insertJobsBatch_ [keyed (smJob Nothing "sm low"), keyed (smJob Nothing "sm high")]))
+  withConn $ \conn ->
+    execute_ conn $
+      "UPDATE "
+        <> jobQueueTable schema table
+        <> " SET throttled_until = NOW() + interval '1 hour', not_visible_until = NOW() + interval '1 hour'"
+  [low, high] <- sortOn primaryKey <$> (run (Admin.listJobs (type SMPayload) 2 0) :: IO [JobRead SMPayload])
+  key <- maybe (throwIO (userError "the job has no rate-limit key")) pure (Job.jobRateLimitKey (Job.payloadKeys low))
+  descendingLockOrder run schema table withConn (low, high) $
+    HL.addRateLimitTokens key 1 >>= \woken -> liftIO (woken `shouldBe` 2)
+
+-- | An action over two rows, against a transaction that locks the high one and then the low one.
+descendingLockOrder
+  :: (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> (JobRead SMPayload, JobRead SMPayload)
+  -> sm ()
+  -> IO ()
+descendingLockOrder run schema table withConn (low, high) action = do
   let lockRow conn job =
         void
           ( PG.query_
@@ -382,7 +432,7 @@ descendingSettleLockOrder settle run schema table withConn reset = do
         takeMVar proceed
         lockRow conn low
         PG.commit conn
-      settler = tryAny (run (settle claimed))
+      settler = tryAny (run action)
   withAsync holder $ \holding -> releasing proceed $ do
     holderPid <- takeMVar held
     withAsync settler $ \settleDone -> releasing proceed $ do
@@ -592,6 +642,80 @@ topUpLockOrder run schema withConn reset = do
     (HL.addRateLimitTokens key 1 >>= \woken -> liftIO (woken `shouldBe` 1))
   where
     rateLimitKeyOf = maybe (throwIO (userError "the job has no rate-limit key")) pure . Job.jobRateLimitKey . Job.payloadKeys
+
+-- | A finalizer's retry, against an open transaction that restores its child from the DLQ.
+retryAfterDLQRetry
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+retryAfterDLQRetry run schema table withConn reset = do
+  reset
+  void (run (HL.insertJobTree @SMPayload (smJob Nothing "sm parent" <~~ (smJob Nothing "sm child" :| []))))
+  [child] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  void (run (HL.moveToDLQ "sm dlq" child))
+  [parent] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  dlqId <- lookupDlqId schema table withConn (jobKey child)
+  besidePaused
+    run
+    withConn
+    (void (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload))))
+    (pure ())
+    (void (HL.retryJobAfter 0 "sm retry" parent))
+  fmap Job.suspended <$> run (HL.getJobById @SMPayload (primaryKey parent)) `shouldReturn` Just True
+
+-- | A finalizer's retry, against an open transaction that acks its only child.
+retryAfterLastAck
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+retryAfterLastAck run schema table withConn reset = do
+  reset
+  void (run (HL.insertJobTree @SMPayload (smJob Nothing "sm parent" <~~ (smJob Nothing "sm child" :| []))))
+  [child] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  void (run (HL.moveToDLQ "sm dlq" child))
+  [parent] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  dlqId <- lookupDlqId schema table withConn (jobKey child)
+  void (run (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload))))
+  [restored] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  besidePaused run withConn (void (HL.ackJob restored)) (pure ()) (void (HL.retryJobAfter 0 "sm retry" parent))
+  fmap Job.suspended <$> run (HL.getJobById @SMPayload (primaryKey parent)) `shouldReturn` Just False
+
+-- | A job that spawned in a transaction of its own gives up its claim while its last child's
+-- ack is open. The claim predates the spawn, so it does not show a finalizer.
+giveBackAfterSpawn
+  :: forall sm
+   . (ArbiterC sm)
+  => (JobRead SMPayload -> sm ())
+  -> (forall a. sm a -> IO a)
+  -> IO ()
+  -> IO ()
+giveBackAfterSpawn giveBack run reset = do
+  reset
+  void (run (HL.insertJob (smJob Nothing "sm parent")))
+  [parent] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  void (run (HL.spawnChildren parent (smJob Nothing "sm child" :| [])))
+  [child] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  acked <- newEmptyMVar
+  proceed <- newEmptyMVar
+  let acking = run . withDbTransaction $ do
+        void (HL.ackJob child)
+        liftIO (putMVar acked () >> takeMVar proceed)
+  withAsync acking $ \ackingDone -> releasing proceed $ do
+    takeMVar acked
+    run (giveBack parent)
+    putMVar proceed ()
+    wait ackingDone
+  fmap Job.suspended <$> run (HL.getJobById @SMPayload (primaryKey parent)) `shouldReturn` Just False
 
 -- | Run @opening@ and @closing@ in one transaction, with @beside@ waiting on its locks between
 -- them.

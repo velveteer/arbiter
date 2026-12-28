@@ -38,6 +38,7 @@ instance Arb.QueuePayload ReportPayload where
 | Overlap | skip a tick while the last job is pending or running |
 | Backfill | none, missed ticks are dropped |
 
+- With no backfill, a tick whose insert fails is dropped, and other pools can skip that minute too. Set a backfill to retry it.
 - Run migrations before you deploy a new schedule. They write the row that a worker fires.
 - An invalid expression or time zone is a type error.
 - A name is unique in the schema. A repeated name fails the migration.

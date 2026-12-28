@@ -354,15 +354,18 @@ deleteDLQJobsBatchSQL schemaName tableName dlqIds =
       |]
 
 -- | Up to @limit@ DLQ ids, oldest first, of rows that failed more than @retention@
--- seconds ago.
+-- seconds ago. A row whose parent is in the main queue is left out, because the parent reads
+-- its error.
 selectExpiredDLQSQL :: SchemaName -> TableName -> Int64 -> Int -> Query Int64
 selectExpiredDLQSQL schemaName tableName retention limit =
   let dlqTbl = jobQueueDLQTable schemaName tableName
+      tbl = jobQueueTable schemaName tableName
       lim = intLiteral limit
    in [sql|
-        SELECT @{id :: CInt8} FROM ${dlqTbl}
-        WHERE failed_at < NOW() - (#{retention :: CInt8} * interval '1 second')
-        ORDER BY failed_at
+        SELECT @{id :: CInt8} FROM ${dlqTbl} dead
+        WHERE dead.failed_at < NOW() - (#{retention :: CInt8} * interval '1 second')
+          AND NOT EXISTS (SELECT 1 FROM ${tbl} parent WHERE parent.id = dead.parent_id)
+        ORDER BY dead.failed_at
         LIMIT ${lim}
       |]
 

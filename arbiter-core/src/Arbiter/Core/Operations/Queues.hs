@@ -14,6 +14,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
 
+import Arbiter.Core.Codec (maxAge)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.MonadArbiter (MonadArbiter, countOr0)
 import Arbiter.Core.MonadArbiter qualified as MA
@@ -43,7 +44,7 @@ setQueuePaused schemaName queue paused =
   countOr0 (Tmpl.setQueuePausedSQL schemaName queue paused)
 
 -- | Set the age in seconds at which the reaper purges the queue's DLQ jobs, creating
--- the row if missing. 'Nothing' keeps them. A retention that rounds up to zero or
+-- the row if missing. 'Nothing' keeps them. A retention is at most 'maxAge'. One that rounds up to zero or
 -- below fails the column's check constraint.
 setQueueDLQRetention
   :: (MonadArbiter m)
@@ -53,7 +54,7 @@ setQueueDLQRetention
   -> Maybe NominalDiffTime
   -> m ()
 setQueueDLQRetention schemaName queue retention =
-  void (MA.executeStatement (Tmpl.setQueueDLQRetentionSQL schemaName queue (ceiling <$> retention)))
+  void (MA.executeStatement (Tmpl.setQueueDLQRetentionSQL schemaName queue (ceiling . min maxAge <$> retention)))
 
 -- | The given queues and every queue migrated into the schema, keeping those whose
 -- tables exist, in name order. Maintenance covers this set, whatever registry the

@@ -413,7 +413,9 @@ validateRegistryNames schemaName tables
     generatedCollision =
       sharedName [(generated, table) | table <- tables, generated <- queueTableNames table]
     reservedCollision =
-      find (`Set.member` Set.fromList (concatMap queueTableNames tables)) sharedArbiterTables
+      find
+        (`Set.member` Set.fromList (concatMap queueTableNames tables))
+        (migrationTableName : sharedArbiterTables)
     channelCollision =
       sharedName
         [ (channel schemaName table, table)
@@ -784,7 +786,11 @@ lockNotAvailable = "55P03"
 
 -- | The schema's migration history table.
 migrationTable :: SchemaName -> Text
-migrationTable schemaName = quoteIdentifier schemaName <> ".schema_migrations"
+migrationTable schemaName = quoteIdentifier schemaName <> "." <> migrationTableName
+
+-- | The migration history table, unqualified.
+migrationTableName :: Text
+migrationTableName = "schema_migrations"
 
 -- | Create the schema. A failed CREATE is fine when the schema exists.
 ensureSchema :: PG.Connection -> SchemaName -> IO ()

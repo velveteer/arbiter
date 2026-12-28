@@ -6,55 +6,68 @@ module Arbiter.Core.Operations.Reaper
   , sweepCancelledJobs
   ) where
 
-import Data.Either (fromRight)
+import Data.Either (partitionEithers)
 import Data.Int (Int64)
+import Data.List.NonEmpty (NonEmpty)
+import Data.List.NonEmpty qualified as NE
 import Data.Text (Text)
-import UnliftIO (tryAny)
+import UnliftIO (SomeException, tryAny)
 
+import Arbiter.Core.Enum (showText)
+import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.MonadArbiter (MonadArbiter)
+import Arbiter.Core.MonadArbiter (MonadArbiter, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.DLQ (DLQMoveTarget (..), moveTreeToDLQFields)
 import Arbiter.Core.Operations.Lifecycle (CancelledScope (..), deleteCancelledJobs)
-import Arbiter.Core.Operations.Sweep (sweepQueues)
+import Arbiter.Core.Operations.Sweep (sweepEachQueue, sweepQueues)
 import Arbiter.Core.Operations.Tree (TreeLocks (..), lockJobsParentsAndTrees)
 import Arbiter.Core.Sql.DLQ qualified as Tmpl
 import Arbiter.Core.Sql.Tree qualified as Tmpl
 
--- | Sweep exhausted jobs across the given queues. Returns the total moved and the
--- queues whose sweep failed, with their errors.
+-- | Sweep exhausted jobs across the given queues, each in its own transaction. Returns the
+-- total moved and the queues with a failure, with their errors.
 sweepExhaustedJobs
   :: (MonadArbiter m)
   => SchemaName
   -> [TableName]
   -> m (Int64, [(Text, Text)])
-sweepExhaustedJobs = sweepQueues sweepExhaustedForQueue
+sweepExhaustedJobs schemaName queues = do
+  (swept, failures) <- sweepEachQueue inTransaction schemaName queues
+  pure
+    ( sum [moved | (_, (moved, _)) <- swept]
+    , failures <> [(queue, unmovedReason unmoved) | (queue, (_, Just unmoved)) <- swept]
+    )
+  where
+    inTransaction schema queue = withDbTransaction (sweepExhaustedForQueue schema queue)
+    unmovedReason errors =
+      showText (length errors) <> " exhausted job(s) not moved to the DLQ, the first with: " <> displayEx (NE.head errors)
 
 -- | Move each exhausted job to the DLQ via the tree-aware 'moveTreeToDLQFields'. Run it
 -- in a transaction, which it holds for the pass, taking every parent and every tree the moves will touch
--- up front. Counts every row moved, the descendants a rollup takes with it included.
+-- up front. Counts every row moved, the descendants a rollup takes with it included. A move
+-- that fails leaves the others, and its error is returned.
 sweepExhaustedForQueue
   :: (MonadArbiter m)
   => SchemaName
   -> TableName
-  -> m Int64
+  -> m (Int64, Maybe (NonEmpty SomeException))
 sweepExhaustedForQueue schemaName tableName = do
   exhausted <- MA.executeQuery (Tmpl.selectExhaustedJobsSQL schemaName tableName exhaustedSweepBatch)
   held <- lockJobsParentsAndTrees schemaName tableName [(jobId, mParentId) | (jobId, _, mParentId) <- exhausted]
-  sum <$> traverse (moveOne held) exhausted
+  (errors, moved) <- partitionEithers <$> traverse (moveOne held) exhausted
+  pure (sum moved, NE.nonEmpty errors)
   where
     moveOne held (jobId, cseq, mParentId) =
-      fromRight 0
-        <$> tryAny
-          ( uncurry (+)
-              <$> moveTreeToDLQFields
-                (LocksHeld held)
-                Tmpl.MoveIfExhausted
-                schemaName
-                tableName
-                sweepError
-                DLQMoveTarget {moveJobId = jobId, moveClaimSeq = cseq, moveParentId = mParentId}
-          )
+      tryAny $
+        uncurry (+)
+          <$> moveTreeToDLQFields
+            (LocksHeld held)
+            Tmpl.MoveIfExhausted
+            schemaName
+            tableName
+            sweepError
+            DLQMoveTarget {moveJobId = jobId, moveClaimSeq = cseq, moveParentId = mParentId}
     sweepError = "max attempts exceeded (reaper sweep)"
 
 -- | Per-queue cap on jobs swept to the DLQ in one reaper pass.

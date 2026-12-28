@@ -362,8 +362,8 @@ deleteDLQJobsBatch schemaName tableName dlqIds = withDbTransaction $ do
     <$> deleteJobsResumingParents held schemaName tableName (Tmpl.deleteDLQJobsBatchSQL schemaName tableName dlqIds)
 
 -- | Delete one batch of DLQ jobs per given queue that failed longer ago than the
--- queue's DLQ retention ('setQueueDLQRetention'), resuming any parents left
--- childless. A queue without a retention is skipped. Returns the rows deleted and
+-- queue's DLQ retention ('setQueueDLQRetention'). A job whose parent is still in the main
+-- queue is kept until the parent leaves. A queue without a retention is skipped. Returns the rows deleted and
 -- the queues that failed, with their errors.
 purgeDLQ
   :: (MonadArbiter m)

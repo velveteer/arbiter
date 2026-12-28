@@ -33,6 +33,8 @@ module Arbiter.Core.Codec
   , parr
   , pnarr
   , storableText
+  , storableTime
+  , maxAge
   , refuseNul
 
     -- * Bidirectional job write codec
@@ -76,7 +78,7 @@ import Data.Int (Int32, Int64)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Time (UTCTime)
+import Data.Time (NominalDiffTime, UTCTime (..), fromGregorian)
 import Data.UUID.Types (UUID)
 
 import Arbiter.Core.Admission (splitPrefixedSuffix)
@@ -188,6 +190,16 @@ pnarr colType value = SomeParam (PNullArray colType) value
 -- | Text with each NUL replaced by U+FFFD. PostgreSQL text cannot hold a NUL.
 storableText :: Text -> Text
 storableText = T.replace "\NUL" "\xFFFD"
+
+-- | Whether a @timestamptz@ holds the time, from year 1 to the end of year 294276.
+storableTime :: UTCTime -> Bool
+storableTime at = at >= startOfYear 1 && at < startOfYear 294_277
+  where
+    startOfYear year = UTCTime (fromGregorian year 1 1) 0
+
+-- | The longest age that a statement compares with the current time, 100 years.
+maxAge :: NominalDiffTime
+maxAge = 3_155_760_000
 
 -- | Fail on a text parameter that holds a NUL. A driver that drops the NUL can make two
 -- keys equal.

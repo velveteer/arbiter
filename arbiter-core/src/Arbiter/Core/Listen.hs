@@ -100,9 +100,9 @@ data Listener = Listener
 -- string does not apply to it.
 newtype ListenConfig = ListenConfig
   { listenReplyTimeout :: Maybe NominalDiffTime
-  -- ^ How long the server may take over each reply during a connect. After that the
-  -- connect fails, and the hub tries again. 'Nothing' waits forever. With @pqi-native@
-  -- the limit covers the full connect.
+  -- ^ How long the server may take over each reply during a connect. Accepting the TCP
+  -- connection counts as one. After that the connect fails, and the hub tries again.
+  -- 'Nothing' waits forever. With @pqi-native@ the limit covers the full connect.
   }
   deriving stock (Eq, Show)
 

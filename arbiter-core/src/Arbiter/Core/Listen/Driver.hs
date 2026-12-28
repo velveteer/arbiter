@@ -146,12 +146,12 @@ interruptibleConnect config connector socketOf connStr = do
     ConnBad -> pure conn
     ConnOk -> finishing conn (poll conn)
     -- libpq starts as if the last poll asked for a write.
-    ConnPending -> finishing conn (waitSocket conn threadWaitWrite >> poll conn)
+    ConnPending -> finishing conn (waitSocket conn (awaitServer . threadWaitWrite) >> poll conn)
   where
     finishing conn steps = (steps >> pure conn) `onException` connectFinish connector conn
     poll conn = connectPoll connector conn >>= traverse_ (\wait -> waitSocket conn wait >> poll conn) . waitFor
     waitFor PollReading = Just (awaitServer . threadWaitRead)
-    waitFor PollWriting = Just threadWaitWrite
+    waitFor PollWriting = Just (awaitServer . threadWaitWrite)
     waitFor PollDone = Nothing
     awaitServer :: IO b -> IO b
     awaitServer = maybe id awaitWithin (listenReplyTimeout config)

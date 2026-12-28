@@ -8,6 +8,7 @@ module Test.Arbiter.Servant.API (spec) where
 
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, withJitter)
+import Arbiter.Core.Codec (maxAge)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyPoliciesTable)
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Exceptions (ParsingException (..))
@@ -58,6 +59,7 @@ import Arbiter.Simple (createSimpleEnvWithPool, runSimpleDb)
 import Arbiter.Test.Ids (jobKey, storedPayload)
 import Arbiter.Test.RateLimit (RLPayload (..), RLReg, rateLimitTable, setupRateLimitPolicy)
 import Arbiter.Test.Setup (cleanupData, createSharedPool, setupOnce, truncateToMicros)
+import Arbiter.Worker.Config (MaintenanceConfig (..))
 import Arbiter.Worker.Logger (LogConfig (..), LogDestination (..), defaultLogConfig)
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
@@ -1029,6 +1031,16 @@ spec connStr = do
         [("Content-Type", "application/json")]
         "{\"dlqRetentionSeconds\":1e999}"
         `shouldRespondWith` 400
+      retention [aesonQQ|{ "dlqRetentionSeconds": 1e12 }|] `shouldRespondWith` 400
+
+    it "refuses times and ages that PostgreSQL cannot hold" $ do
+      let farFuture = "300000-01-01T00:00:00Z" :: Text
+          insertAt :: Text -> Value
+          insertAt at = object ["payload" .= TestMessage "far", "notVisibleUntil" .= at]
+      postJson "/api/queues/arbiter_servant_test/jobs" (encode (insertAt farFuture)) `shouldRespondWith` 400
+      postJson "/api/queues/arbiter_servant_test/jobs/1/reschedule" (encode (object ["runAt" .= farFuture]))
+        `shouldRespondWith` 400
+      get "/api/workers?live=1e300" `shouldRespondWith` 400
 
     it "POST /api/queues/arbiter_servant_test/dlq/:id/retry moves job back to main queue" $ do
       -- Insert a job, then move it to DLQ
@@ -2337,7 +2349,14 @@ spec connStr = do
         post "/api/rate-limits/prune?idle=0" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 1}|]
         post "/api/rate-limits/prune?idle=-1" "" `shouldRespondWith` 400
         post "/api/rate-limits/prune?idle=Infinity" "" `shouldRespondWith` 400
+        post "/api/rate-limits/prune?idle=1e300" "" `shouldRespondWith` 400
 
+    let patient = pacedConfig {serverMaintenance = (serverMaintenance pacedConfig) {maintenanceBucketIdle = 2 * maxAge}}
+    with (pacedCleanup >> pure (arbiterApp @PacedRegistry patient))
+      $ it "POST /rate-limits/prune takes the configured idle age of any length"
+      $ post "/api/rate-limits/prune" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 0}|]
+
+    with (pacedCleanup >> pure (arbiterApp @PacedRegistry pacedConfig)) $ do
       it "PATCH /rate-limits/:prefix refuses an infinite override" $
         for_ ["overrideMaxTokens", "overrideRefillAmount", "overrideIntervalSeconds"] $ \field ->
           request "PATCH" "/api/rate-limits/rl" [("Content-Type", "application/json")] ("{\"" <> field <> "\":1e999}")

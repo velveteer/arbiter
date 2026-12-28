@@ -39,7 +39,6 @@ import Arbiter.Core.Exceptions
   , displayEx
   , namedJobIds
   )
-import Control.Applicative ((<|>))
 import Control.Concurrent.Class.MonadSTM
   ( MonadSTM
   , TVar
@@ -56,10 +55,11 @@ import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime, MonadTime (..), Tim
 import Data.Bifunctor (first)
 import Data.Foldable (asum, toList, traverse_)
 import Data.Int (Int64)
+import Data.IntMap.Strict (IntMap)
+import Data.IntMap.Strict qualified as IntMap
 import Data.List (partition, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing)
 import Data.Ord (Down (..))
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -182,8 +182,8 @@ data Progress n = Progress
   -- ^ Jobs whose claim report fired.
   , progressReported :: !(Set Int64)
   -- ^ Jobs whose terminal report fired.
-  , progressDeferred :: !(Maybe (n ()))
-  -- ^ The hooks of a settle a signal can interrupt.
+  , progressDeferred :: !(IntMap (n ()))
+  -- ^ The hooks of each settle a signal can interrupt, later settles under higher keys.
   }
 
 -- | Finalization state shared by the handler and the force-cancel finalizer, with
@@ -210,7 +210,7 @@ emptyProgress =
     , progressCancelled = mempty
     , progressClaimed = mempty
     , progressReported = mempty
-    , progressDeferred = Nothing
+    , progressDeferred = mempty
     }
 
 readProgress :: (MonadSTM n) => Handoff n job -> n (Progress n)
@@ -271,13 +271,25 @@ recordCancelled handoff ids =
     let cancelled = progressCancelled progress <> ids
      in (cancelled, progress {progressCancelled = cancelled})
 
--- | Drop the hooks the batch's next report would finish.
-clearDeferred :: (MonadSTM n) => Handoff n job -> n ()
-clearDeferred handoff = alterProgress handoff $ \progress -> progress {progressDeferred = Nothing}
+-- | Keep a settle's hooks for the batch's next report. Returns their key.
+defer :: n () -> Progress n -> (Int, Progress n)
+defer later progress = (key, progress {progressDeferred = IntMap.insert key later deferred})
+  where
+    deferred = progressDeferred progress
+    key = maybe 0 (succ . fst) (IntMap.lookupMax deferred)
 
--- | Run the hooks a signal interrupted.
+-- | Drop the hooks under a key.
+dropDeferred :: (MonadSTM n) => Handoff n job -> Int -> n ()
+dropDeferred handoff key =
+  alterProgress handoff $ \progress -> progress {progressDeferred = IntMap.delete key (progressDeferred progress)}
+
+-- | Run the hooks that a signal interrupted, the latest settle first. A nested settle then
+-- reports what it found before the outer one runs again.
 finishDeferred :: (MonadSTM n) => Handoff n job -> n ()
-finishDeferred handoff = readProgress handoff >>= traverse_ (*> clearDeferred handoff) . progressDeferred
+finishDeferred handoff =
+  readProgress handoff >>= traverse_ finish . IntMap.toDescList . progressDeferred
+  where
+    finish (key, later) = later *> dropDeferred handoff key
 
 -- ---------------------------------------------------------------------------
 -- Running a batch
@@ -361,8 +373,8 @@ logAt run = effectLog (runEffects run)
 -- | Commit a settle, record it, then run its hooks. The mask covers the commit,
 -- the record and the deferral, so a signal that interrupts the hooks leaves them
 -- to the batch's next report, under the ambient context. The commit may lift the
--- mask for its own run. A nested settle keeps the outermost deferral. Returns
--- what the commit did.
+-- mask for its own run. Settles can nest and run at the same time. Returns what the
+-- commit did.
 settleWith
   :: (MonadMask n, MonadSTM n)
   => Run n ctx job kids stored
@@ -371,18 +383,12 @@ settleWith
   -> (Run n ctx job kids stored -> a -> n ())
   -> n a
 settleWith run commit accounts hooks = do
-  (result, outermost) <- mask $ \restore -> do
+  (result, key) <- mask $ \restore -> do
     result <- commit restore
     let later = hooks (ambientRun (runEffects run) handoff) result
-        settled progress =
-          ( isNothing (progressDeferred progress)
-          , (recorded handoff (accounts result) progress)
-              { progressDeferred = progressDeferred progress <|> Just later
-              }
-          )
-    (,) result <$> onProgress handoff settled
+    (,) result <$> onProgress handoff (defer later . recorded handoff (accounts result))
   hooks run result
-  result <$ when outermost (clearDeferred handoff)
+  result <$ dropDeferred handoff key
   where
     handoff = runHandoff run
 

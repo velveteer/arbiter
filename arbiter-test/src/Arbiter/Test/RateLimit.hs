@@ -12,7 +12,7 @@ module Arbiter.Test.RateLimit
   ) where
 
 import Arbiter.Core.Admin qualified as Admin
-import Arbiter.Core.Codec (Col (CText), col)
+import Arbiter.Core.Codec (Col (CFloat8, CText), col)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Insert (InsertResult (..))
@@ -597,6 +597,37 @@ rateLimitSpec runM = do
       void $ runM env (HL.addRateLimitTokens (rlKey "drain") 3)
       refilled <- claim env
       length refilled `shouldBe` 3
+
+  it "a negative top-up takes its tokens from an idle bucket" $ \env -> do
+    enqueue env [job "idledrain"]
+    length <$> claim env `shouldReturn` 1
+    runM env $ do
+      schema <- getSchema
+      void $
+        execStatement ("UPDATE " <> arbiterRateLimitsTable schema <> " SET last_refill = NOW() - interval '1 hour'") []
+    void $ runM env (HL.addRateLimitTokens (rlKey "idledrain") (-3))
+    enqueue env [job "idledrain"]
+    length <$> claim env `shouldReturn` 0
+
+  it "defers a fractional-cost job for only the time that its cost takes to refill" $ \env ->
+    withoutRefill env 3600 $ do
+      setOverride env 3 1
+      enqueue env [costJob "fraction" 2.985]
+      length <$> claim env `shouldReturn` 1
+      enqueue env (replicate 2 (costJob "fraction" 0.01))
+      length <$> claim env `shouldReturn` 1
+      waits <-
+        runM env $ do
+          schema <- getSchema
+          execQuery
+            ( "SELECT EXTRACT(EPOCH FROM throttled_until - NOW())::float8 AS wait FROM "
+                <> jobQueueTable schema rateLimitTable
+                <> " WHERE throttled_until IS NOT NULL"
+            )
+            []
+            (col "wait" CFloat8)
+      length waits `shouldBe` 1
+      waits `shouldSatisfy` all (\seconds -> seconds > 0 && seconds < 600)
 
   it "setRateLimit overrides the declared policy until clearRateLimit" $ \env ->
     flip finally (void (runM env (HL.clearRateLimit rlPolicy))) $ do
