@@ -4,11 +4,10 @@
 -- An Orville app (with a MonadOrville AppM instance) making AppM its own backend
 instance Arb.MonadArbiter AppM where
   type RegistryOf AppM = AppRegistry
-  type Handler AppM job result = job -> AppM result
   executeQuery = ArbO.orvilleExecuteQuery
   executeStatement = ArbO.orvilleExecuteStatement
   withDbTransaction = ArbO.orvilleWithDbTransaction -- READ COMMITTED, and nested calls must be savepoints
-  runHandlerWithConnection = ArbO.orvilleRunHandlerWithConnection
+  withHeldConnection = ArbO.orvilleWithHeldConnection -- One connection, no transaction
   getListener = asks appListener -- Nothing polls
 ```
 

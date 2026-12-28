@@ -14,12 +14,12 @@ processCharge job = do
     Right receipt -> Worker.Done receipt
 
 -- transactionalWorkerConfig: throw, with throwRetry, throwRetryAfter or throwDeadLetter
-processExport conn job = do
+processExport job = do
   -- Upstream not ready: try again in a minute without spending an attempt.
   -- For a grouped job, throwRetryAfter keeps the group's order.
   ready <- liftIO $ upstreamReady (Arb.payload job)
   unless ready (Arb.throwReleaseAfter 60)
-  runExport conn job
+  runExport job
 
 -- batchedWorkerConfig: settle each job. A throw fails every job that is not settled.
 processImages jobs cbs = for_ jobs $ \job ->

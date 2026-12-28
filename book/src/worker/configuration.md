@@ -48,10 +48,11 @@ ARBITER_ENABLED_QUEUES=email_queue,image_queue
 ## Handler Styles
 
 ```haskell
--- One job in a transaction the handler shares. Return to ack, throw to retry.
-Worker.transactionalWorkerConfig 5 handler
 -- One job with no transaction. Return its Outcome.
 Worker.workerConfig 5 handler
+-- One job in the ack's transaction. Return to ack, throw to retry. A wrapper for
+-- Worker.workerConfig 5 (pure . Worker.Commit . handler)
+Worker.transactionalWorkerConfig 5 handler
 -- Up to 10 jobs at once, settled with callbacks. A size of 1 gives one job per call.
 Worker.batchedWorkerConfig 5 10 handler
 ```

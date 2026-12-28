@@ -20,3 +20,12 @@ config {Worker.maxJobDuration = Nothing}   -- no handler time limit
 > [!IMPORTANT]
 > Without `maxJobDuration`, a hung handler holds its job and renews its lease
 > for the life of the process.
+
+The limit does not interrupt a commit in progress. The worker waits up to 30 seconds for the
+commit, then reports the job by its result. After 30 seconds without an answer, the job may
+have completed, and the worker retries it if its row is still there. The Orville backend
+waits without a limit.
+
+If the connection failed before the commit reached the server, the server keeps the job's row
+locked until it ends that session. The retry waits for the lock. To limit this wait, set
+`idle_in_transaction_session_timeout` or the TCP keepalive settings on the server.

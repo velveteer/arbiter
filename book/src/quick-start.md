@@ -170,7 +170,8 @@ saveReceipt receipt = ArbS.withConn $ \conn ->
     (PG.Only (chargeId receipt))
 ```
 
-For database work, run the handler in the worker's transaction:
+For database work, run the whole handler in the ack's transaction.
+`transactionalWorkerConfig` is a wrapper that returns `Commit` with the handler:
 
 ```haskell
 import Control.Monad (void)
@@ -180,8 +181,8 @@ import Database.PostgreSQL.Simple qualified as PG
 config <- Worker.transactionalWorkerConfig 5 logEmail
 
 -- Commits with the ack, or not at all. A throw rolls back, then retries or dead-letters.
-logEmail :: Arb.JobHandler (ArbS.SimpleDb AppRegistry IO) EmailPayload ()
-logEmail conn job =
+logEmail :: Arb.JobRead EmailPayload -> App ()
+logEmail job = ArbS.withConn $ \conn ->
   void $ liftIO $ PG.execute conn
     "INSERT INTO email_log (payload) VALUES (?)"
     (PG.Only (Aeson.toJSON (Arb.payload job)))

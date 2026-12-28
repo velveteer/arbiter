@@ -10,6 +10,7 @@ module Arbiter.Worker.Settlement
   , batchLog
   ) where
 
+import Arbiter.Core.Backoff (maxRetryDelay)
 import Arbiter.Core.Exceptions (throwJobGoneIds)
 import Arbiter.Core.HighLevel (JobOperation)
 import Arbiter.Core.HighLevel qualified as Arb
@@ -40,7 +41,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (UTCTime)
-import UnliftIO (MonadUnliftIO, UnliftIO (..), askUnliftIO)
+import UnliftIO (MonadUnliftIO (..), UnliftIO (..), askUnliftIO)
 
 import Arbiter.Worker.Batch
 import Arbiter.Worker.BatchCallbacks (BatchCallbacks (..))
@@ -125,7 +126,8 @@ poolEffects config statements consumeSpan = do
             hook job "onJobFailedAndMovedToDLQ" $
               Job.onJobFailedAndMovedToDLQ hooks job Event.DeadLetterEvent {Event.deadLetterError = errorMsg}
       Cancelled job reason -> fireCancelled config job reason
-      Unavailable job reason -> hook job "onJobUnavailable" $ Job.onJobUnavailable hooks job Event.UnavailableEvent {Event.unavailableReason = reason}
+      Unavailable job reason ->
+        hook job "onJobUnavailable" $ Job.onJobUnavailable hooks job Event.UnavailableEvent {Event.unavailableReason = reason}
 
 -- | How a pool runs a batch.
 type PoolMode m payload = Mode IO (UnliftIO m) (Job.JobRead payload) (NonEmpty (Job.JobWrite payload)) Value
@@ -142,16 +144,10 @@ poolMode
 poolMode config statements = do
   UnliftIO run <- askUnliftIO
   pure $ case handlerMode config of
-    SingleJobMode handler ->
-      SingleMode $ \job ->
-        run $ withDbTransaction $ do
-          handlerResult <- runHandlerWithConnection handler job
-          ackOrGone statements job
-          storeJobResult job handlerResult
     OutcomeMode handler ->
-      BatchedMode $ \(job :| _) callbacks -> run (handler job >>= settleOutcome statements callbacks job)
+      \(job :| _) callbacks -> run (handler job >>= settleOutcome statements callbacks job)
     BatchedJobsMode _ handler ->
-      BatchedMode $ \jobs callbacks -> run (handler jobs (batchCallbacks callbacks))
+      \jobs callbacks -> run (handler jobs (batchCallbacks callbacks))
 
 -- | Settle a job as its handler's outcome says.
 settleOutcome
@@ -165,10 +161,11 @@ settleOutcome statements callbacks job = \case
   Done result -> ackWith settling job result
   Commit action -> do
     ctx@(UnliftIO run) <- askUnliftIO
-    liftIO . callbackCommit callbacks ctx job . run . withDbTransaction $ do
-      result <- action
-      ackOrGone statements job
-      storeJobResult job result
+    liftIO $ callbackCommit callbacks ctx job $ \restore ->
+      run . withDbTransaction $ withRunInIO $ \inTransaction -> restore . inTransaction $ do
+        result <- action
+        ackOrGone statements job
+        storeJobResult job result
   Spawn children -> spawn settling job children
   Retry msg -> retry settling job msg
   RetryAfter delay msg -> retryAfter settling job delay msg
@@ -341,7 +338,7 @@ handleJobFailure locks (errorMsg, failureKind) job
         <$> Ops.moveToDLQ locks schemaName (Job.queueName job) errorMsg job
   | otherwise = do
       delay <- case failureKind of
-        RetryAfterFailure after -> pure after
+        RetryAfterFailure after -> pure (min maxRetryDelay after)
         _ -> liftIO (Job.jobRetryDelay job)
       wrote "no longer available for retry" (Retrying delay)
         <$> whenHeld 0 (Arb.retryJobAfter delay errorMsg job)

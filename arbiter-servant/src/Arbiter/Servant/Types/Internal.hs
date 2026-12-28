@@ -18,8 +18,10 @@ module Arbiter.Servant.Types.Internal
   , FailRequest (..)
   , toFailRequest
   , finite
+  , storable
   ) where
 
+import Arbiter.Core.Codec (storableTime)
 import Data.Aeson
   ( FromJSON (..)
   , ToJSON (..)
@@ -34,6 +36,7 @@ import Data.Aeson
 import Data.Aeson.Types (Pair, Parser)
 import Data.Int (Int64)
 import Data.Text (Text)
+import Data.Time (UTCTime)
 import Data.UUID.Types (UUID)
 import GHC.Generics (Generic, Generically (..))
 
@@ -114,6 +117,12 @@ finite :: String -> Double -> Parser Double
 finite name value
   | isNaN value || isInfinite value = fail (name <> " must be a finite number")
   | otherwise = pure value
+
+-- | A time that PostgreSQL can hold.
+storable :: String -> UTCTime -> Parser UTCTime
+storable name at
+  | storableTime at = pure at
+  | otherwise = fail (name <> " must be from year 1 to year 294276")
 
 -- | A lease plus the window to hide the job for, counted from now.
 data ExtendRequest = ExtendRequest

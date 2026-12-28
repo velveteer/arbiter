@@ -53,7 +53,7 @@ reclaimSpec
      )
   => TestBackend payload m env
   -> Spec
-reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkHandler, runM} =
+reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, runM} =
   before mkEnv $ do
     describe "Job Reclaim During Processing" $ do
       it "gracefully skips retry when job is reclaimed by another worker" $ \env -> do
@@ -76,7 +76,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
               reclaimJob connStr schema table (unJobId jobId)
               atomicWriteIORef handlerCompleted True
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler jobHandler)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 jobHandler
         let configWithHooks =
               config
                 { observabilityHooks = hooks
@@ -116,7 +116,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
 
         let jobHandler _job = error "intentional failure"
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler jobHandler)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 jobHandler
         let configWithHooks =
               config
                 { observabilityHooks = hooks
@@ -151,7 +151,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
               threadDelay afterReclaimMicros
               atomicWriteIORef handlerCompleted True
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler jobHandler)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 jobHandler
         let configWithHooks =
               config
                 { observabilityHooks = hooks
@@ -188,7 +188,7 @@ reclaimSpec TestBackend {schema, table, connStr, mkSimple, mkFailing, mkEnv, mkH
 
         let jobHandler job = when (payload job == mkFailing alwaysFailing) $ error "Failing task"
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler jobHandler)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 jobHandler
         let configWithHooks =
               config
                 { observabilityHooks = hooks

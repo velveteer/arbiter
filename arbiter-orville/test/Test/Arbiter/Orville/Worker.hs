@@ -27,7 +27,6 @@ import Test.Arbiter.Orville.TestHelpers
   , destroyOrvilleTestEnv
   , disableOrvilleListener
   , orvillePoolSize
-  , orvilleTestHandler
   , runOrvilleTest
   )
 
@@ -70,7 +69,6 @@ orvilleBackend connStr env =
     , pollOnly = disableOrvilleListener
     , mkFreshEnv = TestSetup.cleanupOnce connStr schema schema >> createOrvilleTestEnv connStr schema orvillePoolSize
     , destroyEnv = destroyOrvilleTestEnv
-    , mkHandler = orvilleTestHandler
     , runCommand = TestKit.statementCommand
     , runM = runOrvilleTest
     }

@@ -6,7 +6,6 @@ module Test.Arbiter.Orville.TestHelpers
   , disableOrvilleListener
   , cleanupOrvilleTest
   , runOrvilleTest
-  , orvilleTestHandler
   , OrvilleTestEnv (..)
   , TestOrville
   ) where
@@ -89,11 +88,6 @@ cleanupOrvilleTest env = TestSetup.cleanupOnce (testConnStr env) (testSchema env
 -- | Run a TestOrville action with the test environment
 runOrvilleTest :: OrvilleTestEnv registry -> TestOrville registry a -> IO a
 runOrvilleTest env = flip runReaderT (testOrvilleState env) . runOrvilleDb (arbiterEnv env)
-
--- | A handler written in 'TestOrville', run in its base monad
-orvilleTestHandler
-  :: forall registry job result. (job -> TestOrville registry result) -> job -> ReaderT O.OrvilleState IO result
-orvilleTestHandler handler = runOrvilleDb (toOrvilleEnv registry) . handler
 
 arbiterEnv :: forall registry. OrvilleTestEnv registry -> OrvilleEnv registry
 arbiterEnv env = (toOrvilleEnv registry) {listener = testListen env}

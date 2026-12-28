@@ -18,10 +18,10 @@ PG.withTransaction conn $ do
   ArbS.inTransaction AppRegistry conn $
     void $ Arb.insertJob (Arb.defaultJob (ProcessOrder orderId))
 
--- Your own SQL inside Worker.Commit
+-- Your own SQL inside Worker.Commit or a transactional handler
 ArbS.withConn $ \conn ->
   liftIO $ PG.execute conn "INSERT INTO orders (id) VALUES (?)" (PG.Only orderId)
 ```
 
-Transactional handlers receive a `Connection`. Nested transactions are savepoints. Other
-constructors: [arbiter-simple Haddocks](https://arbiterq.dev/arbiter-simple/Arbiter-Simple.html).
+Nested transactions are savepoints.
+Other constructors: [arbiter-simple Haddocks](https://arbiterq.dev/arbiter-simple/Arbiter-Simple.html).

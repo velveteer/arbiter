@@ -12,8 +12,8 @@ import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Id (DLQId (..), JobId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
-import Arbiter.Core.Job.Schema (jobQueueGroupsTable, jobQueueTable)
-import Arbiter.Core.Job.Types (JobRead, primaryKey, setNotVisibleUntil)
+import Arbiter.Core.Job.Schema (jobQueueDLQTable, jobQueueGroupsTable, jobQueueTable)
+import Arbiter.Core.Job.Types (DedupKey (..), JobRead, primaryKey, setDedupKey, setNotVisibleUntil)
 import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.JobTree qualified as JT
@@ -83,11 +83,51 @@ lockOrderSpec run schema table withConn reset = do
     withinSecs 30 (newGroupLockOrder @sm run withConn reset)
   it "a spawn into a later group does not deadlock with a multi-group insert" $
     withinSecs 30 (spawnGroupLockOrder @sm run withConn reset)
+  it "a tree insert into groups in descending order does not deadlock with a multi-group insert" $
+    withinSecs
+      30
+      ( crossGroupWakeLockOrder @sm
+          (const (void (HL.insertJobTree (smJob (Just "zz") "sm root" <~~ (smJob (Just "aa") "sm leaf" :| [])))))
+          run
+          schema
+          table
+          withConn
+          reset
+      )
+  it "a tree insert that replaces a job does not deadlock with the job's ack" $
+    withinSecs 30 (replacingTreeLockOrder @sm run schema table withConn reset)
   it "a spawn then its ack do not deadlock with an ack under the same concurrency key" $
     withinSecs 30 (spawnCountLockOrder @sm run schema withConn reset)
   for_ newKeys $ \(kind, extras) ->
     it ("two inserts in a transaction do not deadlock with an insert of the same new " <> kind <> " key") $
       withinSecs 30 (newKeyLockOrder @sm extras run schema withConn reset)
+  it "a tree insert of new keys in descending order does not deadlock with a multi-key insert"
+    $ withinSecs 30
+    $ treeKeyLockOrder @sm
+      (keyedJob "cap-c" <~~ (keyedJob "cap-a" :| []))
+      (map keyedJob ["cap-a", "cap-b", "cap-c"])
+      run
+      schema
+      withConn
+      reset
+  it "a tree insert of a new bucket before a new count row does not deadlock with a multi-key insert"
+    $ withinSecs 30
+    $ treeKeyLockOrder @sm
+      (bucketJob (smJob Nothing "sm root") <~~ (keyedJob "cap-a" :| []))
+      [keyedJob "cap-a", keyedJob "cap-b", bucketJob (smJob Nothing "sm keyed")]
+      run
+      schema
+      withConn
+      reset
+  it "a tree insert of a new bucket before its one group does not deadlock with an insert into the group"
+    $ withinSecs 30
+    $ treeKeyLockOrder @sm
+      (bucketJob (smJob Nothing "sm root") <~~ (smJob (Just "zz") "sm leaf" :| []))
+      [applyExtras (Extras (Just "cap-b") (Just "rk-1")) (smJob (Just "zz") "sm keyed in group")]
+      run
+      schema
+      withConn
+      reset
   it "a top-up of a key with no bucket does not deadlock with an insert of the key" $
     withinSecs 30 (topUpLockOrder @sm run schema withConn reset)
   it "a rollup respawn does not deadlock with a delete of its dead-lettered child" $
@@ -96,6 +136,10 @@ lockOrderSpec run schema table withConn reset = do
     withinSecs 30 (retryDLQDeleteLockOrder @sm run schema table withConn reset)
   it "a DLQ retry re-suspending its parent does not deadlock with a cancel waking the same parent" $
     withinSecs 30 (retryDLQCancelLockOrder @sm run schema table withConn reset)
+  it "a DLQ retry restores nothing under a parent deleted while it waited" $
+    withinSecs 30 (retryDeletedParent @sm run schema table withConn reset)
+  it "a DLQ retry under a parent dead-lettered after its read keeps the grandparent" $
+    withinSecs 30 (retryMovedParent @sm run schema table withConn reset)
   it "a cancel waking a parent in an earlier group does not deadlock with a multi-group insert" $
     withinSecs
       30
@@ -136,6 +180,15 @@ lockOrderSpec run schema table withConn reset = do
     withinSecs
       30
       (descendingSettleLockOrder @sm (void . HL.moveToDLQBatch . map (,"sm dlq")) run schema table withConn reset)
+  it "a throttle wake locks its rows descending" $
+    withinSecs 30 (throttleWakeLockOrder @sm run schema table withConn reset)
+  it "a finalizer's retry that waits for a DLQ retry sees the restored child" $
+    withinSecs 30 (retryAfterDLQRetry @sm run schema table withConn reset)
+  it "a finalizer's retry that waits for its last child's ack stays claimable" $
+    withinSecs 30 (retryAfterLastAck @sm run schema table withConn reset)
+  for_ givesBack $ \(kind, giveBack) ->
+    it ("a " <> kind <> " after a committed spawn stays claimable beside its last child's ack") $
+      withinSecs 30 (giveBackAfterSpawn @sm giveBack run reset)
   it "concurrent spawns, dead-letter moves and cascade cancels never deadlock" $
     withinSecs 150 (spawnDeadlockGuard @sm run schema table withConn reset)
   for_ [("single", 1), ("batched", 3)] $ \(mode, size) ->
@@ -177,6 +230,13 @@ lockOrderSpec run schema table withConn reset = do
   it "a spawn under a grandchild does not wait on a shared advisory lock of its tree's root" $
     withinSecs 30 (ancestorSpawnLockOrder @sm True run schema table withConn reset)
   where
+    keyedJob slot = applyExtras (Extras (Just slot) Nothing) (smJob Nothing "sm keyed")
+    bucketJob = applyExtras (Extras Nothing (Just "rk-1"))
+    givesBack =
+      [ ("retry", void . HL.retryJobAfter 0 "sm retry")
+      , ("release", void . HL.releaseJobAfter 0)
+      , ("batch release", void . HL.releaseJobsBatchAfter 0 . pure)
+      ]
     newKeys = [("concurrency", Extras (Just "cap-b") Nothing), ("rate limit", Extras Nothing (Just "rk-1"))]
 
 -- | Test for the cross-group trigger deadlock. Two actors repeatedly run
@@ -318,6 +378,42 @@ descendingSettleLockOrder settle run schema table withConn reset = do
   void (run (HL.insertJobsBatch_ [smJob Nothing "sm low", smJob Nothing "sm high"]))
   claimed <- sortOn primaryKey <$> (run (HL.claimNextVisibleJobs (type SMPayload) 2 60) :: IO [JobRead SMPayload])
   [low, high] <- pure claimed
+  descendingLockOrder run schema table withConn (low, high) (settle claimed)
+
+-- | A wake of two throttled jobs, against a transaction that locks them descending.
+throttleWakeLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+throttleWakeLockOrder run schema table withConn reset = do
+  resetSeeded reset schema withConn
+  let keyed = applyExtras (Extras Nothing (Just "rk-1"))
+  void (run (HL.insertJobsBatch_ [keyed (smJob Nothing "sm low"), keyed (smJob Nothing "sm high")]))
+  withConn $ \conn ->
+    execute_ conn $
+      "UPDATE "
+        <> jobQueueTable schema table
+        <> " SET throttled_until = NOW() + interval '1 hour', not_visible_until = NOW() + interval '1 hour'"
+  [low, high] <- sortOn primaryKey <$> (run (Admin.listJobs (type SMPayload) 2 0) :: IO [JobRead SMPayload])
+  key <- maybe (throwIO (userError "the job has no rate-limit key")) pure (Job.jobRateLimitKey (Job.payloadKeys low))
+  descendingLockOrder run schema table withConn (low, high) $
+    HL.addRateLimitTokens key 1 >>= \woken -> liftIO (woken `shouldBe` 2)
+
+-- | An action over two rows, against a transaction that locks the high one and then the low one.
+descendingLockOrder
+  :: (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> (JobRead SMPayload, JobRead SMPayload)
+  -> sm ()
+  -> IO ()
+descendingLockOrder run schema table withConn (low, high) action = do
   let lockRow conn job =
         void
           ( PG.query_
@@ -336,7 +432,7 @@ descendingSettleLockOrder settle run schema table withConn reset = do
         takeMVar proceed
         lockRow conn low
         PG.commit conn
-      settler = tryAny (run (settle claimed))
+      settler = tryAny (run action)
   withAsync holder $ \holding -> releasing proceed $ do
     holderPid <- takeMVar held
     withAsync settler $ \settleDone -> releasing proceed $ do
@@ -406,6 +502,35 @@ spawnGroupLockOrder run withConn reset = do
       outcomes <- (,) <$> wait spawnDone <*> wait insertDone
       [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
 
+-- | A transaction that locks a job's row and then acks it, against a tree insert that
+-- replaces the job.
+replacingTreeLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+replacingTreeLockOrder run schema table withConn reset = do
+  reset
+  let keyed = setDedupKey (Just (ReplaceDuplicate "sm-tree")) . smJob (Just "aa")
+      lockRow job =
+        void . MA.executeQuery . rows (col "id" CInt8) $
+          mkQuery
+            [Lit ("SELECT id FROM " <> jobQueueTable schema table <> " WHERE id = " <> T.pack (show (jobKey job)) <> " FOR UPDATE")]
+            []
+            (pure ())
+  void (run (HL.insertJob (keyed "sm replaced")))
+  [held] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  besidePaused
+    run
+    withConn
+    (lockRow held)
+    (void (HL.ackJob held))
+    (void (HL.insertJobTree (keyed "sm root" <~~ (smJob (Just "zz") "sm leaf" :| []))))
+
 -- | A spawn into a group and then the parent's ack, against the ack of a job in that group.
 -- Both acks release a slot of one concurrency key.
 spawnCountLockOrder
@@ -450,6 +575,42 @@ newKeyLockOrder extras run schema withConn reset = do
     (insert (applyExtras extras (smJob Nothing "sm keyed")))
     (insert (applyExtras extras (smJob (Just "zz") "sm keyed in group")))
 
+-- | A tree insert against a batch insert of the same new keys. An uncommitted count row for
+-- @cap-b@ stops the batch between its keys.
+treeKeyLockOrder
+  :: forall sm
+   . (ArbiterC sm)
+  => JT.JobTree SMPayload
+  -> [Job.JobWrite SMPayload]
+  -> (forall a. sm a -> IO a)
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+treeKeyLockOrder tree batch run schema withConn reset = do
+  resetSeeded reset schema withConn
+  held <- newEmptyMVar
+  release <- newEmptyMVar
+  let holder = withConn $ \conn -> do
+        PG.begin conn
+        execute_ conn $
+          "INSERT INTO "
+            <> arbiterConcurrencyTable schema
+            <> " (concurrency_key, concurrency_prefix) VALUES ('cap-b:s', 'cap-b')"
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar held . fromOnly)
+        takeMVar release
+        PG.commit conn
+  withAsync holder $ \holding -> do
+    link holding
+    holderPid <- takeMVar held
+    withAsync (tryAny (run (void (HL.insertJobsBatch_ batch)))) $ \batchDone -> releasing release $ do
+      awaitBlockedBy withConn holderPid 1
+      withAsync (tryAny (run (void (HL.insertJobTree tree)))) $ \treeDone -> releasing release $ do
+        awaitBlockedBy withConn holderPid 2
+        putMVar release ()
+        outcomes <- (,) <$> wait batchDone <*> wait treeDone
+        [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
+
 -- | A transaction that inserts into a group and then inserts a job of a key with no bucket,
 -- against a top-up of the key that wakes a throttled job in the group.
 topUpLockOrder
@@ -481,6 +642,80 @@ topUpLockOrder run schema withConn reset = do
     (HL.addRateLimitTokens key 1 >>= \woken -> liftIO (woken `shouldBe` 1))
   where
     rateLimitKeyOf = maybe (throwIO (userError "the job has no rate-limit key")) pure . Job.jobRateLimitKey . Job.payloadKeys
+
+-- | A finalizer's retry, against an open transaction that restores its child from the DLQ.
+retryAfterDLQRetry
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+retryAfterDLQRetry run schema table withConn reset = do
+  reset
+  void (run (HL.insertJobTree @SMPayload (smJob Nothing "sm parent" <~~ (smJob Nothing "sm child" :| []))))
+  [child] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  void (run (HL.moveToDLQ "sm dlq" child))
+  [parent] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  dlqId <- lookupDlqId schema table withConn (jobKey child)
+  besidePaused
+    run
+    withConn
+    (void (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload))))
+    (pure ())
+    (void (HL.retryJobAfter 0 "sm retry" parent))
+  fmap Job.suspended <$> run (HL.getJobById @SMPayload (primaryKey parent)) `shouldReturn` Just True
+
+-- | A finalizer's retry, against an open transaction that acks its only child.
+retryAfterLastAck
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+retryAfterLastAck run schema table withConn reset = do
+  reset
+  void (run (HL.insertJobTree @SMPayload (smJob Nothing "sm parent" <~~ (smJob Nothing "sm child" :| []))))
+  [child] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  void (run (HL.moveToDLQ "sm dlq" child))
+  [parent] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  dlqId <- lookupDlqId schema table withConn (jobKey child)
+  void (run (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload))))
+  [restored] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  besidePaused run withConn (void (HL.ackJob restored)) (pure ()) (void (HL.retryJobAfter 0 "sm retry" parent))
+  fmap Job.suspended <$> run (HL.getJobById @SMPayload (primaryKey parent)) `shouldReturn` Just False
+
+-- | A job that spawned in a transaction of its own gives up its claim while its last child's
+-- ack is open. The claim predates the spawn, so it does not show a finalizer.
+giveBackAfterSpawn
+  :: forall sm
+   . (ArbiterC sm)
+  => (JobRead SMPayload -> sm ())
+  -> (forall a. sm a -> IO a)
+  -> IO ()
+  -> IO ()
+giveBackAfterSpawn giveBack run reset = do
+  reset
+  void (run (HL.insertJob (smJob Nothing "sm parent")))
+  [parent] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  void (run (HL.spawnChildren parent (smJob Nothing "sm child" :| [])))
+  [child] <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60)
+  acked <- newEmptyMVar
+  proceed <- newEmptyMVar
+  let acking = run . withDbTransaction $ do
+        void (HL.ackJob child)
+        liftIO (putMVar acked () >> takeMVar proceed)
+  withAsync acking $ \ackingDone -> releasing proceed $ do
+    takeMVar acked
+    run (giveBack parent)
+    putMVar proceed ()
+    wait ackingDone
+  fmap Job.suspended <$> run (HL.getJobById @SMPayload (primaryKey parent)) `shouldReturn` Just False
 
 -- | Run @opening@ and @closing@ in one transaction, with @beside@ waiting on its locks between
 -- them.
@@ -640,6 +875,121 @@ retryDLQCancelLockOrder run schema table withConn reset = do
         putMVar release ()
         outcomes <- (,) <$> wait cancelDone <*> wait retryDone
         [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
+
+-- | A retry of a dead-lettered child, against an open delete of its dead-lettered parent.
+retryDeletedParent
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+retryDeletedParent run schema table withConn reset = do
+  reset
+  Right (parent :| [child]) <-
+    run (HL.insertJobTree @SMPayload (smJob Nothing "sm parent" <~~ smChildren Nothing "sm child" 1))
+  void (run (HL.moveToDLQ "sm dlq" parent))
+  [parentDlq, childDlq] <- traverse (lookupDlqId schema table withConn . jobKey) [parent, child]
+  besidePaused
+    run
+    withConn
+    (void (Admin.deleteDLQJob @SMPayload (DLQId parentDlq)))
+    (pure ())
+    (void (Admin.retryFromDLQ (DLQId childDlq) :: sm (Maybe (JobRead SMPayload))))
+  countQuery withConn ("SELECT count(*) FROM " <> jobQueueTable schema table) `shouldReturn` 0
+
+-- | A retry of a dead-lettered grandchild whose parent moves to the DLQ after the retry read
+-- it, then the ack of the grandparent while the retry is open.
+retryMovedParent
+  :: forall sm
+   . (ArbiterC sm)
+  => (forall a. sm a -> IO a)
+  -> Text
+  -> Text
+  -> WithConn
+  -> IO ()
+  -> IO ()
+retryMovedParent run schema table withConn reset = do
+  reset
+  let middle = JT.rollup (smJob Nothing "sm middle") (JT.leaf (smJob Nothing "sm leaf") :| [])
+  void (run (HL.insertJobTree @SMPayload (JT.rollup (smJob Nothing "sm root") (middle :| []))))
+  leafJob <- claimOne
+  void (run (HL.moveToDLQ "sm dlq" leafJob))
+  leafDlq <- lookupDlqId schema table withConn (jobKey leafJob)
+  middleJob <- claimOne
+  held <- newEmptyMVar
+  release <- newEmptyMVar
+  restored <- newEmptyMVar
+  finish <- newEmptyMVar
+  let holder = withConn $ \conn -> do
+        PG.begin conn
+        void (PG.query_ conn (toQuery ("SELECT " <> pauseLock schema)) :: IO [Only Text])
+        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar held . fromOnly)
+        takeMVar release
+        PG.commit conn
+      retrier = tryAny . run . withDbTransaction $ do
+        gateReads
+        void (Admin.retryFromDLQ (DLQId leafDlq) :: sm (Maybe (JobRead SMPayload)))
+        pid <- backendPid
+        liftIO (putMVar restored pid >> takeMVar finish)
+  withGatedDLQ schema table withConn . withAsync holder $ \holding -> releasing release $ do
+    link holding
+    holderPid <- takeMVar held
+    withAsync retrier $ \retryDone -> releasing finish . releasing release $ do
+      awaitBlockedBy withConn holderPid 1
+      void (run (HL.moveToDLQ "sm dlq" middleJob))
+      root <- claimOne
+      putMVar release ()
+      retryPid <- takeMVar restored
+      withAsync (tryAny (run (void (HL.ackJob root)))) $ \ackDone -> releasing finish $ do
+        awaitBlockedBy withConn retryPid 1
+        putMVar finish ()
+        outcomes <- (,) <$> wait retryDone <*> wait ackDone
+        [show err | Left err <- [fst outcomes, snd outcomes]] `shouldBe` []
+        countQuery withConn ("SELECT count(*) FROM " <> jobQueueTable schema table) `shouldReturn` 3
+        countQuery
+          withConn
+          ( "SELECT count(*) FROM "
+              <> jobQueueTable schema table
+              <> " WHERE suspended AND id = "
+              <> T.pack (show (jobKey root))
+          )
+          `shouldReturn` 1
+  where
+    claimOne = run (HL.claimNextVisibleJobs (type SMPayload) 1 60) >>= maybe (fail "no job to claim") pure . listToMaybe
+    gateReads :: sm ()
+    gateReads =
+      void . MA.executeQuery . rows (col "gated" CText) $
+        mkQuery [Lit "SELECT set_config('arbiter_test.gated', 'on', true) AS gated"] [] (pure ())
+
+-- | Put a view in place of the DLQ table for the action. A read of a row through it by a
+-- transaction with @arbiter_test.gated@ on waits for 'pauseLock' with its snapshot taken.
+withGatedDLQ :: Text -> Text -> WithConn -> IO a -> IO a
+withGatedDLQ schema table withConn action = (install >> action) `finally` remove
+  where
+    dlq = jobQueueDLQTable schema table
+    base = table <> "_dlq_base"
+    gate = schema <> ".sm_dlq_gate()"
+    statements sqls = withConn $ \conn -> PG.withTransaction conn (traverse_ (execute_ conn) sqls)
+    install =
+      statements
+        [ "ALTER TABLE " <> dlq <> " RENAME TO " <> base
+        , "CREATE FUNCTION "
+            <> gate
+            <> " RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN"
+            <> " IF current_setting('arbiter_test.gated', true) = 'on' THEN PERFORM "
+            <> pauseLock schema
+            <> "; END IF; RETURN TRUE; END $$"
+        , "CREATE VIEW " <> dlq <> " AS SELECT * FROM " <> schema <> "." <> base <> " WHERE " <> gate
+        ]
+    remove =
+      statements
+        [ "DROP VIEW IF EXISTS " <> dlq
+        , "DROP FUNCTION IF EXISTS " <> gate
+        , "ALTER TABLE IF EXISTS " <> schema <> "." <> base <> " RENAME TO " <> table <> "_dlq"
+        ]
 
 -- | Guard for the tree lock order a spawn shares with a dead-letter move and a
 -- cascade cancel.

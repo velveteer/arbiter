@@ -115,7 +115,13 @@ otelHooks meterSet queue =
         let attributes = successAttr (labelOf job)
         counterAdd (processed meterSet) 1 attributes
         histogramRecord (duration meterSet) (secs (successStartedAt event) (successFinishedAt event)) attributes
-    , onJobFailure = \job event -> liftIO (histogramRecord (duration meterSet) (secs (failureStartedAt event) (failureFinishedAt event)) (failureAttr (labelOf job)))
+    , onJobFailure = \job event ->
+        liftIO
+          ( histogramRecord
+              (duration meterSet)
+              (secs (failureStartedAt event) (failureFinishedAt event))
+              (failureAttr (labelOf job))
+          )
     , onJobRetry = \job _ -> liftIO (counterAdd (retried meterSet) 1 (queueAttr (labelOf job)))
     , onJobFailedAndMovedToDLQ = \job _ -> liftIO (counterAdd (processed meterSet) 1 (dlqAttr (labelOf job)))
     , onJobCancelled = \job _ -> liftIO (counterAdd (processed meterSet) 1 (cancelledAttr (labelOf job)))

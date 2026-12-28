@@ -413,7 +413,9 @@ validateRegistryNames schemaName tables
     generatedCollision =
       sharedName [(generated, table) | table <- tables, generated <- queueTableNames table]
     reservedCollision =
-      find (`Set.member` Set.fromList (concatMap queueTableNames tables)) sharedArbiterTables
+      find
+        (`Set.member` Set.fromList (concatMap queueTableNames tables))
+        (migrationTableName : sharedArbiterTables)
     channelCollision =
       sharedName
         [ (channel schemaName table, table)
@@ -441,13 +443,25 @@ runMigrationsTrackedForTables
   -- ^ Policy and cron schedule rows to seed
   -> IO MigrationResult
 runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
-  case validateRegistryNames schemaName tables >> traverse_ validateRetired (retiredQueues config) >> validateCron of
+  case validateRegistryNames schemaName tables
+    >> traverse_ validateRetired (retiredQueues config)
+    >> validatePolicies
+    >> validateCron of
     Left err -> pure (MigrationError (T.unpack err))
     Right () -> reportFailures . bracket (connectPostgreSQL connStr) close $ \conn ->
       withMigrationLock conn schemaName (migrationLockTimeout config) $
         migrateSchema conn schemaName tableAdmissions config seeds
   where
     tables = map fst tableAdmissions
+    validatePolicies = traverse_ validatePolicy (seedRateLimitPolicies seeds)
+    validatePolicy policy
+      | all usable [policyMax policy, policyRefill policy] && policyInterval policy > 0 = Right ()
+      | otherwise =
+          Left $
+            "Arbiter rate-limit policy "
+              <> policyPrefix policy
+              <> " needs a finite non-negative size and refill, and a positive interval"
+    usable amount = amount >= 0 && not (isInfinite amount)
     validateCron = case repeatedNames (map (declaredName . snd) (seedCronSchedules seeds)) of
       [] -> Right ()
       names -> Left ("Arbiter cron schedule names repeat: " <> T.intercalate ", " names)
@@ -772,7 +786,11 @@ lockNotAvailable = "55P03"
 
 -- | The schema's migration history table.
 migrationTable :: SchemaName -> Text
-migrationTable schemaName = quoteIdentifier schemaName <> ".schema_migrations"
+migrationTable schemaName = quoteIdentifier schemaName <> "." <> migrationTableName
+
+-- | The migration history table, unqualified.
+migrationTableName :: Text
+migrationTableName = "schema_migrations"
 
 -- | Create the schema. A failed CREATE is fine when the schema exists.
 ensureSchema :: PG.Connection -> SchemaName -> IO ()

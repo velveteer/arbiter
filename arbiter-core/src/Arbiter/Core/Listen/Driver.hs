@@ -15,7 +15,7 @@ module Arbiter.Core.Listen.Driver
 
 import Control.Concurrent (threadWaitRead, threadWaitWrite)
 import Control.Exception (bracket, onException)
-import Control.Monad (forever, unless, void)
+import Control.Monad (forever, unless, void, (<=<))
 import Control.Monad.Except (runExceptT, throwError)
 import Control.Monad.Trans (lift)
 import Data.ByteString (ByteString)
@@ -24,11 +24,14 @@ import Data.Foldable (traverse_)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Time (NominalDiffTime)
 import System.Posix.Types (Fd)
+import System.Timeout (timeout)
 
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (throwInternal)
-import Arbiter.Core.Listen (ListenConn (..))
+import Arbiter.Core.Listen (ListenConfig (..), ListenConn (..))
+import Arbiter.Core.Threads (micros)
 
 -- | Where an asynchronous connect stands.
 data ConnStatus
@@ -92,10 +95,10 @@ data QueryDriver conn result = QueryDriver
 -- interrupts the wait. The command's last result decides the outcome.
 interruptibleExec
   :: QueryDriver conn result
-  -> (Maybe result -> IO (Either Text ()))
+  -> (Maybe result -> IO (Either Text a))
   -> conn
   -> ByteString
-  -> IO (Either Text ())
+  -> IO (Either Text a)
 interruptibleExec driver outcome conn sql = do
   sent <- querySend driver conn sql
   if sent
@@ -118,13 +121,14 @@ interruptibleExec driver outcome conn sql = do
 
 -- | Run an action on a connection of its own, opened from a connection string.
 withDriverListenConn
-  :: ConnectDriver conn
+  :: ListenConfig
+  -> ConnectDriver conn
   -> (conn -> ListenConn)
   -> ByteString
   -> (ListenConn -> IO a)
   -> IO a
-withDriverListenConn connector toConn connStr action =
-  bracket (interruptibleConnect connector (listenSocket . toConn) connStr) (connectFinish connector) $ \conn -> do
+withDriverListenConn config connector toConn connStr action =
+  bracket (interruptibleConnect config connector (listenSocket . toConn) connStr) (connectFinish connector) $ \conn -> do
     st <- connectStatus connector conn
     if st == ConnOk
       then action (toConn conn)
@@ -133,18 +137,27 @@ withDriverListenConn connector toConn connStr action =
         throwInternal $ "connect failed" <> foldMap ((": " <>) . T.pack . BSC.unpack) merr
 
 -- | Open a connection asynchronously. A teardown cancel interrupts the connect.
-interruptibleConnect :: ConnectDriver conn -> (conn -> IO (Maybe Fd)) -> ByteString -> IO conn
-interruptibleConnect connector socketOf connStr = do
-  conn <- connectStart connector connStr
+interruptibleConnect :: ListenConfig -> ConnectDriver conn -> (conn -> IO (Maybe Fd)) -> ByteString -> IO conn
+interruptibleConnect config connector socketOf connStr = do
+  -- A driver can do the full connect in this one call.
+  conn <- awaitServer (connectStart connector connStr)
   st <- connectStatus connector conn
-  if st == ConnBad
-    then pure conn
-    else (poll conn >> pure conn) `onException` connectFinish connector conn
+  case st of
+    ConnBad -> pure conn
+    ConnOk -> finishing conn (poll conn)
+    -- libpq starts as if the last poll asked for a write.
+    ConnPending -> finishing conn (waitSocket conn (awaitServer . threadWaitWrite) >> poll conn)
   where
+    finishing conn steps = (steps >> pure conn) `onException` connectFinish connector conn
     poll conn = connectPoll connector conn >>= traverse_ (\wait -> waitSocket conn wait >> poll conn) . waitFor
-    waitFor PollReading = Just threadWaitRead
-    waitFor PollWriting = Just threadWaitWrite
+    waitFor PollReading = Just (awaitServer . threadWaitRead)
+    waitFor PollWriting = Just (awaitServer . threadWaitWrite)
     waitFor PollDone = Nothing
+    awaitServer :: IO b -> IO b
+    awaitServer = maybe id awaitWithin (listenReplyTimeout config)
+    awaitWithin :: NominalDiffTime -> IO b -> IO b
+    awaitWithin limit =
+      maybe (throwInternal "server did not answer the connect") pure <=< timeout (micros (max 0 limit))
     waitSocket conn wait =
       socketOf conn >>= \case
         Just socketFd -> wait socketFd

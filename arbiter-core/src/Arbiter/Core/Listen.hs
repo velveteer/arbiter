@@ -5,6 +5,8 @@ module Arbiter.Core.Listen
   ( Notification (..)
   , ListenConn (..)
   , Listener
+  , ListenConfig (listenReplyTimeout)
+  , defaultListenConfig
   , HubLog (..)
   , withChannels
   , newListener
@@ -94,6 +96,20 @@ data Listener = Listener
   -- ^ Run the loop with a connection, for the connection's lifetime.
   }
 
+-- | How a listener opens a dedicated connection. The @connect_timeout@ of a connection
+-- string does not apply to it.
+newtype ListenConfig = ListenConfig
+  { listenReplyTimeout :: Maybe NominalDiffTime
+  -- ^ How long the server may take over each reply during a connect. Accepting the TCP
+  -- connection counts as one. After that the connect fails, and the hub tries again.
+  -- 'Nothing' waits forever. With @pqi-native@ the limit covers the full connect.
+  }
+  deriving stock (Eq, Show)
+
+-- | 10 seconds for each reply.
+defaultListenConfig :: ListenConfig
+defaultListenConfig = ListenConfig {listenReplyTimeout = Just 10}
+
 -- | The connection operations the hub loop needs.
 data ListenConn = ListenConn
   { listenNotifies :: IO (Maybe Notification)
@@ -101,7 +117,8 @@ data ListenConn = ListenConn
   , listenSocket :: IO (Maybe Fd)
   -- ^ The connection's socket. 'Nothing' fails the connection, and the hub reconnects.
   , listenConsumeInput :: IO Bool
-  -- ^ Read input from the socket. 'False' fails the connection, and the hub reconnects.
+  -- ^ Read input from the socket. 'False' fails the connection, and the hub reconnects. An
+  -- asynchronous exception must be able to interrupt it.
   , listenExec :: ByteString -> IO (Either Text ())
   -- ^ Run a command. A failure comes back as its reason.
   , listenEscapeIdentifier :: ByteString -> IO (Maybe ByteString)
@@ -226,8 +243,6 @@ hubLoop listener hub = newFailureGate >>= go baseBackoff
     go backoff gate = do
       -- Set once the channels are subscribed.
       readyAt <- newIORef Nothing
-      -- Clear before each attempt.
-      atomically $ writeTVar (hubSubscribed hub) Set.empty
       result <-
         tryAny $
           listenerWithConn listener $ \conn ->
@@ -235,6 +250,8 @@ hubLoop listener hub = newFailureGate >>= go baseBackoff
               getMonotonicTime >>= writeIORef readyAt . Just
               recovered <- clearFailure gate
               when recovered . void $ logHub hubRecovered hub "arbiter listener: reconnected"
+      -- A lost connection has no subscriptions.
+      atomically $ writeTVar (hubSubscribed hub) Set.empty
       let msg = "arbiter listener: " <> either displayEx (const "connection loop exited unexpectedly") result
       mStart <- readIORef readyAt
       ended <- getMonotonicTime
@@ -277,10 +294,14 @@ connectionLoop hub conn onReady = do
           case wake of
             Idle -> nextIdle lastActive >>= loop lastActive desired
             Readable -> consume lastActive >> loop lastActive desired idle
-            Changed -> consume lastActive >> reconcile hub conn >>= \changed -> loop lastActive changed idle
+            -- The socket has no input, and a driver can block in a read of it.
+            Changed -> do
+              changed <- reconcile hub conn
+              getMonotonicTime >>= writeIORef lastActive
+              loop lastActive changed idle
     consume lastActive = do
-      consumed <- listenConsumeInput conn
-      unless consumed $ throwInternal "consumeInput failed"
+      consumed <- timeout pingTimeoutMicros (listenConsumeInput conn)
+      unless (or consumed) . throwInternal $ maybe "read timed out" (const "consumeInput failed") consumed
       getMonotonicTime >>= writeIORef lastActive
     nextIdle lastActive = do
       quiet <- (-) <$> getMonotonicTime <*> readIORef lastActive
@@ -296,7 +317,7 @@ data Wake = Readable | Changed | Idle
 pingIdleMicros :: Int
 pingIdleMicros = 30 * microsPerSecond
 
--- | How long a ping may run before the hub drops the connection, in microseconds.
+-- | How long a ping or a read may run before the hub drops the connection, in microseconds.
 pingTimeoutMicros :: Int
 pingTimeoutMicros = 10 * microsPerSecond
 

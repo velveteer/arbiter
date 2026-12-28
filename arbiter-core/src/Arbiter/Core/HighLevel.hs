@@ -329,8 +329,7 @@ releaseJobsBatchAfter delay jobs =
 
 -- | Extend a job's visibility timeout by hand, for a long-running job. Matches the claim
 -- token only. A timeout shorter than the time left shortens the lease, and one at or below
--- 0 clears it. A job the caller gave back (release, retry) can be extended until it is visible
--- again. Returns 0 for a job that is gone, reclaimed or suspended. An extension also
+-- 0 clears it. Returns 0 for a job that is gone, reclaimed or suspended. An extension also
 -- returns 0 for a force-cancelled job, a cleared lease, and a lapsed lease whose group has
 -- another claim running or that a later claim in its group voided. For a grouped job it
 -- waits for any transaction writing to the same group, and holds the group until the

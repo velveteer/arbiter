@@ -14,8 +14,7 @@ module Test.Arbiter.Simple.Worker
   ) where
 
 import Arbiter.Core.HighLevel qualified as HL
-import Arbiter.Core.Job.Types (defaultJob, setGroupKey)
-import Arbiter.Core.MonadArbiter (JobHandler)
+import Arbiter.Core.Job.Types (JobRead, attempts, defaultJob, setGroupKey)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, QueueWithResult, RegistrySchema, registrySchema)
 import Arbiter.Test.Fixtures (QueueAPayload (..), QueueBPayload (..), WorkerTestPayload (..))
 import Arbiter.Test.Poll (bumpRef, waitUntil, withLinkedAsync)
@@ -27,12 +26,12 @@ import Control.Concurrent (threadDelay)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
-import Data.IORef (newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Pool (Pool, withResource)
 import Data.Text (Text, pack)
 import Database.PostgreSQL.Simple (Connection)
 import GHC.TypeLits (KnownSymbol)
-import Test.Hspec (Spec, afterAll_, beforeAll, describe, it, runIO, shouldBe)
+import Test.Hspec (Spec, afterAll_, beforeAll, describe, it, runIO, shouldBe, shouldReturn)
 
 import Arbiter.Simple
   ( SimpleDb
@@ -82,7 +81,6 @@ simpleBackend connStr pool env =
     , pollOnly = disableListener
     , mkFreshEnv = emptied >> createSimpleEnv registry connStr
     , destroyEnv = destroySimpleEnv
-    , mkHandler = TestKit.plainHandler
     , runCommand = TestKit.statementCommand
     , runM = runSimpleDb
     }
@@ -111,6 +109,38 @@ listenerSpec connStr =
   withSimpleBackend ListenTestRegistry connStr $ \backend -> do
     TestKit.listenerSpec backend
     dedicatedListenerSpec connStr
+    poolWaitSpec connStr
+
+-- | A pause for the worker to start its poll loop.
+workerStartMicros :: Int
+workerStartMicros = 1_000_000
+
+-- | A pause longer than the one-second lease.
+pastLeaseMicros :: Int
+pastLeaseMicros = 1_500_000
+
+poolWaitSpec :: ByteString -> Spec
+poolWaitSpec connStr =
+  describe "claim that waits for a pool connection" $
+    it "starts the lease after the wait" $ do
+      cleanupOnce connStr listenSchema listenSchema
+      pool <- createPoolOf 1 connStr
+      env <- disableListener <$> createSimpleEnvWithPool ListenTestRegistry pool
+      ran <- newIORef []
+      let handler :: JobRead WorkerTestPayload -> SimpleDb ListenTestRegistry IO ()
+          handler job = liftIO $ modifyIORef' ran (attempts job :)
+      config <- transactionalWorkerConfig 1 handler
+      let workerConfig = config {pollInterval = 0.1, visibilityTimeout = 1, jobHeartbeatInterval = 0.5}
+      insertEnv <- createSimpleEnv ListenTestRegistry connStr
+      withLinkedAsync (runSimpleDb env (runWorkerPool workerConfig)) $ \_ -> do
+        threadDelay workerStartMicros
+        withResource pool $ \_ -> do
+          void $ runSimpleDb insertEnv (HL.insertJob (defaultJob (SimpleTask "pool-wait")))
+          threadDelay pastLeaseMicros
+        waitUntil 10_000 $ not . null <$> readIORef ran
+      destroySimpleEnv insertEnv
+      readIORef ran `shouldReturn` [1]
+      destroySimpleEnv env
 
 dedicatedListenerSpec :: ByteString -> Spec
 dedicatedListenerSpec connStr =
@@ -120,8 +150,8 @@ dedicatedListenerSpec connStr =
       pool <- createPoolOf 1 connStr
       env <- useDedicatedListener connStr =<< createSimpleEnvWithPool ListenTestRegistry pool
       ref <- newIORef (0 :: Int)
-      let handler :: JobHandler (SimpleDb ListenTestRegistry IO) WorkerTestPayload ()
-          handler _conn _job = liftIO $ bumpRef ref
+      let handler :: JobRead WorkerTestPayload -> SimpleDb ListenTestRegistry IO ()
+          handler _job = liftIO $ bumpRef ref
       config <- transactionalWorkerConfig 1 handler
       let workerConfig = config {workerCount = 1, pollInterval = 300}
       withLinkedAsync (runSimpleDb env $ runWorkerPool workerConfig) $ \_ -> do
@@ -154,7 +184,7 @@ mqTableB = "mq_listen_b"
 multiQueueSpec :: ByteString -> Spec
 multiQueueSpec connStr =
   beforeAll (setupOnce connStr mqSchema mqTableA True >> addQueueTable connStr mqSchema mqTableB True) $
-    TestKit.multiQueueListenerSpec backend mqTableB QueueBPayload TestKit.plainHandler
+    TestKit.multiQueueListenerSpec backend mqTableB QueueBPayload
   where
     backend =
       TestKit.TestBackend
@@ -167,7 +197,6 @@ multiQueueSpec connStr =
         , pollOnly = disableListener
         , mkFreshEnv = freshEnv
         , destroyEnv = destroySimpleEnv
-        , mkHandler = TestKit.plainHandler
         , runCommand = TestKit.statementCommand
         , runM = runSimpleDb
         }

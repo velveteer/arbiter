@@ -50,16 +50,16 @@ placeOrder order = O.withTransaction $ do
 
 ## Handlers
 
-Each handler receives only the job. A transactional handler runs in `AppM`, the others in
-`App`. Orville operations work in both. `lift` runs an `AppM` action in `App`.
+Handlers run in `App`. Orville and arbiter operations work in it. `lift` runs an `AppM`
+action in `App`.
 
 ```haskell
 -- Database work: runs in the worker's transaction and commits with the ack
-processOrder :: Arb.JobRead OrderPayload -> AppM ()
+processOrder :: Arb.JobRead OrderPayload -> App ()
 processOrder job = case Arb.payload job of
   ProcessOrder oid -> do
-    recipient <- customerEmail oid
-    void $ runArbiter $ Arb.insertJob (Arb.defaultJob (SendReceipt recipient oid))
+    recipient <- lift (customerEmail oid)
+    void $ Arb.insertJob (Arb.defaultJob (SendReceipt recipient oid))
 
 -- External calls: runs outside a transaction. Commit runs its action with the ack.
 processEmail :: Worker.OutcomeHandler App EmailPayload
@@ -90,6 +90,7 @@ Adapters for handlers and hooks already written in `AppM`:
 
 | Config | Adapter |
 | --- | --- |
+| `transactionalWorkerConfig` | `lift . handler` |
 | `workerConfig` | `ArbO.orvilleHandler` |
 | `batchedWorkerConfig` | `ArbO.orvilleBatchedHandler` |
 | `observabilityHooks` | `ArbO.orvilleHooks` |

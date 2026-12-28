@@ -130,7 +130,7 @@ lifecycleSpec
      )
   => TestBackend payload m env
   -> Spec
-lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mkHandler, runCommand, runM} =
+lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, runCommand, runM} =
   before mkEnv $ do
     describe "Maintenance pass" $ do
       let everyPass =
@@ -264,7 +264,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           $ setGroupKey (Just "g1")
           $ defaultJob (mkSimple "WillFail")
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
 
         withLinkedAsync
           (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1})
@@ -285,7 +285,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
         void $ runM env $ HL.insertJob $ setGroupKey (Just "g1") $ defaultJob (mkSimple "WillSucceed")
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
 
         withLinkedAsync
           (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1})
@@ -310,7 +310,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
           $ setGroupKey (Just "g1")
           $ defaultJob (mkSimple "ManualCommit")
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
 
         withLinkedAsync
           (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1})
@@ -343,7 +343,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         let job = setGroupKey (Just "g1") $ defaultJob (mkSimple "LongJob")
         void $ runM env $ HL.insertJob job
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
 
         let configWithTimeout =
               config
@@ -383,7 +383,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         let job = setGroupKey (Just "g1") $ defaultJob (mkSimple "VeryLongJob")
         void $ runM env $ HL.insertJob job
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
 
         let configWithShortTimeout =
               config
@@ -418,7 +418,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
             queueTable = Schema.jobQueueTable schema table
         void $ runM env $ HL.insertJob (defaultJob (mkSimple "claimed-at-shutdown"))
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
         let cfg = config {workerCount = 1, gracefulShutdownTimeout = Just 10}
 
         withConn connStr $ \lockConn -> do
@@ -437,7 +437,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         remaining `shouldBe` [Only (0 :: Int64)]
 
       it "graceful shutdown times out while a claim is blocked" $ \env -> do
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult (\_ -> pure ())))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult (\_ -> pure ()))
         let cfg = config {workerCount = 1, gracefulShutdownTimeout = Just 1}
         withConn connStr $ \lockConn -> do
           PG.begin lockConn
@@ -474,7 +474,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
             handler job = liftIO $ atomicModifyIORef' ranRef (\seen -> (payload job : seen, ()))
             requested = either error id (cronJob "cron-off" "0 3 1 1 *" AllowOverlap (\_ -> defaultJob (mkSimple "cron")))
             runUntil cronOn done = do
-              config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+              config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
               let cfg = config {cronEnabled = cronOn, pollInterval = 0.1}
               withLinkedAsync (runM env $ runWorkerPoolWithCron [requested] cfg) $ \worker -> do
                 waitUntil 10_000 (elem (mkSimple done) <$> readIORef ranRef)
@@ -499,7 +499,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         tmpDir <- Dir.getTemporaryDirectory
         let livenessPath = tmpDir <> "/arbiter-test-liveness"
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
         let configWithLiveness =
               config
                 { livenessFile = Just livenessPath
@@ -526,7 +526,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         processedRef <- newIORef (0 :: Int)
         let handler :: JobRead payload -> m ()
             handler _ = liftIO (bumpRef processedRef)
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let cfg = config {pollInterval = 0.1}
             runUntil processed = do
               void $ runM env (HL.insertJob (defaultJob (mkSimple ("rerun-" <> T.pack (show processed)))))
@@ -541,7 +541,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         processedRef <- newIORef (0 :: Int)
         let handler :: JobRead payload -> m ()
             handler _ = liftIO (bumpRef processedRef)
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let cfg = config {pollInterval = 0.1}
         void $ runM env (HL.insertJob (defaultJob (mkSimple "between-runs")))
         withLinkedAsync (runM env $ runWorkerPool cfg) $ \worker -> do
@@ -562,7 +562,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                   liftIO (putMVar slowStarted () >> threadDelay inFlightJobMicros >> bumpRef finished)
               | otherwise = liftIO (takeMVar slowStarted >> throwIO StackOverflow)
         void $ runM env (HL.insertJobsBatch (map defaultJob [slow, mkSimple "thread-death"]))
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         result <-
           timeout 30_000_000 . try @WorkerPoolCrashed . runM env $
             runWorkerPool config {workerCount = 2, pollInterval = 0.1}
@@ -573,7 +573,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         let handler :: JobRead payload -> m ()
             handler _ = liftIO (throwIO StackOverflow)
         void $ runM env (HL.insertJobsBatch (replicate 20 (defaultJob (mkSimple "thread-death-backlog"))))
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         result <-
           timeout 30_000_000 . try @WorkerPoolCrashed . runM env $
             runWorkerPool config {pollInterval = 0.1, gracefulShutdownTimeout = Nothing}
@@ -590,7 +590,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                 , onMaintenance = \_ _ -> liftIO (takeMVar slowStarted >> throwIO StackOverflow)
                 }
         void $ runM env (HL.insertJob (defaultJob (mkSimple "reaper-death")))
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         result <-
           timeout 30_000_000 . try @WorkerPoolCrashed . runM env $
             runWorkerPools (withMaintenance dying config {pollInterval = 0.1})
@@ -613,7 +613,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                     waitUntil 20_000 $ (>= seen + 2) <$> readIORef renewals
               | otherwise = liftIO (bumpRef followUps)
         void $ runM env (HL.insertJob (setGroupKey (Just "held-summary") (defaultJob holder)))
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let hooks = defaultObservabilityHooks {onJobHeartbeat = \_ _ -> liftIO (bumpRef renewals)}
             cfg =
               config {pollInterval = 0.1, visibilityTimeout = 60, jobHeartbeatInterval = 0.5, observabilityHooks = hooks}
@@ -716,7 +716,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                        ]
                 )
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 handler
 
         withLinkedAsync
           ( runM env $
@@ -769,7 +769,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                    <~~ (defaultJob (mkSimple "mapper-2a") :| [defaultJob (mkSimple "mapper-2b")])
                ]
 
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 handler
 
         withLinkedAsync
           ( runM env $
@@ -912,7 +912,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                   )
 
         let newConfig = do
-              config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+              config :: WorkerConfig m payload <- transactionalWorkerConfig 10 handler
               pure config {workerCount = 3, pollInterval = 0.1}
 
         -- Phase 1: Run workers - children succeed, reducer fails → DLQ
@@ -970,7 +970,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
 
         -- Phase 1: Worker runs - child-ok succeeds, child-fail DLQs, reducer wakes, reducer DLQs
         let newConfig = do
-              config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (mkHandler handler)
+              config :: WorkerConfig m payload <- transactionalWorkerConfig 10 handler
               pure config {workerCount = 3, pollInterval = 0.1}
 
         cfg <- newConfig
@@ -1011,7 +1011,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
             handler _job =
               liftIO $ bumpRef processedRef
 
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 2 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 2 (noResult handler)
         let config = baseConfig {workerCount = 2, pollInterval = 0.1}
             wid = workerId config
 
@@ -1044,7 +1044,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         let handler :: JobRead payload -> m ()
             handler _job = pure ()
 
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config =
               baseConfig
                 { workerCount = 1
@@ -1076,7 +1076,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               liftIO $ writeIORef startedRef True
               liftIO $ threadDelay drainingHandlerMicros
 
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config =
               baseConfig
                 { workerCount = 1
@@ -1105,7 +1105,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         let handler :: JobRead payload -> m ()
             handler _job = pure ()
 
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config =
               baseConfig
                 { workerCount = 1
@@ -1133,7 +1133,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
       it "re-registers with the queue's pause state" $ \env -> do
         let handler :: JobRead payload -> m ()
             handler _job = pure ()
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config = baseConfig {workerCount = 1, pollInterval = 5.0, workerHeartbeatInterval = 2.0}
             wid = workerId config
             registered = do
@@ -1161,7 +1161,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
       it "starts paused when the registry insert fails, then registers on a later heartbeat" $ \env -> do
         let handler :: JobRead payload -> m ()
             handler _job = pure ()
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config = baseConfig {workerCount = 1, pollInterval = 0.1, workerHeartbeatInterval = 0.2}
             wid = workerId config
             registry = schema <> ".arbiter_workers"
@@ -1241,7 +1241,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
       it "propagates queue pause to local pauseVar via heartbeat reconcile" $ \env -> do
         let handler :: JobRead payload -> m ()
             handler _job = pure ()
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config = baseConfig {workerCount = 1, pollInterval = 0.1, workerHeartbeatInterval = 0.5}
 
         withLinkedAsync (runM env $ runWorkerPool config) $ \_ -> do
@@ -1256,7 +1256,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
       it "propagates queue pause via NOTIFY at steady state under one pollInterval" $ \env -> do
         let handler :: JobRead payload -> m ()
             handler _job = pure ()
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config = baseConfig {workerCount = 1, pollInterval = 5.0}
 
             -- Steady-state toggles complete via NOTIFY. The next heartbeat tick
@@ -1280,7 +1280,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
       it "keeps a pause NOTIFY that lands while a heartbeat reading is in flight" $ \env -> do
         let handler :: JobRead payload -> m ()
             handler _job = pure ()
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config = baseConfig {workerCount = 1, pollInterval = 5.0, workerHeartbeatInterval = 1.0}
 
         withLinkedAsync (runM env $ runWorkerPool config) $ \_ -> do
@@ -1307,7 +1307,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         let handler :: JobRead payload -> m ()
             handler _job =
               liftIO $ bumpRef processedRef
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config = baseConfig {workerCount = 1, pollInterval = 2.0}
 
         withLinkedAsync (runM env $ runWorkerPool config) $ \_ -> do
@@ -1328,8 +1328,8 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
       it "setWorkerPaused only targets the addressed worker" $ \env -> do
         let handler :: JobRead payload -> m ()
             handler _job = pure ()
-        baseA :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
-        baseB :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseA :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
+        baseB :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let cfgA = baseA {workerCount = 1, pollInterval = 5.0}
             cfgB = baseB {workerCount = 1, pollInterval = 5.0}
             widA = workerId cfgA
@@ -1358,8 +1358,8 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
       it "setQueuePaused fans out to every worker in the queue" $ \env -> do
         let handler :: JobRead payload -> m ()
             handler _job = pure ()
-        baseA :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
-        baseB :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseA :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
+        baseB :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let cfgA = baseA {workerCount = 1, pollInterval = 5.0}
             cfgB = baseB {workerCount = 1, pollInterval = 5.0}
             widA = workerId cfgA
@@ -1392,7 +1392,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               liftIO $ threadDelay stuckHandlerMicros
               liftIO $ writeIORef completedRef True
 
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config = baseConfig {workerCount = 1, pollInterval = 0.2}
 
         Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "long"))
@@ -1433,7 +1433,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
                     go
               liftIO go
 
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config = baseConfig {workerCount = 1, pollInterval = 0.2}
 
         Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "cpu"))
@@ -1502,7 +1502,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
               liftIO $ threadDelay stuckHandlerMicros
               liftIO $ writeIORef completedRef True
 
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (mkHandler (noResult handler))
+        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
         let config =
               baseConfig
                 { workerCount = 1
@@ -1920,7 +1920,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         completedRef <- newIORef []
         config :: WorkerConfig m payload <-
           transactionalWorkerConfig 10 $
-            mkHandler (noResult (\job -> liftIO $ atomicModifyIORef' completedRef (\seen -> (payload job : seen, ()))))
+            noResult (\job -> liftIO $ atomicModifyIORef' completedRef (\seen -> (payload job : seen, ())))
         Inserted poison <- runM env $ HL.insertJob (defaultJob (mkSimple "poison"))
         void $ runM env $ HL.insertJob (defaultJob (mkSimple "sibling"))
         updateJob connStr schema table "payload = '{\"bogus\": 1}'" (jobKey poison)
@@ -1940,7 +1940,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mk
         completedRef <- newIORef []
         config :: WorkerConfig m payload <-
           transactionalWorkerConfig 10 $
-            mkHandler (noResult (\job -> liftIO $ atomicModifyIORef' completedRef (\seen -> (payload job : seen, ()))))
+            noResult (\job -> liftIO $ atomicModifyIORef' completedRef (\seen -> (payload job : seen, ())))
         poison <- replicateM 5 $ runM env $ HL.insertJob (defaultJob (mkSimple "poison"))
         void $ runM env $ HL.insertJob (defaultJob (mkSimple "sibling"))
         void $

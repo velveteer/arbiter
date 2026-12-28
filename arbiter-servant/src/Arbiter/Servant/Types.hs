@@ -215,7 +215,7 @@ instance (FromJSON payload) => FromJSON (ApiJobWrite payload) where
       <$> obj .: "payload"
       <*> obj .:? "groupKey"
       <*> obj .:? "priority"
-      <*> obj .:? "notVisibleUntil"
+      <*> (obj .:? "notVisibleUntil" >>= traverse (storable "notVisibleUntil"))
       <*> obj .:? "dedupKey"
       <*> obj .:? "maxAttempts"
       <*> obj .:? "archiveForSeconds"
@@ -448,7 +448,10 @@ newtype RescheduleRequest = RescheduleRequest
   { runAt :: UTCTime
   }
   deriving stock (Eq, Generic, Show)
-  deriving (FromJSON, ToJSON) via Generically RescheduleRequest
+  deriving (ToJSON) via Generically RescheduleRequest
+
+instance FromJSON RescheduleRequest where
+  parseJSON = withObject "RescheduleRequest" $ \obj -> RescheduleRequest <$> (obj .: "runAt" >>= storable "runAt")
 
 -- | Request body for setting a queue's DLQ retention.
 newtype DLQRetentionRequest = DLQRetentionRequest

@@ -26,6 +26,7 @@ import UnliftIO.Async (cancel, withAsync)
 
 import Arbiter.Worker
   ( MaintenanceConfig (..)
+  , WithMaintenance
   , WorkerConfig (..)
   , WorkerConfigException (..)
   , WorkerPoolSelectionException (..)
@@ -73,15 +74,22 @@ data FailingWorkers = FailingWorkers
   deriving stock (Generic)
   deriving anyclass (WorkerPools FailingDb)
 
+-- | A record with reaper settings on one field.
+data PacedWorkers = PacedWorkers
+  { plainPool :: WorkerConfig FailingDb TaskPayload
+  , pacedPool :: WithMaintenance FailingDb (WorkerConfig FailingDb PeerPayload)
+  }
+  deriving stock (Generic)
+  deriving anyclass (WorkerPools FailingDb)
+
 instance MonadArbiter FailingDb where
   type RegistryOf FailingDb = FailingRegistry
-  type Handler FailingDb job result = job -> FailingDb result
 
   executeQuery _ = throwIO PoolFailure
   executeQueryPrepared _ = throwIO PoolFailure
   executeStatement _ = throwIO PoolFailure
   withDbTransaction = id
-  runHandlerWithConnection handler job = handler job
+  withHeldConnection = id
   getListener = throwIO PoolFailure
 
 -- | A database with no jobs. Its pools run until stopped.
@@ -90,13 +98,12 @@ newtype IdleDb a = IdleDb {runIdleDb :: IO a}
 
 instance MonadArbiter IdleDb where
   type RegistryOf IdleDb = FailingRegistry
-  type Handler IdleDb job result = job -> IdleDb result
 
   executeQuery _ = pure []
   executeQueryPrepared _ = pure []
   executeStatement _ = pure 0
   withDbTransaction = id
-  runHandlerWithConnection handler job = handler job
+  withHeldConnection = id
   getListener = pure Nothing
 
 -- | Run with @ARBITER_ENABLED_QUEUES@ set to the value.
@@ -203,6 +210,19 @@ spec = do
       let inner = withMaintenance (\cfg -> cfg {maintenanceInterval = 10}) first
           outer = withMaintenance (\cfg -> cfg {maintenanceInterval = maintenanceInterval cfg * 2}) inner
       maintenanceInterval (workerPoolsMaintenance outer) `shouldBe` 20
+
+    it "applies the withMaintenance of each pool in a tuple, in pool order" $ do
+      first <- failingConfig
+      peer <- peerConfig
+      let pools =
+            ( withMaintenance (\cfg -> cfg {maintenanceInterval = 10}) first
+            , withMaintenance (\cfg -> cfg {maintenanceInterval = maintenanceInterval cfg * 2}) peer
+            )
+      maintenanceInterval (workerPoolsMaintenance pools) `shouldBe` 20
+
+    it "applies the withMaintenance of a record field" $ do
+      pools <- PacedWorkers <$> failingConfig <*> (withMaintenance (\cfg -> cfg {maintenanceInterval = 10}) <$> peerConfig)
+      maintenanceInterval (workerPoolsMaintenance pools) `shouldBe` 10
 
   describe "worker config" $ do
     it "accepts a poll interval above the stale threshold" $ do

@@ -20,7 +20,6 @@ import Test.Arbiter.Orville.TestHelpers
   , destroyOrvilleTestEnv
   , disableOrvilleListener
   , orvillePoolSize
-  , orvilleTestHandler
   , runOrvilleTest
   )
 import Test.Arbiter.Orville.Worker (withOrvilleBackend)
@@ -52,7 +51,7 @@ type OrvilleMultiQRegistry =
 multiQueueSpec :: ByteString -> Spec
 multiQueueSpec connStr =
   beforeAll (setupOnce connStr mqSchema mqTableA True >> addQueueTable connStr mqSchema mqTableB True) $
-    TestKit.multiQueueListenerSpec backend mqTableB QueueBPayload orvilleTestHandler
+    TestKit.multiQueueListenerSpec backend mqTableB QueueBPayload
   where
     backend :: TestKit.TestBackend QueueAPayload (TestOrville OrvilleMultiQRegistry) (OrvilleTestEnv OrvilleMultiQRegistry)
     backend =
@@ -66,7 +65,6 @@ multiQueueSpec connStr =
         , pollOnly = disableOrvilleListener
         , mkFreshEnv = freshEnv
         , destroyEnv = destroyOrvilleTestEnv
-        , mkHandler = orvilleTestHandler
         , runCommand = TestKit.statementCommand
         , runM = runOrvilleTest
         }

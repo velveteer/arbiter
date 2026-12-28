@@ -21,7 +21,7 @@ handler job = do
 
 - A retry on the last attempt also dead-letters.
 - Rate and concurrency limits apply at claim, across every pool, process and [REST](rest-api.md) client.
-- `transactionalWorkerConfig` settles by return or throw, in a transaction open while the handler runs. Use it for database work.
+- `transactionalWorkerConfig` runs the whole handler as a `Commit`, and settles by return or throw. Use it for database work.
 
 ## Group Ordering
 

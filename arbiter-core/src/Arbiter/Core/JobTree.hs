@@ -22,21 +22,37 @@ module Arbiter.Core.JobTree
   ) where
 
 import Control.Exception (Exception)
-import Control.Monad (zipWithM)
+import Control.Monad (unless, void, when, zipWithM)
 import Data.Aeson (Object, Value (..))
 import Data.Function (on)
 import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
+import Data.Maybe (isNothing, mapMaybe)
+import Data.Set qualified as Set
 import UnliftIO (IORef, newIORef, readIORef, writeIORef)
 import UnliftIO.Exception qualified as UE
 
 import Arbiter.Core.Exceptions (throwInternal)
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobId (..), JobRead, JobWrite, QueuePayload, primaryKey)
+import Arbiter.Core.Job.Types
+  ( JobId (..)
+  , JobRead
+  , JobWrite
+  , PayloadColumns (..)
+  , QueuePayload
+  , dedupKey
+  , groupKey
+  , payload
+  , primaryKey
+  )
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.Operations.Rows (payloadWrite)
+import Arbiter.Core.Sql.Concurrency qualified as Concurrency
+import Arbiter.Core.Sql.Groups qualified as Groups
+import Arbiter.Core.Sql.RateLimit qualified as RateLimit
 import Arbiter.Core.Trace (markSpanError, withPublishSpan)
 
 -- | The job whose dedup key stopped a tree insert, and why. A
@@ -113,13 +129,40 @@ insertJobTree schemaName tableName tree =
     inserted <- UE.try $ do
       stamp <- Ops.traceStamp
       -- A finalizer root waits suspended for its children.
-      withDbTransaction $ go conflict stamp Nothing (not (isLeaf tree)) tree
+      withDbTransaction $ do
+        lockTreeKeys
+        go conflict stamp Nothing (not (isLeaf tree)) tree
     case inserted of
       Right jobs -> pure (Right jobs)
       Left TreeInsertFailed -> do
         markSpanError "insertJobTree: dedup conflict"
         readIORef conflict >>= maybe (throwInternal "insertJobTree: no conflict recorded") (pure . Left)
   where
+    -- Lock the tree's groups, then create its missing count rows and buckets, each in key
+    -- order. An insert trigger takes them in the same order. A tree with a dedup key skips
+    -- this, because an insert takes its dedup key before its group.
+    lockTreeKeys :: m ()
+    lockTreeKeys =
+      when (all (isNothing . dedupKey) writes) $ do
+        when (Set.size groups > 1 || (admissionKeys > 0 && not (Set.null groups)))
+          $ void
+          $ executeStatement (Groups.lockGroupKeysSQL schemaName tableName (Set.toAscList groups))
+        when (admissionKeys > 1) $ do
+          unless (Set.null counts)
+            $ void
+            $ executeStatement (Concurrency.seedConcurrencyCountsSQL schemaName (Set.toAscList counts))
+          unless (Set.null buckets)
+            $ void
+            $ executeStatement (RateLimit.seedRateLimitBucketsSQL schemaName (Set.toAscList buckets))
+      where
+        writes = treeWrites tree
+        columns = map (snd . payloadWrite . payload) writes
+        groups = Set.fromList (mapMaybe groupKey writes)
+        counts = keyed pcConcurrencyKey pcConcurrencyPrefix
+        buckets = keyed pcRateLimitKey pcRateLimitPrefix
+        admissionKeys = Set.size counts + Set.size buckets
+        keyed key prefix = Set.fromList (mapMaybe (\cols -> (,) <$> key cols <*> prefix cols) columns)
+
     isLeaf :: JobTree payload -> Bool
     isLeaf (Leaf _) = True
     isLeaf _ = False

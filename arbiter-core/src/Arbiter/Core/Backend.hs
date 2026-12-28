@@ -26,7 +26,10 @@ module Arbiter.Core.Backend
   , PoolState (..)
   , HasPoolState (..)
   , withConn
+  , pinConnection
   , withSavepointTransaction
+  , awaitCommit
+  , awaitCommitWithin
   ) where
 
 import Control.Monad.Catch (MonadCatch, MonadMask, MonadThrow)
@@ -34,15 +37,31 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Reader (MonadReader, ReaderT (..), asks, local, runReaderT)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
+import Data.Either (fromRight)
 import Data.Foldable (traverse_)
-import Data.Pool (Pool, defaultPoolConfig, destroyAllResources, newPool, setNumStripes, withResource)
+import Data.Pool
+  ( Pool
+  , defaultPoolConfig
+  , destroyAllResources
+  , destroyResource
+  , newPool
+  , putResource
+  , setNumStripes
+  , takeResource
+  , withResource
+  )
 import Data.Text (Text)
-import UnliftIO (MonadUnliftIO, bracket, mask, onException, withRunInIO)
+import Data.Time (NominalDiffTime)
+import System.Timeout (timeout)
+import UnliftIO (MonadUnliftIO, bracket, mask, mask_, onException, throwIO, tryAny, uninterruptibleMask_, withRunInIO)
+import UnliftIO.Async (asyncWithUnmask, wait)
 
-import Arbiter.Core.Exceptions (throwInternal)
+import Arbiter.Core.Enum (showText)
+import Arbiter.Core.Exceptions (CommitUnanswered (..), refuseAborted, throwInternal)
 import Arbiter.Core.Listen (ListenConn, Listener, newListener)
 import Arbiter.Core.PoolConfig (PoolConfig (..))
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry)
+import Arbiter.Core.Threads (micros)
 
 -- | Pool and the pinned connection with its transaction depth.
 data PoolState conn = PoolState
@@ -50,6 +69,8 @@ data PoolState conn = PoolState
   -- ^ The pool to check connections out of. 'Nothing' for a pinned-only env.
   , pinned :: Maybe (conn, Int)
   -- ^ The pinned connection and its transaction depth. Depth 0 means no open transaction.
+  , reusable :: conn -> IO Bool
+  -- ^ Whether a connection can go back to the pool.
   }
 
 -- | Ambient access to the pool state.
@@ -64,6 +85,8 @@ class (Monad m) => HasPoolState conn m | m -> conn where
 data Driver conn cfg = Driver
   { withListenConn :: conn -> (ListenConn -> IO ()) -> IO ()
   -- ^ Run the listener loop on a connection's driver handle.
+  , isIdle :: conn -> IO Bool
+  -- ^ Whether a connection is open, with no statement in progress and no open transaction.
   , initialConfig :: cfg
   -- ^ The driver state a new env starts with.
   }
@@ -109,7 +132,7 @@ runDb env action = runReaderT (unDb action) env
 pinnedEnv :: Driver conn cfg -> conn -> Env conn cfg registry
 pinnedEnv drv conn =
   Env
-    { poolState = PoolState {connectionPool = Nothing, pinned = Just (conn, outermostDepth)}
+    { poolState = PoolState {connectionPool = Nothing, pinned = Just (conn, outermostDepth), reusable = isIdle drv}
     , listener = Nothing
     , driverConfig = initialConfig drv
     }
@@ -173,44 +196,87 @@ createEnvWithPool drv connPool = liftIO $ do
   lstn <- poolListener drv connPool
   pure
     Env
-      { poolState = PoolState {connectionPool = Just connPool, pinned = Nothing}
+      { poolState = PoolState {connectionPool = Just connPool, pinned = Nothing, reusable = isIdle drv}
       , listener = Just lstn
       , driverConfig = initialConfig drv
       }
 
 -- | Run an action on the open transaction's connection, or on one checked out of the pool
--- when no connection is pinned.
+-- when no connection is pinned. The pool drops a connection that comes back with a statement
+-- in progress or an open transaction.
 withConn :: (HasPoolState conn m, MonadUnliftIO m) => (conn -> m a) -> m a
 withConn action = do
   pool <- getPoolState
   case (fst <$> pinned pool, connectionPool pool) of
     (Just conn, _) -> action conn
-    (Nothing, Just connPool) -> withRunInIO $ \run -> withResource connPool (run . action)
+    (Nothing, Just connPool) -> withRunInIO $ \run -> withReusable (reusable pool) connPool (run . action)
     (Nothing, Nothing) -> throwInternal noConnection
 
--- | Transaction bracket over the backend's own statement runner and bracket. Nests via
--- savepoints.
+-- | 'withResource' that destroys a connection that fails the check.
+withReusable :: (conn -> IO Bool) -> Pool conn -> (conn -> IO a) -> IO a
+withReusable check connPool action = mask $ \restore -> do
+  (conn, stripe) <- takeResource connPool
+  let destroy = destroyResource connPool stripe conn
+  (result, passed) <- ((,) <$> restore (action conn) <*> passes conn) `onException` destroy
+  if passed then putResource stripe conn else destroy
+  pure result
+  where
+    passes conn = fromRight False <$> tryAny (check conn)
+
+-- | Run an action with one connection pinned, outside a transaction. A connection that is
+-- already pinned stays, with its transaction.
+pinConnection :: (HasPoolState conn m, MonadUnliftIO m) => m a -> m a
+pinConnection action = do
+  st <- getPoolState
+  case pinned st of
+    Just _ -> action
+    Nothing -> withConn $ \conn -> localPoolState (\s -> s {pinned = Just (conn, noTransactionDepth)}) action
+
+-- | Transaction bracket over the backend's own statement runner, aborted check and
+-- bracket. The bracket commits through 'awaitCommit'. Nests via savepoints. Fails when the
+-- action caught the error of a statement that aborted the transaction.
 withSavepointTransaction
   :: (HasPoolState conn m, MonadUnliftIO m)
   => (conn -> ByteString -> IO ())
+  -> (conn -> IO Bool)
   -> (conn -> IO a -> IO a)
   -> m a
   -> m a
-withSavepointTransaction runSql transaction action = do
+withSavepointTransaction runSql isAborted transaction action = do
   st <- getPoolState
   case pinned st of
     Just (conn, depth) | depth > noTransactionDepth -> mask $ \restore -> do
       let spName = "arbiter_sp_" <> BSC.pack (show depth)
       liftIO $ runSql conn ("SAVEPOINT " <> spName)
       result <-
-        restore (localPoolState (\s -> s {pinned = Just (conn, depth + 1)}) action)
+        restore (runAt conn (depth + 1))
           `onException` liftIO (runSql conn ("ROLLBACK TO SAVEPOINT " <> spName))
       liftIO $ runSql conn ("RELEASE SAVEPOINT " <> spName)
       pure result
-    _ -> withConn $ \conn -> withRunInIO $ \run ->
-      transaction conn
-        $ run
-        $ localPoolState (\s -> s {pinned = Just (conn, outermostDepth)}) action
+    _ -> withConn $ \conn -> withRunInIO $ \run -> transaction conn (run (runAt conn outermostDepth))
+  where
+    runAt conn depth = do
+      result <- localPoolState (\s -> s {pinned = Just (conn, depth)}) action
+      liftIO (isAborted conn) >>= refuseAborted
+      pure result
+
+-- | 'awaitCommitWithin' the limit every backend uses.
+awaitCommit :: IO a -> IO a
+awaitCommit = awaitCommitWithin commitLimit
+
+-- | Run a commit and wait for its answer. An asynchronous exception waits until the commit
+-- ends, because an interrupted commit can still land. Past the limit, interrupt the commit
+-- and throw 'CommitUnanswered'. The commit must be interruptible for the limit to apply.
+awaitCommitWithin :: NominalDiffTime -> IO a -> IO a
+awaitCommitWithin limit commit = mask_ $ do
+  committing <- asyncWithUnmask (\unmask -> unmask (timeout (micros limit) commit))
+  uninterruptibleMask_ (wait committing) >>= maybe (throwIO unanswered) pure
+  where
+    unanswered = CommitUnanswered ("the commit got no answer within " <> showText limit)
+
+-- | How long a commit may wait for its answer.
+commitLimit :: NominalDiffTime
+commitLimit = 30
 
 -- | The transaction depth of a pinned connection outside any transaction.
 noTransactionDepth :: Int

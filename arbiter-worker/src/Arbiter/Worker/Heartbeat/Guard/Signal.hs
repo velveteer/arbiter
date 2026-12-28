@@ -17,7 +17,7 @@ import Control.Exception (asyncExceptionFromException, asyncExceptionToException
 import Control.Monad (unless, void, when)
 import Control.Monad.Class.MonadFork (MonadFork (..), MonadThread (..))
 import Control.Monad.Class.MonadThrow (Exception (..), MonadCatch (..), MonadMask (..), MonadThrow (..), SomeException)
-import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime (..), MonadTime (..), Time, addTime, diffTime, diffUTCTime)
+import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime (..), Time, addTime, diffTime)
 import Data.Foldable (fold, toList, traverse_)
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
@@ -37,7 +37,7 @@ instance Exception GuardSignal where
 
 -- | Run @action@ on the calling thread with the batch registered with the guard.
 guardBatch
-  :: (MonadFork n, MonadMask n, MonadMonotonicTime n, MonadSTM n, MonadTime n)
+  :: (MonadFork n, MonadMask n, MonadMonotonicTime n, MonadSTM n)
   => HeartbeatGuard n job
   -> Batch n job
   -> n a
@@ -48,23 +48,14 @@ guardBatch guard batch action =
   where
     config = guardConfig guard
     register = do
-      wallNow <- getCurrentTime
-      monoNow <- getMonotonicTime
+      now <- getMonotonicTime
       handler <- myThreadId
-      let elapsed = toDiffTime (diffUTCTime wallNow (batchStart batch))
-          -- The rows' own deadlines, which the claim set before the batch started.
-          rowLeases =
-            [ (job, addTime (toDiffTime (diffUTCTime at wallNow)) monoNow)
-            | job <- toList (batchJobs batch)
-            , Just at <- [configLease config job]
-            ]
-          leaseUntil = minimum (addTime (configTimeout config - elapsed) monoNow : map snd rowLeases)
-          firstBeat = addTime (heartbeatWait (configInterval config) True (leaseUntil `diffTime` monoNow)) monoNow
-          deadline = (`addTime` monoNow) <$> configMaxDuration config
-      -- A delayed claim response or queueing pause can outlive the row's lease.
+      let leaseUntil = addTime (configTimeout config) (batchClaimedAt batch)
+          firstBeat = addTime (heartbeatWait (configInterval config) True (leaseUntil `diffTime` now)) now
+          deadline = (`addTime` now) <$> configMaxDuration config
+      -- A delayed claim response or queueing pause can outlive the lease.
       -- Refuse synchronously: an asynchronous fence could lose to a fast handler.
-      -- Clock skew alone is not proof that this worker still owns the claim.
-      when (leaseUntil <= monoNow) $
+      when (leaseUntil <= now) $
         throwIO (JobGoneException leaseExpiredReason (map (configKey config) (toList (batchJobs batch))))
       status <-
         newTVarIO

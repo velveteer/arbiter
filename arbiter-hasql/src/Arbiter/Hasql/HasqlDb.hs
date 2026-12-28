@@ -39,6 +39,7 @@ module Arbiter.Hasql.HasqlDb
   , withHasqlDb
   , disableListener
   , useDedicatedListener
+  , useDedicatedListenerWithConfig
   , setPreparedStatements
 
     -- * Hasql settings
@@ -65,6 +66,7 @@ import Arbiter.Core.Backend
   , withConn
   )
 import Arbiter.Core.Backend qualified as Backend
+import Arbiter.Core.Listen (ListenConfig, defaultListenConfig)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.PoolConfig (PoolConfig)
 import Arbiter.Core.PoolConfig qualified as PC
@@ -83,6 +85,7 @@ import Arbiter.Hasql.Compat
   ( HasqlConnect
   , HasqlSettings
   , acquireConnect
+  , connectionIdle
   , hasqlSettings
   , toHasqlConnect
   , withDedicatedListenConn
@@ -95,8 +98,8 @@ import Arbiter.Hasql.MonadArbiter
   ( hasqlExecuteQuery
   , hasqlExecuteQueryPrepared
   , hasqlExecuteStatement
-  , hasqlRunHandlerWithConnection
   , hasqlWithDbTransaction
+  , hasqlWithHeldConnection
   )
 
 -- | Thrown when a new hasql connection cannot be opened.
@@ -114,7 +117,12 @@ newtype HasqlConfig = HasqlConfig
   }
 
 hasqlDriver :: Driver Hasql.Connection HasqlConfig
-hasqlDriver = Driver {withListenConn = withHasqlListenConn, initialConfig = HasqlConfig {preparedStatements = True}}
+hasqlDriver =
+  Driver
+    { withListenConn = withHasqlListenConn
+    , isIdle = connectionIdle
+    , initialConfig = HasqlConfig {preparedStatements = True}
+    }
 
 -- | The hasql database monad.
 newtype HasqlDb (registry :: JobPayloadRegistry) m a = HasqlDb
@@ -139,12 +147,11 @@ instance MonadTrans (HasqlDb registry) where
 
 instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m) => MonadArbiter (HasqlDb registry m) where
   type RegistryOf (HasqlDb registry m) = registry
-  type Handler (HasqlDb registry m) job result = Hasql.Connection -> job -> HasqlDb registry m result
   executeQuery = hasqlExecuteQuery
   executeQueryPrepared query = asks (preparedStatements . driverConfig) >>= (`hasqlExecuteQueryPrepared` query)
   executeStatement = hasqlExecuteStatement
   withDbTransaction = hasqlWithDbTransaction
-  runHandlerWithConnection = hasqlRunHandlerWithConnection
+  withHeldConnection = hasqlWithHeldConnection
   getListener = asks listener
 
 -- | Close the idle connections in the env's pool. Connections in use stay open and go
@@ -228,7 +235,12 @@ createHasqlEnvWithConfig _registry connect config =
 
 -- | Give the env a dedicated LISTEN connection that takes no pool slot.
 useDedicatedListener :: (MonadIO m) => HasqlConnect -> HasqlEnv registry -> m (HasqlEnv registry)
-useDedicatedListener = Backend.useDedicatedListener . withDedicatedListenConn
+useDedicatedListener = useDedicatedListenerWithConfig defaultListenConfig
+
+-- | 'useDedicatedListener' with custom connect settings.
+useDedicatedListenerWithConfig
+  :: (MonadIO m) => ListenConfig -> HasqlConnect -> HasqlEnv registry -> m (HasqlEnv registry)
+useDedicatedListenerWithConfig config = Backend.useDedicatedListener . withDedicatedListenConn config
 
 connectSettings :: HasqlConnect -> HasqlEnv registry -> HasqlEnv registry
 connectSettings = setPreparedStatements . connectPrepares

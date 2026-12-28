@@ -4,14 +4,16 @@
 
 module Test.Arbiter.Simple.Operations (spec) where
 
+import Arbiter.Core.Codec (Col (..), col, pval)
 import Arbiter.Core.DedupWindows (arbiterDedupWindowsTable)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Types
-import Arbiter.Core.MonadArbiter (executeStatement)
+import Arbiter.Core.MonadArbiter (executeQuery, executeStatement)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult, registrySchema)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
+import Arbiter.Core.Sql.Query qualified as Query
 import Arbiter.Test.Fixtures (TestPayload (..))
 import Arbiter.Test.Operations (operationsSpec)
 import Arbiter.Test.Setup (cleanupData, createSharedPool, execute_, setupOnce, withConn)
@@ -53,7 +55,7 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createSharedPool connStr)
   sharedEnv <- runIO (createSimpleEnvWithPool SimpleOpsTestRegistry sharedPool)
   around (\action -> withResource sharedPool (cleanupData testSchema testTable) >> action sharedEnv) $ do
-    operationsSpec @TestPayload TestMessage pure runSimpleDb
+    operationsSpec @TestPayload connStr TestMessage pure runSimpleDb
 
     it "refuses a key without reading the window table for IgnoreDuplicate and ReplaceDuplicate" $ \env -> do
       let keyed dedup label = setDedupKey (Just (dedup "plain-key")) (defaultJob (TestMessage label))
@@ -68,6 +70,11 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
         execute_ conn (rename (testSchema <> ".dedup_windows_aside") "arbiter_dedup_windows")
         pure (single <> batch)
       results `shouldBe` replicate 3 (Skipped (HeldByJob (primaryKey holder)))
+
+    describe "Parameters" $ do
+      it "keeps a literal question mark beside a parameter" $ \env -> do
+        let same = Query.rows (col "same" CBool) (Query.raw "SELECT '?' = " <> Query.param (pval CText "?") <> Query.raw " AS same")
+        runSimpleDb env (executeQuery same) `shouldReturn` [True]
 
     describe "Statement errors" $ do
       it "leaves the row and the SQL out of a failed statement's text" $ \env -> do

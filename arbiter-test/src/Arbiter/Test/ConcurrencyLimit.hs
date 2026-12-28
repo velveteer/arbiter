@@ -702,6 +702,17 @@ concurrencyLimitSpec runM = do
     reconcileIfStale env
     inFlight env (fullKey "stale" "a") `shouldReturn` Just 2
 
+  it "a stale rebuild still fires when a post-crash enqueue re-seeds a held key" $ \env -> do
+    seed env 2
+    enqueue env (replicate 2 (job "stale" "a"))
+    length <$> claimAs env `shouldReturn` 2
+    truncateCounts env
+    enqueue env (replicate 2 (job "stale" "a"))
+    inFlight env (fullKey "stale" "a") `shouldReturn` Just 0
+    reconcileIfStale env
+    inFlight env (fullKey "stale" "a") `shouldReturn` Just 2
+    length <$> claimAs env `shouldReturn` 0
+
   it "a stale rebuild is a no-op on a healthy count table (does not clobber drift it should not touch)" $ \env -> do
     seed env 5
     enqueue env (replicate 3 (job "healthy" "a"))

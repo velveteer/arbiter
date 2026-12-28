@@ -18,6 +18,7 @@ import Data.Aeson (Value)
 import Data.Either (partitionEithers)
 import Data.Foldable (traverse_)
 import Data.Int (Int64)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
 
@@ -132,13 +133,14 @@ storeAckedResult schemaName tableName =
     storeRoot (jobId, result) = void $ updateArchiveResult schemaName tableName jobId result
 
 -- | 'storeAckedResult' over a batch. One statement stores the child results and one the
--- archived roots.
+-- archived roots. A job named twice keeps its last result.
 storeAckedResults :: (MonadArbiter m) => SchemaName -> TableName -> [(JobRead payload, Maybe Value)] -> m ()
 storeAckedResults schemaName tableName pairs = do
   void $ insertResultsBatch schemaName tableName childRows
   void $ updateArchiveResultsBatch schemaName tableName rootRows
   where
-    (childRows, rootRows) = partitionEithers (mapMaybe resultRow pairs)
+    (childRows, rootRows) = partitionEithers (mapMaybe resultRow (Map.elems byId))
+    byId = Map.fromList [(primaryKey job, pair) | pair@(job, _) <- pairs]
 
 -- | Where a result goes: the results table for a child, the archive entry for an
 -- archived root, nowhere otherwise.

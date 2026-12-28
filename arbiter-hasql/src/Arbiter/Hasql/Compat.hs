@@ -7,7 +7,10 @@
 -- The hasql and pqi calls arbiter-hasql depends on.
 module Arbiter.Hasql.Compat
   ( runSQL
+  , commitSQL
+  , connectionIdle
   , connectionInTransaction
+  , connectionAborted
   , withHasqlListenConn
   , hasqlSettings
   , HasqlSettings
@@ -19,7 +22,7 @@ module Arbiter.Hasql.Compat
   ) where
 
 import Arbiter.Core.Exceptions (throwInternal)
-import Arbiter.Core.Listen (ListenConn (..), Notification (..))
+import Arbiter.Core.Listen (ListenConfig, ListenConn (..), Notification (..))
 import Arbiter.Core.Listen.Driver
   ( ConnStatus (..)
   , ConnectDriver (..)
@@ -29,6 +32,7 @@ import Arbiter.Core.Listen.Driver
   , interruptibleExec
   , withDriverListenConn
   )
+import Control.Exception (throwIO)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.Either (fromRight, isRight)
@@ -41,13 +45,32 @@ import Hasql.Session qualified as Session
 import Pqi qualified as PQ
 
 import Arbiter.Hasql.Connect (HasqlConnect (..), toHasqlConnect, withoutPreparedStatements)
-import Arbiter.Hasql.Error (orThrowHasql)
+import Arbiter.Hasql.Error (HasqlError (..), orThrowHasql)
 
 -- | Run a bare SQL command, such as @BEGIN@ or @COMMIT@.
 runSQL :: Hasql.Connection -> ByteString -> IO ()
 runSQL conn sql =
   Hasql.use conn (Session.script (lenientText sql))
     >>= orThrowHasql
+
+-- | Commit the transaction. An asynchronous exception interrupts the wait on either
+-- transport and closes the connection.
+commitSQL :: Hasql.Connection -> IO ()
+commitSQL conn =
+  Hasql.use conn (Session.onLibpqConnection (\libpq -> (,libpq) . Right <$> commitOn libpq))
+    >>= orThrowHasql
+    >>= either (throwIO . HasqlError Nothing) pure
+    >>= either throwIO pure
+  where
+    commitOn libpq = interruptibleExec pqiQueryDriver (maybe (pure (Left "returned no result")) judge) libpq "COMMIT"
+    judge result =
+      PQ.resultStatus result >>= \case
+        PQ.CommandOk -> pure (Right (Right ()))
+        _ -> Right . Left <$> serverError result
+    serverError result =
+      HasqlError
+        <$> (fmap lenientText <$> PQ.resultErrorField result PQ.DiagSqlstate)
+        <*> (maybe "commit failed" lenientText <$> PQ.resultErrorField result PQ.DiagMessagePrimary)
 
 -- | Decode UTF-8, replacing invalid bytes.
 lenientText :: ByteString -> Text
@@ -58,18 +81,30 @@ acquireConnect :: HasqlConnect -> IO (Either String Hasql.Connection)
 acquireConnect (HasqlConnect adapter connStr _) = first show <$> Hasql.acquire adapter (hasqlSettings connStr)
 
 -- | Run the listener loop on a driver connection of its own.
-withDedicatedListenConn :: HasqlConnect -> (ListenConn -> IO a) -> IO a
-withDedicatedListenConn (HasqlConnect adapter connStr _) = withDriverListenConn (pqiConnectDriver adapter) toListenConn connStr
+withDedicatedListenConn :: ListenConfig -> HasqlConnect -> (ListenConn -> IO a) -> IO a
+withDedicatedListenConn config (HasqlConnect adapter connStr _) = withDriverListenConn config (pqiConnectDriver adapter) toListenConn connStr
 
 -- | Whether the connection is in a transaction block, valid or aborted.
 connectionInTransaction :: Hasql.Connection -> IO Bool
-connectionInTransaction conn =
+connectionInTransaction = checkStatus txStatusNeedsRollback
+
+-- | Whether the connection is in an aborted transaction block.
+connectionAborted :: Hasql.Connection -> IO Bool
+connectionAborted = checkStatus (== PQ.TransInError)
+
+-- | Whether the connection is open and idle, outside a transaction block.
+connectionIdle :: Hasql.Connection -> IO Bool
+connectionIdle = checkStatus (== PQ.TransIdle)
+
+-- | Test the transaction status. False when the connection is lost.
+checkStatus :: (PQ.TransactionStatus -> Bool) -> Hasql.Connection -> IO Bool
+checkStatus test conn =
   fromRight False
     <$> Hasql.use
       conn
       ( Session.onLibpqConnection $ \libpq -> do
           status <- PQ.transactionStatus libpq
-          pure (Right (txStatusNeedsRollback status), libpq)
+          pure (Right (test status), libpq)
       )
 
 -- | Run the listener loop on the connection's driver handle. The loop runs outside the
@@ -86,10 +121,12 @@ toListenConn conn =
   ListenConn
     { listenNotifies = fmap (Notification <$> PQ.notifyRelname <*> PQ.notifyExtra) <$> PQ.notifies conn
     , listenSocket = PQ.socket conn
-    , listenConsumeInput = PQ.exec conn "" >>= fmap isRight . execOutcome PQ.EmptyQuery PQ.resultStatus
-    , listenExec = interruptibleExec pqiQueryDriver (execOutcome PQ.CommandOk PQ.resultStatus) conn
+    , listenConsumeInput = isRight <$> run PQ.EmptyQuery ""
+    , listenExec = run PQ.CommandOk
     , listenEscapeIdentifier = PQ.escapeIdentifier conn
     }
+  where
+    run expected = interruptibleExec pqiQueryDriver (execOutcome expected PQ.resultStatus) conn
 
 pqiQueryDriver :: QueryDriver PQ.Connection PQ.Result
 pqiQueryDriver =

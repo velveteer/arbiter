@@ -27,6 +27,7 @@ module Arbiter.Servant.Server
   ) where
 
 import Arbiter.Core.Admin qualified as Admin
+import Arbiter.Core.Codec (maxAge)
 import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (ConcurrencyPolicyUpdate))
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Health qualified as Health
@@ -217,6 +218,11 @@ conflict body = err409 {errBody = body}
 -- | 400 with this body.
 badRequest :: LBS.ByteString -> ServerError
 badRequest body = err400 {errBody = body}
+
+-- | 400 for an age in seconds past 'maxAge', in either direction.
+refuseLongAge :: (Real a) => LBS.ByteString -> a -> Handler ()
+refuseLongAge name seconds =
+  when (abs (toRational seconds) > toRational maxAge) $ throwError (badRequest (name <> " must be at most 100 years"))
 
 -- | Answer a handler that decided its own error.
 noContentOr :: Either ServerError () -> Handler NoContent
@@ -1068,6 +1074,7 @@ setDLQRetentionHandler
   -> Handler NoContent
 setDLQRetentionHandler config queue (DLQRetentionRequest retention) = do
   when (any (<= 0) retention) $ throwError (badRequest "dlqRetentionSeconds must be positive")
+  traverse_ (refuseLongAge "dlqRetentionSeconds") retention
   NoContent <$ runDb config (Ops.setQueueDLQRetention (serverSchema config) queue (realToFrac <$> retention))
 
 -- | Flip the @paused@ flag for a queue, creating its @arbiter_queues@ row when missing.
@@ -1228,6 +1235,7 @@ listWorkersHandler
   -> Handler WorkersResponse
 listWorkersHandler config mQueue mLiveSecs = do
   let schemaName = serverSchema config
+  traverse_ (refuseLongAge "live") mLiveSecs
   rows <- runDb config $ Ops.listWorkers schemaName mQueue (realToFrac <$> mLiveSecs)
   pure $ WorkersResponse {workers = rows}
 
@@ -1498,6 +1506,7 @@ pruneRateLimitBucketsHandler
 pruneRateLimitBucketsHandler config mIdle = do
   let idle = maybe (maintenanceBucketIdle (serverMaintenance config)) realToFrac mIdle
   when (idle < 0) $ throwError (badRequest "idle must be >= 0")
+  traverse_ (refuseLongAge "idle") mIdle
   invalidating (rateLimitPoliciesCache config) $
     PruneResponse <$> runDb config (Admin.pruneRateLimitBuckets idle)
 

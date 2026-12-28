@@ -14,7 +14,7 @@ module Arbiter.Worker.Batch
   , FailureKind (..)
   , FailureOutcome (..)
   , cancelsTree
-  , Mode (..)
+  , Mode
   , Callbacks (..)
 
     -- * Running a batch
@@ -24,7 +24,8 @@ module Arbiter.Worker.Batch
   ) where
 
 import Arbiter.Core.Exceptions
-  ( JobCancelBranchException (..)
+  ( CommitUnanswered (..)
+  , JobCancelBranchException (..)
   , JobCancelTreeException (..)
   , JobDeadLetterException (..)
   , JobDeadlineExceeded (..)
@@ -38,7 +39,6 @@ import Arbiter.Core.Exceptions
   , displayEx
   , namedJobIds
   )
-import Control.Applicative ((<|>))
 import Control.Concurrent.Class.MonadSTM
   ( MonadSTM
   , TVar
@@ -51,13 +51,15 @@ import Control.Concurrent.Class.MonadSTM
 import Control.Monad (unless, void, when)
 import Control.Monad.Class.MonadFork (MonadFork)
 import Control.Monad.Class.MonadThrow (Exception (..), MonadCatch (..), MonadMask (..), MonadThrow (..), SomeException)
-import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime, MonadTime (..), UTCTime)
+import Control.Monad.Class.MonadTime.SI (MonadMonotonicTime, MonadTime (..), Time, UTCTime)
+import Data.Bifunctor (first)
 import Data.Foldable (asum, toList, traverse_)
 import Data.Int (Int64)
+import Data.IntMap.Strict (IntMap)
+import Data.IntMap.Strict qualified as IntMap
 import Data.List (partition, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing)
 import Data.Ord (Down (..))
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -141,12 +143,9 @@ data Effects n ctx job kids stored = Effects
   -- ^ The pool log, with the jobs in context.
   }
 
--- | How the pool runs a batch's handler.
-data Mode n ctx job kids stored
-  = -- | One transaction that runs the handler, acks the job and stores its result.
-    SingleMode (job -> n ())
-  | -- | The handler settles each job through the callbacks, in its context at the call.
-    BatchedMode (NonEmpty job -> Callbacks n ctx job kids stored -> n ())
+-- | How the pool runs a batch's handler. It settles each job through the callbacks, in its
+-- context at the call.
+type Mode n ctx job kids stored = NonEmpty job -> Callbacks n ctx job kids stored -> n ()
 
 -- | The settle operations a batch handler drives its jobs through.
 data Callbacks n ctx job kids stored = Callbacks
@@ -154,8 +153,9 @@ data Callbacks n ctx job kids stored = Callbacks
   -- ^ Ack one job and store its result.
   , callbackAckAll :: ctx -> [(job, Maybe stored)] -> n ()
   -- ^ Ack in bulk, storing each result.
-  , callbackCommit :: ctx -> job -> n () -> n ()
-  -- ^ Run a transaction that acks one job, and settle the job when it commits.
+  , callbackCommit :: ctx -> job -> ((forall x. n x -> n x) -> n ()) -> n ()
+  -- ^ Run a transaction that acks one job, and settle the job when it commits. The
+  -- transaction runs masked, and unmasks its body with the function it receives.
   , callbackFail :: ctx -> Failure -> job -> n ()
   -- ^ Write one job's failure.
   , callbackFailAll :: ctx -> Failure -> [job] -> n ()
@@ -182,22 +182,24 @@ data Progress n = Progress
   -- ^ Jobs whose claim report fired.
   , progressReported :: !(Set Int64)
   -- ^ Jobs whose terminal report fired.
-  , progressDeferred :: !(Maybe (n ()))
-  -- ^ The hooks of a settle a signal can interrupt.
+  , progressDeferred :: !(IntMap (n ()))
+  -- ^ The hooks of each settle a signal can interrupt, later settles under higher keys.
   }
 
 -- | Finalization state shared by the handler and the force-cancel finalizer, with
--- the batch's job key and start time.
+-- the batch's job key, claim time and start time.
 data Handoff n job = Handoff
   { handoffKey :: job -> Int64
+  , handoffClaimedAt :: Time
   , handoffStart :: UTCTime
   , handoffVar :: TVar n (Progress n)
   }
 
--- | A handoff keyed the way the guard keys its jobs, starting now.
-newHandoff :: (MonadSTM n, MonadTime n) => HeartbeatGuard n job -> n (Handoff n job)
-{-# SPECIALIZE newHandoff :: HeartbeatGuard IO job -> IO (Handoff IO job) #-}
-newHandoff guard = Handoff (guardKey guard) <$> getCurrentTime <*> newTVarIO emptyProgress
+-- | A handoff keyed the way the guard keys its jobs, starting now. Takes the time read
+-- before the claim statement.
+newHandoff :: (MonadSTM n, MonadTime n) => HeartbeatGuard n job -> Time -> n (Handoff n job)
+{-# SPECIALIZE newHandoff :: HeartbeatGuard IO job -> Time -> IO (Handoff IO job) #-}
+newHandoff guard claimedAt = Handoff (guardKey guard) claimedAt <$> getCurrentTime <*> newTVarIO emptyProgress
 
 -- | Initial settlement state.
 emptyProgress :: Progress n
@@ -208,7 +210,7 @@ emptyProgress =
     , progressCancelled = mempty
     , progressClaimed = mempty
     , progressReported = mempty
-    , progressDeferred = Nothing
+    , progressDeferred = mempty
     }
 
 readProgress :: (MonadSTM n) => Handoff n job -> n (Progress n)
@@ -269,13 +271,25 @@ recordCancelled handoff ids =
     let cancelled = progressCancelled progress <> ids
      in (cancelled, progress {progressCancelled = cancelled})
 
--- | Drop the hooks the batch's next report would finish.
-clearDeferred :: (MonadSTM n) => Handoff n job -> n ()
-clearDeferred handoff = alterProgress handoff $ \progress -> progress {progressDeferred = Nothing}
+-- | Keep a settle's hooks for the batch's next report. Returns their key.
+defer :: n () -> Progress n -> (Int, Progress n)
+defer later progress = (key, progress {progressDeferred = IntMap.insert key later deferred})
+  where
+    deferred = progressDeferred progress
+    key = maybe 0 (succ . fst) (IntMap.lookupMax deferred)
 
--- | Run the hooks a signal interrupted.
+-- | Drop the hooks under a key.
+dropDeferred :: (MonadSTM n) => Handoff n job -> Int -> n ()
+dropDeferred handoff key =
+  alterProgress handoff $ \progress -> progress {progressDeferred = IntMap.delete key (progressDeferred progress)}
+
+-- | Run the hooks that a signal interrupted, the latest settle first. A nested settle then
+-- reports what it found before the outer one runs again.
 finishDeferred :: (MonadSTM n) => Handoff n job -> n ()
-finishDeferred handoff = readProgress handoff >>= traverse_ (*> clearDeferred handoff) . progressDeferred
+finishDeferred handoff =
+  readProgress handoff >>= traverse_ finish . IntMap.toDescList . progressDeferred
+  where
+    finish (key, later) = later *> dropDeferred handoff key
 
 -- ---------------------------------------------------------------------------
 -- Running a batch
@@ -314,7 +328,6 @@ runBatch
 runBatch effects guard mode handoff jobs = do
   let startTime = handoffStart handoff
       run = ambientRun effects handoff
-      (firstJob :| _) = jobs
       -- Rethrown as it came.
       onForceCancel exc@(JobForceCancelled cancelledIds goneIds) = do
         finalizeForceCancelled run jobs cancelledIds goneIds
@@ -326,12 +339,16 @@ runBatch effects guard mode handoff jobs = do
       trySync
         $ guardBatch
           guard
-          Batch {batchJobs = jobs, batchPending = pendingJobs handoff jobs, batchStart = startTime, batchInherit = inherit}
+          Batch
+            { batchJobs = jobs
+            , batchPending = pendingJobs handoff jobs
+            , batchClaimedAt = handoffClaimedAt handoff
+            , batchStart = startTime
+            , batchInherit = inherit
+            }
         $ do
           traverse_ (reportClaimed run) jobs
-          case mode of
-            SingleMode transaction -> settleTransaction run startTime firstJob (transaction firstJob)
-            BatchedMode handler -> handler jobs (callbacks run jobs startTime)
+          mode jobs (callbacks run jobs startTime)
     endTime <- getCurrentTime
     reportBatchOutcome run jobs startTime endTime result
 
@@ -356,8 +373,8 @@ logAt run = effectLog (runEffects run)
 -- | Commit a settle, record it, then run its hooks. The mask covers the commit,
 -- the record and the deferral, so a signal that interrupts the hooks leaves them
 -- to the batch's next report, under the ambient context. The commit may lift the
--- mask for its own run. A nested settle keeps the outermost deferral. Returns
--- what the commit did.
+-- mask for its own run. Settles can nest and run at the same time. Returns what the
+-- commit did.
 settleWith
   :: (MonadMask n, MonadSTM n)
   => Run n ctx job kids stored
@@ -366,18 +383,12 @@ settleWith
   -> (Run n ctx job kids stored -> a -> n ())
   -> n a
 settleWith run commit accounts hooks = do
-  (result, outermost) <- mask $ \restore -> do
+  (result, key) <- mask $ \restore -> do
     result <- commit restore
     let later = hooks (ambientRun (runEffects run) handoff) result
-        settled progress =
-          ( isNothing (progressDeferred progress)
-          , (recorded handoff (accounts result) progress)
-              { progressDeferred = progressDeferred progress <|> Just later
-              }
-          )
-    (,) result <$> onProgress handoff settled
+    (,) result <$> onProgress handoff (defer later . recorded handoff (accounts result))
   hooks run result
-  result <$ when outermost (clearDeferred handoff)
+  result <$ dropDeferred handoff key
   where
     handoff = runHandoff run
 
@@ -387,13 +398,13 @@ settle
   => Run n ctx job kids stored -> Settled job -> n a -> (Run n ctx job kids stored -> a -> n ()) -> n a
 settle run settled commit = settleWith run (\_ -> commit) (const settled)
 
--- | Settle a job by a transaction that runs the handler's code and acks the job. The
--- transaction stays interruptible.
+-- | Settle a job by a transaction that runs the handler's code and acks the job. Only the
+-- transaction's body is interruptible, so no signal lands between its commit and the record.
 settleTransaction
   :: (MonadMask n, MonadSTM n, MonadTime n)
-  => Run n ctx job kids stored -> UTCTime -> job -> n () -> n ()
+  => Run n ctx job kids stored -> UTCTime -> job -> ((forall x. n x -> n x) -> n ()) -> n ()
 settleTransaction run startTime job transaction =
-  settleWith run (\restore -> restore transaction) (const (finalized [job])) $ \at () ->
+  settleWith run transaction (const (finalized [job])) $ \at () ->
     reportSuccess at startTime job
 
 -- | Mark a job in one of the progress sets. Whether it was unmarked.
@@ -506,22 +517,24 @@ failJob
 failJob run jobs startTime failure@(msg, _) job = do
   endTime <- getCurrentTime
   pending <- pendingJobs (runHandoff run) jobs
-  let siblings = cancelledSiblings (runHandoff run) pending job
+  let siblings outcome = cancelledSiblings (runHandoff run) pending [(job, outcome)]
   void $
     settleWith run (\_ -> effect effectFail run failure job) (finalized . (job :) . siblings) $
       \at outcome -> do
         reportFailed at msg startTime endTime job outcome
-        traverse_ (\sibling -> reportOnce at sibling (report at (Cancelled sibling msg))) (siblings outcome)
+        reportCancelledSiblings at msg (siblings outcome)
         settleUnwritten at [(job, outcome)]
 
--- | The pending jobs a tree cancel deleted, other than the one it failed.
-cancelledSiblings :: Handoff n job -> [job] -> job -> Either Text FailureOutcome -> [job]
-cancelledSiblings handoff pending job = \case
-  Right (TreeCancelled deleted) ->
-    filter (\sibling -> hasIdIn handoff (Set.fromList deleted) sibling && key sibling /= key job) pending
-  _ -> []
+-- | The pending jobs that tree cancels deleted, other than the ones they failed.
+cancelledSiblings :: Handoff n job -> [job] -> [(job, Either Text FailureOutcome)] -> [job]
+cancelledSiblings handoff pending outcomes =
+  filter (hasIdIn handoff (deleted `Set.difference` failed)) pending
   where
-    key = handoffKey handoff
+    deleted = Set.fromList (concat [ids | (_, Right (TreeCancelled ids)) <- outcomes])
+    failed = Set.fromList (map (handoffKey handoff . fst) outcomes)
+
+reportCancelledSiblings :: (MonadMask n, MonadSTM n) => Run n ctx job kids stored -> Text -> [job] -> n ()
+reportCancelledSiblings run msg = traverse_ (\sibling -> reportOnce run sibling (report run (Cancelled sibling msg)))
 
 unownedReason :: Text
 unownedReason = "no longer claimed by this worker"
@@ -654,12 +667,12 @@ reportBatchOutcome run jobs startTime endTime outcome = do
           void (settleGoneJobs run reason jobsGone)
           when inBatch $ releaseOrWarn run interruptedSiblingWarning Nothing siblings
       | Just (JobScopedFailure inner scoped) <- fromException exc -> do
-          let (inBatch, theirs, siblings) = splitNamed scoped
+          let (inBatch, theirs, _) = splitNamed scoped
               failure = classifyException (toException inner)
           if inBatch
             then do
               failJobs failure theirs
-              releaseOrWarn run interruptedSiblingWarning Nothing siblings
+              pendingJobs handoff jobs >>= releaseOrWarn run interruptedSiblingWarning Nothing
             else failJobs failure unhandled
       | Just (JobReleaseException delay) <- fromException exc -> do
           -- Hand back the attempt the claim consumed for every job the handler
@@ -671,19 +684,26 @@ reportBatchOutcome run jobs startTime endTime outcome = do
           let failure@(reason, _) = classifyException exc
           when (null unhandled) $
             logAt run Warning (toList jobs) ("Handler stopped with its jobs already finalized: " <> reason)
-          failJobs failure unhandled
+          case fromException exc of
+            Just (CommitUnanswered msg) -> failJobsWith (const (msg <> ", so the job may have completed")) failure unhandled
+            Nothing -> failJobs failure unhandled
   where
     handoff = runHandoff run
-    failJobs failure@(reason, kind) targets = do
+    failJobs = failJobsWith id
+    -- @unwritten@ gives the reason for a job whose failure found no row.
+    failJobsWith unwritten failure@(reason, kind) targets = do
       -- A tree or branch cancel acts on the whole tree.
       unowned <- if cancelsTree kind then unownedJobs handoff jobs else pure []
+      pending <- pendingJobs handoff jobs
+      let siblings = cancelledSiblings handoff pending
       void
-        $ settle
+        $ settleWith
           run
-          (finalized targets)
-          (effect effectFailAll run failure targets unowned)
+          (\_ -> map (fmap (first unwritten)) <$> effect effectFailAll run failure targets unowned)
+          (finalized . (targets <>) . siblings)
         $ \committed outcomes -> do
           traverse_ (reportOne committed reason) outcomes
+          reportCancelledSiblings committed reason (siblings outcomes)
           settleUnwritten committed outcomes
     reportOne at reason (job, write) =
       warnOn at [job] "Reporting a job's failure failed" () (reportFailed at reason startTime endTime job write)

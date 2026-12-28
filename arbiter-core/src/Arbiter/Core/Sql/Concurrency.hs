@@ -7,6 +7,7 @@
 -- Concurrency SQL templates.
 module Arbiter.Core.Sql.Concurrency
   ( updateConcurrencyPolicyOverridesSQL
+  , seedConcurrencyCountsSQL
   , lockDeadConcurrencyKeysSQL
   , pruneLockedConcurrencyKeysSQL
   , tryLockDeadConcurrencyAdvisorySQL
@@ -32,6 +33,7 @@ import Arbiter.Core.Concurrency.Schema
   ( arbiterConcurrencyPoliciesTable
   , arbiterConcurrencyTable
   , concurrencyAdvisoryLockExpr
+  , countSeedInsert
   )
 import Arbiter.Core.Concurrency.Stats (ConcurrencyKeyView, ConcurrencyPolicyView)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
@@ -52,6 +54,18 @@ updateConcurrencyPolicyOverridesSQL schemaName mLimit prefix =
                                THEN #{limit :: Maybe CInt4}::int
                                ELSE override_limit END
         WHERE prefix_id = #{prefix :: CText}
+      |]
+
+-- | Create the missing count rows of the given @(key, prefix)@ pairs, in key order.
+seedConcurrencyCountsSQL :: SchemaName -> [(Text, Text)] -> Query ()
+seedConcurrencyCountsSQL schemaName pairs =
+  let (keys, prefixes) = unzip pairs
+      seed = countSeedInsert (arbiterConcurrencyTable schemaName) "seeds n"
+   in [sql|
+        WITH seeds (concurrency_key, concurrency_prefix) AS (
+          SELECT * FROM unnest(#{keys :: [CText]}::text[], #{prefixes :: [CText]}::text[])
+        )
+        ${seed}
       |]
 
 -- | Every concurrency_key held by a live job, unioned across the queue tables.
@@ -213,14 +227,19 @@ concurrencyHasAnyPolicySQL schemaName =
   let policies = arbiterConcurrencyPoliciesTable schemaName
    in [sql|SELECT EXISTS (SELECT 1 FROM ${policies}) AS @{present :: CBool}|]
 
--- | Whether a crash truncated the count table (a live keyed job has no count row).
+-- | Whether a crash truncated the count table: a live key has no count row, or its row
+-- counts fewer jobs than are claimed.
 concurrencyCountsStaleSQL :: SchemaName -> [TableName] -> Query Bool
 concurrencyCountsStaleSQL schemaName tableNames =
   let concTbl = arbiterConcurrencyTable schemaName
-      keyed = liveConcurrencyKeysUnion schemaName tableNames
+      keyed = unionAllOverQueueTables schemaName tableNames $ \_ table ->
+        [text|SELECT concurrency_key, claimed_by FROM ${table} WHERE concurrency_key IS NOT NULL|]
    in [sql|
         SELECT EXISTS (
-          SELECT 1 FROM ( ${keyed} ) live_key
-          WHERE NOT EXISTS (SELECT 1 FROM ${concTbl} counts WHERE counts.concurrency_key = live_key.concurrency_key)
+          SELECT 1 FROM (
+            SELECT concurrency_key, COUNT(claimed_by) AS claimed FROM ( ${keyed} ) job GROUP BY concurrency_key
+          ) live_key
+          LEFT JOIN ${concTbl} counts ON counts.concurrency_key = live_key.concurrency_key
+          WHERE counts.concurrency_key IS NULL OR counts.in_flight < live_key.claimed
         ) AS @{stale :: CBool}
       |]

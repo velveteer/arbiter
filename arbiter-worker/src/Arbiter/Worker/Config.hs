@@ -94,7 +94,7 @@ module Arbiter.Worker.Config
   ) where
 
 import Arbiter.Core.Job.Types (JobRead, JobWrite, ObservabilityHooks, andThen, defaultObservabilityHooks)
-import Arbiter.Core.MonadArbiter (JobHandler, MonadArbiter, ResultOf)
+import Arbiter.Core.MonadArbiter (MonadArbiter, ResultOf)
 import Arbiter.Core.Operations (singleJobBatchSize)
 import Control.Exception (Exception, SomeException)
 import Control.Monad (void, when)
@@ -200,7 +200,8 @@ data WorkerConfig m payload = WorkerConfig
   -- Must be less than 'visibilityTimeout'. Default: @30@.
   , maxJobDuration :: Maybe NominalDiffTime
   -- ^ Interrupt a batch whose claim hooks and handler run longer than this many seconds.
-  -- Its unfinalized jobs fail for retry. 'Nothing' sets no bound. Default: @Nothing@.
+  -- Its unfinalized jobs fail for retry. A commit in progress finishes first, within 30
+  -- seconds. 'Nothing' sets no bound. Default: @Nothing@.
   , workerHeartbeatInterval :: NominalDiffTime
   -- ^ Minimum gap in seconds between beats. A beat bumps the worker registry heartbeat,
   -- touches the optional liveness file, and reconciles pause state from the DB.
@@ -239,10 +240,7 @@ data WorkerConfig m payload = WorkerConfig
 
 -- | Job claim and handler mode. Set by the config constructors.
 data HandlerMode m payload
-  = -- | Automatic single-job mode: claim one job per group and run the handler
-    -- in a worker transaction, storing its result and acking atomically.
-    SingleJobMode (JobHandler m payload (ResultOf m payload))
-  | -- | One job per handler call, no worker transaction. The returned 'Outcome' settles
+  = -- | One job per handler call, no worker transaction. The returned 'Outcome' settles
     -- the job.
     OutcomeMode (OutcomeHandler m payload)
   | -- | Batched callback mode: claim batches of up to N jobs and hand each batch to
@@ -256,7 +254,6 @@ data HandlerMode m payload
 -- | The maximum jobs in a batch. A batch is one group, or ungrouped jobs.
 handlerBatchSize :: WorkerConfig m payload -> Int
 handlerBatchSize config = case handlerMode config of
-  SingleJobMode _ -> singleJobBatchSize
   OutcomeMode _ -> singleJobBatchSize
   BatchedJobsMode batchSize _ -> batchSize
 
@@ -324,17 +321,23 @@ nonNegative label value = value <$ require (value >= 0) (label <> " must not be 
 require :: Bool -> Text -> Validation ()
 require condition message = Validation (if condition then Right () else Left (message :| []))
 
--- | Create a t'WorkerConfig' running one job per group in a worker transaction
--- held for the duration of the handler.
+-- | A wrapper over 'workerConfig' that returns 'Commit' with the whole handler:
+--
+-- @
+-- transactionalWorkerConfig workers handler = workerConfig workers (pure . Commit . handler)
+-- @
+--
+-- The transaction stays open while the handler runs. Return to ack, throw to roll back and
+-- settle as in "Arbiter.Core.Exceptions". Run your own SQL through the backend's @withConn@.
 transactionalWorkerConfig
   :: (MonadArbiter n, MonadIO m)
   => Int
   -- ^ Worker count
-  -> JobHandler n payload (ResultOf n payload)
+  -> (JobRead payload -> n (ResultOf n payload))
   -- ^ Handler returning the result type @payload@'s registry entry declares
   -> m (WorkerConfig n payload)
 transactionalWorkerConfig workerCnt handler =
-  mkDefaultConfig workerCnt (SingleJobMode handler)
+  workerConfig workerCnt (pure . Commit . handler)
 
 -- | Create a t'WorkerConfig' for batched job processing, no worker transaction.
 -- The handler receives the batch and a 'BatchCallbacks' record to finalize each

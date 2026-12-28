@@ -9,6 +9,7 @@ module Arbiter.Core.Sql.RateLimit
   ( defaultThrottleWaitSeconds
   , addRateLimitTokensSQL
   , seedRateLimitBucketSQL
+  , seedRateLimitBucketsSQL
   , pruneRateLimitBucketsSQL
   , resetRateLimitBucketsSQL
   , wakeThrottledJobsSQL
@@ -33,7 +34,7 @@ import Arbiter.Core.Admission (effectivePolicyCol)
 import Arbiter.Core.Codec (rateLimitBucketCodec, rateLimitPolicyViewCodec)
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueTable)
-import Arbiter.Core.RateLimit.Schema (arbiterRateLimitPoliciesTable, arbiterRateLimitsTable)
+import Arbiter.Core.RateLimit.Schema (arbiterRateLimitPoliciesTable, arbiterRateLimitsTable, bucketSeedInsert)
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyView)
 import Arbiter.Core.Sql.Jobs (throttledPredicateSQL, unionAllOverQueueTables)
 import Arbiter.Core.Sql.QQ (sql)
@@ -44,24 +45,18 @@ import Arbiter.Core.SqlLiterals (textLiteral)
 defaultThrottleWaitSeconds :: Double
 defaultThrottleWaitSeconds = 0.5
 
--- | Add @amount@ to a key's bucket, clamped to @[0, max]@. A no-op without a bucket or a
--- policy.
+-- | Add @amount@ to a key's refilled bucket, clamped to @[0, max]@. A no-op without a bucket
+-- or a policy.
 addRateLimitTokensSQL :: SchemaName -> Text -> Text -> Double -> Query ()
 addRateLimitTokensSQL schemaName prefix key amount =
   let buckets = arbiterRateLimitsTable schemaName
       policies = arbiterRateLimitPoliciesTable schemaName
       refillTime = refillTimeExpr "bucket"
-      refilled =
-        refilledExpr
-          (effectivePolicyCol "policy" "max_tokens")
-          "bucket.tokens + input.amount"
-          "bucket.last_refill"
-          (effectivePolicyCol "policy" "refill_amount")
-          (effectivePolicyCol "policy" "interval")
+      effMax = effectivePolicyCol "policy" "max_tokens"
    in [sql|
         WITH input AS (SELECT #{amount :: CFloat8}::float8 AS amount)
         UPDATE ${buckets} bucket
-        SET tokens = GREATEST(0, ${refilled}), last_refill = ${refillTime}
+        SET tokens = GREATEST(0, LEAST(${effMax}, ${refilledBucketTokens} + input.amount)), last_refill = ${refillTime}
         FROM ${policies} policy, input
         WHERE policy.prefix_id = #{prefix :: CText} AND bucket.rate_limit_key = #{key :: CText}
       |]
@@ -78,6 +73,19 @@ seedRateLimitBucketSQL schemaName prefix key =
         FROM ${policies} policy
         WHERE policy.prefix_id = #{prefix :: CText}
         ON CONFLICT (rate_limit_key) DO NOTHING
+      |]
+
+-- | Create a full bucket for each missing key of the given @(key, prefix)@ pairs, in key
+-- order. A prefix without a policy gets none.
+seedRateLimitBucketsSQL :: SchemaName -> [(Text, Text)] -> Query ()
+seedRateLimitBucketsSQL schemaName pairs =
+  let (keys, prefixes) = unzip pairs
+      seed = bucketSeedInsert (arbiterRateLimitsTable schemaName) (arbiterRateLimitPoliciesTable schemaName) "seeds n" "TRUE"
+   in [sql|
+        WITH seeds (rate_limit_key, rate_limit_prefix) AS (
+          SELECT * FROM unnest(#{keys :: [CText]}::text[], #{prefixes :: [CText]}::text[])
+        )
+        ${seed}
       |]
 
 -- | Delete idle buckets that have refilled to max.
@@ -125,20 +133,28 @@ wakeThrottledJobsForKeySQL schemaName tableNames prefix key =
 wakeThrottledAcrossSQL :: [Query ()] -> Query Int64
 wakeThrottledAcrossSQL bodies =
   let named = [("wake_" <> showText index, body) | (index, body) <- zip [0 :: Int ..] bodies]
-      wakeCtes = sepBy ", " [[sql|${cteName} AS (${body} RETURNING 1)|] | (cteName, body) <- named]
+      wakeCtes = sepBy ", " [[sql|${cteName} AS (${body})|] | (cteName, body) <- named]
       total = T.intercalate " + " [[text|(SELECT COUNT(*) FROM ${cteName})|] | (cteName, _) <- named]
    in [sql|WITH ${wakeCtes} SELECT (${total})::int8 AS @{count :: CInt8}|]
 
--- | Shared wake UPDATE for a prefix, optionally narrowed by @keyFrag@ (e.g. one key).
+-- | Shared wake UPDATE for a prefix, optionally narrowed by @keyFrag@ (e.g. one key). Locks
+-- its rows in descending id order.
 wakeThrottledBody :: SchemaName -> TableName -> Text -> Query () -> Query ()
 wakeThrottledBody schemaName tableName prefix keyFrag =
   let tbl = jobQueueTable schemaName tableName
    in [sql|
+        WITH locked AS (
+          SELECT id FROM ${tbl}
+          WHERE rate_limit_prefix = #{prefix :: CText}
+            ${keyFrag}
+            AND ${throttledPredicateSQL} AND NOT suspended
+          ORDER BY id DESC
+          FOR UPDATE
+        )
         UPDATE ${tbl}
         SET not_visible_until = NOW(), throttled_until = NULL, updated_at = NOW()
-        WHERE rate_limit_prefix = #{prefix :: CText}
-          ${keyFrag}
-          AND ${throttledPredicateSQL} AND NOT suspended
+        WHERE id IN (SELECT id FROM locked)
+        RETURNING 1
       |]
 
 -- | The refill time to store with a bucket's new token count, for the bucket at an alias.

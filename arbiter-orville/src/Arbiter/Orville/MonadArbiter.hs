@@ -11,28 +11,24 @@
 --
 -- instance Arb.MonadArbiter MyApp where
 --   type RegistryOf MyApp = MyRegistry
---   type Handler MyApp job result = job -> MyApp result
 --   executeQuery             = ArbO.orvilleExecuteQuery
 --   executeStatement         = ArbO.orvilleExecuteStatement
 --   withDbTransaction        = ArbO.orvilleWithDbTransaction
---   runHandlerWithConnection = ArbO.orvilleRunHandlerWithConnection
+--   withHeldConnection       = ArbO.orvilleWithHeldConnection
 --   getListener              = asks appListener
 -- @
 --
 -- The primitives also need a @MonadOrville MyApp@ instance.
---
--- Write a handler's own signature as @JobHandler MyApp MyPayload MyResult@, which is
--- 'Arbiter.Core.MonadArbiter.Handler' at that queue's job and declared result types.
 module Arbiter.Orville.MonadArbiter
   ( -- * MonadArbiter implementation
     orvilleExecuteQuery
   , orvilleExecuteStatement
   , orvilleWithDbTransaction
-  , orvilleRunHandlerWithConnection
+  , orvilleWithHeldConnection
   ) where
 
 import Arbiter.Core.Enum (showText)
-import Arbiter.Core.Exceptions (orThrowInternal)
+import Arbiter.Core.Exceptions (orThrowInternal, refuseAborted)
 import Arbiter.Core.MonadArbiter
   ( Col (..)
   , NullCol (..)
@@ -106,15 +102,20 @@ withoutStatement err =
     firstLine = BS8.takeWhile (/= '\n')
 
 -- | Transaction bracket at @READ COMMITTED@, whatever the session's default or the Orville
--- state. Nests via savepoints.
+-- state. Nests via savepoints. Fails when the action caught the error of a statement that
+-- aborted the transaction.
 orvilleWithDbTransaction :: (O.MonadOrville m) => m a -> m a
-orvilleWithDbTransaction = O.localOrvilleState (O.setBeginTransactionExpr beginReadCommitted) . O.withTransaction
+orvilleWithDbTransaction action =
+  O.localOrvilleState (O.setBeginTransactionExpr beginReadCommitted) . O.withTransaction $ do
+    result <- action
+    O.withConnection (liftIO . Conn.transactionStatus) >>= liftIO . refuseAborted . (== Just LibPQ.TransInError)
+    pure result
   where
     beginReadCommitted = Expr.beginTransaction (Just (Expr.isolationLevel Expr.readCommitted))
 
--- | Run a handler. Orville manages its own connection.
-orvilleRunHandlerWithConnection :: (job -> m result) -> job -> m result
-orvilleRunHandlerWithConnection = id
+-- | Run an action on one connection, with no transaction of its own.
+orvilleWithHeldConnection :: (O.MonadOrville m) => m a -> m a
+orvilleWithHeldConnection = O.withConnection_
 
 someParamToSqlValue :: SomeParam -> Either Text SqlValue
 someParamToSqlValue (SomeParam (PScalar col) value) =

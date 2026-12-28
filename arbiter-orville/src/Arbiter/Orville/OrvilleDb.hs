@@ -47,6 +47,7 @@ import Arbiter.Orville.MonadArbiter
   ( orvilleExecuteQuery
   , orvilleExecuteStatement
   , orvilleWithDbTransaction
+  , orvilleWithHeldConnection
   )
 
 -- | An optional LISTEN\/NOTIFY listener.
@@ -63,7 +64,7 @@ toOrvilleEnv _registry = OrvilleEnv {listener = Nothing}
 withListener :: Listener -> OrvilleEnv registry -> OrvilleEnv registry
 withListener newListener env = env {listener = Just newListener}
 
--- | The Orville database monad. Handlers run in the base monad.
+-- | The Orville database monad. Handlers run in it, and @lift@ runs a base monad action.
 newtype OrvilleDb (registry :: JobPayloadRegistry) m a = OrvilleDb
   { unOrvilleDb :: ReaderT (OrvilleEnv registry) m a
   }
@@ -88,11 +89,10 @@ instance (O.MonadOrville m) => O.MonadOrville (OrvilleDb registry m)
 
 instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m, O.MonadOrville m) => MonadArbiter (OrvilleDb registry m) where
   type RegistryOf (OrvilleDb registry m) = registry
-  type Handler (OrvilleDb registry m) job result = job -> m result
   executeQuery = orvilleExecuteQuery
   executeStatement = orvilleExecuteStatement
   withDbTransaction = orvilleWithDbTransaction
-  runHandlerWithConnection handler = lift . handler
+  withHeldConnection = orvilleWithHeldConnection
   getListener = OrvilleDb $ asks listener
 
 -- | Run an 'OrvilleDb' action in the base monad.

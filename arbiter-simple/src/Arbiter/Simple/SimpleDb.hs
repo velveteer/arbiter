@@ -32,6 +32,7 @@ module Arbiter.Simple.SimpleDb
   , withSimpleDb
   , disableListener
   , useDedicatedListener
+  , useDedicatedListenerWithConfig
   ) where
 
 import Arbiter.Core.Backend
@@ -48,6 +49,7 @@ import Arbiter.Core.Backend
   , withConn
   )
 import Arbiter.Core.Backend qualified as Backend
+import Arbiter.Core.Listen (ListenConfig, defaultListenConfig)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.PoolConfig (PoolConfig)
 import Arbiter.Core.PoolConfig qualified as PC
@@ -59,6 +61,7 @@ import Control.Monad.Reader (MonadReader, asks)
 import Control.Monad.Trans.Class (MonadTrans (..))
 import Data.ByteString (ByteString)
 import Data.Pool (Pool)
+import Database.PostgreSQL.LibPQ qualified as PQ
 import Database.PostgreSQL.Simple (Connection, close, connectPostgreSQL)
 import Database.PostgreSQL.Simple.Internal (withConnection)
 import GHC.TypeLits (KnownSymbol)
@@ -67,15 +70,20 @@ import UnliftIO (MonadUnliftIO)
 import Arbiter.Simple.MonadArbiter
   ( simpleExecuteQuery
   , simpleExecuteStatement
-  , simpleRunHandlerWithConnection
   , simpleWithDbTransaction
+  , simpleWithHeldConnection
   )
 
 -- | The 'Env' for 'SimpleDb'.
 type SimpleEnv = Env Connection ()
 
 simpleDriver :: Driver Connection ()
-simpleDriver = Driver {withListenConn = \conn action -> withConnection conn (action . libPQListenConn), initialConfig = ()}
+simpleDriver =
+  Driver
+    { withListenConn = \conn action -> withConnection conn (action . libPQListenConn)
+    , isIdle = \conn -> (== PQ.TransIdle) <$> withConnection conn PQ.transactionStatus
+    , initialConfig = ()
+    }
 
 -- | The postgresql-simple database monad.
 newtype SimpleDb (registry :: JobPayloadRegistry) m a = SimpleDb
@@ -100,11 +108,10 @@ instance MonadTrans (SimpleDb registry) where
 
 instance (KnownSymbol (RegistrySchema registry), MonadUnliftIO m) => MonadArbiter (SimpleDb registry m) where
   type RegistryOf (SimpleDb registry m) = registry
-  type Handler (SimpleDb registry m) job result = Connection -> job -> SimpleDb registry m result
   executeQuery = simpleExecuteQuery
   executeStatement = simpleExecuteStatement
   withDbTransaction = simpleWithDbTransaction
-  runHandlerWithConnection = simpleRunHandlerWithConnection
+  withHeldConnection = simpleWithHeldConnection
   getListener = asks listener
 
 -- | Close the idle connections in the env's pool. Connections in use stay open and go
@@ -213,4 +220,9 @@ createSimpleEnvWithPool _registry = createEnvWithPool simpleDriver
 
 -- | Give the env a dedicated LISTEN connection that takes no pool slot.
 useDedicatedListener :: (MonadIO m) => ByteString -> SimpleEnv registry -> m (SimpleEnv registry)
-useDedicatedListener connStr = Backend.useDedicatedListener (withLibPQListenConn connStr)
+useDedicatedListener = useDedicatedListenerWithConfig defaultListenConfig
+
+-- | 'useDedicatedListener' with custom connect settings.
+useDedicatedListenerWithConfig
+  :: (MonadIO m) => ListenConfig -> ByteString -> SimpleEnv registry -> m (SimpleEnv registry)
+useDedicatedListenerWithConfig config connStr = Backend.useDedicatedListener (withLibPQListenConn config connStr)

@@ -6,7 +6,6 @@
 -- | The database primitives every backend implements.
 module Arbiter.Core.MonadArbiter
   ( MonadArbiter (..)
-  , JobHandler
   , HasRegistry
   , getSchema
   , ResultOf
@@ -32,6 +31,7 @@ module Arbiter.Core.MonadArbiter
   , countOr0Prepared
   , queryMaybe
   , queryAny
+  , refuseNul
   ) where
 
 import Data.Int (Int64)
@@ -40,9 +40,17 @@ import Data.Maybe (listToMaybe)
 import GHC.TypeLits (ErrorMessage (..), KnownSymbol, TypeError)
 import UnliftIO (MonadUnliftIO)
 
-import Arbiter.Core.Codec (Col (..), NullCol (..), ParamType (..), Params, RowCodec, SomeParam (..), runCodec)
+import Arbiter.Core.Codec
+  ( Col (..)
+  , NullCol (..)
+  , ParamType (..)
+  , Params
+  , RowCodec
+  , SomeParam (..)
+  , refuseNul
+  , runCodec
+  )
 import Arbiter.Core.Job.Schema (SchemaName)
-import Arbiter.Core.Job.Types (JobRead)
 import Arbiter.Core.Job.Types.Internal (Stored (..), storedBytes)
 import Arbiter.Core.Listen (Listener)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry, RegistrySchema, ResultFor, registrySchema)
@@ -68,10 +76,6 @@ class (KnownSymbol (RegistrySchema (RegistryOf m)), MonadUnliftIO m) => MonadArb
             ':<>: 'Text " = YourRegistry"
         )
 
-  -- | Backend-specific handler shape (for example @Connection -> job -> m result@).
-  -- 'JobHandler' instantiates it at one queue's job and result types.
-  type Handler m job result :: Type
-
   -- | Run a query and decode the result rows. The text, its parameters, and the
   -- decoder travel together in the 'Query'.
   executeQuery :: Query a -> m [a]
@@ -85,16 +89,16 @@ class (KnownSymbol (RegistrySchema (RegistryOf m)), MonadUnliftIO m) => MonadArb
   -- decoder is ignored.
   executeStatement :: Query a -> m Int64
 
-  -- | Run an action in a transaction. Nesting creates savepoints. The transaction must be
+  -- | Run an action in a transaction. Nesting creates savepoints. It fails when the action
+  -- caught the error of a statement that aborted the transaction. The transaction must be
   -- @READ COMMITTED@, whatever the session's default. At a stricter level, two acks that run
   -- together can both miss the other and leave their parent job suspended.
   withDbTransaction :: m a -> m a
 
-  -- | Run a job handler in the backend's handler shape.
-  runHandlerWithConnection
-    :: JobHandler m payload (ResultOf m payload)
-    -> JobRead payload
-    -> m (ResultOf m payload)
+  -- | Run an action on one connection, with no transaction of its own. Every statement in
+  -- the action uses that connection. Inside a transaction, it is the transaction's
+  -- connection.
+  withHeldConnection :: m a -> m a
 
   -- | The env's shared LISTEN\/NOTIFY listener, or 'Nothing' for poll-only.
   getListener :: m (Maybe Listener)
@@ -102,9 +106,6 @@ class (KnownSymbol (RegistrySchema (RegistryOf m)), MonadUnliftIO m) => MonadArb
 -- | The schema name for this monad's arbiter tables.
 getSchema :: forall m. (MonadArbiter m) => m SchemaName
 getSchema = pure (registrySchema (RegistryOf m))
-
--- | A handler for @payload@'s queue. @result@ is what its registry entry declares.
-type JobHandler m (payload :: Type) result = Handler m (JobRead payload) result
 
 -- | 'MonadArbiter' with the registry named, for signatures that mention it.
 type HasRegistry m (registry :: JobPayloadRegistry) =

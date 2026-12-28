@@ -39,6 +39,8 @@ Admin.setQueueDLQRetention OrderPayload (Just (30 * 86400))
 Admin.setQueueDLQRetention OrderPayload Nothing  -- keep entries forever
 ```
 
+A purge keeps a child whose parent is still in the queue, because the parent reads its error.
+
 ## Retrying With a New Payload
 
 ```haskell

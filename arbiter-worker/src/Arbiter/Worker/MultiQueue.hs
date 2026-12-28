@@ -86,7 +86,8 @@ type PoolPayload m payload = (EncodeJobResult (ResultOf m payload), QueueOperati
 --
 -- Tuples run to seven and nest for more. A record field holds a config, a tuple or
 -- another record. A second pool for a queue is a type error that names the queue.
--- A run has one reaper for all its pools. Set it with 'withMaintenance'.
+-- A run has one reaper for all its pools. Set it with 'withMaintenance', on the whole
+-- value or on any part of it. A later part applies after an earlier one.
 class WorkerPools m pools | pools -> m where
   -- | Change every pool's config, such as one setting for all of them.
   mapWorkerPools
@@ -105,9 +106,11 @@ class WorkerPools m pools | pools -> m where
   default poolList :: (GWorkerPools m (Rep pools), Generic pools) => pools -> [NamedWorkerPool m]
   poolList = gPoolList . from
 
-  -- | The changes 'withMaintenance' made to the run's reaper settings.
+  -- | The changes 'withMaintenance' made to the run's reaper settings, in pool order.
   adjustMaintenance :: pools -> MaintenanceConfig m -> MaintenanceConfig m
-  adjustMaintenance _ = id
+  default adjustMaintenance
+    :: (GWorkerPools m (Rep pools), Generic pools) => pools -> MaintenanceConfig m -> MaintenanceConfig m
+  adjustMaintenance = gAdjustMaintenance . from
 
 -- | 'WorkerPools' over a record's generic representation.
 class GWorkerPools m rep | rep -> m where
@@ -116,22 +119,27 @@ class GWorkerPools m rep | rep -> m where
     -> rep x
     -> rep x
   gPoolList :: rep x -> [NamedWorkerPool m]
+  gAdjustMaintenance :: rep x -> MaintenanceConfig m -> MaintenanceConfig m
 
 instance (Distinct m (GPoolPayloads fields), GWorkerPools m fields) => GWorkerPools m (M1 D meta fields) where
   gMapWorkerPools change (M1 fields) = M1 (gMapWorkerPools change fields)
   gPoolList (M1 fields) = gPoolList fields
+  gAdjustMaintenance (M1 fields) = gAdjustMaintenance fields
 
 instance (GWorkerPools m fields) => GWorkerPools m (M1 C meta fields) where
   gMapWorkerPools change (M1 fields) = M1 (gMapWorkerPools change fields)
   gPoolList (M1 fields) = gPoolList fields
+  gAdjustMaintenance (M1 fields) = gAdjustMaintenance fields
 
 instance (GWorkerPools m left, GWorkerPools m right) => GWorkerPools m (left :*: right) where
   gMapWorkerPools change (left :*: right) = gMapWorkerPools change left :*: gMapWorkerPools change right
   gPoolList (left :*: right) = gPoolList left <> gPoolList right
+  gAdjustMaintenance (left :*: right) = gAdjustMaintenance right . gAdjustMaintenance left
 
 instance (WorkerPools m pools) => GWorkerPools m (M1 S meta (K1 R pools)) where
   gMapWorkerPools change (M1 (K1 pools)) = M1 (K1 (mapWorkerPools change pools))
   gPoolList (M1 (K1 pools)) = poolList pools
+  gAdjustMaintenance (M1 (K1 pools)) = adjustMaintenance pools
 
 -- | The payload types of a pool value's type, in pool order.
 type family PoolPayloads (pools :: Type) :: [Type] where
@@ -156,18 +164,22 @@ type family GPoolPayloads (rep :: Type -> Type) :: [Type] where
 instance (GWorkerPools m (Rep pools), Generic pools) => WorkerPools m (Generically pools) where
   mapWorkerPools change (Generically pools) = Generically (to (gMapWorkerPools change (from pools)))
   poolList (Generically pools) = gPoolList (from pools)
+  adjustMaintenance (Generically pools) = gAdjustMaintenance (from pools)
 
 instance (PoolPayload m payload) => WorkerPools m (WorkerConfig m payload) where
   mapWorkerPools change = change
   poolList cfg = [NamedWorkerPool (Arb.queueTable payload m) cfg]
+  adjustMaintenance _ = id
 
 instance (Distinct m (PoolPayloads (a, b)), WorkerPools m a, WorkerPools m b) => WorkerPools m (a, b) where
   mapWorkerPools change (a, b) = (mapWorkerPools change a, mapWorkerPools change b)
   poolList (a, b) = poolList a <> poolList b
+  adjustMaintenance (a, b) = adjustMaintenance b . adjustMaintenance a
 
 instance (Distinct m (PoolPayloads (a, b, c)), WorkerPools m a, WorkerPools m b, WorkerPools m c) => WorkerPools m (a, b, c) where
   mapWorkerPools change (a, b, c) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c)
   poolList (a, b, c) = poolList a <> poolList b <> poolList c
+  adjustMaintenance (a, b, c) = adjustMaintenance c . adjustMaintenance b . adjustMaintenance a
 
 instance
   (Distinct m (PoolPayloads (a, b, c, d)), WorkerPools m a, WorkerPools m b, WorkerPools m c, WorkerPools m d)
@@ -175,6 +187,7 @@ instance
   where
   mapWorkerPools change (a, b, c, d) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c, mapWorkerPools change d)
   poolList (a, b, c, d) = poolList a <> poolList b <> poolList c <> poolList d
+  adjustMaintenance (a, b, c, d) = adjustMaintenance d . adjustMaintenance c . adjustMaintenance b . adjustMaintenance a
 
 instance
   ( Distinct m (PoolPayloads (a, b, c, d, e))
@@ -194,6 +207,7 @@ instance
     , mapWorkerPools change e
     )
   poolList (a, b, c, d, e) = poolList a <> poolList b <> poolList c <> poolList d <> poolList e
+  adjustMaintenance (a, b, c, d, e) = adjustMaintenance e . adjustMaintenance d . adjustMaintenance c . adjustMaintenance b . adjustMaintenance a
 
 instance
   ( Distinct m (PoolPayloads (a, b, c, d, e, f))
@@ -215,6 +229,13 @@ instance
     , mapWorkerPools change f
     )
   poolList (a, b, c, d, e, f) = poolList a <> poolList b <> poolList c <> poolList d <> poolList e <> poolList f
+  adjustMaintenance (a, b, c, d, e, f) =
+    adjustMaintenance f
+      . adjustMaintenance e
+      . adjustMaintenance d
+      . adjustMaintenance c
+      . adjustMaintenance b
+      . adjustMaintenance a
 
 instance
   ( Distinct m (PoolPayloads (a, b, c, d, e, f, g))
@@ -238,6 +259,14 @@ instance
     , mapWorkerPools change g
     )
   poolList (a, b, c, d, e, f, g) = poolList a <> poolList b <> poolList c <> poolList d <> poolList e <> poolList f <> poolList g
+  adjustMaintenance (a, b, c, d, e, f, g) =
+    adjustMaintenance g
+      . adjustMaintenance f
+      . adjustMaintenance e
+      . adjustMaintenance d
+      . adjustMaintenance c
+      . adjustMaintenance b
+      . adjustMaintenance a
 
 -- | Pools with changes to their run's reaper settings. Built by 'withMaintenance'.
 data WithMaintenance m pools = WithMaintenance (MaintenanceConfig m -> MaintenanceConfig m) pools
@@ -248,7 +277,7 @@ instance (WorkerPools m pools) => WorkerPools m (WithMaintenance m pools) where
   adjustMaintenance (WithMaintenance adjust pools) = adjust . adjustMaintenance pools
 
 -- | Change the reaper settings of a run. A run has one reaper, whatever its number
--- of pools. Wrap the value you run:
+-- of pools, so a change on one part applies to all of them. Wrap the value you run:
 --
 -- @
 -- Worker.runWorkerPools (Worker.withMaintenance (\\cfg -> cfg {Worker.maintenanceTimeout = 60}) workers)

@@ -24,6 +24,9 @@ module Arbiter.Core.RateLimit.Schema
   , rateLimitBucketTriggerFunctionsVersion
   , createRateLimitBucketTriggersSQL
   , bucketTriggerBase
+
+    -- * SQL fragments
+  , bucketSeedInsert
   ) where
 
 import Data.Text (Text)
@@ -154,8 +157,8 @@ createRateLimitBucketTriggerFunctionsSQL schemaName tableName =
 rateLimitBucketTriggerFunctionsVersion :: Int
 rateLimitBucketTriggerFunctionsVersion = 4
 
--- | The seed INSERT of the trigger functions, parameterized over the source rows (aliased @n@)
--- and key filter.
+-- | Insert a full bucket for each missing key of the source rows (aliased @n@) that pass the
+-- filter and whose prefix has a policy, in key order.
 bucketSeedInsert :: Text -> Text -> Text -> Text -> Text
 bucketSeedInsert buckets policies source match =
   let effMax = effectivePolicyCol "p" "max_tokens"

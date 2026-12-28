@@ -34,7 +34,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.Function ((&))
 import Data.Int (Int64)
 import Data.List (isInfixOf, sort)
@@ -59,6 +59,7 @@ import Arbiter.Migrations
   , MigrationFailed (..)
   , MigrationResult (..)
   , MigrationScript (scriptName, scriptSql)
+  , RegistrySeeds (..)
   , allTableAdmission
   , conflictingPolicyPrefixes
   , defaultMigrationConfig
@@ -119,6 +120,9 @@ registryNameTests =
   , testCase "rejects a queue name owned by a schema-wide table" $
       validateRegistryNames "arbiter" ["arbiter_gates"]
         @?= Left "Arbiter queue name generates a reserved arbiter table: arbiter_gates"
+  , testCase "rejects a queue named after the migration history table" $
+      validateRegistryNames "arbiter" ["schema_migrations"]
+        @?= Left "Arbiter queue name generates a reserved arbiter table: schema_migrations"
   , testCase "rejects a queue named after the cron table" $
       validateRegistryNames "arbiter" ["cron_schedules"]
         @?= Left "Arbiter queue name generates a reserved arbiter table: cron_schedules"
@@ -449,6 +453,19 @@ migrationReconciliationTests connStr =
     , testCase "rejects repeated cron schedule names" $ do
         result <- runMigrationsForRegistry (DuplicateCronMigrationRegistry ReconciliationSchema) connStr triggerOn
         result @?= MigrationError "Arbiter cron schedule names repeat: nightly"
+    , testCase "rejects a rate-limit policy with no usable bucket" $ do
+        let seeded policy =
+              runMigrationsTrackedForTables
+                connStr
+                reconciliationSchema
+                [("migration_reconciliation_q", allTableAdmission)]
+                triggerOn
+                noRegistrySeeds {seedRateLimitPolicies = [policy]}
+            refused = MigrationError "Arbiter rate-limit policy bad needs a finite non-negative size and refill, and a positive interval"
+            unusable = 0 / 0
+        withFreshSchema connStr reconciliationSchema $ \_ ->
+          for_ [(unusable, 1, 1), (1, unusable, 1), (1 / 0, 1, 1), (-1, 1, 1), (1, 1, 0)] $ \(size, refill, interval) ->
+            seeded (RateLimitPolicy "bad" size refill interval) >>= (@?= refused)
     , testCase "repairs an event trigger with stale arguments" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOn

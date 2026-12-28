@@ -14,6 +14,7 @@ module Arbiter.Core.Sql.DLQ
   , dlqRetryParentSQL
   , lockDLQRetryParentSQL
   , lockDLQRetryGroupsSQL
+  , lockDLQRetryTreeSQL
   , dlqJobExistsSQL
   , moveToDLQBatchSQL
   , deleteDLQJobsBatchSQL
@@ -31,7 +32,7 @@ import Data.Text (Text)
 import Data.Time (UTCTime)
 import NeatInterpolation (text)
 
-import Arbiter.Core.Codec (codecColumns, dlqRowCodec, jobRowCodec, joinColumns)
+import Arbiter.Core.Codec (codecColumns, dlqRowCodec, jobRowCodec, joinColumns, storableText)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueDLQTable, jobQueueGroupsTable, jobQueueTable)
 import Arbiter.Core.Job.Types (StoredJob)
 import Arbiter.Core.Sql.Insert (RowEdit (..), editJoin)
@@ -90,6 +91,7 @@ moveToDLQSQL schemaName tableName move jobId cseq errorMsg =
   let tbl = jobQueueTable schemaName tableName
       dlqTbl = jobQueueDLQTable schemaName tableName
       guard = moveGuard move
+      storedError = storableText errorMsg
    in [sql|
         WITH deleted_job AS (
           DELETE FROM ${tbl}
@@ -98,7 +100,7 @@ moveToDLQSQL schemaName tableName move jobId cseq errorMsg =
         ),
         inserted_dlq AS (
           INSERT INTO ${dlqTbl} (job_id, ${dlqCarriedCols}, last_error)
-          SELECT id, ${dlqCarriedCols}, #{errorMsg :: CText}
+          SELECT id, ${dlqCarriedCols}, #{storedError :: CText}
           FROM deleted_job
         )
         SELECT count(*) AS @{count :: CInt8} FROM deleted_job
@@ -130,7 +132,17 @@ retryFromDLQSQL schemaName tableName dlqId edit =
   let dlqTbl = jobQueueDLQTable schemaName tableName
       tbl = jobQueueTable schemaName tableName
       joinedEdit = editJoin edit
-      vals = requeuedValsEditing (foldMap editColumns edit) targetEdited
+      vals = requeuedValsEditing ("parent_state" : foldMap editColumns edit) restoredColumn
+      restoredColumn "parent_state" = withoutRestoredChildren
+      restoredColumn column = targetEdited column
+      -- A finalizer's snapshot without the children in this retry. Each reports its new
+      -- outcome. The test keeps the scan of the children off the leaves.
+      withoutRestoredChildren =
+        [text|
+          CASE WHEN dead.parent_state IS NOT NULL
+            THEN dead.parent_state - ARRAY(SELECT child.job_id::text FROM deleted child WHERE child.parent_id = dead.job_id)
+          END
+        |]
       walk = dlqRetryTreeCte dlqTbl tbl dlqId
       canRetry = canRetryCte dlqTbl tbl
    in rows
@@ -277,6 +289,20 @@ lockDLQRetryGroupsSQL schemaName tableName dlqId =
         ${lockGroupKeyOnConflictSQL}
       |]
 
+-- | Lock the DLQ rows of the tree a DLQ retry restores, by ascending id.
+lockDLQRetryTreeSQL :: SchemaName -> TableName -> Int64 -> Query Int64
+lockDLQRetryTreeSQL schemaName tableName dlqId =
+  let dlqTbl = jobQueueDLQTable schemaName tableName
+      tbl = jobQueueTable schemaName tableName
+      walk = dlqRetryTreeCte dlqTbl tbl dlqId
+   in [sql|
+        ${walk}
+        SELECT @{id :: CInt8} FROM ${dlqTbl}
+        WHERE id IN (SELECT dlq_id FROM tree)
+        ORDER BY id
+        FOR UPDATE
+      |]
+
 -- | An edited column, taken from the edit on the target row and kept on the others.
 targetEdited :: Text -> Text
 targetEdited column =
@@ -295,11 +321,12 @@ moveToDLQBatchSQL schemaName tableName ids cseqs errs =
   let tbl = jobQueueTable schemaName tableName
       dlqTbl = jobQueueDLQTable schemaName tableName
       locked = lockedByIdsCte tbl ids
+      storedErrors = map storableText errs
    in [sql|
         WITH input_jobs AS (
           SELECT unnest(#{ids :: [CInt8]}::bigint[]) AS id,
                  unnest(#{cseqs :: [CInt8]}::bigint[]) AS expected_claim_seq,
-                 unnest(#{errs :: [CText]}::text[]) AS error_msg
+                 unnest(#{storedErrors :: [CText]}::text[]) AS error_msg
         ),
         ${locked},
         deleted_jobs AS (
@@ -327,15 +354,18 @@ deleteDLQJobsBatchSQL schemaName tableName dlqIds =
       |]
 
 -- | Up to @limit@ DLQ ids, oldest first, of rows that failed more than @retention@
--- seconds ago.
+-- seconds ago. A row whose parent is in the main queue is left out, because the parent reads
+-- its error.
 selectExpiredDLQSQL :: SchemaName -> TableName -> Int64 -> Int -> Query Int64
 selectExpiredDLQSQL schemaName tableName retention limit =
   let dlqTbl = jobQueueDLQTable schemaName tableName
+      tbl = jobQueueTable schemaName tableName
       lim = intLiteral limit
    in [sql|
-        SELECT @{id :: CInt8} FROM ${dlqTbl}
-        WHERE failed_at < NOW() - (#{retention :: CInt8} * interval '1 second')
-        ORDER BY failed_at
+        SELECT @{id :: CInt8} FROM ${dlqTbl} dead
+        WHERE dead.failed_at < NOW() - (#{retention :: CInt8} * interval '1 second')
+          AND NOT EXISTS (SELECT 1 FROM ${tbl} parent WHERE parent.id = dead.parent_id)
+        ORDER BY dead.failed_at
         LIMIT ${lim}
       |]
 
@@ -351,6 +381,7 @@ cascadeChildrenToDLQSQL schemaName tableName parentId errorMsg =
   let tbl = jobQueueTable schemaName tableName
       dlqTbl = jobQueueDLQTable schemaName tableName
       cte = childDescendantsCte tbl parentId
+      storedError = storableText errorMsg
    in [sql|
         ${cte},
         deleted AS (
@@ -360,7 +391,7 @@ cascadeChildrenToDLQSQL schemaName tableName parentId errorMsg =
         ),
         inserted_dlq AS (
           INSERT INTO ${dlqTbl} (job_id, ${dlqCarriedCols}, last_error)
-          SELECT id, ${dlqCarriedCols}, #{errorMsg :: CText}
+          SELECT id, ${dlqCarriedCols}, #{storedError :: CText}
           FROM deleted
         )
         SELECT count(*) AS @{count :: CInt8} FROM deleted

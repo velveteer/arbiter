@@ -29,7 +29,7 @@ import Arbiter.Core.MonadArbiter (executeStatement)
 import Arbiter.Core.QueuePayload (QueuePayload)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult, registrySchema)
 import Arbiter.Core.Sql.Query (raw)
-import Arbiter.Test.Setup (cleanupData, setupOnce, withConn)
+import Arbiter.Test.Setup (cleanupData, cleanupOnce, createPoolOf, setupOnce, withConn)
 import Arbiter.Worker.Config
   ( BatchCallbacks (..)
   , Outcome (..)
@@ -49,6 +49,7 @@ import Data.ByteString (ByteString)
 import Data.Foldable (for_, toList, traverse_)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (isJust)
+import Data.Pool (withResource)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime (..), addUTCTime, diffUTCTime, fromGregorian, getCurrentTime, nominalDay)
@@ -56,7 +57,7 @@ import Database.PostgreSQL.Simple qualified as PG
 import GHC.Generics (Generic)
 import System.IO.Unsafe (unsafePerformIO)
 import Test.Hspec (Spec, beforeAll, it, shouldBe, shouldMatchList, shouldSatisfy)
-import UnliftIO (IORef, bracket, newIORef, readIORef, writeIORef)
+import UnliftIO (IORef, bracket, newEmptyMVar, newIORef, putMVar, readIORef, takeMVar, withAsync, writeIORef)
 import UnliftIO.Concurrent (threadDelay)
 
 import Arbiter.Simple (SimpleDb, createSimpleEnv, destroySimpleEnv, runSimpleDb)
@@ -202,6 +203,19 @@ spec connStr =
       liftIO $ [payload job | (job, Retrying _) <- drained] `shouldBe` [Finish "slow"]
       readIORef finished >>= liftIO . (`shouldBe` False)
 
+    it "starts a drained job's lease after the wait for a pool connection" $ do
+      cleanupOnce connStr testSchema taskTable
+      pool <- createPoolOf 1 connStr
+      env <- ArbS.disableListener <$> ArbS.createSimpleEnvWithPool TaskRegistry pool
+      void $ runSimpleDb env (HL.insertJob (defaultJob (Finish "waited")))
+      config <- workerConfig 1 runTask
+      held <- newEmptyMVar
+      let holder = withResource pool $ \_ -> putMVar held () >> threadDelay 1_500_000
+          shortLease = config {logConfig = silentLogConfig, visibilityTimeout = 1, jobHeartbeatInterval = 0.5}
+      drained <- withAsync holder $ \_ -> takeMVar held >> runSimpleDb env (drainQueue shortLease)
+      map (first payload) drained `shouldBe` [(Finish "waited", Completed)]
+      destroySimpleEnv env
+
     it "commits a Commit's writes with the ack" $ withTasks $ do
       void $ HL.insertJob (setArchiveFor (Just dayRetention) (defaultJob CommitWrite))
       drained <- drain
@@ -334,7 +348,7 @@ spec connStr =
   where
     spawningModes :: [(String, TaskDb (WorkerConfig TaskDb Task))]
     spawningModes =
-      [ ("spawnChildren", transactionalWorkerConfig 1 (\_conn job -> "" <$ for_ (childOf job) (HL.spawnChildren job)))
+      [ ("spawnChildren", transactionalWorkerConfig 1 (\job -> "" <$ for_ (childOf job) (HL.spawnChildren job)))
       ,
         ( "the spawn callback"
         , batchedWorkerConfig 1 1 (\jobs cbs -> for_ jobs (\job -> maybe (ack cbs job) (spawn cbs job) (childOf job)))
@@ -347,7 +361,7 @@ spec connStr =
     settlingModes =
       [ ("Done", \result -> workerConfig 1 (pure . Done . result))
       , ("Commit", \result -> workerConfig 1 (pure . Commit . pure . result))
-      , ("a transactional handler", \result -> transactionalWorkerConfig 1 (\_conn -> pure . result))
+      , ("a transactional handler", \result -> transactionalWorkerConfig 1 (pure . result))
       ,
         ( "ackWith"
         , \result -> batchedWorkerConfig 1 1 (\jobs callbacks -> for_ jobs (\job -> ackWith callbacks job (result job)))

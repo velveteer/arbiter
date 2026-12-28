@@ -179,7 +179,10 @@ test-suite arbiter-core-tests
   type:           exitcode-stdio-1.0
   hs-source-dirs: test
   main-is:        Spec.hs
-  other-modules:  Test.Arbiter.Core.Backoff
+  other-modules:
+    Test.Arbiter.Core.Backoff
+    Test.Arbiter.Core.Commit
+
   build-depends:
     , aeson         >=2.2  && <2.4
     , arbiter-core

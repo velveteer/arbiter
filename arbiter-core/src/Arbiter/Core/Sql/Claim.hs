@@ -75,7 +75,6 @@ import Arbiter.Core.Sql.Cte (Cte, cte, withCtes, withRecursiveCtes)
 import Arbiter.Core.Sql.Jobs (jobReadColumns)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, mwhen)
-import Arbiter.Core.SqlLiterals (doubleLiteral)
 
 -- | The batched claim, which at batch size 1 is the single-job claim. Takes
 -- any unsuspended, uncancelled, visible job within its attempt budget, rollup children
@@ -138,7 +137,7 @@ claimedUpdate ClaimShape {admission, jobs} timeoutSeconds claimant
       [sql|
         UPDATE ${jobs} job
         SET not_visible_until = CASE
-              WHEN verdict._admit THEN NOW() + (${timeout} * interval '1 second')
+              WHEN verdict._admit THEN NOW() + (#{leaseSeconds :: CFloat8}::float8 * interval '1 second')
               ELSE verdict._defer
             END,
             attempts = CASE
@@ -165,7 +164,7 @@ claimedUpdate ClaimShape {admission, jobs} timeoutSeconds claimant
   | otherwise =
       [sql|
         UPDATE ${jobs} job
-        SET not_visible_until = NOW() + (${timeout} * interval '1 second'),
+        SET not_visible_until = NOW() + (#{leaseSeconds :: CFloat8}::float8 * interval '1 second'),
             attempts = job.attempts + 1,
             claim_seq = job.claim_seq + 1,
             last_attempted_at = NOW(),
@@ -175,7 +174,7 @@ claimedUpdate ClaimShape {admission, jobs} timeoutSeconds claimant
         RETURNING job.*
       |]
   where
-    timeout = doubleLiteral (realToFrac timeoutSeconds)
+    leaseSeconds = realToFrac timeoutSeconds
     decisionIds = idsIn "job" "decision"
     admittedIds = idsIn "job" "admitted"
 

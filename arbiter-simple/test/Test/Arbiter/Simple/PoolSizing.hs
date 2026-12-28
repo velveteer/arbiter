@@ -7,8 +7,7 @@ module Test.Arbiter.Simple.PoolSizing (spec) where
 
 import Arbiter.Core.Cron (schedule)
 import Arbiter.Core.HighLevel qualified as HL
-import Arbiter.Core.Job.Types (defaultJob)
-import Arbiter.Core.MonadArbiter (JobHandler)
+import Arbiter.Core.Job.Types (JobRead, defaultJob)
 import Arbiter.Core.PoolConfig (PoolConfig, defaultPoolConfig, poolSize)
 import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue, registrySchema)
@@ -91,8 +90,8 @@ spec :: ByteString -> Spec
 spec connStr = do
   describe "worker configuration" $ do
     it "rejects a non-positive worker count" $ do
-      let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
-          handler _conn _job = pure ()
+      let handler :: JobRead WorkerTestPayload -> SimpleDb SizingTestRegistry IO ()
+          handler _job = pure ()
       config <- transactionalWorkerConfig 0 handler :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
       validateWorkerConfig config `shouldSatisfy` isLeft
 
@@ -103,16 +102,16 @@ spec connStr = do
       validateWorkerConfig config `shouldSatisfy` isLeft
 
     it "rejects a heartbeat that can outlive visibility" $ do
-      let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
-          handler _conn _job = pure ()
+      let handler :: JobRead WorkerTestPayload -> SimpleDb SizingTestRegistry IO ()
+          handler _job = pure ()
       config <- transactionalWorkerConfig 1 handler :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
       validateWorkerConfig config {jobHeartbeatInterval = visibilityTimeout config} `shouldSatisfy` isLeft
 
     it "adds a connection for a pool that fires cron schedules" $ do
-      let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
-          handler _conn _job = pure ()
-          cronHandler :: JobHandler (SimpleDb SizingCronRegistry IO) SizingCronPayload ()
-          cronHandler _conn _job = pure ()
+      let handler :: JobRead WorkerTestPayload -> SimpleDb SizingTestRegistry IO ()
+          handler _job = pure ()
+          cronHandler :: JobRead SizingCronPayload -> SimpleDb SizingCronRegistry IO ()
+          cronHandler _job = pure ()
       plainConfig <-
         transactionalWorkerConfig sizedWorkers handler
           :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
@@ -130,8 +129,8 @@ spec connStr = do
       it "sizes the pool for the workers and processes jobs" $ do
         cleanupOnce connStr testSchema testSchema
         ref <- newIORef (0 :: Int)
-        let handler :: JobHandler (SimpleDb SizingTestRegistry IO) WorkerTestPayload ()
-            handler _conn _job = liftIO $ bumpRef ref
+        let handler :: JobRead WorkerTestPayload -> SimpleDb SizingTestRegistry IO ()
+            handler _job = liftIO $ bumpRef ref
         config <- transactionalWorkerConfig sizedWorkers handler
         sizedRef <- newIORef (Nothing :: Maybe PoolConfig)
         let pools = config {pollInterval = 0.2}

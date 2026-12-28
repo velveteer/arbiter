@@ -44,6 +44,7 @@ import UnliftIO.Async (withAsync)
 
 import Arbiter.Worker.Batch (newHandoff, runBatch)
 import Arbiter.Worker.Config (WorkerConfig (..), handlerBatchSize, withHooks, workerId)
+import Arbiter.Worker.Dispatcher (timedClaim)
 import Arbiter.Worker.Heartbeat (newHeartbeatGuard, runHeartbeatGuard)
 import Arbiter.Worker.Pool (throwIfInvalid)
 import Arbiter.Worker.Settlement (poolEffects, poolMode)
@@ -96,13 +97,14 @@ drainQueue poolConfig = do
   guard <- newHeartbeatGuard config
   mode <- poolMode config statements
   effectsFor <- poolEffects config statements (consumeSpanFor queueName (toConsumeShape batchSize))
-  let runJobs jobs = liftIO . handle (\JobForceCancelled {} -> pure ()) $ do
-        handoff <- newHandoff guard
+  let runJobs claimedAt jobs = liftIO . handle (\JobForceCancelled {} -> pure ()) $ do
+        handoff <- newHandoff guard claimedAt
         runBatch (effectsFor jobs) guard mode handoff jobs
       drain = do
-        Ops.Claimed {claimedJobs = batches, rejectedRows, unseededKeys} <- Ops.claimJobsBatchedCached statements oneBatch
+        (claimedAt, Ops.Claimed {claimedJobs = batches, rejectedRows, unseededKeys}) <-
+          timedClaim (Ops.claimJobsBatchedCached statements oneBatch)
         traverse_ (throwParsing . snd) rejectedRows
-        traverse_ runJobs batches
+        traverse_ (runJobs claimedAt) batches
         Ops.seedUnseededKeys unseededKeys
         unless (null batches && null unseededKeys) drain
   withAsync (runHeartbeatGuard guard) (const drain)

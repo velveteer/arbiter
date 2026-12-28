@@ -11,6 +11,7 @@ import Arbiter.Core.Job.Types qualified as Job
 import Arbiter.Core.Threads (micros)
 import Control.Exception qualified as E
 import Control.Monad (forever)
+import Control.Monad.Class.MonadTime.SI (Time)
 import Control.Monad.IO.Class (liftIO)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Time (NominalDiffTime)
@@ -42,16 +43,16 @@ workerLoop
   -> PoolGuard payload
   -> PoolMode m payload
   -> PoolEffects m payload
-  -> WorkQueue (NonEmpty (Job.JobRead payload))
+  -> WorkQueue (Time, NonEmpty (Job.JobRead payload))
   -> m ()
 workerLoop config guard mode effectsFor workQueue =
   forever $ mask $ \restore -> do
     -- Mask covers the window between taking a batch (which moves it from queued
     -- to busy) and entering the finally block that frees the busy slot.
-    jobBatch <- popWork workQueue
+    (claimedAt, jobBatch) <- popWork workQueue
 
     let process = do
-          handoff <- liftIO (newHandoff guard)
+          handoff <- liftIO (newHandoff guard claimedAt)
           result <- restore (liftIO (E.try (runBatch (effectsFor jobBatch) guard mode handoff jobBatch)))
           case result of
             Right () -> pure ()

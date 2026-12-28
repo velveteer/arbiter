@@ -16,6 +16,7 @@ module Arbiter.Core.Concurrency.Schema
 
     -- * SQL fragments
   , concurrencyAdvisoryLockExpr
+  , countSeedInsert
 
     -- * DDL
   , createConcurrencyPoliciesTableSQL
@@ -131,11 +132,26 @@ createConcurrencyTriggerFunctionsSQL schemaName tableName =
 concurrencyTriggerFunctionsVersion :: Int
 concurrencyTriggerFunctionsVersion = 4
 
+-- | Insert the missing count rows of the source rows (aliased @n@), in key order.
+countSeedInsert :: Text -> Text -> Text
+countSeedInsert concTbl source =
+  [text|
+    INSERT INTO ${concTbl} (concurrency_key, concurrency_prefix)
+    SELECT n.concurrency_key, MAX(n.concurrency_prefix)
+    FROM ${source}
+    WHERE n.concurrency_key IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM ${concTbl} c WHERE c.concurrency_key = n.concurrency_key)
+    GROUP BY n.concurrency_key
+    ORDER BY n.concurrency_key
+    ON CONFLICT (concurrency_key) DO NOTHING
+  |]
+
 -- | Seed a count row for a fresh key. A per-key shared advisory lock makes a
 -- concurrent prune skip the key.
 concurrencyInsertFunction :: Text -> Text -> Text
 concurrencyInsertFunction funcName concTbl =
   let lockExpr = concurrencyAdvisoryLockExpr "t.k"
+      seed = countSeedInsert concTbl "new_table n"
    in [text|
     CREATE OR REPLACE FUNCTION ${funcName}()
     RETURNS TRIGGER AS ${dollarQuote}
@@ -147,14 +163,7 @@ concurrencyInsertFunction funcName concTbl =
       PERFORM pg_advisory_xact_lock_shared(${lockExpr})
       FROM (SELECT DISTINCT concurrency_key AS k FROM new_table WHERE concurrency_key IS NOT NULL) t;
 
-      INSERT INTO ${concTbl} (concurrency_key, concurrency_prefix)
-      SELECT n.concurrency_key, MAX(n.concurrency_prefix)
-      FROM new_table n
-      WHERE n.concurrency_key IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM ${concTbl} c WHERE c.concurrency_key = n.concurrency_key)
-      GROUP BY n.concurrency_key
-      ORDER BY n.concurrency_key
-      ON CONFLICT (concurrency_key) DO NOTHING;
+      ${seed};
 
       RETURN NULL;
     END;

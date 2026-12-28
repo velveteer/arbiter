@@ -60,7 +60,6 @@ import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentT
 import Database.PostgreSQL.Simple (Connection, In (..), Only (..), Query, close, connectPostgreSQL, execute)
 import Database.PostgreSQL.Simple qualified as PG
 import GHC.Generics (Generic)
-import Hasql.Connection qualified as Hasql
 import Numeric (showFFloat)
 import OpenTelemetry.Exporter.Span (ExportResult (..), SpanExporter (..))
 import OpenTelemetry.Metric (createMeterProvider, defaultSdkMeterProviderOptions)
@@ -614,12 +613,12 @@ workerTrial runM statsConn mkSingle totalJobs durationUs numPools workersPerPool
 simpleWorkerTrial :: RunM SimpleM -> Connection -> Int -> Int -> Int -> Int -> BenchMode -> IO SteadyResult
 simpleWorkerTrial runM statsConn =
   workerTrial runM statsConn $ \workersPerPool ->
-    transactionalWorkerConfig workersPerPool (\(_conn :: Connection) job -> flakyGate (pure ()) job)
+    transactionalWorkerConfig workersPerPool (\job -> flakyGate (pure ()) job)
 
 hasqlWorkerTrial :: RunM HasqlM -> Connection -> Int -> Int -> Int -> Int -> BenchMode -> IO SteadyResult
 hasqlWorkerTrial runM statsConn =
   workerTrial runM statsConn $ \workersPerPool ->
-    transactionalWorkerConfig workersPerPool (\(_conn :: Hasql.Connection) job -> flakyGate (pure ()) job)
+    transactionalWorkerConfig workersPerPool (\job -> flakyGate (pure ()) job)
 
 orvilleWorkerTrial :: RunM OrvilleM -> Connection -> Int -> Int -> Int -> Int -> BenchMode -> IO SteadyResult
 orvilleWorkerTrial runM statsConn =
@@ -938,7 +937,7 @@ hasqlGatedSteadyTrial runM producerRunM statsConn mode pools table mkJob duratio
   processedCounter <- newIORef (0 :: Int)
   cfgs <- replicateM pools $ runM $ case mode of
     BenchSingleJobMode ->
-      transactionalWorkerConfig gatedWorkers $ \(_conn :: Hasql.Connection) (_job :: JobRead payload) ->
+      transactionalWorkerConfig gatedWorkers $ \(_job :: JobRead payload) ->
         countProcessed processedCounter
     BenchBatchedJobsMode batchSize ->
       batchedWorkerConfig gatedWorkers batchSize $ \(jobs :: NonEmpty (JobRead payload)) callbacks -> do
@@ -1084,7 +1083,7 @@ main = do
             , bgroup ("Steady-State Throughput (" <> label <> ")") $
                 steadyStateBenches $
                   steadyStateTrial telemetry run' producerRun statsConn $ \workers counter ->
-                    transactionalWorkerConfig workers $ \(_conn :: Hasql.Connection) job ->
+                    transactionalWorkerConfig workers $ \job ->
                       flakyGate (countProcessed counter) job
             , bgroup ("Gating Overhead (" <> label <> ")") $
                 gatingBenches settleGated (hasqlGatedSteadyTrial run' producerRun statsConn)
@@ -1105,7 +1104,7 @@ main = do
       , bgroup "Steady-State Throughput (simple)" $
           steadyStateBenches $
             steadyStateTrial telemetry simpleRun producerRun statsConn $ \workers counter ->
-              transactionalWorkerConfig workers $ \(_conn :: Connection) job ->
+              transactionalWorkerConfig workers $ \job ->
                 flakyGate (countProcessed counter) job
       , bgroup "Steady-State Throughput (orville)" $
           steadyStateBenches $
