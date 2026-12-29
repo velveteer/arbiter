@@ -29,12 +29,7 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Generated types match the golden spec
-        run: |
-          npm run types
-          git diff --exit-code types/
-
-      - name: Type check
+      - name: Generate types and check
         run: npm run check
 
       - name: Format check

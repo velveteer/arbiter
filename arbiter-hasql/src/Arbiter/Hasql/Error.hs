@@ -12,7 +12,8 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Hasql.Errors qualified as Errors
 
--- | Thrown when a statement fails. It carries no SQL and no parameter values.
+-- | Thrown when a statement fails. It carries no SQL and no parameter
+-- list. The server's message can quote a value that the server rejected.
 data HasqlError = HasqlError
   { sqlState :: Maybe Text
   -- ^ The server's SQLSTATE. 'Nothing' for a failure the server did not report, such as a

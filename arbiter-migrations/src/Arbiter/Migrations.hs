@@ -89,15 +89,6 @@ import Arbiter.Core.Job.Schema
   , addKindColumnSQL
   , addTraceContextColumnSQL
   , cancelNotifyChannel
-  , createArchiveCompletedAtIndexSQL
-  , createArchiveExpiresAtIndexSQL
-  , createArchiveGroupKeyIndexSQL
-  , createArchiveJobIdIndexSQL
-  , createArchiveParentIdIndexSQL
-  , createDLQFailedAtIndexSQL
-  , createDLQGroupKeyIndexSQL
-  , createDLQJobIdIndexSQL
-  , createDLQParentIdIndexSQL
   , createDedupKeyIndexSQL
   , createEventStreamingFunctionSQL
   , createEventStreamingTriggersSQL
@@ -106,7 +97,6 @@ import Arbiter.Core.Job.Schema
   , createJobQueueTableSQL
   , createNotifyFunctionSQL
   , createNotifyTriggerSQL
-  , createParentIdIndexSQL
   , createResultsTableSQL
   , createSchemaSQL
   , dlqSuffix
@@ -117,6 +107,7 @@ import Arbiter.Core.Job.Schema
   , eventStreamingObjectCommentPrefix
   , eventStreamingObjectVersion
   , eventStreamingTriggerName
+  , jobQueueArchiveTable
   , jobQueueDLQTable
   , jobQueueTable
   , legacyEventStreamingTriggers
@@ -129,6 +120,7 @@ import Arbiter.Core.Job.Schema
   , notifyTriggerName
   , pauseNotifyChannel
   , qualifiedName
+  , queueIndexSQL
   , queueTableNames
   , setMaxAttemptsDefaultSQL
   , triggerFunctionsCommentPrefix
@@ -175,6 +167,7 @@ import Arbiter.Core.RateLimit.Schema
 import Arbiter.Core.RateLimit.Spec
   ( Durability (..)
   , RateLimitPolicy (..)
+  , policyRangeError
   )
 import Arbiter.Core.SchemaTables (sharedArbiterTables)
 import Arbiter.Core.Sql.Workers (workerStaleSQL)
@@ -454,14 +447,10 @@ runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
   where
     tables = map fst tableAdmissions
     validatePolicies = traverse_ validatePolicy (seedRateLimitPolicies seeds)
-    validatePolicy policy
-      | all usable [policyMax policy, policyRefill policy] && policyInterval policy > 0 = Right ()
-      | otherwise =
-          Left $
-            "Arbiter rate-limit policy "
-              <> policyPrefix policy
-              <> " needs a finite non-negative size and refill, and a positive interval"
-    usable amount = amount >= 0 && not (isInfinite amount)
+    validatePolicy policy =
+      traverse_
+        (\problem -> Left ("Arbiter rate-limit policy " <> policyPrefix policy <> ": " <> problem))
+        (policyRangeError (Just (policyMax policy)) (Just (policyRefill policy)) (Just (realToFrac (policyInterval policy))))
     validateCron = case repeatedNames (map (declaredName . snd) (seedCronSchedules seeds)) of
       [] -> Right ()
       names -> Left ("Arbiter cron schedule names repeat: " <> T.intercalate ", " names)
@@ -1179,13 +1168,15 @@ jobQueueMigrationsForTable schemaName tableName admission =
     coreMigrations =
       [ script "create-table" createJobQueueTableSQL
       , script "create-dlq-table" createJobQueueDLQTableSQL
-      , script "create-dlq-group-key-index" createDLQGroupKeyIndexSQL
-      , script "create-dlq-failed-at-index" createDLQFailedAtIndexSQL
+      , script "create-dlq-group-key-index" (queueIndexSQL jobQueueDLQTable "dlq_group_key" "group_key" Nothing)
+      , script "create-dlq-failed-at-index" (queueIndexSQL jobQueueDLQTable "dlq_failed_at" "failed_at DESC" Nothing)
       , script "create-dedup-key-index" createDedupKeyIndexSQL
       , script "create-group-key-index" createJobQueueGroupKeyIndexSQL
-      , script "create-parent-id-index" createParentIdIndexSQL
-      , script "create-dlq-parent-id-index" createDLQParentIdIndexSQL
-      , script "create-dlq-job-id-index" createDLQJobIdIndexSQL
+      , script "create-parent-id-index" (queueIndexSQL jobQueueTable "parent_id" "parent_id" (Just "parent_id IS NOT NULL"))
+      , script
+          "create-dlq-parent-id-index"
+          (queueIndexSQL jobQueueDLQTable "dlq_parent_id" "parent_id" (Just "parent_id IS NOT NULL"))
+      , script "create-dlq-job-id-index" (queueIndexSQL jobQueueDLQTable "dlq_job_id" "job_id" Nothing)
       , script "create-results-table" createResultsTableSQL
       , script "create-groups-table" createGroupsTableSQL
       , script "add-claimed-by-column" addClaimedByColumnSQL
@@ -1201,11 +1192,17 @@ jobQueueMigrationsForTable schemaName tableName admission =
       , script "add-cancel-requested-at-column" addCancelRequestedAtColumnSQL
       , script "add-archive-for-column" addArchiveForColumnSQL
       , script "create-archive-table" createJobQueueArchiveTableSQL
-      , script "create-archive-completed-at-index" createArchiveCompletedAtIndexSQL
-      , script "create-archive-expires-at-index" createArchiveExpiresAtIndexSQL
-      , script "create-archive-job-id-index" createArchiveJobIdIndexSQL
-      , script "create-archive-parent-id-index" createArchiveParentIdIndexSQL
-      , script "create-archive-group-key-index" createArchiveGroupKeyIndexSQL
+      , script
+          "create-archive-completed-at-index"
+          (queueIndexSQL jobQueueArchiveTable "archive_completed_at" "completed_at DESC" Nothing)
+      , script
+          "create-archive-expires-at-index"
+          (queueIndexSQL jobQueueArchiveTable "archive_expires_at" "archive_expires_at" Nothing)
+      , script "create-archive-job-id-index" (queueIndexSQL jobQueueArchiveTable "archive_job_id" "job_id" Nothing)
+      , script
+          "create-archive-parent-id-index"
+          (queueIndexSQL jobQueueArchiveTable "archive_parent_id" "parent_id" (Just "parent_id IS NOT NULL"))
+      , script "create-archive-group-key-index" (queueIndexSQL jobQueueArchiveTable "archive_group_key" "group_key" Nothing)
       , -- Runs after the archive table exists. It alters that table too.
         script "add-trace-context-column" addTraceContextColumnSQL
       , script "add-claim-seq-column" addClaimSeqColumnSQL

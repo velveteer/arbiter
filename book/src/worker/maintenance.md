@@ -26,7 +26,7 @@ The shortest window wins.
 failed <- runDb (Worker.runMaintenancePass Worker.defaultLogConfig Worker.defaultMaintenanceConfig)
 ```
 
-Or call `POST /arbiter/api/maintenance` from a cron job.
+Or call the [REST API](../rest-api.md#maintenance) from cron.
 
 ## Removing a Queue
 

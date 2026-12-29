@@ -344,12 +344,18 @@ moveToDLQBatchSQL schemaName tableName ids cseqs errs =
         SELECT id AS @{result :: CInt8} FROM deleted_jobs
       |]
 
--- | Delete DLQ jobs by id, returning each one's id and parent id.
+-- | Delete DLQ jobs by id, returning each one's id and parent id. Locks rows in
+-- ascending id order, as 'lockDLQRetryTreeSQL' does.
 deleteDLQJobsBatchSQL :: SchemaName -> TableName -> [Int64] -> Query (Int64, Maybe Int64)
 deleteDLQJobsBatchSQL schemaName tableName dlqIds =
   let dlqTbl = jobQueueDLQTable schemaName tableName
    in [sql|
-        DELETE FROM ${dlqTbl} WHERE id = ANY(#{dlqIds :: [CInt8]})
+        WITH locked AS (
+          SELECT id FROM ${dlqTbl} WHERE id = ANY(#{dlqIds :: [CInt8]})
+          ORDER BY id
+          FOR UPDATE
+        )
+        DELETE FROM ${dlqTbl} WHERE id IN (SELECT id FROM locked)
         RETURNING @{id :: CInt8}, @{parent_id :: Maybe CInt8}
       |]
 

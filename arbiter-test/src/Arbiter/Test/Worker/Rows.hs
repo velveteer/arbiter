@@ -8,7 +8,6 @@ module Arbiter.Test.Worker.Rows
   , releaseRow
   , takeClaimHolder
   , holdRowLock
-  , rowCount
   ) where
 
 import Arbiter.Core.Job.Schema (jobQueueTable)
@@ -64,13 +63,3 @@ holdRowLock connStr schema table jobId micros = withConn connStr $ \conn -> do
       :: IO [PG.Only Int64]
   threadDelay micros
   PG.commit conn
-
--- | How many rows carry the job id.
-rowCount :: ByteString -> Text -> Text -> Int64 -> IO Int
-rowCount connStr schema table jobId = withConn connStr $ \conn -> do
-  [PG.Only count] <-
-    PG.query
-      conn
-      (toQuery ("SELECT count(*)::int FROM " <> jobQueueTable schema table <> " WHERE id = ?"))
-      (PG.Only jobId)
-  pure count

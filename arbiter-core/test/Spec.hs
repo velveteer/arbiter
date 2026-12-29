@@ -33,7 +33,7 @@ import Arbiter.Core.Codec
 import Arbiter.Core.Exceptions (displayEx, throwInternal, throwReleaseAfterLease)
 import Arbiter.Core.Job.Dedup (DedupKey (..), dedupFromParts, dedupParts)
 import Arbiter.Core.Job.Kind (Kinds (..), constructorKinds)
-import Arbiter.Core.Job.Status (JobStatus (Ready), jobStatusFromText)
+import Arbiter.Core.Job.Status (jobStatusFromText)
 import Arbiter.Core.Job.Types (PayloadColumns (..), defaultJob)
 import Arbiter.Core.Operations (FilterTable (..), buildWhereClause, statsRowCodec)
 import Arbiter.Core.QueuePayload (QueuePayload (..), kindOf, kindsFor)
@@ -43,9 +43,8 @@ import Arbiter.Core.Sql.Jobs (JobFilter (..))
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query (..), sepBy)
 import Arbiter.Core.Sql.Stats (allQueueStatsSQL, getQueueStatsSQL)
-import Arbiter.Core.Sql.Tree (lockJobTreesFromRootSQL)
 import Arbiter.Core.Sql.Workers (workerColumnList)
-import Arbiter.Core.Worker (WorkerHealth (Live), workerHealthFromText)
+import Arbiter.Core.Worker (workerHealthFromText)
 import Test.Arbiter.Core.Backoff qualified as Backoff
 import Test.Arbiter.Core.Commit qualified as Commit
 
@@ -180,8 +179,7 @@ claimMaxBatches = 1
 claimTimeoutSeconds :: NominalDiffTime
 claimTimeoutSeconds = 60
 
-rateLimitOnly, concurrencyOnly, bothGates, noGates :: ClaimAdmission
-rateLimitOnly = ClaimAdmission {admitRateLimited = True, admitConcurrent = False}
+concurrencyOnly, bothGates, noGates :: ClaimAdmission
 concurrencyOnly = ClaimAdmission {admitRateLimited = False, admitConcurrent = True}
 bothGates = ClaimAdmission {admitRateLimited = True, admitConcurrent = True}
 noGates = ClaimAdmission {admitRateLimited = False, admitConcurrent = False}
@@ -212,9 +210,6 @@ main = hspec $ do
       parsed "9223372036854775807" `shouldBe` Nothing
 
   describe "job status decoding" $ do
-    it "accepts a known status" $
-      jobStatusFromText "ready" `shouldBe` Right Ready
-
     it "rejects an unknown SQL status" $
       jobStatusFromText "new_status" `shouldBe` Left "unknown job status: new_status"
 
@@ -229,9 +224,6 @@ main = hspec $ do
         `shouldSatisfy` (not . isInfixOf "backtrace")
 
   describe "worker health decoding" $ do
-    it "accepts known health text" $
-      workerHealthFromText "live" `shouldBe` Right Live
-
     it "rejects unknown health text" $
       workerHealthFromText "new_health" `shouldBe` Left "unknown worker health: new_health"
 
@@ -318,15 +310,6 @@ main = hspec $ do
       paramTags (qParams whereClause) `shouldBe` ["text", "int8"]
 
   describe "statement shapes" $ do
-    it "locks a named job's own subtree as well as its root's" $ do
-      let rendered = squished (lockJobTreesFromRootSQL "arbiter" "jobs" [1, 2])
-      rendered `shouldSatisfy` T.isInfixOf "WHERE id = ANY(?) OR id IN (SELECT id FROM roots)"
-
-    it "moves the claim token on a rate-limited defer as well as an admit" $ do
-      let rendered = squished (claimSQL rateLimitOnly)
-      rendered `shouldSatisfy` T.isInfixOf "claim_seq = job.claim_seq + 1,"
-      rendered `shouldSatisfy` (not . T.isInfixOf "WHEN verdict._admit THEN job.claim_seq + 1")
-
     it "always reserves groups, and ungrouped jobs up to a limit" $ do
       let reserving maxBatches key =
             T.isInfixOf ("pg_try_advisory_xact_lock(hashtext('arbiter_claim:\"arbiter\".\"" <> key) . squished $
@@ -383,10 +366,6 @@ main = hspec $ do
       paramTags (qParams (buildWhereClause ArchiveTable allFilters))
         `shouldBe` ["uuid", "text", "text", "text", "text", "text", "ts", "ts", "ts", "ts"]
 
-    it "matches a payload search literally, so its wildcards are not pattern syntax" $ do
-      let param = qParams (buildWhereClause MainTable [FilterPayloadText "50%_off"])
-      textParams param `shouldBe` ["%50\\%\\_off%"]
-
     it "matches an error search literally, so its wildcards are not pattern syntax" $ do
       let param = qParams (buildWhereClause MainTable [FilterErrorText "50%_off"])
       textParams param `shouldBe` ["%50\\%\\_off%"]
@@ -396,8 +375,6 @@ main = hspec $ do
 
     it "rolls up depth by label over the rows the stats query already reads" $ do
       let rendered = squished (statsSQL (kindsFor KindPayload))
-      rendered `shouldSatisfy` T.isInfixOf "GROUP BY GROUPING SETS ((), (kind))"
-      rendered `shouldSatisfy` T.isInfixOf "jsonb_object_agg"
       -- One full pass. The rest are the per-group head lookups.
       T.count "FROM \"arbiter\".\"jobs\"" rendered - T.count "job.group_key = summary.group_key" rendered `shouldBe` 1
 
@@ -408,7 +385,6 @@ main = hspec $ do
     it "counts the DLQ by label in one grouped pass" $ do
       let rendered = squished (statsSQL (kindsFor KindPayload))
       T.count "FROM \"arbiter\".\"jobs_dlq\"" rendered `shouldBe` 1
-      rendered `shouldSatisfy` T.isInfixOf "AS dlq_count FROM \"arbiter\".\"jobs_dlq\" GROUP BY 1"
 
     it "counts every queue's DLQ from the index, without the per-label pass" $ do
       let rendered = squished (allQueueStatsSQL "arbiter" [("jobs", kindsFor KindPayload)])

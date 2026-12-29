@@ -1,3 +1,4 @@
+{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Queue statistics and group summaries.
@@ -68,45 +69,7 @@ data QueueStats = QueueStats
   -- Empty in the stats for all queues.
   }
   deriving stock (Eq, Generic, Show)
-
-instance ToJSON QueueStats where
-  toJSON stats =
-    object
-      [ "totalJobs" .= totalJobs stats
-      , "readyJobs" .= readyJobs stats
-      , "inFlightJobs" .= inFlightJobs stats
-      , "scheduledJobs" .= scheduledJobs stats
-      , "backoffJobs" .= backoffJobs stats
-      , "throttledJobs" .= throttledJobs stats
-      , "suspendedJobs" .= suspendedJobs stats
-      , "cancelledJobs" .= cancelledJobs stats
-      , "exhaustedJobs" .= exhaustedJobs stats
-      , "blockedJobs" .= blockedJobs stats
-      , "oldestReadyAgeSeconds" .= oldestReadyAgeSeconds stats
-      , "oldestInFlightAgeSeconds" .= oldestInFlightAgeSeconds stats
-      , "dlqJobs" .= dlqJobs stats
-      , "kindCounts" .= kindCounts stats
-      , "dlqKindCounts" .= dlqKindCounts stats
-      ]
-
-instance FromJSON QueueStats where
-  parseJSON = withObject "QueueStats" $ \obj ->
-    QueueStats
-      <$> obj .: "totalJobs"
-      <*> obj .: "readyJobs"
-      <*> obj .: "inFlightJobs"
-      <*> obj .: "scheduledJobs"
-      <*> obj .: "backoffJobs"
-      <*> obj .: "throttledJobs"
-      <*> obj .: "suspendedJobs"
-      <*> obj .: "cancelledJobs"
-      <*> obj .: "exhaustedJobs"
-      <*> obj .: "blockedJobs"
-      <*> obj .:? "oldestReadyAgeSeconds"
-      <*> obj .:? "oldestInFlightAgeSeconds"
-      <*> obj .: "dlqJobs"
-      <*> obj .: "kindCounts"
-      <*> obj .: "dlqKindCounts"
+  deriving anyclass (FromJSON, ToJSON)
 
 -- | The per-status depths a 'QueueStats' carries, labelled by wire name. Blocked is
 -- a stats partition only. A row's own status reads ready.

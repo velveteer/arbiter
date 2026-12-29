@@ -5,6 +5,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as LBS
+import Data.Foldable (for_)
 import Network.HTTP.Types (methodGet, status200)
 import Servant (Proxy (..), serve, (:>))
 import System.Directory (createDirectory)
@@ -23,21 +24,17 @@ main = hspec $ do
       it "serves a file inside the directory" $ \dir ->
         served dir $
           get "/app.js" `shouldRespondWith` 200
-      it "refuses an encoded parent segment" $ \dir ->
-        served dir $
-          get "/..%2Fsecret.txt" `shouldRespondWith` 404
-      it "refuses a bare parent segment" $ \dir ->
-        served dir $
-          get "/%2E%2E/secret.txt" `shouldRespondWith` 404
-      it "refuses an encoded absolute path" $ \dir ->
-        served dir $
-          get "/%2Fetc%2Fhosts" `shouldRespondWith` 404
-      it "refuses a backslash in a segment" $ \dir ->
-        served dir $
-          get "/..%5Csecret.txt" `shouldRespondWith` 404
-      it "does not serve the type checker's declarations" $ \dir ->
-        served dir $
-          get "/app.d.ts" `shouldRespondWith` 404
+      for_
+        [ ("refuses an encoded parent segment", "/..%2Fsecret.txt")
+        , ("refuses a bare parent segment", "/%2E%2E/secret.txt")
+        , ("refuses an encoded absolute path", "/%2Fetc%2Fhosts")
+        , ("refuses a backslash in a segment", "/..%5Csecret.txt")
+        , ("does not serve the type checker's declarations", "/app.d.ts")
+        ]
+        $ \(name, path) ->
+          it name $ \dir ->
+            served dir $
+              get path `shouldRespondWith` 404
   describe "adminUIServer" $
     with (pure (serve (Proxy @("arbiter" :> AdminUI)) adminUIServer)) $
       do
@@ -58,18 +55,16 @@ main = hspec $ do
           liftIO $ do
             lookup "Content-Encoding" (simpleHeaders plain) `shouldBe` Nothing
             lookup "Vary" (simpleHeaders plain) `shouldBe` Just "Accept-Encoding"
-        it "sends a script plain to a client that refuses gzip" $ do
-          refused <- request methodGet scriptPath [("Accept-Encoding", "gzip;q=0, identity")] ""
-          liftIO $ lookup "Content-Encoding" (simpleHeaders refused) `shouldBe` Nothing
-        it "sends a script gzipped to a client that accepts any coding" $ do
-          anyCoding <- request methodGet scriptPath [("Accept-Encoding", "*")] ""
-          liftIO $ lookup "Content-Encoding" (simpleHeaders anyCoding) `shouldBe` Just "gzip"
-        it "sends a script plain to a client that accepts any coding but gzip" $ do
-          refused <- request methodGet scriptPath [("Accept-Encoding", "*, gzip;q=0")] ""
-          liftIO $ lookup "Content-Encoding" (simpleHeaders refused) `shouldBe` Nothing
-        it "sends an image plain to a client that accepts gzip" $ do
-          image <- request methodGet "/arbiter/apple-touch-icon.png" [("Accept-Encoding", "gzip")] ""
-          liftIO $ lookup "Content-Encoding" (simpleHeaders image) `shouldBe` Nothing
+        for_
+          [ ("sends a script plain to a client that refuses gzip", scriptPath, "gzip;q=0, identity", Nothing)
+          , ("sends a script gzipped to a client that accepts any coding", scriptPath, "*", Just "gzip")
+          , ("sends a script plain to a client that accepts any coding but gzip", scriptPath, "*, gzip;q=0", Nothing)
+          , ("sends an image plain to a client that accepts gzip", "/arbiter/apple-touch-icon.png", "gzip", Nothing)
+          ]
+          $ \(name, path, accepted, encoding) ->
+            it name $ do
+              response <- request methodGet path [("Accept-Encoding", accepted)] ""
+              liftIO $ lookup "Content-Encoding" (simpleHeaders response) `shouldBe` encoding
         it "serves an asset under the current build's version as immutable" $ do
           page <- get "/arbiter/"
           let version = stampedVersion (LBS.toStrict (simpleBody page))

@@ -41,11 +41,10 @@ import Arbiter.Core.Job.Schema
   , TableName
   , createMaintenanceTriggersSQL
   , dropTriggerSQL
-  , indexSQL
   , jobQueueDLQTable
   , jobQueueTable
   , maintenanceFunctionNames
-  , queueIndexName
+  , queueIndexSQL
   , stampTriggerFunctionsSQL
   )
 import Arbiter.Core.SqlLiterals (addColumnSQL, dollarQuote, intLiteral, sharedTable, textLiteral)
@@ -107,10 +106,10 @@ addConcurrencyColumnsSQL schemaName tableName =
 
 -- | Partial index on @concurrency_key@ over keyed jobs, for the recount and the prune.
 createConcurrencyIndexSQL :: SchemaName -> TableName -> Text
-createConcurrencyIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "concurrency")
-    (jobQueueTable schemaName tableName)
+createConcurrencyIndexSQL =
+  queueIndexSQL
+    jobQueueTable
+    "concurrency"
     "concurrency_key"
     (Just "concurrency_key IS NOT NULL")
 

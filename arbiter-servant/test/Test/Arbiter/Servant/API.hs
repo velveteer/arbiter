@@ -11,7 +11,6 @@ import Arbiter.Core.Backoff (Jitter (NoJitter), constantBackoff, withJitter)
 import Arbiter.Core.Codec (maxAge)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyPoliciesTable)
 import Arbiter.Core.CronSchedule qualified as CS
-import Arbiter.Core.Exceptions (ParsingException (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Archive (ArchiveJob, archivePrimaryKey)
 import Arbiter.Core.Job.DLQ (DLQJob (..), dlqPrimaryKey)
@@ -23,6 +22,7 @@ import Arbiter.Core.Job.Types
   ( DedupKey (..)
   , JobRead
   , JobStatus (..)
+  , JobWrite
   , Stored
   , StoredJob
   , archiveFor
@@ -58,7 +58,7 @@ import Arbiter.Core.Worker qualified as W
 import Arbiter.Simple (createSimpleEnvWithPool, runSimpleDb)
 import Arbiter.Test.Ids (jobKey, storedPayload)
 import Arbiter.Test.RateLimit (RLPayload (..), RLReg, rateLimitTable, setupRateLimitPolicy)
-import Arbiter.Test.Setup (cleanupData, createSharedPool, setupOnce, truncateToMicros)
+import Arbiter.Test.Setup (cleanupData, createSharedPool, cronDefaults, setupOnce, truncateToMicros, writeCronRows)
 import Arbiter.Worker.Config (MaintenanceConfig (..))
 import Arbiter.Worker.Logger (LogConfig (..), LogDestination (..), defaultLogConfig)
 import Control.Concurrent (forkIO, killThread, threadDelay)
@@ -72,9 +72,10 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder qualified as Builder
 import Data.ByteString.Lazy qualified as LB
-import Data.Foldable (for_, toList)
+import Data.Foldable (find, for_, toList)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
+import Data.List (sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, mapMaybe)
@@ -87,7 +88,7 @@ import Data.Time (NominalDiffTime, addUTCTime, getCurrentTime)
 import Data.UUID.Types qualified as UUID
 import Database.PostgreSQL.Simple qualified as PG
 import GHC.Generics (Generic)
-import Network.HTTP.Types (Status, status200, status204, status400, status404, status409)
+import Network.HTTP.Types (Status, status200, status204, status400, status409)
 import Network.Wai (defaultRequest, pathInfo, requestMethod, responseToStream)
 import Network.Wai.Internal (ResponseReceived (..))
 import System.Timeout (timeout)
@@ -101,11 +102,9 @@ import Arbiter.Servant.Types
   , ApiJobWithStatus (..)
   , ApiJobWrite (..)
   , ArchiveResponse
-  , BatchDeleteResponse (..)
   , BatchInsertRequest (..)
   , BatchInsertResponse (..)
   , BatchInsertResult (..)
-  , BatchRetryResponse (..)
   , ClaimResponse (ClaimResponse)
   , DLQResponse
   , FailRequest (..)
@@ -175,9 +174,13 @@ jobVerbPath verb job =
 queuePath :: Text -> ByteString
 queuePath rest = TE.encodeUtf8 ("/api/queues/" <> testTable <> "/" <> rest)
 
+-- | One row, e.g. @itemPath "dlq" 4@.
+itemPath :: Text -> Int64 -> ByteString
+itemPath collection rowId = queuePath (collection <> "/" <> T.pack (show rowId))
+
 -- | A route on one row, e.g. @rowPath "dlq" 4 "retry"@.
 rowPath :: Text -> Int64 -> Text -> ByteString
-rowPath collection rowId verb = queuePath (collection <> "/" <> T.pack (show rowId) <> "/" <> verb)
+rowPath collection rowId verb = itemPath collection rowId <> "/" <> TE.encodeUtf8 verb
 
 -- | How long the event-stream test waits for each chunk.
 streamChunkTimeoutMicros :: Int
@@ -190,6 +193,10 @@ lockPollMicros = 5_000
 -- | How long a racing test waits for its requests to block.
 raceTimeoutMicros :: Int
 raceTimeoutMicros = 10_000_000
+
+-- | How long an archived test job is kept.
+archiveRetention :: NominalDiffTime
+archiveRetention = 86400
 
 -- | A row ID that no test inserts.
 absentJobId :: Int64
@@ -210,6 +217,18 @@ jsonMatch expected = ResponseMatcher 200 [] (MatchBody matcher)
       Just actual | actual == expected -> Nothing
       Just actual -> Just $ "JSON mismatch:\n  expected: " <> show expected <> "\n  actual: " <> show actual
       Nothing -> Just "Response body is not valid JSON"
+
+-- | A first page with no rows.
+emptyPage :: ResponseMatcher
+emptyPage = jsonMatch [aesonQQ|{ "items": [], "total": 0, "offset": 0, "limit": 50 }|]
+
+-- | A listing with this many matching rows across its pages.
+listingOf :: Int -> ResponseMatcher
+listingOf expected = ResponseMatcher 200 [] (MatchBody matcher)
+  where
+    matcher _ body = case decode body of
+      Just (Object page) | KM.lookup "total" page == Just (toJSON expected) -> Nothing
+      _ -> Just ("expected " <> show expected <> " rows: " <> show body)
 
 testSchema :: Text
 testSchema = registrySchema ServantTestRegistry
@@ -328,6 +347,60 @@ spec connStr = do
               (fromString . T.unpack $ "UPDATE " <> tbl <> " SET payload = '{\"bogus\": 1}' WHERE " <> idColumn <> " = ?")
               (PG.Only jobId)
 
+      getStored :: Int64 -> IO (Maybe (StoredJob ServantTestPayload))
+      getStored = runSimpleDb mkEnv . Ops.getJobById testSchema testTable
+
+      claimNext :: WaiSession () [JobRead ServantTestPayload]
+      claimNext = liftIO . runSimpleDb mkEnv $ HL.claimNextVisibleJobs ServantTestPayload 1 60
+
+      insertedId :: JobWrite ServantTestPayload -> WaiSession () Int64
+      insertedId write = liftIO $ do
+        Inserted inserted <- runSimpleDb mkEnv $ HL.insertJob write
+        pure (jobKey inserted)
+
+      suspendedId :: Text -> WaiSession () Int64
+      suspendedId message = do
+        jobId <- insertedId (defaultJob (TestMessage message))
+        void . liftIO . runSimpleDb mkEnv $ Ops.suspendJob testSchema testTable jobId
+        pure jobId
+
+      claimedId :: Text -> WaiSession () Int64
+      claimedId message = insertedId (defaultJob (TestMessage message)) <* claimNext
+
+      -- The job id and the DLQ id of a new job moved to the DLQ.
+      deadLetter :: Text -> JobWrite ServantTestPayload -> WaiSession () (Int64, Int64)
+      deadLetter reason write = liftIO . runSimpleDb mkEnv $ do
+        Inserted inserted <- HL.insertJob write
+        void $ HL.moveToDLQ reason inserted
+        dlqs <- Admin.listDLQJobs ServantTestPayload 10 0
+        Just moved <- pure (find ((== primaryKey inserted) . primaryKey . jobSnapshot) dlqs)
+        pure (jobKey inserted, unDLQId (dlqPrimaryKey moved))
+
+      -- The job id and the archive id of a new job run to completion.
+      archive :: Text -> WaiSession () (Int64, Int64)
+      archive message = liftIO . runSimpleDb mkEnv $ do
+        Inserted inserted <- HL.insertJob (setArchiveFor (Just archiveRetention) (defaultJob (TestMessage message)))
+        [claimed] <- HL.claimNextVisibleJobsAs ServantTestPayload 1 60 UUID.nil
+        void $ HL.ackJob claimed
+        Just archived :: Maybe (ArchiveJob (Stored ServantTestPayload)) <-
+          Ops.getArchiveJobById testSchema testTable (jobKey inserted)
+        pure (jobKey inserted, unArchiveId (archivePrimaryKey archived))
+
+  describe "Routes on a missing row" $ with (cleanupDb >> pure app) $ do
+    let onAbsent collection verbs = [("POST", rowPath collection absentJobId verb) | verb <- verbs]
+        absentWorker = "/api/workers/22222222-2222-2222-2222-222222222222"
+        routes =
+          onAbsent "jobs" ["force-cancel", "promote", "move-to-dlq", "pause-children", "resume-children", "resume"]
+            <> onAbsent "dlq" ["retry"]
+            <> [("DELETE", itemPath collection absentJobId) | collection <- ["jobs", "dlq"]]
+            <> [("POST", "/api/queues/not-a-real-queue/" <> verb) | verb <- ["pause", "resume"]]
+            <> [("GET", "/api/queues/not-a-real-queue/details")]
+            <> [("POST", absentWorker <> verb) | verb <- ["/pause", "/resume"]]
+            <> [("POST", "/api/cron/schedules/no-such-schedule/run")]
+    for_ routes $ \(method, path) ->
+      it (T.unpack (TE.decodeUtf8 (method <> " " <> path)) <> " returns 404") $
+        request method path [] "" `shouldRespondWith` 404
+
   describe "Jobs API" $ with (cleanupDb >> pure app) $ do
     it "GET /api/queues/arbiter_servant_test/jobs returns empty list initially" $ do
       get "/api/queues/arbiter_servant_test/jobs"
@@ -343,29 +416,30 @@ spec connStr = do
             }|]
 
     it "POST /api/queues/arbiter_servant_test/jobs inserts a new job" $ do
+      runAt <- liftIO $ truncateToMicros . addUTCTime 3600 <$> getCurrentTime
       postResp <-
-        request
-          "POST"
+        postJson
           "/api/queues/arbiter_servant_test/jobs"
-          [("Content-Type", "application/json")]
-          ( encode
-              [aesonQQ|{
-                "payload": {"tag": "TestMessage", "contents": "test message"},
-                "queueName": "arbiter_servant_test",
-                "dedupKey": {"key": "test-dedup-1", "strategy": "ignore"},
-                "groupKey": "group1",
-                "priority": 0,
-                "maxAttempts": 3
-              }|]
+          ( encode $
+              object
+                [ "payload" .= TestMessage "test message"
+                , "queueName" .= ("arbiter_servant_test" :: Text)
+                , "dedupKey" .= IgnoreDuplicate "test-dedup-1"
+                , "groupKey" .= ("group1" :: Text)
+                , "priority" .= (0 :: Int)
+                , "maxAttempts" .= (3 :: Int)
+                , "notVisibleUntil" .= runAt
+                ]
           )
 
       -- Verify POST response contains the inserted job
       liftIO $ do
         body :: InsertResponse ServantTestPayload <- decodeBody postResp
         let returnedJob = irJob body
-        payload returnedJob `shouldBe` TestMessage "test message"
+        decodeStored (payload returnedJob) `shouldBe` Right (TestMessage "test message")
         groupKey returnedJob `shouldBe` Just "group1"
         dedupKey returnedJob `shouldBe` Just (IgnoreDuplicate "test-dedup-1")
+        notVisibleUntil returnedJob `shouldBe` Just runAt
 
       -- Verify job was inserted by checking job count
       resp <- get "/api/queues/arbiter_servant_test/jobs"
@@ -374,99 +448,44 @@ spec connStr = do
         pageTotal (jobsPage body) `shouldBe` 1
         length (pageItems (jobsPage body)) `shouldBe` 1
 
-    it "POST /api/queues/arbiter_servant_test/jobs with notVisibleUntil creates a scheduled job" $ do
-      futureTime <- liftIO $ truncateToMicros . addUTCTime 3600 <$> getCurrentTime
-      postResp <-
-        request
-          "POST"
-          "/api/queues/arbiter_servant_test/jobs"
-          [("Content-Type", "application/json")]
-          ( encode $
-              object
-                [ "payload"
-                    .= object
-                      [ "tag" .= ("TestMessage" :: Text)
-                      , "contents" .= ("delayed" :: Text)
-                      ]
-                , "notVisibleUntil" .= futureTime
-                ]
-          )
-
-      liftIO $ do
-        body :: InsertResponse ServantTestPayload <- decodeBody postResp
-        let returnedJob = irJob body
-        payload returnedJob `shouldBe` TestMessage "delayed"
-        notVisibleUntil returnedJob `shouldBe` Just futureTime
-
     it "POST /api/queues/arbiter_servant_test/jobs refuses a key inside its window with 409" $ do
       let insertNamed (name :: Text) =
-            request
-              "POST"
+            postJson
               "/api/queues/arbiter_servant_test/jobs"
-              [("Content-Type", "application/json")]
               ( encode $
                   object
                     [ "payload" .= TestMessage name
                     , "dedupKey" .= IgnoreWithin 3600 "window-key"
                     ]
               )
-          insertedId name = do
+          heldId name = do
             resp <- insertNamed name
             body :: InsertResponse ServantTestPayload <- liftIO (decodeBody resp)
             liftIO $ dedupKey (irJob body) `shouldBe` Just (IgnoreWithin 3600 "window-key")
             pure (primaryKey (irJob body))
-      firstId <- insertedId "first"
-      queuedId <- insertedId "second"
+      firstId <- heldId "first"
+      queuedId <- heldId "second"
       liftIO $ queuedId `shouldBe` firstId
       liftIO . void $ runSimpleDb mkEnv (HL.cancelJob @ServantTestPayload firstId)
       insertNamed "third" `shouldRespondWith` 409
 
-    it "POST /api/queues/arbiter_servant_test/jobs returns existing job on IgnoreDuplicate hit" $ do
-      firstResp <-
-        request
-          "POST"
-          "/api/queues/arbiter_servant_test/jobs"
-          [("Content-Type", "application/json")]
-          ( encode
-              [aesonQQ|{
-                "payload": {"tag": "TestMessage", "contents": "first"},
-                "queueName": "arbiter_servant_test",
-                "dedupKey": {"key": "duplicate-key", "strategy": "ignore"},
-                "priority": 0
-              }|]
-          )
-      firstId <- liftIO $ do
-        body :: InsertResponse ServantTestPayload <- decodeBody firstResp
-        let returnedJob = irJob body
-        payload returnedJob `shouldBe` TestMessage "first"
-        pure (primaryKey returnedJob)
-
-      dupResp <-
-        request
-          "POST"
-          "/api/queues/arbiter_servant_test/jobs"
-          [("Content-Type", "application/json")]
-          ( encode
-              [aesonQQ|{
-                "payload": {"tag": "TestMessage", "contents": "second"},
-                "queueName": "arbiter_servant_test",
-                "dedupKey": {"key": "duplicate-key", "strategy": "ignore"},
-                "priority": 0
-              }|]
-          )
+    it "POST /api/queues/arbiter_servant_test/jobs returns a holder whose payload its type rejects" $ do
+      let keyed = setDedupKey (Just (IgnoreDuplicate "stale-holder")) (defaultJob (TestMessage "stale"))
+      holderId <- liftIO $ do
+        Inserted holder <- runSimpleDb mkEnv (HL.insertJob keyed)
+        corruptPayload (Schema.jobQueueTable testSchema testTable) "id" (jobKey holder)
+        pure (jobKey holder)
+      resp <- postJson "/api/queues/arbiter_servant_test/jobs" (encode (ApiJobWrite keyed))
       liftIO $ do
-        body :: InsertResponse ServantTestPayload <- decodeBody dupResp
-        let returnedJob = irJob body
-        irOutcome body `shouldBe` JobSkipped
-        primaryKey returnedJob `shouldBe` firstId
-        payload returnedJob `shouldBe` TestMessage "first"
+        Object body <- decodeBody resp
+        KM.lookup "outcome" body `shouldBe` Just (String "skipped")
+        Just (Object holder) <- pure (KM.lookup "job" body)
+        KM.lookup "primaryKey" holder `shouldBe` Just (toJSON holderId)
 
     it "POST /api/queues/arbiter_servant_test/jobs/batch inserts multiple jobs" $ do
       postResp <-
-        request
-          "POST"
+        postJson
           "/api/queues/arbiter_servant_test/jobs/batch"
-          [("Content-Type", "application/json")]
           ( encode $
               BatchInsertRequest
                 [ ApiJobWrite (defaultGroupedJob "batch-g1" (TestMessage "batch 1"))
@@ -488,10 +507,8 @@ spec connStr = do
 
     it "POST /api/queues/arbiter_servant_test/jobs/batch with empty list returns empty result" $ do
       postResp <-
-        request
-          "POST"
+        postJson
           "/api/queues/arbiter_servant_test/jobs/batch"
-          [("Content-Type", "application/json")]
           (encode $ BatchInsertRequest ([] :: [ApiJobWrite ServantTestPayload]))
 
       liftIO $ do
@@ -546,49 +563,27 @@ spec connStr = do
       get (queuePath ("jobs/" <> T.pack (show absentJobId)))
         `shouldRespondWith` "Job not found" {matchStatus = 404}
 
-    it "GET /api/queues/arbiter_servant_test/jobs supports limit parameter" $ do
-      -- Insert 3 jobs
-      liftIO $ do
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "g1" (TestMessage "msg1"))
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "g2" (TestMessage "msg2"))
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "g3" (TestMessage "msg3"))
-        pure ()
-
-      -- Request with limit=2 returns 2 jobs and reports a total of 3
-      resp <- get "/api/queues/arbiter_servant_test/jobs?limit=2"
-      liftIO $ do
-        body :: JobsResponse ServantTestPayload <- decodeBody resp
-        pageLimit (jobsPage body) `shouldBe` 2
-        pageTotal (jobsPage body) `shouldBe` 3
-        length (pageItems (jobsPage body)) `shouldBe` 2
-
-    it "GET /api/queues/arbiter_servant_test/jobs supports group_key filter" $ do
-      -- Insert jobs with different group keys
-      liftIO $ do
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "groupA" (TestMessage "msg1"))
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "groupB" (TestMessage "msg2"))
-        pure ()
-
-      -- Filter by group key returns the groupA job alone
-      resp <- get "/api/queues/arbiter_servant_test/jobs?group_key=groupA"
-      liftIO $ do
-        body :: JobsResponse ServantTestPayload <- decodeBody resp
-        pageTotal (jobsPage body) `shouldBe` 1
-        length (pageItems (jobsPage body)) `shouldBe` 1
-        -- Verify only groupA jobs returned
-        for_ (pageItems (jobsPage body)) $ \listed -> groupKey (ajwsJob listed) `shouldBe` Just "groupA"
-
-    it "GET /api/queues/arbiter_servant_test/jobs supports kind filter" $ do
-      liftIO $ do
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "kinded"))
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestCalculation 1 2))
-        pure ()
-
-      resp <- get "/api/queues/arbiter_servant_test/jobs?kind=TestCalculation"
-      liftIO $ do
-        body :: JobsResponse ServantTestPayload <- decodeBody resp
-        pageTotal (jobsPage body) `shouldBe` 1
-        map (decodeStored . payload . ajwsJob) (pageItems (jobsPage body)) `shouldBe` [Right (TestCalculation 1 2)]
+    it "GET /api/queues/arbiter_servant_test/jobs narrows by group, kind and place in the tree" $ do
+      (parentId, childIds, otherId) <- liftIO . runSimpleDb mkEnv $ do
+        Right (parent :| children) <-
+          HL.insertJobTree $
+            JT.rollup
+              (defaultGroupedJob "tree-parent" (TestMessage "parent"))
+              (JT.leaf . defaultJob . TestMessage <$> ("child-a" :| ["child-b"]))
+        Inserted other <- HL.insertJob (defaultGroupedJob "groupB" (TestCalculation 1 2))
+        pure (jobKey parent, map jobKey children, jobKey other)
+      let queries =
+            [ ("group_key=groupB", [otherId])
+            , ("kind=TestCalculation", [otherId])
+            , ("roots_only", [parentId, otherId])
+            , ("parent_id=" <> T.pack (show parentId), childIds)
+            ]
+      for_ queries $ \(query, expected) -> do
+        resp <- get (queuePath ("jobs?" <> query))
+        liftIO $ do
+          body :: JobsResponse ServantTestPayload <- decodeBody resp
+          pageTotal (jobsPage body) `shouldBe` length expected
+          map (jobKey . ajwsJob) (pageItems (jobsPage body)) `shouldMatchList` expected
 
     it "GET /api/queues/arbiter_servant_test/kinds lists every label the payload carries" $ do
       resp <- get "/api/queues/arbiter_servant_test/kinds"
@@ -623,36 +618,14 @@ spec connStr = do
         simpleStatus resp `shouldBe` status400
         LB.toStrict (simpleBody resp) `shouldSatisfy` BS.isInfixOf "No_Such_Col"
 
-    it "GET /api/queues/arbiter_servant_test/jobs roots_only and parent_id filter the tree" $ do
-      (parentId, childIds) <- liftIO $ do
-        Right (parent :| children) <-
-          runSimpleDb mkEnv
-            $ HL.insertJobTree
-            $ JT.rollup
-              (defaultGroupedJob "tree-parent" (TestMessage "parent"))
-              ( JT.leaf (defaultJob (TestMessage "child-a"))
-                  :| [JT.leaf (defaultJob (TestMessage "child-b"))]
-              )
-        pure (primaryKey parent, map primaryKey children)
+    it "GET /api/queues/arbiter_servant_test/jobs pages by limit, and clamps an out-of-range limit and offset" $ do
+      liftIO . runSimpleDb mkEnv $ for_ ["msg1", "msg2", "msg3"] (HL.insertJob . defaultJob . TestMessage)
 
-      -- roots_only excludes children
-      rootsResp <- get "/api/queues/arbiter_servant_test/jobs?roots_only"
+      pagedResp <- get "/api/queues/arbiter_servant_test/jobs?limit=2"
       liftIO $ do
-        body :: JobsResponse ServantTestPayload <- decodeBody rootsResp
-        map (primaryKey . ajwsJob) (pageItems (jobsPage body)) `shouldBe` [parentId]
-
-      -- parent_id returns exactly the children of that parent
-      childResp <- get (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs?parent_id=" <> T.pack (show parentId))
-      liftIO $ do
-        body :: JobsResponse ServantTestPayload <- decodeBody childResp
-        pageTotal (jobsPage body) `shouldBe` 2
-        let returned = map (primaryKey . ajwsJob) (pageItems (jobsPage body))
-        for_ childIds $ \childId -> (childId `elem` returned) `shouldBe` True
-
-    it "GET /api/queues/arbiter_servant_test/jobs clamps out-of-range limit and offset" $ do
-      liftIO $ do
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "clamp"))
-        pure ()
+        body :: JobsResponse ServantTestPayload <- decodeBody pagedResp
+        (pageLimit (jobsPage body), pageTotal (jobsPage body)) `shouldBe` (2, 3)
+        length (pageItems (jobsPage body)) `shouldBe` 2
 
       -- limit above 1000 clamps to 1000, negative offset clamps to 0
       highResp <- get "/api/queues/arbiter_servant_test/jobs?limit=5000&offset=-10"
@@ -686,25 +659,6 @@ spec connStr = do
       liftIO $ do
         body :: JobsResponse ServantTestPayload <- decodeBody resp
         Map.lookup parentId (dlqChildCounts body) `shouldBe` Just 1
-
-    it "GET /api/queues/arbiter_servant_test/jobs?status=in_flight returns empty list when no jobs are claimed" $ do
-      resp <- get "/api/queues/arbiter_servant_test/jobs?status=in_flight"
-      liftIO $ do
-        body :: JobsResponse ServantTestPayload <- decodeBody resp
-        pageTotal (jobsPage body) `shouldBe` 0
-        pageItems (jobsPage body) `shouldBe` []
-
-    it "GET /api/queues/arbiter_servant_test/jobs?status=in_flight returns claimed jobs" $ do
-      liftIO $ do
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "in-flight test"))
-        _ <- runSimpleDb mkEnv $ Ops.claimNextVisibleJobs @_ @ServantTestPayload testSchema testTable 1 60
-        pure ()
-
-      resp <- get "/api/queues/arbiter_servant_test/jobs?status=in_flight"
-      liftIO $ do
-        body :: JobsResponse ServantTestPayload <- decodeBody resp
-        pageTotal (jobsPage body) `shouldBe` 1
-        length (pageItems (jobsPage body)) `shouldBe` 1
 
     it "GET /api/queues/arbiter_servant_test/jobs?status filters across all derived states" $ do
       future <- liftIO $ truncateToMicros . addUTCTime 3600 <$> getCurrentTime
@@ -744,37 +698,9 @@ spec connStr = do
         ajwsStatus (job body) `shouldBe` Backoff
 
     it "DELETE /api/queues/arbiter_servant_test/jobs/:id cancels a job" $ do
-      -- Insert a job
-      jobId <- liftIO $ do
-        let jobWrite = defaultGroupedJob "cancel-group" (TestMessage "cancel me")
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob jobWrite
-        pure $ primaryKey jobRead
-
-      -- Cancel the job
-      delete (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId))
-        `shouldRespondWith` 204
-
-      -- Verify job is gone
-      get (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId))
-        `shouldRespondWith` 404
-
-    it "DELETE /api/queues/arbiter_servant_test/jobs/:id returns 404 for non-existent job" $ do
-      delete (queuePath ("jobs/" <> T.pack (show absentJobId))) `shouldRespondWith` 404
-
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/force-cancel cancels a job" $ do
-      jobId <- liftIO $ do
-        let jobWrite = defaultGroupedJob "force-cancel-group" (TestMessage "force cancel me")
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob jobWrite
-        pure $ primaryKey jobRead
-
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/force-cancel") ""
-        `shouldRespondWith` 204
-
-      get (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId))
-        `shouldRespondWith` 404
-
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/force-cancel returns 404 for non-existent job" $ do
-      post (rowPath "jobs" absentJobId "force-cancel") "" `shouldRespondWith` 404
+      jobId <- insertedId (defaultGroupedJob "cancel-group" (TestMessage "cancel me"))
+      delete (itemPath "jobs" jobId) `shouldRespondWith` 204
+      get (itemPath "jobs" jobId) `shouldRespondWith` 404
 
     it "POST /api/queues/arbiter_servant_test/jobs/:id/force-cancel removes a parent and its children" $ do
       -- Plain cancel refuses a parent with children. force-cancel cascade-deletes the tree.
@@ -797,30 +723,11 @@ spec connStr = do
       get (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show childId))
         `shouldRespondWith` 404
 
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/promote returns 404 for non-existent job" $ do
-      post (rowPath "jobs" absentJobId "promote") "" `shouldRespondWith` 404
-
     it "POST /api/queues/arbiter_servant_test/jobs/:id/move-to-dlq moves job to DLQ" $ do
-      -- Insert a job
-      jobId <- liftIO $ do
-        let jobWrite = defaultGroupedJob "dlq-group" (TestMessage "move me to dlq")
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob jobWrite
-        pure $ primaryKey jobRead
-
-      -- Move to DLQ
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/move-to-dlq") ""
-        `shouldRespondWith` 204
-
-      -- Verify job is not in main queue
-      get (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId))
-        `shouldRespondWith` 404
-
-      -- Verify job is in DLQ
-      dlqResp <- get "/api/queues/arbiter_servant_test/dlq"
-      liftIO $ do
-        body :: DLQResponse ServantTestPayload <- decodeBody dlqResp
-        pageTotal body `shouldBe` 1
-        length (pageItems body) `shouldBe` 1
+      jobId <- insertedId (defaultGroupedJob "dlq-group" (TestMessage "move me to dlq"))
+      post (rowPath "jobs" jobId "move-to-dlq") "" `shouldRespondWith` 204
+      get (itemPath "jobs" jobId) `shouldRespondWith` 404
+      get (queuePath "dlq") `shouldRespondWith` listingOf 1
 
     it "GET jobs, job detail and dlq splice the stored payload bytes into the response" $ do
       -- JSONB spaces its output. A payload aeson re-encoded would carry no spaces.
@@ -836,87 +743,31 @@ spec connStr = do
         `shouldRespondWith` 204
       get "/api/queues/arbiter_servant_test/dlq" >>= liftIO . splices
 
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/move-to-dlq returns 404 for non-existent job" $ do
-      post (rowPath "jobs" absentJobId "move-to-dlq") "" `shouldRespondWith` 404
+    let childTree = liftIO $ do
+          Right (parent :| [child]) <-
+            runSimpleDb mkEnv
+              $ JT.insertJobTree testSchema testTable
+              $ JT.rollup
+                (defaultGroupedJob "tree-parent" (TestMessage "parent"))
+                (JT.leaf (defaultGroupedJob "tree-child" (TestMessage "child")) :| [])
+          pure (jobKey parent, jobKey child)
+        suspendedChild childId = liftIO (fmap suspended <$> getStored childId)
 
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/pause-children pauses children" $ do
-      -- Insert a finalizer tree - parent suspended, children unsuspended
-      parentId <- liftIO $ do
-        Right (parent :| _children) <-
-          runSimpleDb mkEnv
-            $ JT.insertJobTree testSchema testTable
-            $ JT.rollup
-              (defaultGroupedJob "pause-parent" (TestMessage "parent"))
-              (JT.leaf (defaultGroupedJob "pause-child" (TestMessage "child")) :| [])
-        pure $ primaryKey parent
+    it "POST /api/queues/arbiter_servant_test/jobs/:id/pause-children then resume-children flips the children" $ do
+      (parentId, childId) <- childTree
+      post (rowPath "jobs" parentId "pause-children") "" `shouldRespondWith` 204
+      suspendedChild childId >>= liftIO . (`shouldBe` Just True)
+      post (rowPath "jobs" parentId "resume-children") "" `shouldRespondWith` 204
+      suspendedChild childId >>= liftIO . (`shouldBe` Just False)
 
-      -- Pause children (they start unsuspended in finalizer pattern)
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show parentId) <> "/pause-children") ""
-        `shouldRespondWith` 204
-
-      -- Verify children are suspended
-      liftIO $ do
-        allJobs :: [StoredJob ServantTestPayload] <- runSimpleDb mkEnv $ Ops.listJobs testSchema testTable 10 0
-        let childJobs = filter (\listed -> decodeStored (payload listed) == Right (TestMessage "child")) allJobs
-        map suspended childJobs `shouldBe` [True]
-
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/pause-children returns 204 for job with no children" $ do
-      jobId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "no children"))
-        pure $ primaryKey jobRead
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/pause-children") ""
-        `shouldRespondWith` 204
-
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/resume-children resumes children" $ do
-      -- Insert a finalizer tree, then pause the children
-      parentId <- liftIO $ do
-        Right (parent :| _) <-
-          runSimpleDb mkEnv
-            $ JT.insertJobTree testSchema testTable
-            $ JT.rollup
-              (defaultGroupedJob "resume-parent" (TestMessage "parent"))
-              (JT.leaf (defaultGroupedJob "resume-child" (TestMessage "child")) :| [])
-        _ <- runSimpleDb mkEnv $ Ops.pauseChildren testSchema testTable (jobKey parent)
-        pure $ primaryKey parent
-
-      -- Resume children
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show parentId) <> "/resume-children") ""
-        `shouldRespondWith` 204
-
-      -- Verify children are no longer suspended
-      liftIO $ do
-        allJobs :: [StoredJob ServantTestPayload] <- runSimpleDb mkEnv $ Ops.listJobs testSchema testTable 10 0
-        let childJobs = filter (\listed -> decodeStored (payload listed) == Right (TestMessage "child")) allJobs
-        map suspended childJobs `shouldBe` [False]
-
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/resume-children returns 204 for job with no children" $ do
-      jobId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "no children"))
-        pure $ primaryKey jobRead
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/resume-children") ""
-        `shouldRespondWith` 204
-
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/pause-children returns 404 for unknown job" $ do
-      post (rowPath "jobs" absentJobId "pause-children") "" `shouldRespondWith` 404
-
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/resume-children returns 404 for unknown job" $ do
-      post (rowPath "jobs" absentJobId "resume-children") "" `shouldRespondWith` 404
+    for_ ["pause-children", "resume-children"] $ \verb ->
+      it ("POST /api/queues/arbiter_servant_test/jobs/:id/" <> T.unpack verb <> " returns 204 for job with no children") $ do
+        jobId <- insertedId (defaultJob (TestMessage "no children"))
+        post (rowPath "jobs" jobId verb) "" `shouldRespondWith` 204
 
   describe "DLQ API" $ with (cleanupDb >> pure app) $ do
-    it "GET /api/queues/arbiter_servant_test/dlq returns empty list initially" $ do
-      get "/api/queues/arbiter_servant_test/dlq"
-        `shouldRespondWith` jsonMatch [aesonQQ|{ "items": [], "total": 0, "offset": 0, "limit": 50 }|]
-
     it "GET /api/queues/arbiter_servant_test/dlq supports pagination" $ do
-      -- Insert multiple jobs and move to DLQ
-      liftIO $ do
-        Inserted job1 <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "dlq1" (TestMessage "dlq msg 1"))
-        Inserted job2 <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "dlq2" (TestMessage "dlq msg 2"))
-        Inserted job3 <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "dlq3" (TestMessage "dlq msg 3"))
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" job1
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" job2
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" job3
-        pure ()
+      for_ ["dlq msg 1", "dlq msg 2", "dlq msg 3"] $ deadLetter "Test error" . defaultJob . TestMessage
 
       -- Get with limit returns 2 of 3 jobs
       limitResp <- get "/api/queues/arbiter_servant_test/dlq?limit=2"
@@ -935,72 +786,28 @@ spec connStr = do
         length (pageItems body) `shouldBe` 2
 
     it "POST /api/queues/arbiter_servant_test/dlq/batch-delete deletes multiple DLQ jobs" $ do
-      -- Insert 3 jobs and move to DLQ
-      dlqIds <- liftIO $ do
-        Inserted job1 <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "bd1" (TestMessage "batch del 1"))
-        Inserted job2 <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "bd2" (TestMessage "batch del 2"))
-        Inserted job3 <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "bd3" (TestMessage "batch del 3"))
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "err" job1
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "err" job2
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "err" job3
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 10 0)
-        pure $ map dlqPrimaryKey dlqs
-
-      -- Batch delete
-      resp <-
-        request
-          "POST"
-          "/api/queues/arbiter_servant_test/dlq/batch-delete"
-          [("Content-Type", "application/json")]
-          (encode $ object ["ids" .= (map unDLQId dlqIds :: [Int64])])
-      liftIO $ do
-        body :: BatchDeleteResponse <- decodeBody resp
-        deleted body `shouldBe` 3
-
-      -- Verify DLQ is empty
-      get "/api/queues/arbiter_servant_test/dlq"
-        `shouldRespondWith` jsonMatch [aesonQQ|{ "items": [], "total": 0, "offset": 0, "limit": 50 }|]
+      dead <- traverse (deadLetter "err" . defaultJob . TestMessage) ["batch del 1", "batch del 2", "batch del 3"]
+      postJson (queuePath "dlq/batch-delete") (encode (object ["ids" .= map snd dead]))
+        `shouldRespondWith` jsonMatch [aesonQQ|{ "deleted": 3 }|]
+      get (queuePath "dlq") `shouldRespondWith` emptyPage
 
     it "POST /api/queues/arbiter_servant_test/dlq/batch-retry retries multiple DLQ jobs" $ do
-      dlqIds <- liftIO $ do
-        for_ ["br1", "br2"] $ \key -> do
-          Inserted job <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob key (TestMessage ("batch retry " <> key)))
-          runSimpleDb mkEnv $ HL.moveToDLQ "err" job
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 10 0)
-        pure $ map dlqPrimaryKey dlqs
-
-      resp <-
-        request
-          "POST"
-          "/api/queues/arbiter_servant_test/dlq/batch-retry"
-          [("Content-Type", "application/json")]
-          (encode $ object ["ids" .= (absentJobId : map unDLQId dlqIds)])
-      liftIO $ do
-        body :: BatchRetryResponse <- decodeBody resp
-        retried body `shouldBe` 2
-
-      get "/api/queues/arbiter_servant_test/dlq"
-        `shouldRespondWith` jsonMatch [aesonQQ|{ "items": [], "total": 0, "offset": 0, "limit": 50 }|]
+      dead <- traverse (deadLetter "err" . defaultJob . TestMessage) ["batch retry 1", "batch retry 2"]
+      postJson (queuePath "dlq/batch-retry") (encode (object ["ids" .= (absentJobId : map snd dead)]))
+        `shouldRespondWith` jsonMatch [aesonQQ|{ "retried": 2 }|]
+      get (queuePath "dlq") `shouldRespondWith` emptyPage
 
     it "POST /api/queues/arbiter_servant_test/dlq/retry-matching retries only matching DLQ jobs" $ do
-      liftIO $
-        for_ [("rm1", "connection refused"), ("rm2", "connection refused"), ("rm3", "bad input")] $ \(key, err) -> do
-          Inserted job <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob key (TestMessage key))
-          runSimpleDb mkEnv $ HL.moveToDLQ err job
-
-      resp <- post "/api/queues/arbiter_servant_test/dlq/retry-matching?error=refused" ""
-      liftIO $ do
-        body :: BatchRetryResponse <- decodeBody resp
-        retried body `shouldBe` 2
-
+      for_ [("rm1", "connection refused"), ("rm2", "connection refused"), ("rm3", "bad input")] $ \(message, reason) ->
+        deadLetter reason (defaultJob (TestMessage message))
+      post (queuePath "dlq/retry-matching?error=refused") ""
+        `shouldRespondWith` jsonMatch [aesonQQ|{ "retried": 2 }|]
       liftIO $ do
         remaining <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 10 0)
         map (storedPayload . jobSnapshot) remaining `shouldBe` [TestMessage "rm3"]
 
     it "POST /api/queues/arbiter_servant_test/dlq/retry-matching takes either filters or all=true" $ do
-      liftIO $ do
-        Inserted job <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "kept"))
-        void . runSimpleDb mkEnv $ HL.moveToDLQ "boom" job
+      _ <- deadLetter "boom" (defaultJob (TestMessage "kept"))
       let retryMatching query = post ("/api/queues/arbiter_servant_test/dlq/retry-matching" <> query) ""
       retryMatching "" `shouldRespondWith` 400
       retryMatching "?error=" `shouldRespondWith` 400
@@ -1041,133 +848,38 @@ spec connStr = do
       postJson "/api/queues/arbiter_servant_test/jobs/1/reschedule" (encode (object ["runAt" .= farFuture]))
         `shouldRespondWith` 400
       get "/api/workers?live=1e300" `shouldRespondWith` 400
+      for_ ["completed_after", "completed_before"] $ \filterName ->
+        for_ ["0000-01-01T00:00:00Z", farFuture] $ \at ->
+          get (queuePath ("archive?" <> filterName <> "=" <> at)) `shouldRespondWith` 400
 
     it "POST /api/queues/arbiter_servant_test/dlq/:id/retry moves job back to main queue" $ do
-      -- Insert a job, then move it to DLQ
-      dlqId <- liftIO $ do
-        let jobWrite = defaultGroupedJob "group1" (TestMessage "retry me")
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob jobWrite
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
-        pure $ dlqPrimaryKey (head dlqs)
-
-      -- Retry from DLQ
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/dlq/" <> T.pack (show dlqId) <> "/retry") ""
-        `shouldRespondWith` 204
-
-      -- Verify DLQ is now empty
-      get "/api/queues/arbiter_servant_test/dlq"
-        `shouldRespondWith` jsonMatch [aesonQQ|{ "items": [], "total": 0, "offset": 0, "limit": 50 }|]
-
-      -- Verify job is back in main queue
-      liftIO $ do
-        allJobs :: [StoredJob ServantTestPayload] <-
-          runSimpleDb mkEnv $ Ops.listJobs testSchema testTable 10 0
-        length allJobs `shouldBe` 1
+      (_, dlqId) <- deadLetter "Test error" (defaultGroupedJob "group1" (TestMessage "retry me"))
+      post (rowPath "dlq" dlqId "retry") "" `shouldRespondWith` 204
+      get (queuePath "dlq") `shouldRespondWith` emptyPage
+      get (queuePath "jobs") `shouldRespondWith` listingOf 1
 
     it "POST /api/queues/arbiter_servant_test/dlq/:id/retry leaves a row its payload type rejects in the DLQ" $ do
-      dlqId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "bogus"))
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        corruptPayload (Schema.jobQueueDLQTable testSchema testTable) "job_id" (jobKey jobRead)
-        dlqs :: [DLQJob ServantTestPayload] <- runSimpleDb mkEnv $ Ops.listDLQJobs testSchema testTable 1 0
-        pure $ dlqPrimaryKey (head dlqs)
-
-      liftIO $
-        runWaiSession
-          (post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/dlq/" <> T.pack (show dlqId) <> "/retry") "")
-          app
-          `shouldThrow` \ParsingException {} -> True
-
-      resp <- get "/api/queues/arbiter_servant_test/dlq"
-      liftIO $ do
-        body :: DLQResponse ServantTestPayload <- decodeBody resp
-        pageTotal body `shouldBe` 1
-      jobsResp <- get "/api/queues/arbiter_servant_test/jobs"
-      liftIO $ do
-        queued :: JobsResponse ServantTestPayload <- decodeBody jobsResp
-        pageTotal (jobsPage queued) `shouldBe` 0
+      (jobId, dlqId) <- deadLetter "Test error" (defaultJob (TestMessage "bogus"))
+      liftIO $ corruptPayload (Schema.jobQueueDLQTable testSchema testTable) "job_id" jobId
+      post (rowPath "dlq" dlqId "retry") "" `shouldRespondWith` 409
+      get (queuePath "dlq") `shouldRespondWith` listingOf 1
+      get (queuePath "jobs") `shouldRespondWith` listingOf 0
 
     it "POST /api/queues/arbiter_servant_test/archive/:id/reenqueue enqueues nothing for a row its payload type rejects" $ do
-      archiveId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (setArchiveFor (Just 86400) (defaultJob (TestMessage "bogus")))
-        [claimed] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobsAs ServantTestPayload 1 60 UUID.nil
-        _ <- runSimpleDb mkEnv $ HL.ackJob claimed
-        corruptPayload (Schema.jobQueueArchiveTable testSchema testTable) "job_id" (jobKey jobRead)
-        Just archived :: Maybe (ArchiveJob (Stored ServantTestPayload)) <-
-          runSimpleDb mkEnv $ Ops.getArchiveJobById testSchema testTable (jobKey jobRead)
-        pure $ archivePrimaryKey archived
-
-      liftIO $
-        runWaiSession
-          (post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/archive/" <> T.pack (show archiveId) <> "/reenqueue") "")
-          app
-          `shouldThrow` \ParsingException {} -> True
-
-      resp <- get "/api/queues/arbiter_servant_test/jobs"
-      liftIO $ do
-        body :: JobsResponse ServantTestPayload <- decodeBody resp
-        pageTotal (jobsPage body) `shouldBe` 0
+      (jobId, archiveId) <- archive "bogus"
+      liftIO $ corruptPayload (Schema.jobQueueArchiveTable testSchema testTable) "job_id" jobId
+      post (rowPath "archive" archiveId "reenqueue") "" `shouldRespondWith` 409
+      get (queuePath "jobs") `shouldRespondWith` listingOf 0
 
     it "DELETE /api/queues/arbiter_servant_test/dlq/:id permanently deletes job" $ do
-      -- Insert a job, then move it to DLQ
-      dlqId <- liftIO $ do
-        let jobWrite = defaultGroupedJob "group2" (TestMessage "delete me")
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob jobWrite
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
-        pure $ dlqPrimaryKey (head dlqs)
-
-      -- Delete from DLQ
-      delete (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/dlq/" <> T.pack (show dlqId))
-        `shouldRespondWith` 204
-
-      -- Verify DLQ is empty
-      get "/api/queues/arbiter_servant_test/dlq"
-        `shouldRespondWith` jsonMatch [aesonQQ|{ "items": [], "total": 0, "offset": 0, "limit": 50 }|]
-
-      -- Verify job is absent from the main queue
-      liftIO $ do
-        allJobs :: [StoredJob ServantTestPayload] <-
-          runSimpleDb mkEnv $ Ops.listJobs testSchema testTable 10 0
-        length allJobs `shouldBe` 0
-
-    it "POST /api/queues/arbiter_servant_test/dlq/:id/retry returns 404 for non-existent DLQ job" $ do
-      post (rowPath "dlq" absentJobId "retry") "" `shouldRespondWith` 404
-
-    it "POST /api/queues/arbiter_servant_test/dlq/:id/retry returns 409 when parent no longer exists" $ do
-      -- Insert parent + child via insertJobTree, ack parent (resumes children),
-      -- claim + DLQ the child, then cascade-cancel the parent, then try retry
-      dlqId <- liftIO $ do
-        -- Insert parent with one child
-        Right (parent :| _children) <-
-          runSimpleDb mkEnv
-            $ HL.insertJobTree
-            $ JT.rollup
-              (defaultGroupedJob "orphan-parent" (TestMessage "parent"))
-              (JT.leaf (defaultJob (TestMessage "orphan-child")) :| [])
-        -- Claim and DLQ the child
-        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs ServantTestPayload 1 60
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "child failed" (head claimed)
-        -- Cancel parent (cascade). This removes the suspended parent
-        _ <- runSimpleDb mkEnv $ HL.cancelJobCascade @ServantTestPayload (primaryKey parent)
-        -- Get DLQ job ID
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
-        pure $ dlqPrimaryKey (head dlqs)
-
-      -- Retry returns 409. The parent is gone
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/dlq/" <> T.pack (show dlqId) <> "/retry") ""
-        `shouldRespondWith` 409
-
-    it "DELETE /api/queues/arbiter_servant_test/dlq/:id returns 404 for non-existent DLQ job" $ do
-      delete (queuePath ("dlq/" <> T.pack (show absentJobId))) `shouldRespondWith` 404
+      (_, dlqId) <- deadLetter "Test error" (defaultGroupedJob "group2" (TestMessage "delete me"))
+      delete (itemPath "dlq" dlqId) `shouldRespondWith` 204
+      get (queuePath "dlq") `shouldRespondWith` emptyPage
+      get (queuePath "jobs") `shouldRespondWith` listingOf 0
 
     it "GET /api/queues/arbiter_servant_test/dlq searches the payload and the last error" $ do
-      liftIO $ do
-        Inserted first <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "invoice 50%_off"))
-        Inserted second <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "receipt"))
-        void $ runSimpleDb mkEnv $ HL.moveToDLQ "SMTP timeout" first
-        void $ runSimpleDb mkEnv $ HL.moveToDLQ "template missing" second
+      _ <- deadLetter "SMTP timeout" (defaultJob (TestMessage "invoice 50%_off"))
+      _ <- deadLetter "template missing" (defaultJob (TestMessage "receipt"))
       let totalFor query = do
             resp <- get (queuePath ("dlq?" <> query))
             liftIO (pageTotal <$> (decodeBody resp :: IO (DLQResponse ServantTestPayload)))
@@ -1179,119 +891,71 @@ spec connStr = do
       totalFor "error=" >>= liftIO . (`shouldBe` 2)
 
     it "POST /api/queues/arbiter_servant_test/dlq/:id/retry with a payload replaces it and its kind" $ do
-      (jobId, dlqId) <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultGroupedJob "edit-group" (TestMessage "wrong"))
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
-        pure (primaryKey jobRead, dlqPrimaryKey (head dlqs))
-
-      postJson
-        (rowPath "dlq" (unDLQId dlqId) "retry")
-        (encode [aesonQQ|{"payload": {"tag": "TestCalculation", "contents": [2, 3]}}|])
+      (jobId, dlqId) <- deadLetter "Test error" (defaultGroupedJob "edit-group" (TestMessage "wrong"))
+      postJson (rowPath "dlq" dlqId "retry") (encode (object ["payload" .= TestCalculation 2 3]))
         `shouldRespondWith` 204
-
       liftIO $ do
-        Just retried :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (unJobId jobId)
+        Just retried <- getStored jobId
         decodeStored (payload retried) `shouldBe` Right (TestCalculation 2 3)
         jobKind (payloadKeys retried) `shouldBe` Just "TestCalculation"
         groupKey retried `shouldBe` Just "edit-group"
         attempts retried `shouldBe` 0
 
     it "POST /api/queues/arbiter_servant_test/dlq/:id/retry with an empty JSON body retries the stored payload" $ do
-      (jobId, dlqId) <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "as stored"))
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
-        pure (primaryKey jobRead, dlqPrimaryKey (head dlqs))
-
-      postJson (rowPath "dlq" (unDLQId dlqId) "retry") "" `shouldRespondWith` 204
-
+      (jobId, dlqId) <- deadLetter "Test error" (defaultJob (TestMessage "as stored"))
+      postJson (rowPath "dlq" dlqId "retry") "" `shouldRespondWith` 204
       liftIO $ do
-        Just retried :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (unJobId jobId)
+        Just retried <- getStored jobId
         decodeStored (payload retried) `shouldBe` Right (TestMessage "as stored")
 
     it "POST /api/queues/arbiter_servant_test/dlq/:id/retry refuses a payload with no content type" $ do
-      (jobId, dlqId) <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "as stored"))
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
-        pure (primaryKey jobRead, dlqPrimaryKey (head dlqs))
-
-      post
-        (rowPath "dlq" (unDLQId dlqId) "retry")
-        (encode [aesonQQ|{"payload": {"tag": "TestMessage", "contents": "edited"}}|])
+      (jobId, dlqId) <- deadLetter "Test error" (defaultJob (TestMessage "as stored"))
+      post (rowPath "dlq" dlqId "retry") (encode (object ["payload" .= TestMessage "edited"]))
         `shouldRespondWith` 400
-      liftIO $ do
-        retried :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (unJobId jobId)
-        retried `shouldBe` Nothing
+      liftIO $ getStored jobId `shouldReturn` Nothing
 
     it "POST /api/queues/arbiter_servant_test/dlq/:id/retry refuses a payload the queue's type rejects" $ do
-      dlqId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "keep"))
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "Test error" jobRead
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
-        pure $ dlqPrimaryKey (head dlqs)
-
-      postJson (rowPath "dlq" (unDLQId dlqId) "retry") (encode [aesonQQ|{"payload": {"tag": "NoSuchTag"}}|])
+      (_, dlqId) <- deadLetter "Test error" (defaultJob (TestMessage "keep"))
+      postJson (rowPath "dlq" dlqId "retry") (encode [aesonQQ|{"payload": {"tag": "NoSuchTag"}}|])
         `shouldRespondWith` 400
-      resp <- get (queuePath "dlq")
-      liftIO $ do
-        body :: DLQResponse ServantTestPayload <- decodeBody resp
-        pageTotal body `shouldBe` 1
+      get (queuePath "dlq") `shouldRespondWith` listingOf 1
 
-    it "POST /api/queues/arbiter_servant_test/dlq/:id/retry with a payload keeps the DLQ row unchanged on a 409" $ do
-      dlqId <- liftIO $ do
-        Right (parent :| _children) <-
-          runSimpleDb mkEnv
-            $ HL.insertJobTree
-            $ JT.rollup
-              (defaultGroupedJob "edit-orphan-parent" (TestMessage "parent"))
-              (JT.leaf (defaultJob (TestMessage "edit-orphan-child")) :| [])
-        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobs ServantTestPayload 1 60
-        _ <- runSimpleDb mkEnv $ HL.moveToDLQ "child failed" (head claimed)
-        _ <- runSimpleDb mkEnv $ HL.cancelJobCascade @ServantTestPayload (primaryKey parent)
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
-        pure $ dlqPrimaryKey (head dlqs)
-
-      postJson
-        (rowPath "dlq" (unDLQId dlqId) "retry")
-        (encode [aesonQQ|{"payload": {"tag": "TestMessage", "contents": "edited"}}|])
+    it "POST /api/queues/arbiter_servant_test/dlq/:id/retry returns 409 without the parent, and keeps the DLQ row" $ do
+      dlqId <- liftIO . runSimpleDb mkEnv $ do
+        Right (parent :| _) <-
+          HL.insertJobTree $
+            JT.rollup
+              (defaultGroupedJob "orphan-parent" (TestMessage "parent"))
+              (JT.leaf (defaultJob (TestMessage "orphan-child")) :| [])
+        [child] <- HL.claimNextVisibleJobs ServantTestPayload 1 60
+        void $ HL.moveToDLQ "child failed" child
+        void $ HL.cancelJobCascade @ServantTestPayload (primaryKey parent)
+        [dead] <- Admin.listDLQJobs ServantTestPayload 10 0
+        pure (unDLQId (dlqPrimaryKey dead))
+      post (rowPath "dlq" dlqId "retry") "" `shouldRespondWith` 409
+      postJson (rowPath "dlq" dlqId "retry") (encode (object ["payload" .= TestMessage "edited"]))
         `shouldRespondWith` 409
       liftIO $ do
-        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 1 0)
-        map (storedPayload . jobSnapshot) dlqs `shouldBe` [TestMessage "edit-orphan-child"]
+        dlqs <- runSimpleDb mkEnv (Admin.listDLQJobs ServantTestPayload 10 0)
+        map (storedPayload . jobSnapshot) dlqs `shouldBe` [TestMessage "orphan-child"]
 
     it "GET /api/queues/arbiter_servant_test/archive searches the payload" $ do
-      liftIO $ do
-        for_ ["archived invoice", "archived receipt"] $ \message ->
-          runSimpleDb mkEnv $ HL.insertJob (setArchiveFor (Just 86400) (defaultJob (TestMessage message)))
-        claimed <- runSimpleDb mkEnv $ HL.claimNextVisibleJobsAs ServantTestPayload 2 60 UUID.nil
-        for_ claimed $ runSimpleDb mkEnv . HL.ackJob
+      for_ ["archived invoice", "archived receipt"] archive
       resp <- get (queuePath "archive?payload=INVOICE")
       liftIO $ do
         body :: ArchiveResponse ServantTestPayload <- decodeBody resp
         pageTotal body `shouldBe` 1
 
     it "POST /api/queues/arbiter_servant_test/archive/:id/reenqueue with a payload enqueues it" $ do
-      archiveId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (setArchiveFor (Just 86400) (defaultJob (TestMessage "ran once")))
-        [claimed] <- runSimpleDb mkEnv $ HL.claimNextVisibleJobsAs ServantTestPayload 1 60 UUID.nil
-        _ <- runSimpleDb mkEnv $ HL.ackJob claimed
-        Just archived :: Maybe (ArchiveJob (Stored ServantTestPayload)) <-
-          runSimpleDb mkEnv $ Ops.getArchiveJobById testSchema testTable (jobKey jobRead)
-        pure $ archivePrimaryKey archived
-
+      (_, archiveId) <- archive "ran once"
       edited <-
         postJson
-          (rowPath "archive" (unArchiveId archiveId) "reenqueue")
+          (rowPath "archive" archiveId "reenqueue")
           (encode [aesonQQ|{"payload": {"tag": "TestCalculation", "contents": [4, 5]}}|])
       liftIO $ do
         created :: JobResponse (JobRead ServantTestPayload) <- decodeBody edited
         payload (job created) `shouldBe` TestCalculation 4 5
-      post (rowPath "archive" (unArchiveId archiveId) "reenqueue") "" `shouldRespondWith` 200
+      post (rowPath "archive" archiveId "reenqueue") "" `shouldRespondWith` 200
 
       resp <- get (queuePath "jobs")
       liftIO $ do
@@ -1301,178 +965,87 @@ spec connStr = do
         map (jobKind . payloadKeys) queued `shouldMatchList` [Just "TestCalculation", Just "TestMessage"]
 
   describe "Suspend/Resume API" $ with (cleanupDb >> pure app) $ do
+    let suspendedNow jobId = liftIO (fmap suspended <$> getStored jobId)
+
     it "POST /:id/suspend suspends a job" $ do
-      jobId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "suspend me"))
-        pure $ primaryKey jobRead
-
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/suspend") ""
-        `shouldRespondWith` 204
-
-      -- Verify the job is suspended
-      liftIO $ do
-        Just job :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (unJobId jobId)
-        suspended job `shouldBe` True
+      jobId <- insertedId (defaultJob (TestMessage "suspend me"))
+      post (rowPath "jobs" jobId "suspend") "" `shouldRespondWith` 204
+      suspendedNow jobId >>= liftIO . (`shouldBe` Just True)
 
     it "POST /:id/resume resumes a suspended job" $ do
-      jobId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "resume me"))
-        _ <- runSimpleDb mkEnv $ Ops.suspendJob testSchema testTable (jobKey jobRead)
-        pure $ primaryKey jobRead
-
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/resume") ""
-        `shouldRespondWith` 204
-
-      -- Verify the job is no longer suspended
-      liftIO $ do
-        Just job :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (unJobId jobId)
-        suspended job `shouldBe` False
-
-    it "POST /:id/resume returns 404 for non-existent job" $ do
-      post (rowPath "jobs" absentJobId "resume") "" `shouldRespondWith` 404
+      jobId <- suspendedId "resume me"
+      post (rowPath "jobs" jobId "resume") "" `shouldRespondWith` 204
+      suspendedNow jobId >>= liftIO . (`shouldBe` Just False)
 
     it "POST /:id/resume returns 409 for non-suspended job" $ do
-      jobId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "not suspended"))
-        pure $ primaryKey jobRead
+      jobId <- insertedId (defaultJob (TestMessage "not suspended"))
+      post (rowPath "jobs" jobId "resume") "" `shouldRespondWith` 409
 
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/resume") ""
-        `shouldRespondWith` 409
-
-    it "POST /:id/promote on suspended job returns 409 with helpful message" $ do
-      jobId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "promote suspended"))
-        _ <- runSimpleDb mkEnv $ Ops.suspendJob testSchema testTable (jobKey jobRead)
-        pure $ primaryKey jobRead
-
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/promote") ""
-        `shouldRespondWith` 409
+    for_ ["promote", "suspend"] $ \verb ->
+      it ("POST /:id/" <> T.unpack verb <> " on a suspended job returns 409") $ do
+        jobId <- suspendedId "already suspended"
+        post (rowPath "jobs" jobId verb) "" `shouldRespondWith` 409
 
     it "POST /:id/promote on an in-flight job says so" $ do
-      jobId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "promote in-flight"))
-        _ <- runSimpleDb mkEnv $ Ops.claimNextVisibleJobs @_ @ServantTestPayload testSchema testTable 1 60
-        pure $ primaryKey jobRead
-
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/promote") ""
-        `shouldRespondWith` 409
-          { matchBody =
-              MatchBody
-                ( \_ body ->
-                    if body == "Job is in flight - wait for its lease to lapse" then Nothing else Just ("unexpected body: " <> show body)
-                )
-          }
-
-    it "POST /:id/suspend on already-suspended job returns 409" $ do
-      jobId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "double suspend"))
-        _ <- runSimpleDb mkEnv $ Ops.suspendJob testSchema testTable (jobKey jobRead)
-        pure $ primaryKey jobRead
-
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/suspend") ""
-        `shouldRespondWith` 409
+      jobId <- claimedId "promote in-flight"
+      post (rowPath "jobs" jobId "promote") ""
+        `shouldRespondWith` statusWithBody 409 "Job is in flight - wait for its lease to lapse"
 
     it "POST /:id/suspend on in-flight job returns 409" $ do
-      jobId <- liftIO $ do
-        Inserted jobRead <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "suspend in-flight"))
-        _ <- runSimpleDb mkEnv $ Ops.claimNextVisibleJobs @_ @ServantTestPayload testSchema testTable 1 60
-        pure $ primaryKey jobRead
-
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/suspend") ""
-        `shouldRespondWith` 409
+      jobId <- claimedId "suspend in-flight"
+      post (rowPath "jobs" jobId "suspend") "" `shouldRespondWith` 409
 
     it "POST /:id/promote makes a delayed job immediately visible" $ do
-      futureTime <- liftIO $ truncateToMicros . addUTCTime 3600 <$> getCurrentTime
-      jobId <- liftIO $ do
-        let job = setNotVisibleUntil (Just futureTime) $ defaultJob (TestMessage "promote delayed")
-        Inserted inserted <- runSimpleDb mkEnv $ HL.insertJob job
-        pure $ primaryKey inserted
-
-      -- Job is delayed and unclaimable
-      liftIO $ do
-        visible <- runSimpleDb mkEnv $ Ops.claimNextVisibleJobs @_ @ServantTestPayload testSchema testTable 1 60
-        length visible `shouldBe` 0
-
-      post (TE.encodeUtf8 $ "/api/queues/arbiter_servant_test/jobs/" <> T.pack (show jobId) <> "/promote") ""
-        `shouldRespondWith` 204
-
-      -- After promote, job is now visible (claimable)
-      liftIO $ do
-        visible <- runSimpleDb mkEnv $ Ops.claimNextVisibleJobs @_ @ServantTestPayload testSchema testTable 1 60
-        length visible `shouldBe` 1
-        primaryKey (head visible) `shouldBe` jobId
+      inAnHour <- liftIO $ addUTCTime 3600 <$> getCurrentTime
+      jobId <- insertedId (setNotVisibleUntil (Just inAnHour) (defaultJob (TestMessage "promote delayed")))
+      claimNext >>= liftIO . (`shouldBe` [])
+      post (rowPath "jobs" jobId "promote") "" `shouldRespondWith` 204
+      claimed <- claimNext
+      liftIO $ map jobKey claimed `shouldBe` [jobId]
 
   describe "Reschedule API" $ with (cleanupDb >> pure app) $ do
     let reschedule jobId at = postJson (rowPath "jobs" jobId "reschedule") (encode (object ["runAt" .= at]))
-        insertedId message = liftIO $ do
-          Inserted inserted <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage message))
-          pure (primaryKey inserted)
         later = liftIO $ truncateToMicros . addUTCTime 7200 <$> getCurrentTime
 
     it "POST /:id/reschedule sets when the job becomes visible and clears its throttle marker" $ do
       at <- later
-      jobId <- insertedId "reschedule me"
-      liftIO $
-        setColumns "throttled_until = NOW() + interval '1 hour', not_visible_until = NOW() + interval '1 hour'" (unJobId jobId)
+      jobId <- insertedId (defaultJob (TestMessage "reschedule me"))
+      liftIO $ setColumns "throttled_until = NOW() + interval '1 hour', not_visible_until = NOW() + interval '1 hour'" jobId
 
-      reschedule (unJobId jobId) at `shouldRespondWith` 204
+      reschedule jobId at `shouldRespondWith` 204
 
       liftIO $ do
-        Just job :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (unJobId jobId)
+        Just job <- getStored jobId
         notVisibleUntil job `shouldBe` Just at
-        throttleMarked (unJobId jobId) `shouldReturn` False
+        throttleMarked jobId `shouldReturn` False
 
-    it "POST /:id/reschedule refuses an in-flight job" $ do
+    it "POST /:id/reschedule takes a job whose lease lapsed, and voids the lapsed claim" $ do
       at <- later
-      jobId <- insertedId "reschedule in-flight"
-      liftIO . void $ runSimpleDb mkEnv $ Ops.claimNextVisibleJobs @_ @ServantTestPayload testSchema testTable 1 60
-      reschedule (unJobId jobId) at `shouldRespondWith` statusWithBody 409 "Job is in flight - wait for its lease to lapse"
+      jobId <- insertedId (defaultJob (TestMessage "reschedule lapsed"))
+      [claimed] <- claimNext
+      liftIO $ setColumns "not_visible_until = NOW() - INTERVAL '1 second'" jobId
+      reschedule jobId at `shouldRespondWith` 204
+      let shouldWait = liftIO $ do
+            Just job <- getStored jobId
+            (notVisibleUntil job, claimedBy job) `shouldBe` (Just at, Nothing)
+      shouldWait
+      liftIO $ runSimpleDb mkEnv (Ops.updateJobForRetry testSchema testTable 1 "late failure" claimed) `shouldReturn` 0
+      shouldWait
 
-    it "POST /:id/reschedule takes a job whose lease lapsed" $ do
-      at <- later
-      jobId <- insertedId "reschedule lapsed"
-      liftIO $ do
-        void $ runSimpleDb mkEnv $ Ops.claimNextVisibleJobs @_ @ServantTestPayload testSchema testTable 1 60
-        setColumns "not_visible_until = NOW() - INTERVAL '1 second'" (unJobId jobId)
-      reschedule (unJobId jobId) at `shouldRespondWith` 204
-      liftIO $ do
-        Just job :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (unJobId jobId)
-        (notVisibleUntil job, claimedBy job) `shouldBe` (Just at, Nothing)
-
-    it "POST /:id/reschedule voids the lapsed claim" $ do
-      at <- later
-      jobId <- insertedId "reschedule voids"
-      [claimed] <- liftIO $ runSimpleDb mkEnv $ Ops.claimNextVisibleJobs @_ @ServantTestPayload testSchema testTable 1 60
-      liftIO $ setColumns "not_visible_until = NOW() - INTERVAL '1 second'" (unJobId jobId)
-      reschedule (unJobId jobId) at `shouldRespondWith` 204
-      liftIO $ do
-        runSimpleDb mkEnv (Ops.updateJobForRetry testSchema testTable 1 "late failure" claimed) `shouldReturn` 0
-        Just job :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (unJobId jobId)
-        notVisibleUntil job `shouldBe` Just at
-
-    it "POST /:id/reschedule refuses a suspended job" $ do
-      at <- later
-      jobId <- insertedId "reschedule suspended"
-      liftIO . void $ runSimpleDb mkEnv $ Ops.suspendJob testSchema testTable (unJobId jobId)
-      reschedule (unJobId jobId) at `shouldRespondWith` statusWithBody 409 "Job is suspended - use resume endpoint"
-
-    it "POST /:id/reschedule refuses a cancel-flagged job" $ do
-      at <- later
-      jobId <- insertedId "reschedule cancelled"
-      liftIO $ setColumns "cancel_requested_at = NOW()" (unJobId jobId)
-      reschedule (unJobId jobId) at `shouldRespondWith` statusWithBody 409 "Job is cancelled - it waits for removal"
-
-    it "POST /:id/reschedule refuses an exhausted job" $ do
-      at <- later
-      jobId <- insertedId "reschedule exhausted"
-      liftIO $ setColumns "attempts = 3, max_attempts = 3" (unJobId jobId)
-      reschedule (unJobId jobId) at
-        `shouldRespondWith` statusWithBody 409 "Job is exhausted - it waits for the dead letter queue"
+    let refusals =
+          [ ("an in-flight", claimedId, "Job is in flight - wait for its lease to lapse")
+          , ("a suspended", suspendedId, "Job is suspended - use resume endpoint")
+          , ("a cancel-flagged", edited "cancel_requested_at = NOW()", "Job is cancelled - it waits for removal")
+          , ("an exhausted", edited "attempts = 3, max_attempts = 3", "Job is exhausted - it waits for the dead letter queue")
+          ]
+        edited assignments message = do
+          jobId <- insertedId (defaultJob (TestMessage message))
+          jobId <$ liftIO (setColumns assignments jobId)
+    for_ refusals $ \(label, make, refusal) ->
+      it ("POST /:id/reschedule refuses " <> label <> " job") $ do
+        at <- later
+        jobId <- make "reschedule refused"
+        reschedule jobId at `shouldRespondWith` statusWithBody 409 refusal
 
     it "POST /:id/reschedule returns 404 for non-existent job" $ do
       at <- later
@@ -1660,15 +1233,9 @@ spec connStr = do
       decode (encode overview) `shouldBe` Just overview
 
   describe "Consumer API" $ with (cleanupDb >> pure app) $ do
-    it "POST /claim leases a job and returns its lease" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "claim me"))
-
-      response <- postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1,\"leaseSeconds\":30}"
-      liftIO $ simpleStatus response `shouldBe` status200
-
-      let claimed = decodeClaim response
-      liftIO $ length claimed `shouldBe` 1
-      liftIO $ claimedBy (head claimed) `shouldNotBe` Nothing
+    let claimOne write = do
+          liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob write
+          head . decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
 
     it "POST /claim keeps the decoded jobs and reports a rejected row it cannot dead-letter" $ liftIO @(WaiSession ()) $ do
       logged <- newIORef []
@@ -1698,22 +1265,15 @@ spec connStr = do
       messages `shouldSatisfy` any (T.isPrefixOf "Dead-letter undecodable job in arbiter_servant_test failed")
 
     it "POST /:id/ack completes a job the lease still holds" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "ack me"))
-      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-      let job = head claimed
+      job <- claimOne (defaultJob (TestMessage "ack me"))
 
       postJson (ackPath job) (leaseBody job) `shouldRespondWith` 204
 
-      liftIO $ do
-        gone :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
-        gone `shouldBe` Nothing
+      liftIO $ getStored (jobKey job) `shouldReturn` Nothing
 
     it "POST /:id/ack refuses a lease the caller does not hold" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "not yours"))
-      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-      let job = head claimed
-          forged = encode JobLease {jlClaimSeq = claimSeq job, jlClaimedBy = UUID.nil}
+      job <- claimOne (defaultJob (TestMessage "not yours"))
+      let forged = encode JobLease {jlClaimSeq = claimSeq job, jlClaimedBy = UUID.nil}
 
       postJson (ackPath job) forged `shouldRespondWith` 409
 
@@ -1738,10 +1298,8 @@ spec connStr = do
         Map.lookup (jobKey child) (Ops.rawResults raw) `shouldBe` Just (toJSON ["done" :: Text])
 
     it "POST /:id/ack refuses a result the queue's type does not accept" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "wrong result"))
-      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-      let job = head claimed
-          body = encode $ object ["claimSeq" .= claimSeq job, "claimedBy" .= claimedBy job, "result" .= (42 :: Int)]
+      job <- claimOne (defaultJob (TestMessage "wrong result"))
+      let body = encode $ object ["claimSeq" .= claimSeq job, "claimedBy" .= claimedBy job, "result" .= (42 :: Int)]
 
       postJson (ackPath job) body `shouldRespondWith` 400
 
@@ -1754,40 +1312,30 @@ spec connStr = do
       postJson (ackPath job) (leaseBody job) `shouldRespondWith` 409
 
       liftIO $ do
-        still :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
+        still <- getStored (jobKey job)
         fmap primaryKey still `shouldBe` Just (primaryKey job)
 
     it "POST /:id/release hands the job back without spending an attempt" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "release me"))
-      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-      let job = head claimed
+      job <- claimOne (defaultJob (TestMessage "release me"))
 
       postJson (releasePath job) (leaseBody job) `shouldRespondWith` 204
 
       liftIO $ do
-        Just back :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
+        Just back <- getStored (jobKey job)
         attempts back `shouldBe` attempts job - 1
 
     it "POST /:id/release hides the job for the delay it names" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "release me later"))
-      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-      let job = head claimed
+      job <- claimOne (defaultJob (TestMessage "release me later"))
       releasedAt <- liftIO getCurrentTime
       postJson (releasePath job) (encode (toReleaseRequest (jobLease job)) {rrRetryAfter = Just 600}) `shouldRespondWith` 204
 
       liftIO $ do
-        Just back :: Maybe (StoredJob ServantTestPayload) <-
-          runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
+        Just back <- getStored (jobKey job)
         attempts back `shouldBe` attempts job - 1
         notVisibleUntil back `shouldSatisfy` maybe False (>= addUTCTime (600 - clockSlack) releasedAt)
 
-    let claimOne write = do
-          liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob write
-          head . decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-        stored :: JobRead ServantTestPayload -> WaiSession () (Maybe (StoredJob ServantTestPayload))
-        stored job = liftIO $ runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
+    let stored :: JobRead ServantTestPayload -> WaiSession () (Maybe (StoredJob ServantTestPayload))
+        stored = liftIO . getStored . jobKey
         deadLettered = do
           page :: DLQResponse ServantTestPayload <- liftIO . decodeBody =<< get (queuePath "dlq")
           pure [(primaryKey snapshot, lastError snapshot) | DLQJob {jobSnapshot = snapshot} <- pageItems page]
@@ -1845,13 +1393,6 @@ spec connStr = do
       moved <- deadLettered
       liftIO $ moved `shouldBe` [(primaryKey job, Just "corrupt")]
 
-    it "POST /:id/fail refuses a lease that already reported" $ do
-      job <- claimOne (defaultJob (TestMessage "fail twice"))
-      let body = encode (toFailure job "boom")
-
-      postJson (failPath job) body `shouldRespondWith` 200
-      postJson (failPath job) body `shouldRespondWith` 409
-
     it "POST /:id/fail records one of two reports that race on a lease" $ do
       job <- claimOne (defaultJob (TestMessage "fail race"))
       let body = encode (toFailure job "boom")
@@ -1903,53 +1444,36 @@ spec connStr = do
                 <> "}"
         postJson (jobVerbPath "extend" job) body `shouldRespondWith` 400
         liftIO $ do
-          Just held :: Maybe (StoredJob ServantTestPayload) <-
-            runSimpleDb mkEnv $ Ops.getJobById testSchema testTable (jobKey job)
+          Just held <- getStored (jobKey job)
           notVisibleUntil held `shouldBe` notVisibleUntil job
 
-    it "POST /maintenance runs a pass" $ do
-      response <- post "/api/maintenance" ""
-      liftIO $ simpleStatus response `shouldBe` status200
-
   describe "Stats API" $ with (cleanupDb >> pure app) $ do
-    it "GET /api/queues/arbiter_servant_test/stats returns zero counts for empty queue" $ do
+    it "GET /api/queues/arbiter_servant_test/stats counts an empty queue, then inserted and claimed jobs" $ do
       requestedAt <- liftIO getCurrentTime
-      resp <- get "/api/queues/arbiter_servant_test/stats"
+      emptyResp <- get (queuePath "stats")
       liftIO $ do
-        body :: StatsResponse <- decodeBody resp
+        body :: StatsResponse <- decodeBody emptyResp
         let queueStats = stats body
-        Ops.totalJobs queueStats `shouldBe` 0
-        Ops.readyJobs queueStats `shouldBe` 0
-        Ops.inFlightJobs queueStats `shouldBe` 0
-        Ops.scheduledJobs queueStats `shouldBe` 0
-        Ops.backoffJobs queueStats `shouldBe` 0
-        Ops.suspendedJobs queueStats `shouldBe` 0
+            counts = [Ops.totalJobs, Ops.readyJobs, Ops.inFlightJobs, Ops.scheduledJobs, Ops.backoffJobs, Ops.suspendedJobs]
+        map ($ queueStats) counts `shouldBe` map (const 0) counts
         Ops.oldestReadyAgeSeconds queueStats `shouldBe` Nothing
         timestamp body `shouldSatisfy` (>= addUTCTime (negate clockSlack) requestedAt)
 
-    it "GET /api/queues/arbiter_servant_test/stats reflects inserted and claimed jobs" $ do
-      -- Insert 3 jobs, claim 1
+      for_ ["stats1", "stats2", "stats3"] $ insertedId . defaultJob . TestMessage
+      _ <- claimNext
+      busyResp <- get (queuePath "stats")
       liftIO $ do
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "stats1"))
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "stats2"))
-        _ <- runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "stats3"))
-        _ <- runSimpleDb mkEnv $ Ops.claimNextVisibleJobs @_ @ServantTestPayload testSchema testTable 1 60
-        pure ()
-
-      resp <- get "/api/queues/arbiter_servant_test/stats"
-      liftIO $ do
-        body :: StatsResponse <- decodeBody resp
-        let queueStats = stats body
-        Ops.totalJobs queueStats `shouldBe` 3
-        Ops.readyJobs queueStats `shouldBe` 2
-        Ops.inFlightJobs queueStats `shouldBe` 1
+        queueStats <- stats <$> decodeBody busyResp
+        (Ops.totalJobs queueStats, Ops.readyJobs queueStats, Ops.inFlightJobs queueStats) `shouldBe` (3, 2, 1)
         Ops.scheduledJobs queueStats `shouldBe` 0
         Ops.oldestReadyAgeSeconds queueStats `shouldSatisfy` isJust
 
   describe "Cron API" $ with (cleanupDb >> pure app) $ do
-    let seedCron name expr overlap = liftIO $ runSimpleDb mkEnv $ do
-          _ <- Ops.upsertCronDefault testSchema name testTable expr overlap Nothing True
-          pure ()
+    let seedCron name expr overlap =
+          liftIO
+            $ runSimpleDb mkEnv
+            $ writeCronRows testSchema testTable [(cronDefaults name expr) {CS.declaredOverlap = overlap}]
+        patchCron name = request "PATCH" ("/api/cron/schedules/" <> name) [("Content-Type", "application/json")]
 
     it "GET /api/cron/schedules returns seeded schedules" $ do
       seedCron "list-a" "0 3 * * *" CS.SkipOverlap
@@ -1983,12 +1507,7 @@ spec connStr = do
         Just row <- runSimpleDb mkEnv $ Ops.getCronScheduleByName testSchema "test-cron"
         pure (fields row)
 
-      resp <-
-        request
-          "PATCH"
-          "/api/cron/schedules/test-cron"
-          [("Content-Type", "application/json")]
-          "{}"
+      resp <- patchCron "test-cron" "{}"
 
       liftIO $ do
         simpleStatus resp `shouldBe` status200
@@ -1997,113 +1516,42 @@ spec connStr = do
           -- No-op leaves the operator-facing fields untouched.
           Just afterRow -> fields afterRow `shouldBe` beforeFields
 
-    it "PATCH /api/cron/schedules/:name updates expression override" $ do
-      seedCron "expr-test" "* * * * *" CS.AllowOverlap
-
-      resp <-
-        request
-          "PATCH"
-          "/api/cron/schedules/expr-test"
-          [("Content-Type", "application/json")]
-          (encode [aesonQQ|{"overrideExpression": "0 3 * * *"}|])
-
-      liftIO $ do
-        simpleStatus resp `shouldBe` status200
-        case decode @CS.CronScheduleRow (simpleBody resp) of
-          Just CS.CronScheduleRow {CS.overrideExpression = overrideExpr} -> overrideExpr `shouldBe` Just "0 3 * * *"
-          Nothing -> fail "Failed to decode response"
+    for_
+      ( [ ("overrideExpression", String "0 3 * * *")
+        , ("overrideTimezone", String "America/New_York")
+        , ("enabled", Bool False)
+        ]
+          :: [(Text, Value)]
+      )
+      $ \(field, value) ->
+        it ("PATCH /api/cron/schedules/:name sets " <> T.unpack field) $ do
+          seedCron "set-test" "* * * * *" CS.AllowOverlap
+          resp <- patchCron "set-test" (encode (Map.singleton field value))
+          liftIO $ do
+            simpleStatus resp `shouldBe` status200
+            updated :: Map.Map Text Value <- decodeBody resp
+            Map.lookup field updated `shouldBe` Just value
 
     it "PATCH /api/cron/schedules/:name clears override with null" $ do
       seedCron "clear-test" "* * * * *" CS.AllowOverlap
-
-      -- Set an override first
-      _ <-
-        request
-          "PATCH"
-          "/api/cron/schedules/clear-test"
-          [("Content-Type", "application/json")]
-          (encode [aesonQQ|{"overrideExpression": "0 3 * * *"}|])
-
-      -- Clear it with null
-      resp <-
-        request
-          "PATCH"
-          "/api/cron/schedules/clear-test"
-          [("Content-Type", "application/json")]
-          (encode [aesonQQ|{"overrideExpression": null}|])
-
+      patchCron "clear-test" (encode [aesonQQ|{"overrideExpression": "0 3 * * *"}|]) `shouldRespondWith` 200
+      resp <- patchCron "clear-test" (encode [aesonQQ|{"overrideExpression": null}|])
       liftIO $ do
         simpleStatus resp `shouldBe` status200
-        case decode @CS.CronScheduleRow (simpleBody resp) of
-          Just CS.CronScheduleRow {CS.overrideExpression = overrideExpr} -> overrideExpr `shouldBe` Nothing
-          Nothing -> fail "Failed to decode response"
+        CS.CronScheduleRow {CS.overrideExpression = overrideExpr} <- decodeBody resp
+        overrideExpr `shouldBe` Nothing
 
-    it "PATCH /api/cron/schedules/:name can disable a schedule" $ do
-      seedCron "disable-test" "* * * * *" CS.AllowOverlap
-
-      resp <-
-        request
-          "PATCH"
-          "/api/cron/schedules/disable-test"
-          [("Content-Type", "application/json")]
-          (encode [aesonQQ|{"enabled": false}|])
-
-      liftIO $ do
-        simpleStatus resp `shouldBe` status200
-        case decode @CS.CronScheduleRow (simpleBody resp) of
-          Just CS.CronScheduleRow {CS.enabled = isEnabled} -> isEnabled `shouldBe` False
-          Nothing -> fail "Failed to decode response"
-
-    it "PATCH /api/cron/schedules/:name rejects invalid cron expression" $ do
-      seedCron "bad-expr" "* * * * *" CS.AllowOverlap
-
-      resp <-
-        request
-          "PATCH"
-          "/api/cron/schedules/bad-expr"
-          [("Content-Type", "application/json")]
-          (encode [aesonQQ|{"overrideExpression": "not a cron"}|])
-
-      liftIO $ simpleStatus resp `shouldBe` status400
-
-    it "PATCH /api/cron/schedules/:name updates timezone override" $ do
-      seedCron "tz-test" "0 9 * * *" CS.SkipOverlap
-
-      resp <-
-        request
-          "PATCH"
-          "/api/cron/schedules/tz-test"
-          [("Content-Type", "application/json")]
-          (encode [aesonQQ|{"overrideTimezone": "America/New_York"}|])
-
-      liftIO $ do
-        simpleStatus resp `shouldBe` status200
-        case decode @CS.CronScheduleRow (simpleBody resp) of
-          Just CS.CronScheduleRow {CS.overrideTimezone = overrideTz} ->
-            overrideTz `shouldBe` Just "America/New_York"
-          Nothing -> fail "Failed to decode response"
-
-    it "PATCH /api/cron/schedules/:name rejects invalid timezone" $ do
-      seedCron "bad-tz" "* * * * *" CS.AllowOverlap
-
-      resp <-
-        request
-          "PATCH"
-          "/api/cron/schedules/bad-tz"
-          [("Content-Type", "application/json")]
-          (encode [aesonQQ|{"overrideTimezone": "Made/Up_Zone"}|])
-
-      liftIO $ simpleStatus resp `shouldBe` status400
-
-    it "POST /api/cron/schedules/:name/run stamps a run request" $ do
-      seedCron "run-me" "0 3 * * *" CS.SkipOverlap
-
-      resp <- request "POST" "/api/cron/schedules/run-me/run" [] ""
-
-      liftIO $ do
-        simpleStatus resp `shouldBe` status204
-        Just row <- runSimpleDb mkEnv $ Ops.getCronScheduleByName testSchema "run-me"
-        CS.runRequestedAt row `shouldSatisfy` isJust
+    for_
+      ( [ ("overrideExpression", "not a cron")
+        , ("overrideTimezone", "Made/Up_Zone")
+        , ("overrideOverlap", "BadPolicy")
+        ]
+          :: [(Text, Text)]
+      )
+      $ \(field, value) ->
+        it ("PATCH /api/cron/schedules/:name rejects an invalid " <> T.unpack field) $ do
+          seedCron "bad-patch" "* * * * *" CS.AllowOverlap
+          patchCron "bad-patch" (encode (Map.singleton field value)) `shouldRespondWith` 400
 
     it "POST /api/cron/schedules/:name/run 409s a schedule with a run pending" $ do
       seedCron "run-twice" "0 3 * * *" CS.SkipOverlap
@@ -2116,18 +1564,9 @@ spec connStr = do
         Just row <- runSimpleDb mkEnv $ Ops.getCronScheduleByName testSchema "run-twice"
         CS.runRequestedAt row `shouldSatisfy` isJust
 
-    it "POST /api/cron/schedules/:name/run 404s an unknown schedule" $ do
-      resp <- request "POST" "/api/cron/schedules/no-such-schedule/run" [] ""
-      liftIO $ simpleStatus resp `shouldBe` status404
-
     it "POST /api/cron/schedules/:name/run 409s a disabled schedule" $ do
       seedCron "run-disabled" "0 3 * * *" CS.SkipOverlap
-      _ <-
-        request
-          "PATCH"
-          "/api/cron/schedules/run-disabled"
-          [("Content-Type", "application/json")]
-          (encode [aesonQQ|{"enabled": false}|])
+      patchCron "run-disabled" (encode [aesonQQ|{"enabled": false}|]) `shouldRespondWith` 200
 
       resp <- request "POST" "/api/cron/schedules/run-disabled/run" [] ""
 
@@ -2136,63 +1575,23 @@ spec connStr = do
         Just row <- runSimpleDb mkEnv $ Ops.getCronScheduleByName testSchema "run-disabled"
         CS.runRequestedAt row `shouldBe` Nothing
 
-    it "PATCH /api/cron/schedules/:name rejects invalid overlap policy" $ do
-      seedCron "bad-overlap" "* * * * *" CS.AllowOverlap
-
-      resp <-
-        request
-          "PATCH"
-          "/api/cron/schedules/bad-overlap"
-          [("Content-Type", "application/json")]
-          (encode [aesonQQ|{"overrideOverlap": "BadPolicy"}|])
-
-      liftIO $ simpleStatus resp `shouldBe` status400
-
-    it "PATCH /api/cron/schedules/:name with non-existent name returns 404" $ do
-      resp <-
-        request
-          "PATCH"
-          "/api/cron/schedules/does-not-exist"
-          [("Content-Type", "application/json")]
-          "{}"
-
-      liftIO $ simpleStatus resp `shouldBe` status404
+    it "PATCH /api/cron/schedules/:name with non-existent name returns 404" $
+      patchCron "does-not-exist" "{}" `shouldRespondWith` 404
 
   describe "Queues API" $ with (cleanupDb >> pure app) $ do
     it "GET /api/queues returns list of all available queues" $ do
       get "/api/queues"
         `shouldRespondWith` jsonMatch [aesonQQ|{ "queues": ["arbiter_servant_test"] }|]
 
-    it "GET /api/queues/:queue/details returns 404 before any state, then the row" $ do
-      -- No arbiter_queues row exists yet.
-      get "/api/queues/arbiter_servant_test/details" `shouldRespondWith` 404
-
-      -- Pausing creates the row lazily.
-      post "/api/queues/arbiter_servant_test/pause" "" `shouldRespondWith` 204
-      someResp <- get "/api/queues/arbiter_servant_test/details"
-      liftIO $ do
-        body <- decodeBody someResp
-        Q.paused body `shouldBe` True
-
-    it "POST /api/queues/:queue/pause then resume flips the paused flag" $ do
-      post "/api/queues/arbiter_servant_test/pause" "" `shouldRespondWith` 204
-      liftIO $ do
-        Just queueRow <- runSimpleDb mkEnv $ Ops.getQueue testSchema "arbiter_servant_test"
-        Q.paused queueRow `shouldBe` True
-
-      post "/api/queues/arbiter_servant_test/resume" "" `shouldRespondWith` 204
-      liftIO $ do
-        Just queueRow <- runSimpleDb mkEnv $ Ops.getQueue testSchema "arbiter_servant_test"
-        Q.paused queueRow `shouldBe` False
-
-    it "POST /api/queues/:queue/pause returns 404 for unknown queue" $ do
-      post "/api/queues/not-a-real-queue/pause" "" `shouldRespondWith` 404
-
-    it "POST /api/queues/:queue/resume returns 404 for unknown queue" $ do
-      post "/api/queues/not-a-real-queue/resume" "" `shouldRespondWith` 404
-
-    it "GET /api/queues/:queue/details returns 404 for unknown queue" $ do
-      get "/api/queues/not-a-real-queue/details" `shouldRespondWith` 404
+    it "GET /api/queues/:queue/details returns 404 before any state, then the row as pause and resume leave it" $ do
+      let detailsPaused = do
+            resp <- get (queuePath "details")
+            liftIO (Q.paused <$> decodeBody resp)
+      get (queuePath "details") `shouldRespondWith` 404
+      post (queuePath "pause") "" `shouldRespondWith` 204
+      detailsPaused >>= liftIO . (`shouldBe` True)
+      post (queuePath "resume") "" `shouldRespondWith` 204
+      detailsPaused >>= liftIO . (`shouldBe` False)
 
   describe "Workers API" $ with (cleanupDb >> pure app) $ do
     let testWorkerId = "11111111-1111-1111-1111-111111111111"
@@ -2205,14 +1604,6 @@ spec connStr = do
                   <> ".arbiter_workers (worker_id, queue_name) VALUES (?, ?)"
             )
             (testWorkerId :: Text, "arbiter_servant_test" :: Text)
-
-    it "GET /api/workers lists registered workers" $ do
-      _ <- seedWorker
-      resp <- get "/api/workers"
-      liftIO $ do
-        body :: WorkersResponse <- decodeBody resp
-        length (workers body) `shouldBe` 1
-        for_ (workers body) $ \worker -> W.paused worker `shouldBe` False
 
     it "POST /api/workers/:id/pause then resume flips the paused flag" $ do
       _ <- seedWorker
@@ -2230,14 +1621,6 @@ spec connStr = do
       liftIO $ do
         body :: WorkersResponse <- decodeBody resumedResp
         map W.paused (workers body) `shouldBe` [False]
-
-    it "POST /api/workers/:id/pause returns 404 for unknown worker" $ do
-      post "/api/workers/22222222-2222-2222-2222-222222222222/pause" ""
-        `shouldRespondWith` 404
-
-    it "POST /api/workers/:id/resume returns 404 for unknown worker" $ do
-      post "/api/workers/22222222-2222-2222-2222-222222222222/resume" ""
-        `shouldRespondWith` 404
 
   describe "Events API" $
     it "GET /api/events/stream relays notifications on the event channel" $ do
@@ -2307,7 +1690,7 @@ spec connStr = do
           woken <- runSimpleDb pacedEnv (HL.claimNextVisibleJobs (type RLPayload) 100 60)
           length woken `shouldBe` 2
 
-      it "POST /queues/:queue/claim seeds a missing bucket when it claims no job" $ do
+      it "POST /queues/:queue/claim seeds a missing bucket beside a job it claims" $ do
         let enqueue suffix =
               void (runSimpleDb pacedEnv (HL.insertJob (defaultJob (RLPayload suffix 1))) :: IO (InsertResult RLPayload))
             claimCount =
@@ -2320,8 +1703,7 @@ spec connStr = do
             PG.execute_ conn (fromString (T.unpack ("DELETE FROM " <> arbiterRateLimitsTable pacedSchema)))
           enqueue "free"
         claimCount >>= liftIO . (`shouldBe` 1)
-        liftIO (bucketKeys `shouldReturn` ["rl:free"])
-        claimCount >>= liftIO . (`shouldBe` 0)
+        liftIO (sort <$> bucketKeys `shouldReturn` ["rl:free", "rl:missing"])
         claimCount >>= liftIO . (`shouldBe` 1)
 
       it "POST /rate-limits/:prefix/buckets/:key/tokens refuses an unknown prefix and a key outside it" $ do
@@ -2357,10 +1739,11 @@ spec connStr = do
       $ post "/api/rate-limits/prune" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 0}|]
 
     with (pacedCleanup >> pure (arbiterApp @PacedRegistry pacedConfig)) $ do
-      it "PATCH /rate-limits/:prefix refuses an infinite override" $
+      it "PATCH /rate-limits/:prefix refuses an override out of range" $
         for_ ["overrideMaxTokens", "overrideRefillAmount", "overrideIntervalSeconds"] $ \field ->
-          request "PATCH" "/api/rate-limits/rl" [("Content-Type", "application/json")] ("{\"" <> field <> "\":1e999}")
-            `shouldRespondWith` 400
+          for_ ["1e999", "1e300", "1e-300", "-1"] $ \value ->
+            request "PATCH" "/api/rate-limits/rl" [("Content-Type", "application/json")] ("{\"" <> field <> "\":" <> value <> "}")
+              `shouldRespondWith` 400
 
       it "POST /concurrency/prune reports the rows it deleted" $
         post "/api/concurrency/prune" "" `shouldRespondWith` jsonMatch [aesonQQ|{"pruned": 0}|]

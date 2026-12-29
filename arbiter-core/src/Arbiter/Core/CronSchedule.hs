@@ -156,18 +156,12 @@ instance ToJSON CronScheduleUpdate where
 
 -- Plain @.:?@ collapses missing and null for @Maybe (Maybe a)@. @.:!@ keeps them apart.
 instance FromJSON CronScheduleUpdate where
-  parseJSON = withObject "CronScheduleUpdate" $ \obj -> do
-    expression <- obj .:! "overrideExpression"
-    overlap <- obj .:! "overrideOverlap"
-    timezone <- obj .:! "overrideTimezone"
-    enabledPatch <- obj .:? "enabled"
-    pure
-      CronScheduleUpdate
-        { patchExpression = expression
-        , patchOverlap = overlap
-        , patchTimezone = timezone
-        , patchEnabled = enabledPatch
-        }
+  parseJSON = withObject "CronScheduleUpdate" $ \obj ->
+    CronScheduleUpdate
+      <$> obj .:! "overrideExpression"
+      <*> obj .:! "overrideOverlap"
+      <*> obj .:! "overrideTimezone"
+      <*> obj .:? "enabled"
 
 -- | Qualified table name for the @cron_schedules@ table.
 cronSchedulesTable :: SchemaName -> Text

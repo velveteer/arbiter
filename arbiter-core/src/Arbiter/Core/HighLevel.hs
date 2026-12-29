@@ -147,6 +147,9 @@ insertJob job =
 -- | Insert a batch of jobs, with one result per job in input order. Jobs
 -- that share a dedup key within the batch collapse into one, and the others are
 -- 'Arbiter.Core.Job.Insert.HeldByJob' it. Use 'insertJobTree' for parent-child relationships.
+--
+-- Concurrent batches that mix 'Arbiter.Core.Job.Types.ReplaceDuplicate' jobs with new jobs
+-- in shared groups can deadlock. Retry the batch when Postgres reports one.
 insertJobsBatch
   :: forall payload m
    . (QueueOperation m payload)
@@ -424,7 +427,7 @@ addRateLimitTokens key amount =
     -- before the wake. An insert waits on a new bucket while it holds its group, so a missing
     -- one is created after the wake has locked the groups.
     Ops.addRateLimitTokens schemaName key amount
-      *> Ops.wakeThrottledJobsForKey schemaName queues key
+      *> Ops.wakeThrottledJobs schemaName queues (rlkPrefix key) (Just key)
       <* Ops.seedRateLimitBucket schemaName key
 
 -- | Reset every bucket of a policy to full and wake its throttled jobs. Returns
@@ -437,7 +440,8 @@ resetRateLimitBuckets
   -> m Int64
 resetRateLimitBuckets = resetRateLimitBucketsByPrefix . policyPrefixOf
 
--- | Override a policy with this shape, until it is cleared. Returns rows affected.
+-- | Override a policy with this shape, until it is cleared. Returns rows affected. Throws
+-- 'Arbiter.Core.Exceptions.InternalException' for a value out of range.
 setRateLimit :: (MonadArbiter m, RegistryTables (RegistryOf m)) => RateLimitPolicy -> m Int64
 setRateLimit policy =
   updateRateLimitPolicyOverrides (policyPrefixOf policy) $
@@ -723,11 +727,14 @@ insertJobTree tree = onQueue @payload $ \schemaName tableName -> JT.insertJobTre
 
 -- | Insert children under a claimed job, making it a rollup finalizer. Settle it in the
 -- same transaction: the worker acks it after a transactional handler, a batched handler
--- acks it through its callbacks, and any other caller acks it with 'ackJob'. Throws
+-- acks it through its callbacks, and any other caller acks it with 'ackJob'. An ack in a later
+-- transaction can leave the job suspended with no children to resume it. Throws
 -- 'Arbiter.Core.Exceptions.JobGoneException' when the claim is gone, and
 -- 'Arbiter.Core.Exceptions.JobScopedFailure' with 'Arbiter.Core.Exceptions.JobRetry'
 -- on a dedup conflict or a second spawn in the same round. A retry cannot pass an open
 -- 'Arbiter.Core.Job.Dedup.IgnoreWithin' window, so do not spawn a child again inside one.
+-- Call it after all slow work. It locks the job's row, and the lease cannot be renewed until
+-- the transaction ends.
 spawnChildren
   :: forall payload m
    . (JobOperation m payload)

@@ -11,6 +11,7 @@ module Arbiter.Core.Operations.Visibility
   ) where
 
 import Data.Int (Int64)
+import Data.List (genericLength)
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
 import Data.UUID.Types (UUID)
@@ -146,17 +147,7 @@ releaseJob
   -> JobRead payload
   -> m Int64
 releaseJob schemaName tableName delay job =
-  endingClaims schemaName tableName [job] $ \finalizers ->
-    MA.executeStatement
-      ( Tmpl.releaseJobSQL
-          schemaName
-          tableName
-          finalizers
-          (parkSeconds <$> delay)
-          (unJobId (primaryKey job))
-          (claimSeq job)
-          (attempts job)
-      )
+  genericLength <$> releaseJobsBatch schemaName tableName delay [job]
 
 -- | 'releaseJob' over a batch in one statement, returning the ids released. Jobs another
 -- worker holds, suspended jobs and released claims are absent.

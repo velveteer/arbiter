@@ -145,6 +145,7 @@ import Arbiter.Core.CronSchedule
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Id (ArchiveId (..), DLQId (..), JobId (..))
+import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types (JobRead, JobStatus, kindsFor)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..))
 import Arbiter.Core.Operations qualified as Ops
@@ -204,7 +205,8 @@ listRateLimitBuckets prefix limit offset =
     Ops.listRateLimitBuckets schemaName prefix limit offset
 
 -- | Set or clear a policy's override params and wake the prefix's throttled jobs. Returns
--- rows affected (0 if absent).
+-- rows affected (0 if absent). Throws 'Arbiter.Core.Exceptions.InternalException' for a
+-- value out of range.
 updateRateLimitPolicyOverrides
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))
@@ -214,7 +216,7 @@ updateRateLimitPolicyOverrides
 updateRateLimitPolicyOverrides prefix upd = onRegistry $ \schemaName queues -> do
   affected <- Ops.updateRateLimitPolicyOverrides schemaName prefix upd
   -- Wake after the override commits.
-  when (affected > 0) $ void $ Ops.wakeThrottledJobs schemaName queues prefix
+  when (affected > 0) $ void $ Ops.wakeThrottledJobs schemaName queues prefix Nothing
   pure affected
 
 -- | 'Arbiter.Core.HighLevel.resetRateLimitBuckets' for a policy named by its prefix. An
@@ -226,7 +228,7 @@ resetRateLimitBucketsByPrefix
   -> m Int64
 resetRateLimitBucketsByPrefix prefix =
   withDbTransaction $ onRegistry $ \schemaName queues ->
-    Ops.resetRateLimitBuckets schemaName prefix <* Ops.wakeThrottledJobs schemaName queues prefix
+    Ops.resetRateLimitBuckets schemaName prefix <* Ops.wakeThrottledJobs schemaName queues prefix Nothing
 
 -- | List every concurrency policy with its default\/override limit and live key and
 -- in-flight aggregates.
@@ -286,7 +288,7 @@ pruneConcurrencyKeys
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))
   => m Int64
-pruneConcurrencyKeys = onRegistry Ops.pruneConcurrencyKeys
+pruneConcurrencyKeys = onSchemaQueues Ops.pruneConcurrencyKeys
 
 -- | Recompute the concurrency counts from live jobs, repairing any trigger drift.
 -- Returns the rows repaired.
@@ -294,7 +296,7 @@ reconcileConcurrencyCounts
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))
   => m Int64
-reconcileConcurrencyCounts = onRegistry Ops.reconcileConcurrencyCounts
+reconcileConcurrencyCounts = onSchemaQueues Ops.reconcileConcurrencyCounts
 
 -- | Rebuild the concurrency counts when a crash truncated the UNLOGGED table. Returns the
 -- rows repaired.
@@ -302,7 +304,7 @@ reconcileConcurrencyCountsIfStale
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))
   => m Int64
-reconcileConcurrencyCountsIfStale = onRegistry Ops.reconcileConcurrencyCountsIfStale
+reconcileConcurrencyCountsIfStale = onSchemaQueues Ops.reconcileConcurrencyCountsIfStale
 
 -- | Reconcile then prune. Skipped when no concurrency key exists. Returns the rows
 -- repaired plus the rows pruned.
@@ -310,7 +312,17 @@ reconcileAndPruneConcurrency
   :: forall m
    . (MonadArbiter m, RegistryTables (RegistryOf m))
   => m Int64
-reconcileAndPruneConcurrency = onRegistry Ops.reconcileAndPruneConcurrency
+reconcileAndPruneConcurrency = onSchemaQueues Ops.reconcileAndPruneConcurrency
+
+-- | Run an operation against the schema and every queue in it. A concurrency key can span
+-- queues that the registry does not name.
+onSchemaQueues
+  :: forall m a
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  => (SchemaName -> [TableName] -> m a)
+  -> m a
+onSchemaQueues operation = onRegistry $ \schemaName queues ->
+  Ops.schemaQueues schemaName queues >>= operation schemaName
 
 -- | List filtered jobs, newest first.
 listJobsFiltered
@@ -324,9 +336,7 @@ listJobsFiltered
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobsFiltered payload filters limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobsFiltered schemaName tableName filters limit offset >>= traverse Ops.typedRow
+listJobsFiltered payload filters = listJobsFilteredOrdered payload filters Nothing Nothing
 
 -- | 'listJobsFiltered' in a given order.
 listJobsFilteredOrdered
@@ -394,9 +404,7 @@ listDLQFiltered
   -> Int
   -- ^ Offset
   -> m [DLQ.DLQJob payload]
-listDLQFiltered payload filters limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listDLQFiltered schemaName tableName filters limit offset
+listDLQFiltered payload filters = listDLQFilteredOrdered payload filters Nothing Nothing
 
 -- | 'listDLQFiltered' in a given order.
 listDLQFilteredOrdered
@@ -440,8 +448,7 @@ listArchiveFiltered
   -> Int
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
-listArchiveFiltered payload filters limit offset = onQueue @payload $ \schemaName tableName ->
-  Ops.listArchiveFiltered schemaName tableName filters limit offset >>= traverse Ops.typedArchiveRow
+listArchiveFiltered payload filters = listArchiveFilteredOrdered payload filters Nothing Nothing
 
 -- | 'listArchiveFiltered' in a given order.
 listArchiveFilteredOrdered
@@ -487,9 +494,7 @@ listDLQJobs
   -> Int
   -- ^ Offset
   -> m [DLQ.DLQJob payload]
-listDLQJobs payload limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listDLQJobs schemaName tableName limit offset
+listDLQJobs payload = listDLQFiltered payload []
 
 -- | Retry the whole DLQ tree that holds a DLQ row, with a fresh attempt count. The dedup
 -- key is left behind. Returns the restored job for that row. 'Nothing' when the row is
@@ -514,7 +519,9 @@ retryFromDLQWithPayload
   -> m (Maybe (JobRead payload))
 retryFromDLQWithPayload dlqId replacement = onQueue @payload $ \schemaName tableName ->
   withDbTransaction
-    (Ops.retryFromDLQWithPayload schemaName tableName (unDLQId dlqId) (Just replacement) >>= traverse Ops.typedRow)
+    ( Ops.retryFromDLQEditing schemaName tableName (unDLQId dlqId) (Just (Ops.payloadEdit replacement))
+        >>= traverse Ops.typedRow
+    )
 
 -- | 'retryFromDLQ' over several DLQ rows, each tree in its own transaction. A row
 -- restored with an earlier row's tree is skipped. Returns the number of rows whose
@@ -576,9 +583,7 @@ listArchiveJobs
   -> Int
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
-listArchiveJobs payload limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listArchiveJobs schemaName tableName limit offset >>= traverse Ops.typedArchiveRow
+listArchiveJobs payload = listArchiveFiltered payload []
 
 -- | Fetch a single archived job by its original job id.
 getArchiveJobById
@@ -603,9 +608,7 @@ listArchiveJobsByGroup
   -> Int
   -- ^ Offset
   -> m [Archive.ArchiveJob payload]
-listArchiveJobsByGroup payload groupKey limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listArchiveJobsByGroup schemaName tableName groupKey limit offset >>= traverse Ops.typedArchiveRow
+listArchiveJobsByGroup payload groupKey = listArchiveFiltered payload [Ops.FilterGroupKey groupKey]
 
 -- | Delete one archived job by its archive primary key. Returns rows deleted.
 deleteArchiveJob
@@ -635,7 +638,8 @@ reEnqueueFromArchive
   => ArchiveId payload
   -> m (Maybe (JobRead payload))
 reEnqueueFromArchive archiveId = onQueue @payload $ \schemaName tableName ->
-  withDbTransaction (Ops.reEnqueueFromArchive schemaName tableName (unArchiveId archiveId) >>= traverse Ops.typedRow)
+  withDbTransaction
+    (Ops.reEnqueueFromArchive schemaName tableName (unArchiveId archiveId) Nothing >>= traverse Ops.typedRow)
 
 -- | 'reEnqueueFromArchive' with a replacement payload. The columns the payload
 -- derives are derived again from it.
@@ -647,7 +651,7 @@ reEnqueueFromArchiveWithPayload
   -> m (Maybe (JobRead payload))
 reEnqueueFromArchiveWithPayload archiveId replacement = onQueue @payload $ \schemaName tableName ->
   withDbTransaction
-    ( Ops.reEnqueueFromArchiveWithPayload schemaName tableName (unArchiveId archiveId) (Just replacement)
+    ( Ops.reEnqueueFromArchive schemaName tableName (unArchiveId archiveId) (Just (Ops.payloadEdit replacement))
         >>= traverse Ops.typedRow
     )
 
@@ -661,9 +665,7 @@ listJobs
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobs payload limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobs schemaName tableName limit offset >>= traverse Ops.typedRow
+listJobs payload = listJobsFiltered payload []
 
 -- | A page of a group's jobs, newest first.
 listJobsByGroup
@@ -677,9 +679,7 @@ listJobsByGroup
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobsByGroup payload groupKey limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobsByGroup schemaName tableName groupKey limit offset >>= traverse Ops.typedRow
+listJobsByGroup payload groupKey = listJobsFiltered payload [Ops.FilterGroupKey groupKey]
 
 -- | List a parent's children, newest first.
 listJobsByParent
@@ -692,9 +692,7 @@ listJobsByParent
   -> Int
   -- ^ Offset
   -> m [JobRead payload]
-listJobsByParent pid limit offset =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.listJobsByParent schemaName tableName (unJobId pid) limit offset >>= traverse Ops.typedRow
+listJobsByParent pid = listJobsFiltered payload [Ops.FilterParentId pid]
 
 -- | A queue's per-status counts and backlog ages.
 getQueueStats
@@ -746,7 +744,7 @@ countJobs
   ->forall m
    . (QueueOperation m payload)
   => m Int64
-countJobs payload = onQueue @payload Ops.countJobs
+countJobs payload = countJobsFiltered payload []
 
 -- | Count a group's jobs.
 countJobsByGroup
@@ -756,9 +754,7 @@ countJobsByGroup
   => Text
   -- ^ Group key
   -> m Int64
-countJobsByGroup payload groupKey =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.countJobsByGroup schemaName tableName groupKey
+countJobsByGroup payload groupKey = countJobsFiltered payload [Ops.FilterGroupKey groupKey]
 
 -- | Count a parent's children.
 countJobsByParent
@@ -767,9 +763,7 @@ countJobsByParent
   => JobId payload
   -- ^ Parent id
   -> m Int64
-countJobsByParent pid =
-  onQueue @payload $ \schemaName tableName ->
-    Ops.countJobsByParent schemaName tableName (unJobId pid)
+countJobsByParent pid = countJobsFiltered payload [Ops.FilterParentId pid]
 
 -- | Count the queue's DLQ jobs.
 countDLQJobs
@@ -777,7 +771,7 @@ countDLQJobs
   ->forall m
    . (QueueOperation m payload)
   => m Int64
-countDLQJobs payload = onQueue @payload Ops.countDLQJobs
+countDLQJobs payload = countDLQFiltered payload []
 
 -- | Child counts as @(total, suspended)@ per parent id, over a batch. Parents with none
 -- are absent.
@@ -847,7 +841,7 @@ setQueueDLQRetention :: forall payload -> forall m. (QueueOperation m payload) =
 setQueueDLQRetention payload retention =
   onQueue @payload $ \schemaName tableName -> Ops.setQueueDLQRetention schemaName tableName retention
 
--- | Get the queue's row. 'Nothing' when no setting has created one.
+-- | Get the queue's row. 'Nothing' when the queue has none. Migrations add one per queue.
 getQueue :: forall payload -> forall m. (QueueOperation m payload) => m (Maybe QueueRow)
 getQueue payload = onQueue @payload Ops.getQueue
 

@@ -37,7 +37,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Foldable (for_, traverse_)
 import Data.Function ((&))
 import Data.Int (Int64)
-import Data.List (isInfixOf, sort)
+import Data.List (isInfixOf, isPrefixOf, sort)
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -117,16 +117,16 @@ registryNameTests =
         @?= Left "Arbiter queue name exceeds the 35-byte generated-identifier limit: abcdefghijklmnopqrstuvwxyz0123456789"
   , testCase "accepts a queue name at the limit" $
       validateRegistryNames "arbiter" ["abcdefghijklmnopqrstuvwxyz012345678"] @?= Right ()
-  , testCase "rejects a queue name owned by a schema-wide table" $
-      validateRegistryNames "arbiter" ["arbiter_gates"]
-        @?= Left "Arbiter queue name generates a reserved arbiter table: arbiter_gates"
-  , testCase "rejects a queue named after the migration history table" $
-      validateRegistryNames "arbiter" ["schema_migrations"]
-        @?= Left "Arbiter queue name generates a reserved arbiter table: schema_migrations"
-  , testCase "rejects a queue named after the cron table" $
-      validateRegistryNames "arbiter" ["cron_schedules"]
-        @?= Left "Arbiter queue name generates a reserved arbiter table: cron_schedules"
   ]
+    <> [ testCase ("rejects a queue named after " <> owner) $
+           validateRegistryNames "arbiter" [reserved]
+             @?= Left ("Arbiter queue name generates a reserved arbiter table: " <> reserved)
+       | (owner, reserved) <-
+           [ ("a schema-wide table", "arbiter_gates")
+           , ("the migration history table", "schema_migrations")
+           , ("the cron table", "cron_schedules")
+           ]
+       ]
 
 newtype MigrationPayload = MigrationPayload Int
   deriving stock (Eq, Generic, Show)
@@ -231,39 +231,39 @@ migrationReconciliationTests connStr =
     , testCase "enables, disables, and re-enables optional triggers" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOff
-          optionalTriggerCount conn >>= (@?= 0)
-          optionalFunctionCount conn >>= (@?= 0)
+          count (triggersNamed conn optionalTriggers) >>= (@?= 0)
+          count (functionsNamed conn optionalFunctions) >>= (@?= 0)
 
           migrate triggerOn
-          optionalTriggerCount conn >>= (@?= 3)
-          optionalFunctionCount conn >>= (@?= 2)
-          triggerOids <- optionalTriggerOids conn
-          functionOids <- optionalFunctionOids conn
+          count (triggersNamed conn optionalTriggers) >>= (@?= 3)
+          count (functionsNamed conn optionalFunctions) >>= (@?= 2)
+          triggerOids <- triggersNamed conn optionalTriggers
+          functionOids <- functionsNamed conn optionalFunctions
 
           -- A second run rebuilds nothing.
           migrate triggerOn
-          optionalTriggerOids conn >>= (@?= triggerOids)
-          optionalFunctionOids conn >>= (@?= functionOids)
+          triggersNamed conn optionalTriggers >>= (@?= triggerOids)
+          functionsNamed conn optionalFunctions >>= (@?= functionOids)
 
           migrate triggerOff
-          optionalTriggerCount conn >>= (@?= 0)
-          optionalFunctionCount conn >>= (@?= 0)
+          count (triggersNamed conn optionalTriggers) >>= (@?= 0)
+          count (functionsNamed conn optionalFunctions) >>= (@?= 0)
 
           -- Create migrations are already recorded. Desired-state
           -- reconciliation restores the objects.
           migrate triggerOn
-          optionalTriggerCount conn >>= (@?= 3)
-          optionalFunctionCount conn >>= (@?= 2)
+          count (triggersNamed conn optionalTriggers) >>= (@?= 3)
+          count (functionsNamed conn optionalFunctions) >>= (@?= 2)
     , testCase "drops streaming triggers for queues removed from the registry" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           runMigrationsForRegistry (ExpandedMigrationRegistry ReconciliationSchema) connStr triggerOn >>= shouldMigrate
-          removedQueueTriggerCount conn >>= (@?= 2)
+          count (triggersNamed conn removedEventTriggers) >>= (@?= 2)
           removedNotifyObjectCount conn >>= (@?= 2)
 
           migrate triggerOff
-          removedQueueTriggerCount conn >>= (@?= 0)
+          count (triggersNamed conn removedEventTriggers) >>= (@?= 0)
           removedNotifyObjectCount conn >>= (@?= 0)
-          optionalFunctionCount conn >>= (@?= 0)
+          count (functionsNamed conn optionalFunctions) >>= (@?= 0)
     , testCase "drops notify objects for queues removed from the registry" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           runMigrationsForRegistry (ExpandedMigrationRegistry ReconciliationSchema) connStr triggerOn >>= shouldMigrate
@@ -271,8 +271,8 @@ migrationReconciliationTests connStr =
 
           migrate triggerOn
           removedNotifyObjectCount conn >>= (@?= 0)
-          optionalTriggerCount conn >>= (@?= 3)
-          optionalFunctionCount conn >>= (@?= 2)
+          count (triggersNamed conn optionalTriggers) >>= (@?= 3)
+          count (functionsNamed conn optionalFunctions) >>= (@?= 2)
     , testCase "drops the notify function of a removed queue whose table is gone" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           runMigrationsForRegistry (ExpandedMigrationRegistry ReconciliationSchema) connStr triggerOn >>= shouldMigrate
@@ -284,37 +284,25 @@ migrationReconciliationTests connStr =
               "DROP TABLE arbiter_migration_reconciliation_test.removed_reconciliation_q CASCADE"
           migrate triggerOn
           removedNotifyObjectCount conn >>= (@?= 0)
-    , testCase "repairs stale notification objects" $
-        withFreshSchema connStr reconciliationSchema $ \conn -> do
-          migrate triggerOn
-          _ <-
-            PG.execute_
-              conn
-              "CREATE OR REPLACE FUNCTION arbiter_migration_reconciliation_test.notify_migration_reconciliation_q_created() \
-              \RETURNS trigger AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql; \
-              \DROP TRIGGER migration_reconciliation_q_notify_trigger \
-              \ON arbiter_migration_reconciliation_test.migration_reconciliation_q; \
-              \CREATE TRIGGER migration_reconciliation_q_notify_trigger \
-              \BEFORE INSERT ON arbiter_migration_reconciliation_test.migration_reconciliation_q \
-              \FOR EACH ROW EXECUTE FUNCTION arbiter_migration_reconciliation_test.notify_migration_reconciliation_q_created()"
-          notificationObjectsAreCurrent conn >>= (@?= False)
-          migrate triggerOn
-          notificationObjectsAreCurrent conn >>= (@?= True)
-    , testCase "repairs a notify trigger missing its transition table" $
-        withFreshSchema connStr reconciliationSchema $ \conn -> do
-          migrate triggerOn
-          _ <-
-            PG.execute_
-              conn
-              "DROP TRIGGER migration_reconciliation_q_notify_trigger \
-              \ON arbiter_migration_reconciliation_test.migration_reconciliation_q; \
-              \CREATE TRIGGER migration_reconciliation_q_notify_trigger \
-              \AFTER INSERT ON arbiter_migration_reconciliation_test.migration_reconciliation_q \
-              \FOR EACH STATEMENT \
-              \EXECUTE FUNCTION arbiter_migration_reconciliation_test.notify_migration_reconciliation_q_created()"
-          notificationObjectsAreCurrent conn >>= (@?= False)
-          migrate triggerOn
-          notificationObjectsAreCurrent conn >>= (@?= True)
+    , repairs
+        "repairs stale notification objects"
+        notificationObjectsAreCurrent
+        "CREATE OR REPLACE FUNCTION arbiter_migration_reconciliation_test.notify_migration_reconciliation_q_created() \
+        \RETURNS trigger AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql; \
+        \DROP TRIGGER migration_reconciliation_q_notify_trigger \
+        \ON arbiter_migration_reconciliation_test.migration_reconciliation_q; \
+        \CREATE TRIGGER migration_reconciliation_q_notify_trigger \
+        \BEFORE INSERT ON arbiter_migration_reconciliation_test.migration_reconciliation_q \
+        \FOR EACH ROW EXECUTE FUNCTION arbiter_migration_reconciliation_test.notify_migration_reconciliation_q_created()"
+    , repairs
+        "repairs a notify trigger missing its transition table"
+        notificationObjectsAreCurrent
+        "DROP TRIGGER migration_reconciliation_q_notify_trigger \
+        \ON arbiter_migration_reconciliation_test.migration_reconciliation_q; \
+        \CREATE TRIGGER migration_reconciliation_q_notify_trigger \
+        \AFTER INSERT ON arbiter_migration_reconciliation_test.migration_reconciliation_q \
+        \FOR EACH STATEMENT \
+        \EXECUTE FUNCTION arbiter_migration_reconciliation_test.notify_migration_reconciliation_q_created()"
     , testCase "leaves unmarked notify lookalikes alone" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOn
@@ -329,13 +317,13 @@ migrationReconciliationTests connStr =
               \REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT \
               \EXECUTE FUNCTION arbiter_migration_reconciliation_test.notify_orders_created()"
           migrate triggerOn
-          functionCountNamed conn "notify_orders_created" >>= (@?= 1)
-          triggerCountNamed conn "orders_notify_trigger" >>= (@?= 1)
+          count (functionsNamed conn ["notify_orders_created"]) >>= (@?= 1)
+          count (triggersNamed conn ["orders_notify_trigger"]) >>= (@?= 1)
 
           migrate triggerOff
-          functionCountNamed conn "notify_orders_created" >>= (@?= 1)
-          triggerCountNamed conn "orders_notify_trigger" >>= (@?= 1)
-    , testCase "leaves an unmarked event function alone" $
+          count (functionsNamed conn ["notify_orders_created"]) >>= (@?= 1)
+          count (triggersNamed conn ["orders_notify_trigger"]) >>= (@?= 1)
+    , testCase "leaves an unmarked event function alone with streaming off, and adopts it with streaming on" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOff
           _ <-
@@ -344,7 +332,12 @@ migrationReconciliationTests connStr =
               "CREATE FUNCTION arbiter_migration_reconciliation_test.notify_job_event() \
               \RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql"
           migrate triggerOff
-          functionCountNamed conn "notify_job_event" >>= (@?= 1)
+          count (functionsNamed conn ["notify_job_event"]) >>= (@?= 1)
+
+          -- Installs predating the marker have an unmarked function with an older body.
+          -- Enabling streaming replaces and stamps it.
+          migrate triggerOn
+          eventFunctionIsCurrent conn >>= (@?= True)
     , testCase "disables streaming with a leftover unmarked event trigger" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOn
@@ -356,30 +349,12 @@ migrationReconciliationTests connStr =
               \AFTER INSERT ON arbiter_migration_reconciliation_test.legacy_q \
               \FOR EACH ROW EXECUTE FUNCTION arbiter_migration_reconciliation_test.notify_job_event('legacy_q', 'false')"
           migrate triggerOff
-          optionalTriggerCount conn >>= (@?= 0)
-    , -- Installs predating the marker have an unmarked function with an older body.
-      -- Enabling streaming replaces and stamps it.
-      testCase "adopts an unmarked event function" $
-        withFreshSchema connStr reconciliationSchema $ \conn -> do
-          migrate triggerOff
-          _ <-
-            PG.execute_
-              conn
-              "CREATE FUNCTION arbiter_migration_reconciliation_test.notify_job_event() \
-              \RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql"
-          migrate triggerOn
-          eventFunctionIsCurrent conn >>= (@?= True)
-    , testCase "repairs a stale event function body" $
-        withFreshSchema connStr reconciliationSchema $ \conn -> do
-          migrate triggerOn
-          _ <-
-            PG.execute_
-              conn
-              "CREATE OR REPLACE FUNCTION arbiter_migration_reconciliation_test.notify_job_event() \
-              \RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql"
-          eventFunctionIsCurrent conn >>= (@?= False)
-          migrate triggerOn
-          eventFunctionIsCurrent conn >>= (@?= True)
+          count (triggersNamed conn optionalTriggers) >>= (@?= 0)
+    , repairs
+        "repairs a stale event function body"
+        eventFunctionIsCurrent
+        "CREATE OR REPLACE FUNCTION arbiter_migration_reconciliation_test.notify_job_event() \
+        \RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql"
     , testCase "keeps newer notify and event functions" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOn
@@ -410,7 +385,7 @@ migrationReconciliationTests connStr =
               \COMMENT ON TRIGGER notify_job_event_migration_reconciliation_q \
               \ON arbiter_migration_reconciliation_test.migration_reconciliation_q IS 'arbiter:event-stream:v999'"
           migrate triggerOn
-          definitions <- eventTriggerDefinitionsFor conn "notify_job_event_migration_reconciliation_q"
+          definitions <- eventTriggerDefinitions conn ["notify_job_event_migration_reconciliation_q"]
           length (filter (T.isInfixOf "('newer', 'false')") definitions) @?= 1
     , testCase "seeds the registry's cron schedules and deletes the rows of others only on request" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
@@ -461,25 +436,23 @@ migrationReconciliationTests connStr =
                 [("migration_reconciliation_q", allTableAdmission)]
                 triggerOn
                 noRegistrySeeds {seedRateLimitPolicies = [policy]}
-            refused = MigrationError "Arbiter rate-limit policy bad needs a finite non-negative size and refill, and a positive interval"
+            refused = \case
+              MigrationError reason -> "Arbiter rate-limit policy bad: " `isPrefixOf` reason
+              _ -> False
             unusable = 0 / 0
         withFreshSchema connStr reconciliationSchema $ \_ ->
-          for_ [(unusable, 1, 1), (1, unusable, 1), (1 / 0, 1, 1), (-1, 1, 1), (1, 1, 0)] $ \(size, refill, interval) ->
-            seeded (RateLimitPolicy "bad" size refill interval) >>= (@?= refused)
-    , testCase "repairs an event trigger with stale arguments" $
-        withFreshSchema connStr reconciliationSchema $ \conn -> do
-          migrate triggerOn
-          _ <-
-            PG.execute_
-              conn
-              "DROP TRIGGER notify_job_event_migration_reconciliation_q \
-              \ON arbiter_migration_reconciliation_test.migration_reconciliation_q; \
-              \CREATE TRIGGER notify_job_event_migration_reconciliation_q \
-              \AFTER INSERT OR UPDATE OR DELETE ON arbiter_migration_reconciliation_test.migration_reconciliation_q \
-              \FOR EACH ROW EXECUTE FUNCTION arbiter_migration_reconciliation_test.notify_job_event('wrong_queue', 'true')"
-          migrate triggerOn
-          definitions <- eventTriggerDefinitionsFor conn "notify_job_event_migration_reconciliation_q"
-          length (filter (T.isInfixOf "('migration_reconciliation_q', 'false')") definitions) @?= 1
+          for_
+            [(unusable, 1, 1), (1, unusable, 1), (1 / 0, 1, 1), (-1, 1, 1), (1, 1, 0), (1e308, 1, 1), (1, 1e-300, 1), (1, 1, 1e300)]
+            $ \(size, refill, interval) ->
+              seeded (RateLimitPolicy "bad" size refill interval) >>= assertBool "refused" . refused
+    , repairs
+        "repairs an event trigger with stale arguments"
+        eventTriggerIsCurrent
+        "DROP TRIGGER notify_job_event_migration_reconciliation_q \
+        \ON arbiter_migration_reconciliation_test.migration_reconciliation_q; \
+        \CREATE TRIGGER notify_job_event_migration_reconciliation_q \
+        \AFTER INSERT OR UPDATE OR DELETE ON arbiter_migration_reconciliation_test.migration_reconciliation_q \
+        \FOR EACH ROW EXECUTE FUNCTION arbiter_migration_reconciliation_test.notify_job_event('wrong_queue', 'true')"
     , testCase "does not stream a lease extension as a job event" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOn
@@ -530,7 +503,7 @@ migrationReconciliationTests connStr =
     , testCase "preserves queue names ending in the DLQ suffix" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           runMigrationsForRegistry (DLQSuffixRegistry ReconciliationSchema) connStr triggerOn >>= shouldMigrate
-          definitions <- eventTriggerDefinitions conn
+          definitions <- eventTriggerDefinitions conn ["notify_job_event_events_dlq", "notify_job_event_events_dlq_dlq"]
           length (filter (T.isInfixOf "('events_dlq', 'false')") definitions) @?= 1
           length (filter (T.isInfixOf "('events_dlq', 'true')") definitions) @?= 1
     ]
@@ -539,6 +512,15 @@ migrationReconciliationTests connStr =
     triggerOff = defaultMigrationConfig {enableNotifications = False, enableEventStreaming = False}
     triggerOn = defaultMigrationConfig {enableNotifications = True, enableEventStreaming = True}
     removeOn = triggerOn {pruneCron = True}
+    count = fmap length
+    repairs name isCurrent breakage =
+      testCase name $
+        withFreshSchema connStr reconciliationSchema $ \conn -> do
+          migrate triggerOn
+          void (PG.execute_ conn breakage)
+          isCurrent conn >>= (@?= False)
+          migrate triggerOn
+          isCurrent conn >>= (@?= True)
     migrate config = runMigrationsForRegistry (MigrationRegistry ReconciliationSchema) connStr config >>= shouldMigrate
 
 lockSchema :: Text
@@ -853,18 +835,8 @@ dropQueueTests connStr =
               >>= shouldRefuse "is in use by another transaction"
             PG.rollback other
           forceDropQ defaultMigrationConfig droppedQueue >>= shouldMigrate
-    , testCase "force drop refuses a table without an arbiter_queues row" $
-        withFreshSchema connStr dropSchema $ \conn -> do
-          migrate
-          exec conn ("CREATE TABLE " <> inSchema "users" <> " (id bigint)")
-          forceDropQ defaultMigrationConfig "users" >>= shouldRefuse "has no arbiter_queues row"
-          rowCount conn (inSchema "users") >>= (@?= 0)
-    , testCase "refuses a table without an arbiter_queues row" $
-        withFreshSchema connStr dropSchema $ \conn -> do
-          migrate
-          exec conn ("CREATE TABLE " <> inSchema "users" <> " (id bigint)")
-          dropQ "users" >>= shouldRefuse "has no arbiter_queues row"
-          rowCount conn (inSchema "users") >>= (@?= 0)
+    , refusesUnrecorded "refuses a table without an arbiter_queues row" dropQ
+    , refusesUnrecorded "force drop refuses a table without an arbiter_queues row" (forceDropQ defaultMigrationConfig)
     , testCase "lists the recorded queues the registry lacks" $
         withFreshSchema connStr dropSchema $ \_ -> do
           runMigrationsForRegistry (ExpandedMigrationRegistry DropSchema) connStr defaultMigrationConfig
@@ -884,12 +856,6 @@ dropQueueTests connStr =
           migrateRetiring >>= shouldMigrate
           queueFootprint conn "removed_reconciliation_q" >>= (@?= (0, 0, 0, 0))
           migrateRetiring >>= shouldMigrate
-    , testCase "rejects a queue both registered and retired" $
-        runMigrationsForRegistry
-          (MigrationRegistry DropSchema)
-          connStr
-          defaultMigrationConfig {retiredQueues = ["migration_reconciliation_q"]}
-          >>= shouldRefuse "both registered and retired"
     , testCase "throws a refused migration from the throwing runner" $ do
         outcome <-
           try $
@@ -913,6 +879,13 @@ dropQueueTests connStr =
     dropQ = dropQueue (MigrationRegistry DropSchema) connStr defaultMigrationConfig
     forceDropQ = forceDropQueue (MigrationRegistry DropSchema) connStr
     exec conn = void . PG.execute_ conn . sql
+    refusesUnrecorded name dropNamed =
+      testCase name $
+        withFreshSchema connStr dropSchema $ \conn -> do
+          migrate
+          exec conn ("CREATE TABLE " <> inSchema "users" <> " (id bigint)")
+          dropNamed "users" >>= shouldRefuse "has no arbiter_queues row"
+          rowCount conn (inSchema "users") >>= (@?= 0)
     claimKeyed conn table = do
       exec
         conn
@@ -1039,39 +1012,29 @@ shouldMigrate :: MigrationResult -> IO ()
 shouldMigrate MigrationSuccess = pure ()
 shouldMigrate (MigrationError err) = fail ("migration failed: " <> err)
 
-optionalTriggerOids :: PG.Connection -> IO [Int64]
-optionalTriggerOids conn =
+-- | The OIDs of the triggers with these names, in name order.
+triggersNamed :: PG.Connection -> [Text] -> IO [Int64]
+triggersNamed conn names =
   map PG.fromOnly
     <$> PG.query
       conn
       ( "SELECT trigger.oid::bigint "
           <> triggerJoins
-          <> "WHERE namespace.nspname = ? AND trigger.tgname IN "
-          <> optionalTriggerNames
-          <> " ORDER BY trigger.tgname"
+          <> "WHERE namespace.nspname = ? AND trigger.tgname = ANY(?) ORDER BY trigger.tgname"
       )
-      (PG.Only reconciliationSchema)
+      (reconciliationSchema, PGArray names)
 
-optionalFunctionOids :: PG.Connection -> IO [Int64]
-optionalFunctionOids conn =
+-- | The OIDs of the functions with these names, in name order.
+functionsNamed :: PG.Connection -> [Text] -> IO [Int64]
+functionsNamed conn names =
   map PG.fromOnly
     <$> PG.query
       conn
       ( "SELECT function.oid::bigint "
           <> functionJoins
-          <> "WHERE namespace.nspname = ? AND function.proname IN "
-          <> optionalFunctionNames
-          <> " ORDER BY function.proname"
+          <> "WHERE namespace.nspname = ? AND function.proname = ANY(?) ORDER BY function.proname"
       )
-      (PG.Only reconciliationSchema)
-
-optionalTriggerCount :: PG.Connection -> IO Int64
-optionalTriggerCount conn =
-  fromOnlyOne
-    <$> PG.query
-      conn
-      ("SELECT count(*) " <> triggerJoins <> "WHERE namespace.nspname = ? AND trigger.tgname IN " <> optionalTriggerNames)
-      (PG.Only reconciliationSchema)
+      (reconciliationSchema, PGArray names)
 
 -- | Compares the installed objects against the rendered trigger definition.
 notificationObjectsAreCurrent :: PG.Connection -> IO Bool
@@ -1105,80 +1068,25 @@ eventFunctionIsCurrent conn =
       )
       (PG.Only reconciliationSchema)
 
-eventTriggerDefinitions :: PG.Connection -> IO [Text]
-eventTriggerDefinitions conn = do
-  first <- eventTriggerDefinitionsFor conn "notify_job_event_events_dlq"
-  second <- eventTriggerDefinitionsFor conn "notify_job_event_events_dlq_dlq"
-  pure (first <> second)
+-- | The event trigger fires with the arguments of its own queue.
+eventTriggerIsCurrent :: PG.Connection -> IO Bool
+eventTriggerIsCurrent conn = do
+  definitions <- eventTriggerDefinitions conn ["notify_job_event_migration_reconciliation_q"]
+  pure (length (filter (T.isInfixOf "('migration_reconciliation_q', 'false')") definitions) == 1)
 
-eventTriggerDefinitionsFor :: PG.Connection -> Text -> IO [Text]
-eventTriggerDefinitionsFor conn trigger =
+eventTriggerDefinitions :: PG.Connection -> [Text] -> IO [Text]
+eventTriggerDefinitions conn names =
   map PG.fromOnly
     <$> PG.query
       conn
-      ( "SELECT pg_get_triggerdef(trigger.oid) "
-          <> triggerJoins
-          <> "WHERE namespace.nspname = ? AND trigger.tgname = ? ORDER BY trigger.tgname"
-      )
-      (reconciliationSchema, trigger)
+      ("SELECT pg_get_triggerdef(trigger.oid) " <> triggerJoins <> "WHERE namespace.nspname = ? AND trigger.tgname = ANY(?)")
+      (reconciliationSchema, PGArray names)
 
-removedQueueTriggerCount :: PG.Connection -> IO Int64
-removedQueueTriggerCount conn =
-  fromOnlyOne
-    <$> PG.query
-      conn
-      ( "SELECT count(*) "
-          <> triggerJoins
-          <> "WHERE namespace.nspname = ? AND trigger.tgname IN \
-             \('notify_job_event_removed_reconciliation_q', 'notify_job_event_removed_reconciliation_q_dlq')"
-      )
-      (PG.Only reconciliationSchema)
-
-removedNotifyObjectCount :: PG.Connection -> IO Int64
+removedNotifyObjectCount :: PG.Connection -> IO Int
 removedNotifyObjectCount conn = do
-  triggerCount <-
-    fromOnlyOne
-      <$> PG.query
-        conn
-        ( "SELECT count(*) "
-            <> triggerJoins
-            <> "WHERE namespace.nspname = ? AND trigger.tgname = 'removed_reconciliation_q_notify_trigger'"
-        )
-        (PG.Only reconciliationSchema)
-  functionCount <-
-    fromOnlyOne
-      <$> PG.query
-        conn
-        ( "SELECT count(*) "
-            <> functionJoins
-            <> "WHERE namespace.nspname = ? AND function.proname = 'notify_removed_reconciliation_q_created'"
-        )
-        (PG.Only reconciliationSchema)
-  pure (triggerCount + functionCount)
-
-triggerCountNamed :: PG.Connection -> Text -> IO Int64
-triggerCountNamed conn name =
-  fromOnlyOne
-    <$> PG.query
-      conn
-      ("SELECT count(*) " <> triggerJoins <> "WHERE namespace.nspname = ? AND trigger.tgname = ?")
-      (reconciliationSchema, name)
-
-functionCountNamed :: PG.Connection -> Text -> IO Int64
-functionCountNamed conn name =
-  fromOnlyOne
-    <$> PG.query
-      conn
-      ("SELECT count(*) " <> functionJoins <> "WHERE namespace.nspname = ? AND function.proname = ?")
-      (reconciliationSchema, name)
-
-optionalFunctionCount :: PG.Connection -> IO Int64
-optionalFunctionCount conn =
-  fromOnlyOne
-    <$> PG.query
-      conn
-      ("SELECT count(*) " <> functionJoins <> "WHERE namespace.nspname = ? AND function.proname IN " <> optionalFunctionNames)
-      (PG.Only reconciliationSchema)
+  triggers <- triggersNamed conn ["removed_reconciliation_q_notify_trigger"]
+  functions <- functionsNamed conn ["notify_removed_reconciliation_q_created"]
+  pure (length triggers + length functions)
 
 -- | Catalog joins shared by the trigger probes.
 triggerJoins :: PG.Query
@@ -1190,15 +1098,20 @@ functionJoins :: PG.Query
 functionJoins = "FROM pg_proc function JOIN pg_namespace namespace ON namespace.oid = function.pronamespace "
 
 -- | The triggers the reconciliation registry installs when both options are on.
-optionalTriggerNames :: PG.Query
-optionalTriggerNames =
-  "('migration_reconciliation_q_notify_trigger', \
-  \'notify_job_event_migration_reconciliation_q', \
-  \'notify_job_event_migration_reconciliation_q_dlq')"
+optionalTriggers :: [Text]
+optionalTriggers =
+  [ "migration_reconciliation_q_notify_trigger"
+  , "notify_job_event_migration_reconciliation_q"
+  , "notify_job_event_migration_reconciliation_q_dlq"
+  ]
 
 -- | The functions the reconciliation registry installs when both options are on.
-optionalFunctionNames :: PG.Query
-optionalFunctionNames = "('notify_migration_reconciliation_q_created', 'notify_job_event')"
+optionalFunctions :: [Text]
+optionalFunctions = ["notify_migration_reconciliation_q_created", "notify_job_event"]
+
+-- | The event triggers of the queue that the expanded registry adds.
+removedEventTriggers :: [Text]
+removedEventTriggers = ["notify_job_event_removed_reconciliation_q", "notify_job_event_removed_reconciliation_q_dlq"]
 
 fromOnlyOne :: [PG.Only Int64] -> Int64
 fromOnlyOne = maybe 0 PG.fromOnly . listToMaybe

@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedStrings #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
 -- | Internal to the arbiter packages. Not covered by the PVP.
@@ -13,6 +14,7 @@ module Arbiter.Core.RateLimit.Spec
   , rateLimitKeyText
   , RateLimitPolicy (..)
   , tokenBucket
+  , policyRangeError
 
     -- * Selecting a policy per job
   , RateLimitFor
@@ -25,8 +27,10 @@ module Arbiter.Core.RateLimit.Spec
   , defaultRateLimitCost
   ) where
 
+import Control.Applicative (asum)
 import Data.Aeson (FromJSON (..), ToJSON (..))
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Time (NominalDiffTime)
 
 import Arbiter.Core.Admission
@@ -72,8 +76,8 @@ rateLimitKeyText :: RateLimitKey -> Text
 rateLimitKeyText (RateLimitKey prefix suffix) = prefixedKeyText prefix suffix
 
 -- | A token-bucket policy. Burst @policyMax@, refilling continuously at @policyRefill@
--- per @policyInterval@. A @policyRefill@ of 0 is a manually-refilled bucket. Fields are
--- non-negative and the interval is positive. The migration rejects other values.
+-- per @policyInterval@. A @policyRefill@ of 0 is a manually-refilled bucket. The migration
+-- rejects values that 'policyRangeError' reports.
 data RateLimitPolicy = RateLimitPolicy
   { policyPrefix :: Text
   -- ^ The key prefix. It must not contain @:@.
@@ -104,6 +108,34 @@ tokenBucket prefix count period =
 -- | The shortest refill interval a token bucket takes.
 minRefillInterval :: NominalDiffTime
 minRefillInterval = 1e-6
+
+-- | The smallest capacity or refill amount other than 0.
+minPolicyAmount :: Double
+minPolicyAmount = 1e-9
+
+-- | The largest capacity, refill amount or interval in seconds.
+maxPolicyValue :: Double
+maxPolicyValue = 1e15
+
+-- | The first value out of range among a capacity, a refill amount and an interval in
+-- seconds. The bucket arithmetic does not overflow or underflow on values in range.
+policyRangeError :: Maybe Double -> Maybe Double -> Maybe Double -> Maybe Text
+policyRangeError size refill interval =
+  asum
+    [ size >>= amountError "max tokens"
+    , refill >>= amountError "refill amount"
+    , interval >>= intervalError
+    ]
+  where
+    amountError label amount
+      | amount == 0 || inRange minPolicyAmount amount = Nothing
+      | otherwise = Just (label <> " must be 0 or " <> bounds minPolicyAmount)
+    intervalError seconds
+      | inRange shortest seconds = Nothing
+      | otherwise = Just ("interval must be " <> bounds shortest <> " seconds")
+    shortest = realToFrac minRefillInterval
+    inRange low value = value >= low && value <= maxPolicyValue
+    bounds low = "from " <> T.show low <> " to " <> T.show maxPolicyValue
 
 -- | A selective description of the rate-limit key for a payload. Evaluation
 -- returns the job key. Static inspection returns the reachable policies.

@@ -68,10 +68,6 @@ const RESCHEDULE_REFUSED = ['in_flight', 'suspended', 'cancelled', 'exhausted'];
 // A visibility time still in the future.
 const notYetVisible = (job) => !!job.notVisibleUntil && new Date(job.notVisibleUntil) > new Date();
 
-// Statuses only a claim reaches, so an insert never lands in them.
-/** @type {Schema<'JobStatus'>[]} */
-const CLAIMED_STATUSES = ['in_flight', 'backoff', 'throttled', 'cancelled', 'exhausted'];
-
 const STATES = JOB_STATUSES.map((s) => [s, s === 'in_flight' ? 'In-flight' : s[0].toUpperCase() + s.slice(1)]);
 
 // What a single-job action reports when it lands.

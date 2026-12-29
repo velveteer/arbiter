@@ -15,6 +15,8 @@ module Arbiter.Test.Setup
   , execQuery
   , setupOnce
   , addQueueTable
+  , writeCronRows
+  , cronDefaults
   , createSharedPool
   , createPoolOf
   , createPoolWith
@@ -31,6 +33,7 @@ module Arbiter.Test.Setup
 import Arbiter.Core.Codec (RowCodec)
 import Arbiter.Core.Concurrency.Schema qualified as CC
 import Arbiter.Core.Concurrency.Spec (ConcurrencyPolicy (..))
+import Arbiter.Core.CronSchedule (CronDeclaration (..), OverlapPolicy (AllowOverlap), reconcileCronSchedulesSQL)
 import Arbiter.Core.FailureGate (defaultFailureRepeatInterval)
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.Listen (HubLog (..))
@@ -38,7 +41,7 @@ import Arbiter.Core.MonadArbiter (MonadArbiter, Params)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.RateLimit.Schema qualified as RL
 import Arbiter.Core.SchemaTables (allSchemaTables)
-import Arbiter.Core.Sql.Query (Piece (..))
+import Arbiter.Core.Sql.Query (Piece (..), raw)
 import Arbiter.Core.SqlLiterals (quoteIdentifier, textLiteral)
 import Arbiter.Migrations
   ( MigrationScript (scriptSql)
@@ -99,6 +102,23 @@ cleanupData schemaName tableName conn = do
   go cleanupRetries
   execute_ conn "RESET lock_timeout"
   execute_ conn "SET client_min_messages = NOTICE"
+
+-- | Write a queue's schedule rows with the statement a migration runs.
+writeCronRows :: (MonadArbiter m) => Text -> Text -> [CronDeclaration] -> m ()
+writeCronRows schemaName tableName =
+  traverse_ (void . MA.executeStatement . raw) . reconcileCronSchedulesSQL schemaName False . map (tableName,)
+
+-- | An enabled UTC schedule under 'AllowOverlap' that replays nothing, by name and expression.
+cronDefaults :: Text -> Text -> CronDeclaration
+cronDefaults name expression =
+  CronDeclaration
+    { declaredName = name
+    , declaredExpression = expression
+    , declaredOverlap = AllowOverlap
+    , declaredTimezone = Nothing
+    , declaredBackfillSeconds = Nothing
+    , declaredEnabled = True
+    }
 
 -- | Lock wait bound for the cleanup truncate.
 cleanupLockTimeout :: Text

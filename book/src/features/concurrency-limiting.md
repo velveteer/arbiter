@@ -25,8 +25,6 @@ void $ clearConcurrencyLimit syncPolicy  -- back to the declared limit
 
 ## A Limit from IO
 
-The declared limit is the default. An override applies to every replica at the next claim.
-
 ```haskell
 -- At most as many exports at once as the vendor has seats, across every replica
 exportPolicy :: ConcurrencyPolicy

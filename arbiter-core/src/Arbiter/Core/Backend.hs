@@ -32,6 +32,7 @@ module Arbiter.Core.Backend
   , awaitCommitWithin
   ) where
 
+import Control.Exception qualified as Exception
 import Control.Monad.Catch (MonadCatch, MonadMask, MonadThrow)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.Reader (MonadReader, ReaderT (..), asks, local, runReaderT)
@@ -245,13 +246,14 @@ withSavepointTransaction
 withSavepointTransaction runSql isAborted transaction action = do
   st <- getPoolState
   case pinned st of
-    Just (conn, depth) | depth > noTransactionDepth -> mask $ \restore -> do
+    Just (conn, depth) | depth > noTransactionDepth -> withRunInIO $ \run -> mask $ \restore -> do
       let spName = "arbiter_sp_" <> BSC.pack (show depth)
-      liftIO $ runSql conn ("SAVEPOINT " <> spName)
+      runSql conn ("SAVEPOINT " <> spName)
+      -- Base onException. UnliftIO's masks the handler uninterruptibly.
       result <-
-        restore (runAt conn (depth + 1))
-          `onException` liftIO (runSql conn ("ROLLBACK TO SAVEPOINT " <> spName))
-      liftIO $ runSql conn ("RELEASE SAVEPOINT " <> spName)
+        restore (run (runAt conn (depth + 1)))
+          `Exception.onException` tryAny (runSql conn ("ROLLBACK TO SAVEPOINT " <> spName))
+      runSql conn ("RELEASE SAVEPOINT " <> spName)
       pure result
     _ -> withConn $ \conn -> withRunInIO $ \run -> transaction conn (run (runAt conn outermostDepth))
   where
@@ -260,7 +262,7 @@ withSavepointTransaction runSql isAborted transaction action = do
       liftIO (isAborted conn) >>= refuseAborted
       pure result
 
--- | 'awaitCommitWithin' the limit every backend uses.
+-- | 'awaitCommitWithin' the default limit.
 awaitCommit :: IO a -> IO a
 awaitCommit = awaitCommitWithin commitLimit
 

@@ -7,7 +7,6 @@ module Arbiter.Core.Operations.Results
   , getResultsByParent
   , getDLQChildErrorsByParent
   , persistParentState
-  , getParentStateSnapshot
   , ChildResultsRaw (..)
   , readChildResultsRaw
   , mergeRawChildResults
@@ -15,7 +14,7 @@ module Arbiter.Core.Operations.Results
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (foldM, join)
+import Control.Monad (foldM)
 import Data.Aeson (FromJSON (..), ToJSON (..), ToJSONKey, Value, object, withObject, (.:), (.=))
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
@@ -95,18 +94,6 @@ persistParentState
 persistParentState schemaName tableName jobId state =
   MA.executeStatement
     (Tmpl.persistParentStateSQL schemaName tableName jobId state)
-
--- | Read a job's raw @parent_state@ snapshot, which a DLQ-retried finalizer comes back
--- carrying.
-getParentStateSnapshot
-  :: (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> Int64
-  -- ^ Job id
-  -> m (Maybe Value)
-getParentStateSnapshot schemaName tableName jobId =
-  join <$> MA.queryMaybe (Tmpl.getParentStateSnapshotSQL schemaName tableName jobId)
 
 -- | A rollup finalizer's child results, DLQ errors and @parent_state@ snapshot.
 data ChildResultsRaw = ChildResultsRaw

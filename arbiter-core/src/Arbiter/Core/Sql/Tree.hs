@@ -38,7 +38,6 @@ module Arbiter.Core.Sql.Tree
   , detachDLQChildrenSQL
   , getDLQChildErrorsByParentSQL
   , persistParentStateSQL
-  , getParentStateSnapshotSQL
   , readChildResultsSQL
   ) where
 
@@ -47,6 +46,7 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import Data.UUID.Types (UUID)
 
+import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.Job.Schema
   ( SchemaName
   , TableName
@@ -58,7 +58,7 @@ import Arbiter.Core.Job.Schema
   )
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query)
-import Arbiter.Core.SqlLiterals (intLiteral, textLiteral)
+import Arbiter.Core.SqlLiterals (intLiteral, lockGroupKeyOnConflictSQL, textLiteral)
 
 -- | Suspend every unsuspended visible job in a parent's subtree, lapsed leases included.
 -- Moves each claim token, which voids a lapsed claim.
@@ -143,8 +143,7 @@ descendantsCte :: Text -> Int64 -> Query ()
 descendantsCte tbl jobId = descendantsFromCte tbl [sql|id = #{jobId :: CInt8}|]
 
 -- | CTE binding @locked@ to the rows @descendants@ names, locked children-first to
--- match ack and force-cancel. Each row's @group_key@ and @parent_id@ are those of the
--- version locked.
+-- match ack and force-cancel. Each row's columns are those of the version locked.
 lockDescendantsCte :: Text -> Query ()
 lockDescendantsCte tbl = lockRowsOfCte tbl "descendants"
 
@@ -153,7 +152,8 @@ lockRowsOfCte :: Text -> Text -> Query ()
 lockRowsOfCte tbl source =
   [sql|
     locked AS (
-      SELECT id, group_key, parent_id FROM ${tbl} WHERE id IN (SELECT id FROM ${source})
+      SELECT id, group_key, parent_id, concurrency_key, claimed_by FROM ${tbl}
+      WHERE id IN (SELECT id FROM ${source})
       ORDER BY id DESC
       FOR UPDATE
     )
@@ -196,21 +196,30 @@ descendantsOfCte tbl jobIds =
 
 -- | Lock the named jobs and all their descendants, several trees in one pass, plus the
 -- named jobs' parents when @withParents@ is set. Locks rows in descending id order. Then
--- lock the group summaries of the locked rows in key order. Returns the named ids locked.
+-- lock the group summaries of the locked rows in key order, and after them the concurrency
+-- count rows of the claimed ones. Returns the named ids locked.
 lockJobTreesSQL :: SchemaName -> TableName -> Bool -> [Int64] -> Query (Maybe Int64)
 lockJobTreesSQL schemaName tableName withParents jobIds =
+  let walk = descendantsOfCte (jobQueueTable schemaName tableName) jobIds
+   in lockWalkedTreesSQL schemaName tableName withParents jobIds walk
+
+-- | Lock the rows that @walk@ binds to @descendants@, as 'lockJobTreesSQL' describes.
+lockWalkedTreesSQL :: SchemaName -> TableName -> Bool -> [Int64] -> Query () -> Query (Maybe Int64)
+lockWalkedTreesSQL schemaName tableName withParents jobIds walk =
   let tbl = jobQueueTable schemaName tableName
-      cte = descendantsOfCte tbl jobIds
       targets = targetsCte tbl withParents jobIds
       locked = lockRowsOfCte tbl "targets"
       groups = lockTreeGroupsCte (jobQueueGroupsTable schemaName tableName)
+      counts = lockTreeCountsCte (arbiterConcurrencyTable schemaName)
    in [sql|
-        ${cte},
+        ${walk},
         ${targets},
         ${locked},
-        ${groups}
+        ${groups},
+        ${counts}
         SELECT locked.id AS @{id :: Maybe CInt8}
-        FROM (SELECT count(*) FROM tree_groups) held
+        FROM (SELECT count(*) FROM tree_groups) held_groups
+        CROSS JOIN (SELECT count(*) FROM tree_counts) held_counts
         LEFT JOIN locked ON locked.id = ANY(#{jobIds :: [CInt8]})
       |]
 
@@ -227,15 +236,33 @@ targetsCte tbl withParents jobIds =
     )
   |]
 
--- | CTE binding @tree_groups@ to the group summaries of the @locked@ rows, locked in key
--- order after the rows.
+-- | CTE that locks the group summaries of the @locked@ rows in key order, after the rows.
+-- A row whose lock was waited on can name a group newer than the statement's snapshot. A
+-- locking read does not see that group's summary. The insert conflicts with it and locks it.
 lockTreeGroupsCte :: Text -> Query ()
 lockTreeGroupsCte groupsTbl =
   [sql|
     tree_groups AS (
-      SELECT 1 FROM ${groupsTbl} tree_group
-      WHERE tree_group.group_key IN (SELECT group_key FROM locked)
-      ORDER BY tree_group.group_key
+      INSERT INTO ${groupsTbl} (group_key)
+      SELECT DISTINCT group_key FROM locked WHERE group_key IS NOT NULL ORDER BY group_key
+      ${lockGroupKeyOnConflictSQL}
+      RETURNING 1
+    )
+  |]
+
+-- | CTE binding @tree_counts@ to the concurrency count rows of the claimed @locked@ rows,
+-- locked in key order after the groups. A settle of an unclaimed row writes no count.
+lockTreeCountsCte :: Text -> Query ()
+lockTreeCountsCte countsTbl =
+  [sql|
+    tree_counts AS (
+      SELECT 1 FROM ${countsTbl} tree_count
+      WHERE tree_count.concurrency_key = ANY(ARRAY(
+        SELECT locked.concurrency_key
+        FROM locked CROSS JOIN (SELECT count(*) FROM tree_groups) grouped
+        WHERE locked.concurrency_key IS NOT NULL AND locked.claimed_by IS NOT NULL
+      ))
+      ORDER BY tree_count.concurrency_key
       FOR UPDATE
     )
   |]
@@ -246,21 +273,9 @@ lockTreeGroupsCte groupsTbl =
 lockJobTreesFromRootSQL :: SchemaName -> TableName -> [Int64] -> Query (Maybe Int64)
 lockJobTreesFromRootSQL schemaName tableName jobIds =
   let tbl = jobQueueTable schemaName tableName
-      cte = rootsFromCte tbl [sql|id = ANY(#{jobIds :: [CInt8]})|]
+      roots = rootsFromCte tbl [sql|id = ANY(#{jobIds :: [CInt8]})|]
       walk = descendantsAs tbl "UNION" [sql|id = ANY(#{jobIds :: [CInt8]}) OR id IN (SELECT id FROM roots)|]
-      targets = targetsCte tbl True jobIds
-      locked = lockRowsOfCte tbl "targets"
-      groups = lockTreeGroupsCte (jobQueueGroupsTable schemaName tableName)
-   in [sql|
-        ${cte},
-        ${walk},
-        ${targets},
-        ${locked},
-        ${groups}
-        SELECT locked.id AS @{id :: Maybe CInt8}
-        FROM (SELECT count(*) FROM tree_groups) held
-        LEFT JOIN locked ON locked.id = ANY(#{jobIds :: [CInt8]})
-      |]
+   in lockWalkedTreesSQL schemaName tableName True jobIds [sql|${roots}, ${walk}|]
 
 -- | Cancel a job and all its descendants recursively. Locks rows in descending id order.
 -- Returns the ids deleted.
@@ -604,12 +619,6 @@ persistParentStateSQL schemaName tableName jobId parentState =
    in [sql|
         UPDATE ${tbl} SET parent_state = #{parentState :: CJsonb}, updated_at = NOW() WHERE id = #{jobId :: CInt8}
       |]
-
--- | Read a job's raw @parent_state@ snapshot.
-getParentStateSnapshotSQL :: SchemaName -> TableName -> Int64 -> Query (Maybe Value)
-getParentStateSnapshotSQL schemaName tableName jobId =
-  let tbl = jobQueueTable schemaName tableName
-   in [sql|SELECT @{parent_state :: Maybe CJsonb} FROM ${tbl} WHERE id = #{jobId :: CInt8}|]
 
 -- | A rollup finalizer's child results, DLQ child errors, and @parent_state@ snapshot in
 -- one query, tagged @r@, @e@ and @s@ respectively.

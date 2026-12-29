@@ -31,7 +31,10 @@ Arb.ackJobWith job (Just report)
 (perChild, dlqFailures) <- Worker.childResults job     -- one Either per child
 ```
 
-A child's result goes to its parent. A root's result goes to its
-[archive](archiving.md) entry, or nowhere when archiving is off.
+| Job | Its result goes to |
+| --- | --- |
+| child | its parent |
+| root with `setArchiveFor` | its [archive](archiving.md) entry |
+| root | nowhere |
 
 Examples: [Job Trees](job-trees.md).

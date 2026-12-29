@@ -28,19 +28,10 @@ module Arbiter.Core.Job.Schema
 
     -- * Index creation SQL
   , indexSQL
+  , queueIndexSQL
   , migrateUngroupedReadySplitIndexesSQL
   , migrateUngroupedDueRankingSQL
-  , createDLQGroupKeyIndexSQL
-  , createDLQFailedAtIndexSQL
-  , createDLQParentIdIndexSQL
-  , createDLQJobIdIndexSQL
-  , createArchiveCompletedAtIndexSQL
-  , createArchiveExpiresAtIndexSQL
-  , createArchiveJobIdIndexSQL
-  , createArchiveParentIdIndexSQL
-  , createArchiveGroupKeyIndexSQL
   , createDedupKeyIndexSQL
-  , createParentIdIndexSQL
 
     -- * NOTIFY trigger SQL
   , createNotifyFunctionSQL
@@ -473,60 +464,28 @@ indexSQLWith create name tbl columns predicate =
       Nothing -> ["ON " <> tbl <> " (" <> columns <> ");"]
       Just filterText -> ["ON " <> tbl <> " (" <> columns <> ")", "WHERE " <> filterText <> ";"]
 
--- | Index on archive @completed_at@ for the most-recent-first history listing.
-createArchiveCompletedAtIndexSQL :: SchemaName -> TableName -> Text
-createArchiveCompletedAtIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "archive_completed_at")
-    (jobQueueArchiveTable schemaName tableName)
-    "completed_at DESC"
-    Nothing
-
--- | Index on archive @archive_expires_at@. Drives the retention purge sweep.
-createArchiveExpiresAtIndexSQL :: SchemaName -> TableName -> Text
-createArchiveExpiresAtIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "archive_expires_at")
-    (jobQueueArchiveTable schemaName tableName)
-    "archive_expires_at"
-    Nothing
-
--- | Index on archive @job_id@ for by-id lookups ('Arbiter.Core.Admin.getArchiveJobById').
-createArchiveJobIdIndexSQL :: SchemaName -> TableName -> Text
-createArchiveJobIdIndexSQL schemaName tableName =
-  indexSQL (queueIndexName tableName "archive_job_id") (jobQueueArchiveTable schemaName tableName) "job_id" Nothing
-
--- | Index on archive @parent_id@ for per-tree history lookups.
-createArchiveParentIdIndexSQL :: SchemaName -> TableName -> Text
-createArchiveParentIdIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "archive_parent_id")
-    (jobQueueArchiveTable schemaName tableName)
-    "parent_id"
-    (Just "parent_id IS NOT NULL")
-
--- | Index on archive @group_key@ for per-group history lookups.
-createArchiveGroupKeyIndexSQL :: SchemaName -> TableName -> Text
-createArchiveGroupKeyIndexSQL schemaName tableName =
-  indexSQL (queueIndexName tableName "archive_group_key") (jobQueueArchiveTable schemaName tableName) "group_key" Nothing
+-- | 'indexSQL' on one of a queue's tables, named by a suffix.
+queueIndexSQL :: (SchemaName -> TableName -> Text) -> Text -> Text -> Maybe Text -> SchemaName -> TableName -> Text
+queueIndexSQL table suffix columns predicate schemaName tableName =
+  indexSQL (queueIndexName tableName suffix) (table schemaName tableName) columns predicate
 
 -- | Ranking index over ready ungrouped jobs (@not_visible_until IS NULL AND NOT
 -- suspended@). The claim's ordered @LIMIT@ stops the scan at the first ready rows.
 createJobQueueUngroupedReadyRankingIndexSQL :: SchemaName -> TableName -> Text
-createJobQueueUngroupedReadyRankingIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "ungrouped_ready_ranking")
-    (jobQueueTable schemaName tableName)
+createJobQueueUngroupedReadyRankingIndexSQL =
+  queueIndexSQL
+    jobQueueTable
+    "ungrouped_ready_ranking"
     "priority ASC, id ASC"
     (Just "group_key IS NULL AND not_visible_until IS NULL AND NOT suspended")
 
 -- | Due-finder for ungrouped parked rows. The claim range-scans it by
 -- @not_visible_until <= NOW()@ for due scheduled, backoff and expired-lease jobs.
 createJobQueueUngroupedDueIndexSQL :: SchemaName -> TableName -> Text
-createJobQueueUngroupedDueIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "ungrouped_due")
-    (jobQueueTable schemaName tableName)
+createJobQueueUngroupedDueIndexSQL =
+  queueIndexSQL
+    jobQueueTable
+    "ungrouped_due"
     "not_visible_until ASC"
     (Just "group_key IS NULL AND not_visible_until IS NOT NULL AND NOT suspended")
 
@@ -553,30 +512,6 @@ migrateUngroupedDueRankingSQL schemaName tableName =
         (Just "group_key IS NULL AND not_visible_until IS NOT NULL AND NOT suspended")
     ]
 
--- | Index on DLQ @group_key@, for per-group failure listings.
-createDLQGroupKeyIndexSQL :: SchemaName -> TableName -> Text
-createDLQGroupKeyIndexSQL schemaName tableName =
-  indexSQL (queueIndexName tableName "dlq_group_key") (jobQueueDLQTable schemaName tableName) "group_key" Nothing
-
--- | Index on DLQ @failed_at@, for the most-recent-first listing.
-createDLQFailedAtIndexSQL :: SchemaName -> TableName -> Text
-createDLQFailedAtIndexSQL schemaName tableName =
-  indexSQL (queueIndexName tableName "dlq_failed_at") (jobQueueDLQTable schemaName tableName) "failed_at DESC" Nothing
-
--- | Index on DLQ @parent_id@, for per-parent child lookups and counts.
-createDLQParentIdIndexSQL :: SchemaName -> TableName -> Text
-createDLQParentIdIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "dlq_parent_id")
-    (jobQueueDLQTable schemaName tableName)
-    "parent_id"
-    (Just "parent_id IS NOT NULL")
-
--- | Index on DLQ @job_id@, for the walks from a dead job to its parent and children.
-createDLQJobIdIndexSQL :: SchemaName -> TableName -> Text
-createDLQJobIdIndexSQL schemaName tableName =
-  indexSQL (queueIndexName tableName "dlq_job_id") (jobQueueDLQTable schemaName tableName) "job_id" Nothing
-
 -- | Unique index on @dedup_key@. The dedup @ON CONFLICT@ resolves against it.
 createDedupKeyIndexSQL :: SchemaName -> TableName -> Text
 createDedupKeyIndexSQL schemaName tableName =
@@ -585,15 +520,6 @@ createDedupKeyIndexSQL schemaName tableName =
     (jobQueueTable schemaName tableName)
     "dedup_key"
     (Just "dedup_key IS NOT NULL")
-
--- | Partial index on @parent_id@, for per-parent child lookups.
-createParentIdIndexSQL :: SchemaName -> TableName -> Text
-createParentIdIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "parent_id")
-    (jobQueueTable schemaName tableName)
-    "parent_id"
-    (Just "parent_id IS NOT NULL")
 
 -- | Create a queue's results table, one row per child keyed by @(parent_id, child_id)@.
 -- Its foreign key cascades. Acking the parent clears them.

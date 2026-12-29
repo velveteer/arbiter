@@ -8,6 +8,7 @@ module Arbiter.Test.StateMachine.Actions
   ( -- * Environment
     ArbiterC
   , Env (..)
+  , Harness (..)
   , withinSecs
 
     -- * Payload and fixtures
@@ -41,8 +42,8 @@ module Arbiter.Test.StateMachine.Actions
   , claimSpawnCount
   , runReaper
   , lapseLeases
-  , isLiveInFlight
-  , leaseState
+  , RowState (..)
+  , readRow
   , lookupDlqId
   , withRetry
   , isRetryableError
@@ -131,6 +132,16 @@ data Env = Env
   { envSchema :: Text
   , envTable :: Text
   , envWithConn :: WithConn
+  }
+
+-- | A backend runner over one queue, with a raw-connection accessor and an action that
+-- empties the tables.
+data Harness sm = Harness
+  { run :: forall a. sm a -> IO a
+  , schema :: Text
+  , table :: Text
+  , withConn :: WithConn
+  , reset :: IO ()
   }
 
 -- | The postconditions of one operation, run after it returns. Each message is a violation.
@@ -326,19 +337,19 @@ readRow env jid = envWithConn env $ \conn -> listToMaybe <$> PG.query conn (toQu
 
 -- | Whether a DLQ row holds the original job id.
 dlqHoldsJob :: Env -> Int64 -> IO Bool
-dlqHoldsJob env jid = envWithConn env $ \conn -> do
-  rows <- PG.query conn (toQuery sql) (Only jid)
-  pure (rows /= ([] :: [Only Int]))
-  where
-    sql = "SELECT 1 FROM " <> jobQueueDLQTable (envSchema env) (envTable env) <> " WHERE job_id = ? LIMIT 1"
+dlqHoldsJob = dlqHas "job_id"
 
 -- | Whether the DLQ row is present.
 dlqRowExists :: Env -> Int64 -> IO Bool
-dlqRowExists env dlqId = envWithConn env $ \conn -> do
-  rows <- PG.query conn (toQuery sql) (Only dlqId)
+dlqRowExists = dlqHas "id"
+
+-- | Whether a DLQ row has the value in the id column.
+dlqHas :: Text -> Env -> Int64 -> IO Bool
+dlqHas idColumn env rowId = envWithConn env $ \conn -> do
+  rows <- PG.query conn (toQuery sql) (Only rowId)
   pure (rows /= ([] :: [Only Int]))
   where
-    sql = "SELECT 1 FROM " <> jobQueueDLQTable (envSchema env) (envTable env) <> " WHERE id = ?"
+    sql = "SELECT 1 FROM " <> jobQueueDLQTable (envSchema env) (envTable env) <> " WHERE " <> idColumn <> " = ? LIMIT 1"
 
 -- | A failure message for an operation that broke its postcondition.
 violation :: (Show after, Show before, Show op) => op -> [Int64] -> Int64 -> before -> after -> String
@@ -350,7 +361,7 @@ claimChecked :: forall sm. (ArbiterC sm) => Env -> sm Check
 claimChecked env = do
   ids <- mkClaim @sm
   pure $ do
-    live <- traverse (isLiveInFlight (envSchema env) (envTable env) (envWithConn env)) ids
+    live <- traverse (fmap (maybe False rowLeased) . readRow env) ids
     pure $
       ["claimed " <> show ids <> ", over the batch size " <> show claimBatchSize | length ids > claimBatchSize]
         <> ["claimed job " <> show jid <> " is not in flight" | (jid, False) <- zip ids live]
@@ -583,38 +594,6 @@ mkClaim :: forall sm. (ArbiterC sm) => sm [Int64]
 mkClaim = do
   jobs <- HL.claimNextVisibleJobsAs (type SMPayload) claimBatchSize 60 smWorker :: sm [JobRead SMPayload]
   pure (map jobKey jobs)
-
--- | True if the id names a live row that is currently in flight.
-isLiveInFlight :: Text -> Text -> WithConn -> Int64 -> IO Bool
-isLiveInFlight schema table withConn jid = withConn $ \conn -> do
-  rows <-
-    PG.query conn (toQuery sql) (Only jid)
-  pure $ case rows of
-    Only count : _ -> (count :: Int64) > 0
-    _ -> False
-  where
-    sql =
-      "SELECT count(*) FROM "
-        <> jobQueueTable schema table
-        <> " WHERE id = ? AND not_visible_until > NOW() AND NOT suspended AND attempts > 0"
-
--- | @(leased, suspended, nvu)@ for one row.
-leaseState
-  :: Text
-  -> Text
-  -> WithConn
-  -> Int64
-  -> IO (Bool, Bool, Maybe UTCTime)
-leaseState schema table withConn jid = withConn $ \conn -> do
-  rows <- PG.query conn (toQuery sql) (Only jid)
-  pure $ case rows of
-    row : _ -> row
-    _ -> (False, False, Nothing)
-  where
-    sql =
-      "SELECT claimed_by IS NOT NULL AND NOT suspended AND not_visible_until IS NOT NULL AND not_visible_until > NOW(), suspended, not_visible_until FROM "
-        <> jobQueueTable schema table
-        <> " WHERE id = ?"
 
 -- | Read a job by id at this test's payload type.
 fetchJob :: forall sm. (ArbiterC sm) => Int64 -> sm (Maybe (JobRead SMPayload))

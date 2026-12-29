@@ -74,12 +74,8 @@ test-suite arbiter-orville-tests
   main-is:        Spec.hs
   ghc-options:    -threaded -rtsopts -with-rtsopts=-N
   other-modules:
-    Test.Arbiter.Orville.Concurrency
-    Test.Arbiter.Orville.ConcurrencyLimit
-    Test.Arbiter.Orville.Listener
     Test.Arbiter.Orville.Operations
-    Test.Arbiter.Orville.RateLimit
-    Test.Arbiter.Orville.StateMachine
+    Test.Arbiter.Orville.Suites
     Test.Arbiter.Orville.TestHelpers
     Test.Arbiter.Orville.Worker
     Test.Arbiter.Orville.WorkerAdapters
@@ -94,8 +90,6 @@ test-suite arbiter-orville-tests
     , bytestring          >=0.10.12 && <0.13
     , hspec               >=2.8     && <2.12
     , orville-postgresql  >=1.1.1   && <1.2
-    , postgresql-simple   >=0.6     && <0.8
-    , resource-pool       >=0.4     && <0.6
     , text                >=1.2     && <2.2
     , transformers        >=0.5     && <0.7
     , unliftio            >=0.2     && <0.3

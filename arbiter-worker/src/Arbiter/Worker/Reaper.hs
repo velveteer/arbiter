@@ -8,7 +8,7 @@
 module Arbiter.Worker.Reaper
   ( reaperLoop
   , runMaintenancePass
-  , runReaperOp
+  , tryReaperOp
   ) where
 
 import Arbiter.Core.Enum (showText)
@@ -19,7 +19,6 @@ import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueueRegistry (RegistryTables, registryTableNames)
 import Arbiter.Core.Threads (micros)
 import Control.Monad (forever, void, when)
-import Data.Either (fromRight)
 import Data.Foldable (fold, traverse_)
 import Data.Maybe (catMaybes)
 import Data.Text (Text)
@@ -103,6 +102,14 @@ maintainQueues logCfg config schema queues = do
               task
               (Ops.runGatedStateBounded schema task window stmtTimeout (Ops.refreshAllGroups schema queues . fold))
               >>= failedOp RefreshGroups (reportSwept RefreshGroups (const (pure ())))
+      -- The prune runs after the gate commits, so each of its batches frees its locks.
+      reconcilePruneConcurrency =
+        let task = maintenanceOpName ReconcilePruneConcurrency
+            reconcile =
+              Ops.runGatedBounded schema task sparseWindow stmtTimeout (Ops.reconcileConcurrencyCountsIfKeyed schema queues)
+            prune repaired = (repaired +) <$> Ops.pruneConcurrencyKeysBounded stmtTimeout schema queues
+         in reaperGate logCfg task (reconcile >>= traverse prune)
+              >>= failedOp ReconcilePruneConcurrency (traverse_ (reaped ReconcilePruneConcurrency))
   fmap catMaybes . sequence $
     [ refreshGroups
     , gatedCount SweepStaleWorkers window $ Ops.sweepStaleWorkers schema
@@ -118,7 +125,7 @@ maintainQueues logCfg config schema queues = do
         $ Ops.sweepCancelledJobs schema queues
     , gatedCount PruneRateLimitBuckets sparseWindow (Ops.pruneRateLimitBuckets schema (maintenanceBucketIdle config))
     , gatedCount ReconcileConcurrencyStale window (Ops.reconcileConcurrencyCountsIfStale schema queues)
-    , gatedCount ReconcilePruneConcurrency sparseWindow (Ops.reconcileAndPruneConcurrency schema queues)
+    , reconcilePruneConcurrency
     , sweep
         PurgeArchives
         window
@@ -141,31 +148,18 @@ failedOp
   -> m (Maybe MaintenanceOp)
 failedOp operation emit = either (const (pure (Just operation))) (\ran -> Nothing <$ emit ran)
 
--- | Run one gated maintenance operation. 'Nothing' when it failed, is running
--- elsewhere, or its window has not elapsed. Failures are logged.
-runReaperOp
+-- | Run one gated maintenance operation and log a failure. @Right Nothing@ is a gate that
+-- ran too recently or is held elsewhere.
+tryReaperOp
   :: (MonadArbiter m)
   => LogConfig
+  -> SchemaName
   -> NominalDiffTime
   -- ^ Statement timeout
   -> Text
   -- ^ Task name
   -> NominalDiffTime
   -- ^ Gate window: minimum gap between runs across all callers
-  -> m a
-  -> m (Maybe a)
-runReaperOp logCfg stmtTimeout task every work = do
-  schema <- Arb.getSchema
-  fromRight Nothing <$> tryReaperOp logCfg schema stmtTimeout task every work
-
--- | 'runReaperOp', keeping the failure. @Right Nothing@ is a gate that ran too recently or is held elsewhere.
-tryReaperOp
-  :: (MonadArbiter m)
-  => LogConfig
-  -> SchemaName
-  -> NominalDiffTime
-  -> Text
-  -> NominalDiffTime
   -> m a
   -> m (Either SomeException (Maybe a))
 tryReaperOp logCfg schema stmtTimeout task every work =

@@ -20,7 +20,6 @@ module Arbiter.Core.Operations
   , getResultsByParent
   , getDLQChildErrorsByParent
   , persistParentState
-  , getParentStateSnapshot
   , ChildResultsRaw (..)
   , readChildResultsRaw
   , mergeRawChildResults
@@ -41,10 +40,13 @@ module Arbiter.Core.Operations
   , deadLetterRejected
   , Claimed (..)
   , seedUnseededKeys
+  , trySeedUnseededKeys
 
     -- * Row decoding
+  , decodeRow
   , typedRow
   , typedArchiveRow
+  , payloadEdit
 
     -- * Rate-limit operations
   , addRateLimitTokens
@@ -52,7 +54,6 @@ module Arbiter.Core.Operations
   , pruneRateLimitBuckets
   , resetRateLimitBuckets
   , wakeThrottledJobs
-  , wakeThrottledJobsForKey
   , listRateLimitPolicies
   , getRateLimitPolicy
   , rateLimitPolicyExists
@@ -69,6 +70,8 @@ module Arbiter.Core.Operations
   , reconcileConcurrencyCounts
   , reconcileConcurrencyCountsIfStale
   , reconcileAndPruneConcurrency
+  , reconcileConcurrencyCountsIfKeyed
+  , pruneConcurrencyKeysBounded
 
     -- * Ack, release and visibility
   , ackJob
@@ -104,9 +107,8 @@ module Arbiter.Core.Operations
   , moveToDLQFields
   , moveToDLQBatch
   , retryFromDLQ
-  , retryFromDLQWithPayload
+  , retryFromDLQEditing
   , dlqJobExists
-  , listDLQJobs
   , deleteDLQJob
   , deleteDLQJobsBatch
   , purgeDLQ
@@ -114,18 +116,14 @@ module Arbiter.Core.Operations
   , retryDLQFiltered
 
     -- * Archive operations
-  , listArchiveJobs
-  , listArchiveFiltered
   , listArchiveFilteredOrdered
   , getArchiveJobById
-  , listArchiveJobsByGroup
   , countArchiveFiltered
   , purgeArchives
   , purgeDedupWindows
   , deleteArchiveJob
   , deleteArchiveJobsBatch
   , reEnqueueFromArchive
-  , reEnqueueFromArchiveWithPayload
   , updateArchiveResult
   , updateArchiveResultsBatch
 
@@ -141,23 +139,17 @@ module Arbiter.Core.Operations
   , Tmpl.ArchiveSortColumn (..)
   , Tmpl.archiveSortColumnName
   , Tmpl.buildWhereClause
-  , listJobsFiltered
   , listJobsFilteredOrdered
   , listJobsWithStatus
   , countJobsFiltered
-  , listDLQFiltered
   , listDLQFilteredOrdered
   , countDLQFiltered
 
     -- * Admin operations
-  , listJobs
   , getJobById
   , getJobByIdWithStatus
   , getJobByDedupKey
-  , listJobsByGroup
   , jobExists
-  , listJobsByParent
-  , countJobsByParent
   , cancelJob
   , cancelJobsBatch
   , promoteJob
@@ -173,9 +165,6 @@ module Arbiter.Core.Operations
   , countGroups
 
     -- * Count operations
-  , countJobs
-  , countJobsByGroup
-  , countDLQJobs
 
     -- * Parent-child operations
   , countChildrenBatch
@@ -208,7 +197,6 @@ module Arbiter.Core.Operations
   , sweepCancelledJobs
 
     -- * Cron schedule operations
-  , upsertCronDefault
   , listCronSchedules
   , getCronScheduleByName
   , updateCronSchedule

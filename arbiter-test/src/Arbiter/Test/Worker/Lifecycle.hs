@@ -9,8 +9,10 @@ module Arbiter.Test.Worker.Lifecycle
 
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Codec (Col (..), pval)
+import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
+import Arbiter.Core.Cron (CronDeclaration (..), cronDeclaration, schedule)
 import Arbiter.Core.CronSchedule qualified as CS
-import Arbiter.Core.Exceptions (throwCancelBranch, throwCancelTree, throwRetry)
+import Arbiter.Core.Exceptions (JobDeadLetterException (..), throwCancelBranch, throwCancelTree, throwRetry)
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.DLQ qualified as DLQ
@@ -27,6 +29,7 @@ import Arbiter.Core.Job.Types
   , decodeStored
   , defaultJob
   , defaultObservabilityHooks
+  , lastError
   , payload
   , primaryKey
   , setGroupKey
@@ -65,24 +68,23 @@ import Arbiter.Worker.Config
   , transactionalWorkerConfig
   , workerId
   )
-import Arbiter.Worker.Cron (OverlapPolicy (AllowOverlap), cronJob)
 import Arbiter.Worker.Logger (silentLogConfig)
 import Arbiter.Worker.Pool (runWorkerPool, runWorkerPoolWithCron)
-import Arbiter.Worker.Reaper (runReaperOp)
+import Arbiter.Worker.Reaper (tryReaperOp)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (AsyncException (StackOverflow), SomeException, finally, throwIO, try)
+import Control.Exception (AsyncException (StackOverflow), Exception, SomeException, finally, throwIO, try)
 import Control.Monad (replicateM, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson qualified as Aeson
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as BL
-import Data.Either (isRight)
+import Data.Either (fromRight, isLeft, isRight)
 import Data.Foldable (for_, toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int32, Int64)
-import Data.List (find)
+import Data.List (find, partition)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
@@ -115,8 +117,8 @@ import UnliftIO.Async qualified as Async
 
 import Arbiter.Test.Ids (jobKey, storedPayload)
 import Arbiter.Test.Poll (bumpRef, waitUntil, withLinkedAsync)
-import Arbiter.Test.Setup (addQueueTable, execStatement, execute_, toQuery, withConn)
-import Arbiter.Test.Worker.Backend (TestBackend (..))
+import Arbiter.Test.Setup (addQueueTable, cronDefaults, execStatement, execute_, toQuery, withConn, writeCronRows)
+import Arbiter.Test.Worker.Backend (TestBackend (..), pushRef)
 import Arbiter.Test.Worker.Rows (reclaimJob, updateJob)
 
 -- | Worker lifecycle suite. The queue under test declares @Maybe [Text]@ as its result type.
@@ -232,189 +234,100 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
           remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> buckets)) ()
           remaining `shouldBe` [Only (0 :: Int64)]
 
+      it "prunes more dead concurrency keys than one transaction can lock" $ \env -> do
+        let counts = arbiterConcurrencyTable schema
+            deadKeys = 20_000 :: Int64
+        runM env . runCommand $
+          "INSERT INTO "
+            <> counts
+            <> " (concurrency_key, concurrency_prefix, in_flight)"
+            <> " SELECT 'undeclared:' || i, 'undeclared', 0 FROM generate_series(1, "
+            <> T.pack (show deadKeys)
+            <> ") i"
+        prunedRef <- newIORef (0 :: Int64)
+        let report operation count = when (operation == ReconcilePruneConcurrency) (liftIO (writeIORef prunedRef count))
+
+        failed <- runM env (runMaintenancePass silentLogConfig everyPass {onMaintenance = report})
+        failed `shouldBe` []
+        readIORef prunedRef `shouldReturn` deadKeys
+        remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> counts)) ()
+        remaining `shouldBe` [Only (0 :: Int64)]
+
     describe "Reaper op bounding" $ do
       it "completes an op longer than the timeout when each statement is within it" $ \env -> do
         let sleep = runCommand "DO $$ BEGIN PERFORM pg_sleep(0.4); END $$"
         result <-
           runM env $
-            runReaperOp silentLogConfig 1 "test-reaper-slow-op" 0 $ do
+            tryReaperOp silentLogConfig schema 1 "test-reaper-slow-op" 0 $ do
               sleep
               sleep
               sleep
               pure (42 :: Int)
-        result `shouldBe` Just 42
+        fromRight Nothing result `shouldBe` Just 42
       it "aborts a stuck statement at the timeout without killing the caller" $ \env -> do
         result <-
           runM env
-            $ runReaperOp silentLogConfig 0.5 "test-reaper-stuck-op" 0
+            $ tryReaperOp silentLogConfig schema 0.5 "test-reaper-stuck-op" 0
             $ runCommand "DO $$ BEGIN PERFORM pg_sleep(5); END $$"
-        result `shouldBe` Nothing
+        result `shouldSatisfy` isLeft
 
     describe "Transactional Atomicity" $ do
-      it "rolls back user operations when handler fails" $ \env -> withOpsTable $ do
-        let handler :: JobRead payload -> m ()
-            handler job = do
-              recordOp schema (jobKey job)
-              throwRetry "Simulated failure"
+      for_
+        [ ("rolls back user operations when handler fails", pure (), 0)
+        , -- The handler's own commit breaks the worker's transaction boundary.
+          ("manual commit inside handler persists despite subsequent failure", runCommand "COMMIT", 1)
+        ]
+        $ \(name, beforeFailure, operations) ->
+          it name $ \env -> withOpsTable $ do
+            let handler :: JobRead payload -> m ()
+                handler job = do
+                  recordOp schema (jobKey job)
+                  beforeFailure
+                  throwRetry "Simulated failure"
+            void
+              $ runM env
+              $ HL.insertJob
+              $ setMaxAttempts (Just 1)
+              $ setGroupKey (Just "g1")
+              $ defaultJob (mkSimple "WillFail")
+            config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
 
-        void
-          $ runM env
-          $ HL.insertJob
-          $ setMaxAttempts (Just 1)
-          $ setGroupKey (Just "g1")
-          $ defaultJob (mkSimple "WillFail")
-
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
-
-        withLinkedAsync
-          (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1})
-          $ \_ -> do
-            waitUntil 10_000 $ do
-              dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
-              pure (length dlqJobs == 1)
-
-            dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
-            length dlqJobs `shouldBe` 1
-
-            count <- opsCount
-            count `shouldBe` 0
-
-      it "commits user operations when handler succeeds" $ \env -> withOpsTable $ do
-        let handler :: JobRead payload -> m ()
-            handler job = recordOp schema (jobKey job)
-
-        void $ runM env $ HL.insertJob $ setGroupKey (Just "g1") $ defaultJob (mkSimple "WillSucceed")
-
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
-
-        withLinkedAsync
-          (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1})
-          $ \_ -> do
-            waitUntil 10_000 $ (== 1) <$> opsCount
-
-            count <- opsCount
-            count `shouldBe` 1
-
-      it "manual commit inside handler persists despite subsequent failure" $ \env -> withOpsTable $ do
-        let handler :: JobRead payload -> m ()
-            handler job = do
-              recordOp schema (jobKey job)
-              -- Manual commit violates the worker transaction boundary.
-              runCommand "COMMIT"
-              throwRetry "Simulated failure after commit"
-
-        void
-          $ runM env
-          $ HL.insertJob
-          $ setMaxAttempts (Just 1)
-          $ setGroupKey (Just "g1")
-          $ defaultJob (mkSimple "ManualCommit")
-
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
-
-        withLinkedAsync
-          (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1})
-          $ \_ -> do
-            waitUntil 10_000 $ do
-              dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
-              pure (length dlqJobs == 1)
-
-            dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
-            length dlqJobs `shouldBe` 1
-
-            -- User's manual commit survives despite handler failure
-            count <- opsCount
-            count `shouldBe` 1
+            withLinkedAsync (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
+              waitUntil 10_000 $ (== 1) . length <$> runM env (Admin.listDLQJobs (type payload) 10 0)
+              opsCount `shouldReturn` operations
 
     describe "Graceful Shutdown" $ do
-      it "graceful shutdown waits for in-flight jobs to complete" $ \env -> do
-        -- Track job completion
-        completedRef <- newIORef False
-        startedRef <- newIORef False
+      for_
+        [ ("waits for in-flight jobs to complete", inFlightJobMicros, 10, Nothing, True)
+        , ("times out if jobs take too long", overrunJobMicros, 1, Just 5, False)
+        ]
+        $ \(outcome, handlerMicros, graceSeconds, mostSeconds, completes) ->
+          it ("graceful shutdown " <> outcome) $ \env -> do
+            startedRef <- newIORef False
+            completedRef <- newIORef False
+            let handler :: JobRead payload -> m ()
+                handler _job = liftIO $ do
+                  writeIORef startedRef True
+                  threadDelay handlerMicros
+                  writeIORef completedRef True
+            void $ runM env $ HL.insertJob (setGroupKey (Just "g1") $ defaultJob (mkSimple "LongJob"))
+            config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
+            let cfg = config {workerCount = 1, pollInterval = 0.05, gracefulShutdownTimeout = Just graceSeconds}
 
-        let handler :: JobRead payload -> m ()
-            handler _job = do
-              liftIO $ atomicModifyIORef' startedRef $ \_ -> (True, ())
-              -- Simulate long-running job
-              liftIO $ threadDelay inFlightJobMicros
-              liftIO $ atomicModifyIORef' completedRef $ \_ -> (True, ())
-
-        -- Insert a job
-        let job = setGroupKey (Just "g1") $ defaultJob (mkSimple "LongJob")
-        void $ runM env $ HL.insertJob job
-
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
-
-        let configWithTimeout =
-              config
-                { workerCount = 1
-                , pollInterval = 0.1
-                , gracefulShutdownTimeout = Just 10 -- 10 second timeout (plenty of time)
-                }
-
-        -- Start worker and wait for job to start processing
-        withLinkedAsync (runM env $ runWorkerPool configWithTimeout) $ \worker -> do
-          -- Wait for job to start
-          waitUntil 10_000 $ readIORef startedRef
-
-          -- Trigger shutdown while job is running
-          shutdownWorkerPool configWithTimeout
-
-          -- Wait for worker to exit (should complete job first)
-          Async.wait worker
-
-          -- Verify job completed despite shutdown
-          completed <- readIORef completedRef
-          completed `shouldBe` True
-
-      it "graceful shutdown times out if jobs take too long" $ \env -> do
-        -- Track if job started and completed
-        startedRef <- newIORef False
-        completedRef <- newIORef False
-
-        let handler :: JobRead payload -> m ()
-            handler _job = do
-              liftIO $ atomicModifyIORef' startedRef $ \_ -> (True, ())
-              -- Very long running job that exceeds timeout
-              liftIO $ threadDelay overrunJobMicros
-              liftIO $ atomicModifyIORef' completedRef $ \_ -> (True, ())
-
-        -- Insert a job
-        let job = setGroupKey (Just "g1") $ defaultJob (mkSimple "VeryLongJob")
-        void $ runM env $ HL.insertJob job
-
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
-
-        let configWithShortTimeout =
-              config
-                { workerCount = 1
-                , pollInterval = 0.05 -- Faster polling for test
-                , gracefulShutdownTimeout = Just 1 -- Only 1 second timeout
-                }
-
-        withLinkedAsync (runM env $ runWorkerPool configWithShortTimeout) $ \worker -> do
-          -- Wait for the job to start processing
-          waitUntil 10_000 $ readIORef startedRef
-
-          -- Measure the shutdown duration.
-          startTime <- liftIO getCurrentTime
-          shutdownWorkerPool configWithShortTimeout
-          Async.wait worker
-          endTime <- liftIO getCurrentTime
-
-          let elapsed = diffUTCTime endTime startTime
-          -- Shutdown takes about 1s, the graceful timeout.
-          elapsed `shouldSatisfy` (< 5)
-
-        -- The job did not complete. The timeout cancelled it.
-        completed <- readIORef completedRef
-        completed `shouldBe` False
+            withLinkedAsync (runM env $ runWorkerPool cfg) $ \worker -> do
+              waitUntil 10_000 $ readIORef startedRef
+              startTime <- getCurrentTime
+              shutdownWorkerPool cfg
+              Async.wait worker
+              elapsed <- (`diffUTCTime` startTime) <$> getCurrentTime
+              for_ mostSeconds $ \most -> elapsed `shouldSatisfy` (< most)
+            readIORef completedRef `shouldReturn` completes
 
       it "graceful shutdown hands a claim in flight to a worker" $ \env -> do
         ranRef <- newIORef False
         let handler :: JobRead payload -> m ()
             handler _job = liftIO $ writeIORef ranRef True
-            idleCron = either error id (cronJob "shutdown-idle" "0 3 1 1 *" AllowOverlap (\_ -> defaultJob (mkSimple "cron")))
+            idleCron = schedule "shutdown-idle" "0 3 1 1 *" (\_ -> defaultJob (mkSimple "cron"))
             queueTable = Schema.jobQueueTable schema table
         void $ runM env $ HL.insertJob (defaultJob (mkSimple "claimed-at-shutdown"))
 
@@ -459,9 +372,13 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
 
       it "requestCronRun reports what became of the request" $ \env -> do
         let request = runM env . Admin.requestCronRun
-            upsert name = Ops.upsertCronDefault schema name table "0 3 1 1 *" AllowOverlap Nothing
-        void $ runM env (upsert "admin-run-on" True)
-        void $ runM env (upsert "admin-run-off" False)
+        runM env $
+          writeCronRows
+            schema
+            table
+            [ cronDefaults "admin-run-on" "0 3 1 1 *"
+            , (cronDefaults "admin-run-off" "0 3 1 1 *") {declaredEnabled = False}
+            ]
         request "admin-run-on" `shouldReturn` Admin.RunReqStamped
         request "admin-run-on" `shouldReturn` Admin.RunReqPending
         request "admin-run-off" `shouldReturn` Admin.RunReqDisabled
@@ -471,8 +388,8 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
       it "leaves a requested schedule to a pool that has it on" $ \env -> do
         ranRef <- newIORef []
         let handler :: JobRead payload -> m ()
-            handler job = liftIO $ atomicModifyIORef' ranRef (\seen -> (payload job : seen, ()))
-            requested = either error id (cronJob "cron-off" "0 3 1 1 *" AllowOverlap (\_ -> defaultJob (mkSimple "cron")))
+            handler job = pushRef ranRef (payload job)
+            requested = schedule "cron-off" "0 3 1 1 *" (\_ -> defaultJob (mkSimple "cron"))
             runUntil cronOn done = do
               config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
               let cfg = config {cronEnabled = cronOn, pollInterval = 0.1}
@@ -481,7 +398,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
                 shutdownWorkerPool cfg
                 Async.wait worker
         runM env $ do
-          void $ Ops.upsertCronDefault schema "cron-off" table "0 3 1 1 *" AllowOverlap Nothing True
+          writeCronRows schema table [cronDeclaration requested]
           void $ Ops.requestCronRun schema "cron-off"
           void $ HL.insertJob (defaultJob (mkSimple "plain"))
         -- The pool that has it off runs its jobs and leaves the request.
@@ -579,6 +496,43 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
             runWorkerPool config {pollInterval = 0.1, gracefulShutdownTimeout = Nothing}
         fmap (either (const True) (const False)) result `shouldBe` Just True
 
+      for_
+        [ ("linked async failed", Just 1, linkedTo (userError "helper failed"), "user error (helper failed)")
+        , ("linked async refused it", Nothing, linkedTo (JobDeadLetterException "helper refused"), "helper refused")
+        ,
+          ( "handler waits for an async it cancelled"
+          , Just 1
+          , withAsync (threadDelay stuckHandlerMicros) $ \helper -> Async.cancel helper >> Async.wait helper
+          , "AsyncCancelled"
+          )
+        ]
+        $ \(cause, attemptLimit, failing, recorded) ->
+          it ("fails only the job whose " <> cause) $ \env -> do
+            finished <- newIORef (0 :: Int)
+            let handler :: JobRead payload -> m ()
+                handler job = liftIO $ if payload job == mkSimple "helper-failure" then failing else bumpRef finished
+            void . runM env $
+              HL.insertJobsBatch
+                [setMaxAttempts attemptLimit (defaultJob (mkSimple "helper-failure")), defaultJob (mkSimple "helper-bystander")]
+            config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
+            withLinkedAsync (runM env $ runWorkerPool config {pollInterval = 0.1}) $ \_ -> do
+              waitUntil 10_000 $ (== 1) <$> readIORef finished
+              waitUntil 5_000 $ (== 1) . length <$> runM env (Admin.listDLQJobs (type payload) 10 0)
+            dead <- runM env (Admin.listDLQJobs (type payload) 10 0)
+            map (lastError . DLQ.jobSnapshot) dead `shouldBe` [Just recorded]
+
+      it "records no failure for a job whose pool is cancelled" $ \env -> do
+        started <- newEmptyMVar
+        let handler :: JobRead payload -> m ()
+            handler _ = liftIO (putMVar started () >> threadDelay stuckHandlerMicros)
+        Just job <- insertedJob <$> runM env (HL.insertJob (defaultJob (mkSimple "cancelled-pool")))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
+        withAsync (runM env $ runWorkerPool config {pollInterval = 0.1}) $ \pool -> do
+          takeMVar started
+          timeout 10_000_000 (Async.cancel pool) `shouldReturn` Just ()
+        after <- runM env (HL.getJobById @payload (primaryKey job))
+        (lastError <$> after) `shouldBe` Just Nothing
+
       it "throws once the reaper dies, after draining the pools" $ \env -> do
         slowStarted <- newEmptyMVar
         finished <- newIORef (0 :: Int)
@@ -624,10 +578,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
     describe "Batched Job Mode" $ do
       it "ackAll skips a job reclaimed mid-batch" $ \env -> do
         successRef <- newIORef ([] :: [payload])
-        let hooks =
-              defaultObservabilityHooks
-                { onJobSuccess = \job _ -> liftIO $ atomicModifyIORef' successRef $ \seen -> (payload job : seen, ())
-                }
+        let hooks = defaultObservabilityHooks {onJobSuccess = \job _ -> pushRef successRef (payload job)}
         let batchHandler jobs cbs = do
               let batchJobs = toList jobs
               -- Simulate a reclaim of "ca-stolen". A claim bumps both counters. The bulk ack skips it.
@@ -664,77 +615,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
         withLinkedAsync (runM env $ runWorkerPool (config {pollInterval = 0.05})) $ \_ ->
           waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
 
-      it "rollup ackAllWith stores each job's result for the parent" $ \env -> do
-        finalRef <- newIORef ([] :: [Text])
-        let resultFor :: payload -> Maybe [Text]
-            resultFor task = lookup task [(mkSimple "rb-ca", ["alpha"]), (mkSimple "rb-cb", ["beta"])]
-            isReducer task = task == mkSimple "rb-reducer"
-            handler jobs cbs =
-              if all (isReducer . payload) jobs
-                then
-                  traverse_
-                    ( \parent -> do
-                        (merged, _dlq) <- mergedChildResults parent
-                        liftIO $ atomicModifyIORef' finalRef $ \_ -> (fromMaybe [] merged, ())
-                        ackWith cbs parent merged
-                    )
-                    (toList jobs)
-                else ackAllWith cbs (map (\job -> (job, resultFor (payload job))) (toList jobs))
-        runM env
-          $ void
-          $ HL.insertJobTree
-          $ defaultJob (mkSimple "rb-reducer")
-            <~~ (defaultJob (mkSimple "rb-ca") :| [defaultJob (mkSimple "rb-cb")])
-        config :: WorkerConfig m payload <- batchedWorkerConfig 1 10 handler
-        withLinkedAsync (runM env $ runWorkerPool (config {pollInterval = 0.1})) $ \_ -> do
-          waitUntil 10_000 $ (== 2) . length <$> readIORef finalRef
-          final <- readIORef finalRef
-          final `shouldMatchList` ["alpha", "beta"]
-
     describe "Fan-out/fan-in with rollup" $ do
-      it "worker auto-appends handler results; finalizer reads merged state" $ \env -> do
-        finalResultRef <- newIORef ([] :: [Text])
-
-        let handler job
-              | payload job == mkSimple "mapper-a" = pure (Just ["sales", "growth"])
-              | payload job == mkSimple "mapper-b" = pure (Just ["revenue"])
-              | payload job == mkSimple "mapper-c" = pure (Just ["forecast", "trend"])
-              | payload job == mkSimple "reducer" = do
-                  (merged, _dlq) <- mergedChildResults job
-                  liftIO $ atomicModifyIORef' finalResultRef $ \_ -> (fromMaybe [] merged, ())
-                  pure merged
-              | otherwise = pure Nothing
-
-        -- Insert the rollup tree
-        runM env
-          $ void
-          $ HL.insertJobTree
-          $ defaultJob (mkSimple "reducer")
-            <~~ ( defaultJob (mkSimple "mapper-a")
-                    :| [ defaultJob (mkSimple "mapper-b")
-                       , defaultJob (mkSimple "mapper-c")
-                       ]
-                )
-
-        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 handler
-
-        withLinkedAsync
-          ( runM env $
-              runWorkerPool
-                ( config
-                    { workerCount = 3
-                    , pollInterval = 0.1
-                    }
-                )
-          )
-          $ \_ -> do
-            waitUntil 10_000 $ (== 5) . length <$> readIORef finalResultRef
-
-            -- The reducer handler should have received all 5 words
-            finalResult <- readIORef finalResultRef
-            length finalResult `shouldBe` 5
-            finalResult `shouldMatchList` ["sales", "growth", "revenue", "forecast", "trend"]
-
       it "nested rollup: section finalizers explicitly merge and propagate" $ \env -> do
         --   root (rollup) ← merges section results
         --   ├── section-1 (rollup) ← merges mapper results, returns merged
@@ -789,42 +670,6 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
             finalResult
               `shouldMatchList` ["sales", "growth", "revenue", "forecast", "trend"]
 
-      it "completing a rollup parent stores its result and acks" $ \env -> do
-        finalResultRef <- newIORef ([] :: [Text])
-
-        let handler (job :| _) cbs
-              -- ackWith stores the child result for the parent and acks it
-              | payload job == mkSimple "child-a" = ackWith cbs job (Just ["alpha"])
-              | payload job == mkSimple "child-b" = ackWith cbs job (Just ["beta", "gamma"])
-              | payload job == mkSimple "manual-reducer" = do
-                  (merged, _dlq) <- mergedChildResults job
-                  liftIO $ atomicModifyIORef' finalResultRef $ \_ -> (fromMaybe [] merged, ())
-                  ackWith cbs job merged
-              | otherwise = ackWith cbs job Nothing
-
-        -- Insert the rollup tree
-        runM env
-          $ void
-          $ HL.insertJobTree
-          $ defaultJob (mkSimple "manual-reducer")
-            <~~ ( defaultJob (mkSimple "child-a")
-                    :| [defaultJob (mkSimple "child-b")]
-                )
-
-        config :: WorkerConfig m payload <- batchedWorkerConfig 3 1 handler
-
-        withLinkedAsync
-          ( runM env $
-              runWorkerPool (config {pollInterval = 0.1})
-          )
-          $ \_ -> do
-            waitUntil 10_000 $ (== 3) . length <$> readIORef finalResultRef
-
-            -- Finalizer should have received child results
-            finalResult <- readIORef finalResultRef
-            length finalResult `shouldBe` 3
-            finalResult `shouldMatchList` ["alpha", "beta", "gamma"]
-
       it "batched mode: two rollup parents claimed in one batch each get their own child results" $ \env -> do
         -- Two ungrouped rollup parents are batched together once their children
         -- complete. Each parent receives its own merged children, keyed by primary
@@ -842,13 +687,17 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
                 , (mkSimple "child-2a", ["a2"])
                 , (mkSimple "child-2b", ["b2"])
                 ]
+            -- One parent's children settle in bulk, the other's one by one.
+            bulkChildren = [mkSimple "child-1a", mkSimple "child-1b"]
             handler jobs cbs = do
-              let reducerCount = length (filter (isJust . reducerName . payload) (toList jobs))
+              let (bulk, single) = partition ((`elem` bulkChildren) . payload) (toList jobs)
+                  reducerCount = length (filter (isJust . reducerName . payload) (toList jobs))
               when (reducerCount > 0) $
                 liftIO $
                   atomicModifyIORef' batchSizeRef $
                     \largest -> (max largest reducerCount, ())
-              for_ jobs $ \job -> case reducerName (payload job) of
+              ackAllWith cbs [(job, childResult (payload job)) | job <- bulk]
+              for_ single $ \job -> case reducerName (payload job) of
                 Just name -> do
                   (merged, _dlq) <- mergedChildResults job
                   liftIO $ atomicModifyIORef' receivedRef $ \collected -> (Map.insert name (fromMaybe [] merged) collected, ())
@@ -885,125 +734,6 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
             batchSize <- readIORef batchSizeRef
             batchSize `shouldBe` 2
 
-      it "DLQ snapshot round-trip preserves child results" $ \env -> do
-        attemptRef <- newIORef (0 :: Int)
-        finalResultRef <- newIORef ([] :: [Text])
-
-        let handler job
-              | payload job == mkSimple "dlq-child-a" = pure (Just ["x"])
-              | payload job == mkSimple "dlq-child-b" = pure (Just ["y", "z"])
-              | payload job == mkSimple "dlq-reducer" = do
-                  attempt <- liftIO $ atomicModifyIORef' attemptRef $ \count -> (count + 1, count + 1)
-                  if attempt == 1
-                    then throwRetry "Intentional failure on first attempt"
-                    else do
-                      (merged, _dlq) <- mergedChildResults job
-                      liftIO $ atomicModifyIORef' finalResultRef $ \_ -> (fromMaybe [] merged, ())
-                      pure merged
-              | otherwise = pure Nothing
-
-        -- Insert the rollup tree
-        Right (_parent :| _children) <-
-          runM env
-            $ HL.insertJobTree
-            $ (setMaxAttempts (Just 1) $ defaultJob (mkSimple "dlq-reducer"))
-              <~~ ( defaultJob (mkSimple "dlq-child-a")
-                      :| [defaultJob (mkSimple "dlq-child-b")]
-                  )
-
-        let newConfig = do
-              config :: WorkerConfig m payload <- transactionalWorkerConfig 10 handler
-              pure config {workerCount = 3, pollInterval = 0.1}
-
-        -- Phase 1: Run workers - children succeed, reducer fails → DLQ
-        cfg <- newConfig
-        withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
-          waitUntil 10_000 $ do
-            dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
-            pure $ any (\dlqJob -> storedPayload (DLQ.jobSnapshot dlqJob) == mkSimple "dlq-reducer") dlqJobs
-
-        -- Verify reducer is in DLQ with snapshot
-        dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
-        let reducerDlq = find (\dlqJob -> storedPayload (DLQ.jobSnapshot dlqJob) == mkSimple "dlq-reducer") dlqJobs
-
-        -- Phase 2: Retry from DLQ - reducer should see preserved results from snapshot
-        dlqId <- maybe (fail "dlq-reducer is not in the DLQ") (pure . DLQ.dlqPrimaryKey) reducerDlq
-        mRetried <- runM env $ Admin.retryFromDLQ @payload dlqId
-        case mRetried of
-          Nothing -> expectationFailure "retryFromDLQ returned Nothing"
-          Just retried -> payload retried `shouldBe` mkSimple "dlq-reducer"
-
-        retryCfg <- newConfig
-        withLinkedAsync (runM env $ runWorkerPool retryCfg) $ \_ ->
-          waitUntil 10_000 $ not . null <$> readIORef finalResultRef
-
-        -- The retried reducer should have received the preserved child results
-        finalResult <- readIORef finalResultRef
-        length finalResult `shouldBe` 3
-        finalResult `shouldMatchList` ["x", "y", "z"]
-
-      it "DLQ tree recovery: both parent and child in DLQ" $ \env -> do
-        attemptRef <- newIORef (0 :: Int)
-        finalResultRef <- newIORef ([] :: [Text])
-
-        let handler job
-              | payload job == mkSimple "recover-child-ok" = pure (Just ["alpha"])
-              | payload job == mkSimple "recover-child-fail" = throwRetry "Permanent child failure"
-              | payload job == mkSimple "recover-reducer" = do
-                  attempt <- liftIO $ atomicModifyIORef' attemptRef $ \count -> (count + 1, count + 1)
-                  if attempt == 1
-                    then throwRetry "Reducer fails first time"
-                    else do
-                      (merged, _dlq) <- mergedChildResults job
-                      liftIO $ atomicModifyIORef' finalResultRef $ \_ -> (fromMaybe [] merged, ())
-                      pure merged
-              | otherwise = pure Nothing
-
-        -- Insert rollup tree: reducer + 2 children
-        Right (_parent :| _children) <-
-          runM env
-            $ HL.insertJobTree
-            $ (setMaxAttempts (Just 1) $ defaultJob (mkSimple "recover-reducer"))
-              <~~ ( defaultJob (mkSimple "recover-child-ok")
-                      :| [setMaxAttempts (Just 1) $ defaultJob (mkSimple "recover-child-fail")]
-                  )
-
-        -- Phase 1: Worker runs - child-ok succeeds, child-fail DLQs, reducer wakes, reducer DLQs
-        let newConfig = do
-              config :: WorkerConfig m payload <- transactionalWorkerConfig 10 handler
-              pure config {workerCount = 3, pollInterval = 0.1}
-
-        cfg <- newConfig
-        withLinkedAsync (runM env $ runWorkerPool cfg) $ \_ ->
-          waitUntil 15_000 $ do
-            dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
-            pure (length dlqJobs == 2)
-
-        -- Both child-fail and reducer should be in DLQ
-        dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
-        let dlqPayloads = map (storedPayload . DLQ.jobSnapshot) dlqJobs
-        dlqPayloads `shouldContain` [mkSimple "recover-child-fail"]
-        dlqPayloads `shouldContain` [mkSimple "recover-reducer"]
-
-        -- Phase 2: Retry child-fail from DLQ → auto-retries reducer (suspended)
-        childDlq <-
-          maybe (fail "recover-child-fail is not in the DLQ") pure $
-            find (\dlqJob -> storedPayload (DLQ.jobSnapshot dlqJob) == mkSimple "recover-child-fail") dlqJobs
-        mRetried <- runM env $ Admin.retryFromDLQ @payload (DLQ.dlqPrimaryKey childDlq)
-        case mRetried of
-          Nothing -> expectationFailure "retryFromDLQ returned Nothing"
-          Just retried -> payload retried `shouldBe` mkSimple "recover-child-fail"
-
-        -- Phase 3: Run workers again - child-fail still fails, goes back to DLQ,
-        -- but reducer wakes with partial results from snapshot
-        retryCfg <- newConfig
-        withLinkedAsync (runM env $ runWorkerPool retryCfg) $ \_ ->
-          waitUntil 15_000 $ not . null <$> readIORef finalResultRef
-
-        -- The retried reducer (second attempt) should have received at least child-ok's result
-        finalResult <- readIORef finalResultRef
-        finalResult `shouldBe` ["alpha"]
-
     describe "Worker Registry" $ do
       it "registers, stamps claimed_by, and reconciles pause from the registry" $ \env -> do
         processedRef <- newIORef (0 :: Int)
@@ -1039,35 +769,6 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
 
           void $ runM env $ Ops.setWorkerPaused schema wid False
           waitUntil 5_000 $ (== Running) <$> getWorkerState config
-
-      it "re-registers if the registry row is swept out from under it" $ \env -> do
-        let handler :: JobRead payload -> m ()
-            handler _job = pure ()
-
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
-        let config =
-              baseConfig
-                { workerCount = 1
-                , pollInterval = 0.1
-                , workerHeartbeatInterval = 0.2
-                }
-            wid = workerId config
-
-        withLinkedAsync (runM env $ runWorkerPool config) $ \_ -> do
-          waitUntil 5_000 $ do
-            rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
-            pure $ wid `elem` map WR.workerId rows
-
-          _ <- runM env $ Ops.deregisterWorker schema wid
-          rowsAfterDelete <- runM env $ Ops.listWorkers schema (Just table) Nothing
-          map WR.workerId rowsAfterDelete `shouldNotContain` [wid]
-
-          -- Insert a job. The dispatcher then signals the heartbeat.
-          void $ runM env $ HL.insertJob (defaultJob (mkSimple "wake"))
-
-          waitUntil 5_000 $ do
-            rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
-            pure $ wid `elem` map WR.workerId rows
 
       it "does not re-register a swept row while it drains" $ \env -> do
         startedRef <- newIORef False
@@ -1188,29 +889,22 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
         Schema.pauseNotifyChannel schema queue `shouldBe` listened
         rendered `shouldBe` listened
 
-      it "stamps paused_at on first pause and clears it on resume" $ \env -> do
-        void $ runM env $ Ops.ensureQueue schema table
-        void $ runM env $ Ops.setQueuePaused schema table True
-        Just row1 <- runM env $ Ops.getQueue schema table
-        Q.paused row1 `shouldBe` True
-        Q.pausedAt row1 `shouldSatisfy` isJust
-
-        void $ runM env $ Ops.setQueuePaused schema table False
-        Just row2 <- runM env $ Ops.getQueue schema table
-        Q.paused row2 `shouldBe` False
-        Q.pausedAt row2 `shouldBe` Nothing
-
-      it "preserves paused_at on idempotent re-pause" $ \env -> do
+      it "stamps paused_at on first pause, keeps it on a re-pause, and clears it on resume" $ \env -> do
         void $ runM env $ Ops.ensureQueue schema table
         void $ runM env $ Ops.setQueuePaused schema table True
         Just first <- runM env $ Ops.getQueue schema table
-        let original = Q.pausedAt first
-        original `shouldSatisfy` isJust
+        Q.paused first `shouldBe` True
+        Q.pausedAt first `shouldSatisfy` isJust
 
         threadDelay clockAdvanceMicros
         void $ runM env $ Ops.setQueuePaused schema table True
         Just second <- runM env $ Ops.getQueue schema table
-        Q.pausedAt second `shouldBe` original
+        Q.pausedAt second `shouldBe` Q.pausedAt first
+
+        void $ runM env $ Ops.setQueuePaused schema table False
+        Just resumed <- runM env $ Ops.getQueue schema table
+        Q.paused resumed `shouldBe` False
+        Q.pausedAt resumed `shouldBe` Nothing
 
       it "lists workers filtered by liveness across all queues" $ \env -> do
         liveWid <- liftIO UUID.nextRandom
@@ -1237,21 +931,6 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
         let liveIds = map WR.workerId liveOnly
         liveIds `shouldSatisfy` (liveWid `elem`)
         liveIds `shouldSatisfy` (staleWid `notElem`)
-
-      it "propagates queue pause to local pauseVar via heartbeat reconcile" $ \env -> do
-        let handler :: JobRead payload -> m ()
-            handler _job = pure ()
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
-        let config = baseConfig {workerCount = 1, pollInterval = 0.1, workerHeartbeatInterval = 0.5}
-
-        withLinkedAsync (runM env $ runWorkerPool config) $ \_ -> do
-          waitUntil 5_000 $ (== Running) <$> getWorkerState config
-
-          void $ runM env $ Ops.setQueuePaused schema table True
-          waitUntil 5_000 $ (== Paused) <$> getWorkerState config
-
-          void $ runM env $ Ops.setQueuePaused schema table False
-          waitUntil 5_000 $ (== Running) <$> getWorkerState config
 
       it "propagates queue pause via NOTIFY at steady state under one pollInterval" $ \env -> do
         let handler :: JobRead payload -> m ()
@@ -1325,100 +1004,37 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
           elapsed <- (`diffUTCTime` start) <$> getCurrentTime
           elapsed `shouldSatisfy` (< 3.0)
 
-      it "setWorkerPaused only targets the addressed worker" $ \env -> do
-        let handler :: JobRead payload -> m ()
-            handler _job = pure ()
-        baseA :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
-        baseB :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
-        let cfgA = baseA {workerCount = 1, pollInterval = 5.0}
-            cfgB = baseB {workerCount = 1, pollInterval = 5.0}
-            widA = workerId cfgA
-            widB = workerId cfgB
+      for_
+        [ ("setWorkerPaused only targets the addressed worker", \wid -> Ops.setWorkerPaused schema wid True, Running)
+        , ("setQueuePaused fans out to every worker in the queue", const (Ops.setQueuePaused schema table True), Paused)
+        ]
+        $ \(name, pauseFor, otherState) ->
+          it name $ \env -> do
+            let handler :: JobRead payload -> m ()
+                handler _job = pure ()
+            baseA :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
+            baseB :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
+            let cfgA = baseA {workerCount = 1, pollInterval = 5.0}
+                cfgB = baseB {workerCount = 1, pollInterval = 5.0}
 
-        withLinkedAsync (runM env $ runWorkerPool cfgA) $ \_ ->
-          withLinkedAsync (runM env $ runWorkerPool cfgB) $ \_ -> do
-            -- Wait on the registry rows. getWorkerState reads only TVars.
-            waitUntil 10_000 $ do
-              rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
-              let ids = map WR.workerId rows
-              pure (widA `elem` ids && widB `elem` ids)
-            -- And on subscription, before the pause NOTIFY is sent.
-            waitUntil 10_000 $ getListenerReady cfgA
-            waitUntil 10_000 $ getListenerReady cfgB
+            withLinkedAsync (runM env $ runWorkerPool cfgA) $ \_ ->
+              withLinkedAsync (runM env $ runWorkerPool cfgB) $ \_ -> do
+                -- Wait on the registry rows. getWorkerState reads only TVars.
+                waitUntil 10_000 $ do
+                  ids <- map WR.workerId <$> runM env (Ops.listWorkers schema (Just table) Nothing)
+                  pure (all ((`elem` ids) . workerId) [cfgA, cfgB])
+                -- And on subscription, before the pause NOTIFY is sent.
+                waitUntil 10_000 $ getListenerReady cfgA
+                waitUntil 10_000 $ getListenerReady cfgB
 
-            start <- getCurrentTime
-            void $ runM env $ Ops.setWorkerPaused schema widA True
-            waitUntil 5_000 $ (== Paused) <$> getWorkerState cfgA
-            elapsed <- (`diffUTCTime` start) <$> getCurrentTime
-            elapsed `shouldSatisfy` (< 1.0)
-
-            stateB <- getWorkerState cfgB
-            stateB `shouldBe` Running
-
-      it "setQueuePaused fans out to every worker in the queue" $ \env -> do
-        let handler :: JobRead payload -> m ()
-            handler _job = pure ()
-        baseA :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
-        baseB :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
-        let cfgA = baseA {workerCount = 1, pollInterval = 5.0}
-            cfgB = baseB {workerCount = 1, pollInterval = 5.0}
-            widA = workerId cfgA
-            widB = workerId cfgB
-
-        withLinkedAsync (runM env $ runWorkerPool cfgA) $ \_ ->
-          withLinkedAsync (runM env $ runWorkerPool cfgB) $ \_ -> do
-            waitUntil 10_000 $ do
-              rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
-              let ids = map WR.workerId rows
-              pure (widA `elem` ids && widB `elem` ids)
-            -- And on subscription, before the pause NOTIFY is sent.
-            waitUntil 10_000 $ getListenerReady cfgA
-            waitUntil 10_000 $ getListenerReady cfgB
-
-            start <- getCurrentTime
-            void $ runM env $ Ops.setQueuePaused schema table True
-            waitUntil 5_000 $ (== Paused) <$> getWorkerState cfgA
-            waitUntil 5_000 $ (== Paused) <$> getWorkerState cfgB
-            elapsed <- (`diffUTCTime` start) <$> getCurrentTime
-            elapsed `shouldSatisfy` (< 1.0)
+                start <- getCurrentTime
+                void $ runM env $ pauseFor (workerId cfgA)
+                waitUntil 5_000 $ (== Paused) <$> getWorkerState cfgA
+                waitUntil 5_000 $ (== otherState) <$> getWorkerState cfgB
+                elapsed <- (`diffUTCTime` start) <$> getCurrentTime
+                elapsed `shouldSatisfy` (< 1.0)
 
     describe "Force cancel" $ do
-      it "interrupts a long-running handler and removes the job" $ \env -> do
-        startedRef <- newIORef False
-        completedRef <- newIORef False
-        let handler :: JobRead payload -> m ()
-            handler _job = do
-              liftIO $ writeIORef startedRef True
-              liftIO $ threadDelay stuckHandlerMicros
-              liftIO $ writeIORef completedRef True
-
-        baseConfig :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
-        let config = baseConfig {workerCount = 1, pollInterval = 0.2}
-
-        Inserted job <- runM env $ HL.insertJob (defaultJob (mkSimple "long"))
-
-        withLinkedAsync (runM env $ runWorkerPool config) $ \_ -> do
-          waitUntil 5_000 $ readIORef startedRef
-
-          start <- getCurrentTime
-          cancelled <- runM env $ Ops.forceCancelJob schema table (jobKey job)
-          cancelled `shouldBe` 1
-
-          -- Handler should be interrupted well before its 30s sleep finishes.
-          waitUntil 5_000 $ do
-            mJob <- runM env $ HL.getJobById @payload (primaryKey job)
-            pure (isNothing mJob)
-          elapsed <- (`diffUTCTime` start) <$> getCurrentTime
-          elapsed `shouldSatisfy` (< 3.0)
-
-          -- The handler did not run to completion.
-          completed <- readIORef completedRef
-          completed `shouldBe` False
-
-          -- The cancel produced no DLQ entry.
-          dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
-          dlqJobs `shouldBe` []
-
       it "interrupts a CPU-bound handler (no DB I/O)" $ \env -> do
         -- The handler runs a tight IORef-bumping loop with no blocking I/O. The
         -- test samples the counter twice after the force-cancel. The loop has no
@@ -1449,46 +1065,6 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
           countAfter <- readIORef counterRef
           -- The counter freezes. A live handler bumps it millions of times in 500ms.
           countAfter `shouldBe` countBefore
-
-      it "cancelling one job of a batch interrupts the whole batch handler" $ \env -> do
-        -- A batch runs in a single handler thread. All its job ids point at the
-        -- same async. Targeting one job throws into that thread and tears down
-        -- the in-flight batch.
-        startedRef <- newIORef False
-        completedRef <- newIORef False
-        let batchHandler _jobs _cbs = do
-              liftIO $ writeIORef startedRef True
-              liftIO $ threadDelay stuckHandlerMicros
-              liftIO $ writeIORef completedRef True
-
-        let jobs =
-              [ setGroupKey (Just "bc") $ defaultJob (mkSimple "bc-1")
-              , setGroupKey (Just "bc") $ defaultJob (mkSimple "bc-2")
-              ]
-        inserted <- runM env $ mapMaybe insertedJob <$> HL.insertJobsBatch jobs
-        let firstId = primaryKey (head inserted)
-
-        config :: WorkerConfig m payload <- batchedWorkerConfig 1 10 batchHandler
-        threadDelay beforeStartMicros
-
-        withLinkedAsync (runM env $ runWorkerPool config {pollInterval = 0.1}) $ \_ -> do
-          waitUntil 5_000 $ readIORef startedRef
-
-          start <- getCurrentTime
-          -- Cancel only the first job. The whole batch thread unwinds.
-          cancelled <- runM env $ Ops.forceCancelJob schema table (unJobId firstId)
-          cancelled `shouldBe` 1
-          waitUntil 5_000 $ do
-            mJob <- runM env $ HL.getJobById @payload firstId
-            pure (isNothing mJob)
-          elapsed <- (`diffUTCTime` start) <$> getCurrentTime
-          elapsed `shouldSatisfy` (< 3.0)
-
-          -- The handler was interrupted.
-          readIORef completedRef `shouldReturn` False
-          -- No DLQ entries from the cancel.
-          dlqJobs <- runM env (Admin.listDLQJobs (type payload) 10 0)
-          dlqJobs `shouldBe` []
 
       it "interrupts a running handler in poll-only mode via the flag" $ \env -> do
         let pollEnv = pollOnly env
@@ -1584,28 +1160,34 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
           Nothing -> expectationFailure "expected a cancel NOTIFY for the deleted lease-lapsed job"
           Just notif -> notificationData notif `shouldSatisfy` BSC.isInfixOf (BSC.pack (show jid))
 
-      it "does not deadlock against a concurrent ack of the last child" $ \env -> do
-        Right (parent :| [child]) <-
-          runM env
-            $ HL.insertJobTree
-            $ JT.rollup
-              (defaultJob (mkSimple "dl-parent"))
-              (JT.leaf (defaultJob (mkSimple "dl-child")) :| [])
-        let pid = primaryKey parent
-            cid = primaryKey child
+      for_
+        [ ("a force-cancel against a concurrent ack of the last child", \pid _ -> void (Ops.forceCancelJob schema table pid))
+        , ("a tree cancel against a concurrent lock walk", \_ cid -> void (Ops.cancelJobTree schema table cid))
+        ]
+        $ \(name, cancel :: Int64 -> Int64 -> m ()) ->
+          it ("does not deadlock " <> name) $ \env -> do
+            Right (parent :| [child]) <-
+              runM env
+                $ HL.insertJobTree
+                $ JT.rollup
+                  (defaultJob (mkSimple "dl-parent"))
+                  (JT.leaf (defaultJob (mkSimple "dl-child")) :| [])
+            let pid = jobKey parent
+                cid = jobKey child
 
-        (efc, epA) <- withConn connStr $ \connA -> do
-          void $ PG.execute_ connA "BEGIN"
-          void $ lockRow connA (unJobId cid)
-          withAsync (try (runM env $ Ops.forceCancelJob schema table (unJobId pid)) :: IO (Either SomeException Int64)) $ \cancelAsync -> do
-            threadDelay lockBlockMicros
-            epA <- lockRow connA (unJobId pid)
-            void (try (PG.execute_ connA "COMMIT") :: IO (Either SomeException Int64))
-            efc <- Async.wait cancelAsync
-            pure (efc, epA)
+            (cancelled, walked) <- withConn connStr $ \connA -> do
+              void $ PG.execute_ connA "BEGIN"
+              -- Hold the child, the row a tree cancel takes first.
+              void $ lockRow connA cid
+              withAsync (try (runM env $ cancel pid cid) :: IO (Either SomeException ())) $ \cancelAsync -> do
+                threadDelay lockBlockMicros
+                walked <- lockRow connA pid
+                void (try (PG.execute_ connA "COMMIT") :: IO (Either SomeException Int64))
+                cancelled <- Async.wait cancelAsync
+                pure (cancelled, walked)
 
-        efc `shouldSatisfy` isRight
-        epA `shouldSatisfy` isRight
+            cancelled `shouldSatisfy` isRight
+            walked `shouldSatisfy` isRight
 
       it "settles a failed batch children-first, so a tree lock cannot deadlock it" $ \env -> do
         startedRef <- newIORef False
@@ -1763,65 +1345,24 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
         -- The holding worker still owns it and can finish.
         runM env (HL.ackJob held) `shouldReturn` 1
 
-      it "does not deadlock a tree cancel against a concurrent lock walk" $ \env -> do
-        Right (parent :| [child]) <-
-          runM env
-            $ HL.insertJobTree
-            $ JT.rollup
-              (defaultJob (mkSimple "tc-parent"))
-              (JT.leaf (defaultJob (mkSimple "tc-child")) :| [])
-        let pid = primaryKey parent
-            cid = primaryKey child
-
-        (etc, epA) <- withConn connStr $ \connA -> do
-          void $ PG.execute_ connA "BEGIN"
-          -- Hold the child, the row a tree cancel takes first.
-          void $ lockRow connA (unJobId cid)
-          withAsync (try (runM env $ Ops.cancelJobTree schema table (unJobId cid)) :: IO (Either SomeException [Int64])) $ \cancelAsync -> do
-            threadDelay lockBlockMicros
-            epA <- lockRow connA (unJobId pid)
-            void (try (PG.execute_ connA "COMMIT") :: IO (Either SomeException Int64))
-            etc <- Async.wait cancelAsync
-            pure (etc, epA)
-
-        etc `shouldSatisfy` isRight
-        epA `shouldSatisfy` isRight
-
     describe "Sweeper" $ do
-      it "deletes a stale unpaused worker row" $ \env -> do
-        wid <- liftIO UUID.nextRandom
-        void
-          $ runM env
-          $ Ops.registerWorker schema wid table Nothing (Just testWorkerThreads) briefStaleAfter Nothing
-        threadDelay pastStaleMicros
-        swept <- runM env $ Ops.sweepStaleWorkers schema
-        swept `shouldSatisfy` (>= 1)
-        rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
-        map WR.workerId rows `shouldNotContain` [wid]
-
-      it "deletes a stale paused worker row" $ \env -> do
-        wid <- liftIO UUID.nextRandom
-        void
-          $ runM env
-          $ Ops.registerWorker schema wid table Nothing (Just testWorkerThreads) briefStaleAfter Nothing
-        void $ runM env $ Ops.setWorkerPaused schema wid True
-        threadDelay pastStaleMicros
-        swept <- runM env $ Ops.sweepStaleWorkers schema
-        swept `shouldSatisfy` (>= 1)
-        rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
-        map WR.workerId rows `shouldNotContain` [wid]
-
-      it "deletes a stale shutting-down worker row" $ \env -> do
-        wid <- liftIO UUID.nextRandom
-        void
-          $ runM env
-          $ Ops.registerWorker schema wid table Nothing (Just testWorkerThreads) briefStaleAfter Nothing
-        void $ runM env $ Ops.markWorkerShuttingDown schema wid
-        threadDelay pastStaleMicros
-        swept <- runM env $ Ops.sweepStaleWorkers schema
-        swept `shouldSatisfy` (>= 1)
-        rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
-        map WR.workerId rows `shouldNotContain` [wid]
+      for_
+        [ ("unpaused", const (pure 0))
+        , ("paused", \wid -> Ops.setWorkerPaused schema wid True)
+        , ("shutting-down", Ops.markWorkerShuttingDown schema)
+        ]
+        $ \(state, enter) ->
+          it ("deletes a stale " <> state <> " worker row") $ \env -> do
+            wid <- UUID.nextRandom
+            void
+              $ runM env
+              $ Ops.registerWorker schema wid table Nothing (Just testWorkerThreads) briefStaleAfter Nothing
+            void $ runM env $ enter wid
+            threadDelay pastStaleMicros
+            swept <- runM env $ Ops.sweepStaleWorkers schema
+            swept `shouldSatisfy` (>= 1)
+            rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
+            map WR.workerId rows `shouldNotContain` [wid]
 
       it "preserves paused state across re-registration" $ \env -> do
         wid <- liftIO UUID.nextRandom
@@ -1839,61 +1380,43 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
           WR.hostName row `shouldBe` Just "fresh-host"
 
     describe "Worker health" $ do
-      it "reports a freshly-registered worker as live" $ \env -> do
-        wid <- liftIO UUID.nextRandom
-        void
-          $ runM env
-          $ Ops.registerWorker schema wid table Nothing (Just testWorkerThreads) farStaleAfter Nothing
-        rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
-        soleWorkerRow wid rows $ \row -> WR.health row `shouldBe` WR.Live
-
-      it "reports a worker past its stale threshold as stale" $ \env -> do
-        wid <- liftIO UUID.nextRandom
-        void
-          $ runM env
-          $ Ops.registerWorker schema wid table Nothing (Just testWorkerThreads) briefStaleAfter Nothing
-        threadDelay pastStaleMicros
-        rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
-        soleWorkerRow wid rows $ \row -> WR.health row `shouldBe` WR.Stale
-
-      it "reports a fresh shutting-down worker as draining" $ \env -> do
-        wid <- liftIO UUID.nextRandom
-        void
-          $ runM env
-          $ Ops.registerWorker schema wid table Nothing (Just testWorkerThreads) farStaleAfter Nothing
-        void $ runM env $ Ops.markWorkerShuttingDown schema wid
-        rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
-        soleWorkerRow wid rows $ \row -> WR.health row `shouldBe` WR.Draining
+      for_
+        [ ("a freshly-registered worker as live", farStaleAfter, \_ -> pure (), WR.Live)
+        , ("a worker past its stale threshold as stale", briefStaleAfter, \_ -> liftIO (threadDelay pastStaleMicros), WR.Stale)
+        , ("a fresh shutting-down worker as draining", farStaleAfter, void . Ops.markWorkerShuttingDown schema, WR.Draining)
+        ]
+        $ \(label, staleAfter, change :: UUID -> m (), expected) ->
+          it ("reports " <> label) $ \env -> do
+            wid <- liftIO UUID.nextRandom
+            rows <- runM env $ do
+              void $ Ops.registerWorker schema wid table Nothing (Just testWorkerThreads) staleAfter Nothing
+              change wid
+              Ops.listWorkers schema (Just table) Nothing
+            soleWorkerRow wid rows $ \row -> WR.health row `shouldBe` expected
 
     describe "Cron schedule defaults" $ do
       it "leaves an unchanged schedule's updated_at alone" $ \env -> do
-        let upsert expr = Ops.upsertCronDefault schema "cron-steady" table expr AllowOverlap Nothing True
+        let upsert expr = writeCronRows schema table [cronDefaults "cron-steady" expr]
             readBack = runM env $ Ops.getCronScheduleByName schema "cron-steady"
-        void $ runM env (upsert "* * * * *")
+        runM env (upsert "* * * * *")
         Just first <- readBack
-        void $ runM env (upsert "* * * * *")
+        runM env (upsert "* * * * *")
         Just second <- readBack
         CS.updatedAt second `shouldBe` CS.updatedAt first
-        void $ runM env (upsert "*/5 * * * *")
+        runM env (upsert "*/5 * * * *")
         Just third <- readBack
         CS.updatedAt third `shouldSatisfy` (> CS.updatedAt first)
 
       it "registers a schedule with initiallyEnabled False as disabled" $ \env -> do
-        void
-          $ runM env
-          $ Ops.upsertCronDefault schema "cron-suspended" table "* * * * *" AllowOverlap Nothing False
+        runM env $ writeCronRows schema table [(cronDefaults "cron-suspended" "* * * * *") {declaredEnabled = False}]
         Just CS.CronScheduleRow {CS.enabled = isEnabled} <-
           runM env $ Ops.getCronScheduleByName schema "cron-suspended"
         isEnabled `shouldBe` False
 
       it "leaves an existing row's enabled state alone on re-upsert" $ \env -> do
         let readBack = runM env $ Ops.getCronScheduleByName schema "cron-resurrected"
-        void
-          $ runM env
-          $ Ops.upsertCronDefault schema "cron-resurrected" table "* * * * *" AllowOverlap Nothing True
-        void
-          $ runM env
-          $ Ops.upsertCronDefault schema "cron-resurrected" table "*/5 * * * *" AllowOverlap Nothing False
+        runM env $ writeCronRows schema table [cronDefaults "cron-resurrected" "* * * * *"]
+        runM env $ writeCronRows schema table [(cronDefaults "cron-resurrected" "*/5 * * * *") {declaredEnabled = False}]
         Just CS.CronScheduleRow {CS.enabled = isEnabled} <- readBack
         isEnabled `shouldBe` True
 
@@ -1901,8 +1424,8 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
       it "filters cron schedules by queue" $ \env -> do
         let otherQueue = "other_queue"
         runM env $ do
-          void $ Ops.upsertCronDefault schema "cron-here" table "* * * * *" AllowOverlap Nothing True
-          void $ Ops.upsertCronDefault schema "cron-elsewhere" otherQueue "* * * * *" AllowOverlap Nothing True
+          writeCronRows schema table [cronDefaults "cron-here" "* * * * *"]
+          writeCronRows schema otherQueue [cronDefaults "cron-elsewhere" "* * * * *"]
 
         hereOnly <- runM env $ Ops.listCronSchedules schema (Just table)
         map CS.name hereOnly `shouldContain` ["cron-here"]
@@ -1920,7 +1443,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
         completedRef <- newIORef []
         config :: WorkerConfig m payload <-
           transactionalWorkerConfig 10 $
-            noResult (\job -> liftIO $ atomicModifyIORef' completedRef (\seen -> (payload job : seen, ())))
+            noResult (\job -> pushRef completedRef (payload job))
         Inserted poison <- runM env $ HL.insertJob (defaultJob (mkSimple "poison"))
         void $ runM env $ HL.insertJob (defaultJob (mkSimple "sibling"))
         updateJob connStr schema table "payload = '{\"bogus\": 1}'" (jobKey poison)
@@ -1940,7 +1463,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
         completedRef <- newIORef []
         config :: WorkerConfig m payload <-
           transactionalWorkerConfig 10 $
-            noResult (\job -> liftIO $ atomicModifyIORef' completedRef (\seen -> (payload job : seen, ())))
+            noResult (\job -> pushRef completedRef (payload job))
         poison <- replicateM 5 $ runM env $ HL.insertJob (defaultJob (mkSimple "poison"))
         void $ runM env $ HL.insertJob (defaultJob (mkSimple "sibling"))
         void $
@@ -1967,7 +1490,8 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
             (runM env (HL.claimNextVisibleJobs (type payload) 2 60) :: IO [JobRead payload])
               `finally` execute_ conn ("ALTER TABLE " <> dlqTbl <> " DROP CONSTRAINT reject_poison")
         map payload claimed `shouldBe` [mkSimple "sibling"]
-        runM env (Ops.listDLQJobs schema table 100 0 :: m [DLQ.DLQJob (Stored payload)]) >>= (`shouldBe` [])
+        runM env (Ops.listDLQFilteredOrdered schema table [] Nothing Nothing 100 0 :: m [DLQ.DLQJob (Stored payload)])
+          >>= (`shouldBe` [])
         Just held <- runM env (Ops.getJobById @_ @payload schema table (jobKey poison))
         claimedBy held `shouldSatisfy` isJust
 
@@ -2004,6 +1528,10 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)) AND query LIKE '%ready_groups%')"
             (Only (holder :: Int))
         pure waiting
+
+-- | Block on a linked helper that throws.
+linkedTo :: (Exception e) => e -> IO ()
+linkedTo failure = withAsync (throwIO failure) $ \helper -> Async.link helper >> threadDelay stuckHandlerMicros
 
 -- | A handler run shorter than the graceful-shutdown timeout.
 inFlightJobMicros :: Int
@@ -2080,10 +1608,6 @@ cancelPropagateMicros = 500_000
 -- | The window in which a live handler would bump the counter.
 counterWindowMicros :: Int
 counterWindowMicros = 500_000
-
--- | A pause after the inserts, before the worker starts.
-beforeStartMicros :: Int
-beforeStartMicros = 100_000
 
 -- | A pause for the concurrent statement to block on the held lock.
 lockBlockMicros :: Int

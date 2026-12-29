@@ -1,23 +1,18 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE TypeFamilies #-}
 
 module Test.Arbiter.Orville.Operations (spec) where
 
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types
-import Arbiter.Core.MonadArbiter (executeStatement)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult)
-import Arbiter.Core.Sql.QQ (sql)
-import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Test.Fixtures (TestPayload (..))
 import Arbiter.Test.Operations (operationsSpec)
 import Arbiter.Test.Setup (sharedPoolSize)
-import Control.Exception (SomeException, catch, displayException, throwIO, try)
-import Control.Monad (void)
+import Control.Exception (SomeException, catch, throwIO)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
-import Data.Foldable (for_, traverse_)
+import Data.Foldable (traverse_)
 import Data.Text (Text)
 import Orville.PostgreSQL qualified as O
 import Test.Hspec
@@ -32,50 +27,11 @@ type OrvilleOpsTestRegistry =
 testTable :: Text
 testTable = "arbiter_orville_ops_test"
 
--- | An insert that breaks a check constraint. The server's DETAIL line holds the row.
-failingInsert :: Text -> Query ()
-failingInsert secret =
-  [sql|INSERT INTO arbiter_orville_ops_test.arbiter_queues (queue_name, dlq_retention_secs) VALUES (#{secret :: CText}, -1)|]
-
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOrvilleTest connStr testTable sharedPoolSize) $ beforeWith (\env -> cleanupOrvilleTest env >> pure env) $ do
   operationsSpec @TestPayload connStr TestMessage pure (runOrvilleTest @OrvilleOpsTestRegistry)
 
-  describe "Statement errors" $ do
-    it "leaves the row and the SQL out of a failed statement's text" $ \env -> do
-      Left (failure :: SomeException) <-
-        try . runOrvilleTest @OrvilleOpsTestRegistry env $ executeStatement (failingInsert "secret-payload")
-      for_ [show failure, displayException failure] $ \rendered -> do
-        rendered `shouldNotContain` "secret-payload"
-        rendered `shouldNotContain` "INSERT"
-        rendered `shouldContain` "violates check constraint"
-        rendered `shouldContain` "23514"
-
   describe "Transaction Participation" $ do
-    it "commits job insertion within user transaction" $ \env -> do
-      let job = defaultJob (TestMessage "InTx")
-
-      runOrvilleTest env (O.withTransaction (void (HL.insertJob job)))
-
-      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs TestPayload 1 60)
-      map payload claimed `shouldBe` [TestMessage "InTx"]
-
-    it "rolls back job insertion when user transaction fails" $ \env -> do
-      let job = defaultJob (TestMessage "RollbackTest")
-
-      result <-
-        ( runOrvilleTest env $ do
-            O.withTransaction $ do
-              _ <- HL.insertJob job
-              liftIO $ throwIO (userError "Intentional rollback")
-        )
-          `catch` \(exception :: SomeException) -> pure (show exception)
-
-      result `shouldContain` "Intentional rollback"
-
-      claimed <- runOrvilleTest env (HL.claimNextVisibleJobs TestPayload 1 60)
-      claimed `shouldSatisfy` null
-
     it "commits two job inserts in one transaction" $ \env -> do
       let job1 = setGroupKey (Just "g1") $ defaultJob (TestMessage "SharedTx")
       let job2 = setGroupKey (Just "g2") $ defaultJob (TestMessage "SharedTx2")

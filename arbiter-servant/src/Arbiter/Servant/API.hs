@@ -101,6 +101,10 @@ instance ToHttpApiData JobStatus where
 type PayloadEditNote =
   "Optional. A payload replaces the stored payload, and the kind, rate-limit and concurrency columns come from it again. An empty body keeps the stored payload."
 
+-- | Why a retry or a re-enqueue refuses to run the stored payload.
+type StoredPayloadRefusal =
+  "The payload type of the queue rejects the stored payload, and the request has no payload to replace it."
+
 -- | Why a lease route refuses the lease it was sent.
 type LeaseRefusal =
   "This lease does not hold the job, a registered worker holds it, the job is suspended, or the job was force-cancelled."
@@ -329,6 +333,7 @@ data DLQAPI payload mode = DLQAPI
         :- Summary "Retry a dead-lettered job"
           :> Description "Moves the job back to the queue."
           :> Throws 409 "The parent of the job is gone from the queue and the DLQ."
+          :> Throws 409 StoredPayloadRefusal
           :> Capture "id" Int64
           :> "retry"
           :> ReqBody' '[Description PayloadEditNote] '[OptionalJSON] (Maybe (PayloadEdit payload))
@@ -383,6 +388,7 @@ data ArchiveAPI payload mode = ArchiveAPI
       :: mode
         :- Summary "List archived jobs"
           :> Description "The payload filter searches the payload text."
+          :> Throws 400 "A completed time is not from year 1 to year 294276."
           :> QueryParam "limit" PageLimit
           :> QueryParam "offset" Int
           :> QueryParam "parent_id" Int64
@@ -400,6 +406,7 @@ data ArchiveAPI payload mode = ArchiveAPI
       :: mode
         :- Summary "Run an archived job again"
           :> Description "Inserts a new job and returns it. The archive entry stays."
+          :> Throws 409 StoredPayloadRefusal
           :> Capture "id" Int64
           :> "reenqueue"
           :> ReqBody' '[Description PayloadEditNote] '[OptionalJSON] (Maybe (PayloadEdit payload))

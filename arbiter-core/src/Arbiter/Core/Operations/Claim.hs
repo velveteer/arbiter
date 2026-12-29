@@ -6,6 +6,7 @@ module Arbiter.Core.Operations.Claim
   ( Claimed (..)
   , RejectedRow
   , seedUnseededKeys
+  , trySeedUnseededKeys
   , deadLetterRejected
   , claimNextVisibleJobs
   , claimNextVisibleJobsAs
@@ -20,7 +21,7 @@ module Arbiter.Core.Operations.Claim
   , noStagedCapacities
   ) where
 
-import Control.Monad (void, when)
+import Control.Monad (void)
 import Data.Aeson (Value)
 import Data.Bifunctor (first)
 import Data.Coerce (coerce)
@@ -32,7 +33,8 @@ import Data.IntMap qualified as IntMap
 import Data.List (partition, unfoldr)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
+import Data.Ord (Down (..))
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -49,7 +51,7 @@ import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Ack (AckStatements (..), mkAckStatements)
 import Arbiter.Core.Operations.DLQ (moveToDLQ)
-import Arbiter.Core.Operations.RateLimit (seedRateLimitBucket)
+import Arbiter.Core.Operations.RateLimit (seedRateLimitBucket, trySeedRateLimitBucket)
 import Arbiter.Core.Operations.Rows (decodeRow)
 import Arbiter.Core.Operations.Tree (TreeLocks (..))
 import Arbiter.Core.QueuePayload (QueuePayload (..))
@@ -92,6 +94,13 @@ seedUnseededKeys :: (MonadArbiter m) => Set RateLimitKey -> m ()
 seedUnseededKeys keys = do
   schemaName <- MA.getSchema
   traverse_ (MA.withDbTransaction . seedRateLimitBucket schemaName) keys
+
+-- | 'seedUnseededKeys' for a caller that has claimed jobs or a pool to serve. It never waits for
+-- another transaction. A key it cannot seed is left for a later claim.
+trySeedUnseededKeys :: (MonadArbiter m) => Set RateLimitKey -> m ()
+trySeedUnseededKeys keys = do
+  schemaName <- MA.getSchema
+  traverse_ (tryAny . MA.withDbTransaction . trySeedRateLimitBucket schemaName) keys
 
 -- | Move a rejected row to the DLQ with its decode error.
 -- Returns the number of rows moved. Zero means the claim was voided first.
@@ -157,12 +166,15 @@ hasClaimableWork :: (MonadArbiter m) => JobStatements -> m Bool
 hasClaimableWork statements = or <$> MA.executeQueryPrepared (claimableWork statements)
 
 -- | Dead-letter a claim's rejected rows and keep the decoded jobs. A row whose move fails stays
--- claimed until its visibility timeout, so the next claim retries it. A claim with no jobs also
--- seeds its unseeded keys. A later claim returns a key that is still unseeded.
+-- claimed until its visibility timeout, so the next claim retries it. Then seed the unseeded
+-- keys, without a wait when the claim has jobs. A later claim returns a key that is still
+-- unseeded.
 settleRest :: (MonadArbiter m) => Claimed payload [job] -> m [job]
 settleRest claimed = do
   traverse_ (tryAny . deadLetterRejected) (rejectedRows claimed)
-  when (null (claimedJobs claimed)) . void $ tryAny (seedUnseededKeys (unseededKeys claimed))
+  if null (claimedJobs claimed)
+    then void $ tryAny (seedUnseededKeys (unseededKeys claimed))
+    else trySeedUnseededKeys (unseededKeys claimed)
   pure (claimedJobs claimed)
 
 -- | 'claimNextVisibleJobs' claiming at most @maxBatches@ batches of up to @batchSize@ jobs.
@@ -194,7 +206,15 @@ claimJobsBatchedCached statements maxBatches
   | maxBatches < 1 = pure (decodeClaimed [] $> [])
   | otherwise = fmap batches . decodeClaimed <$> MA.executeQueryPrepared (claimFor statements maxBatches)
   where
-    batches = concatMap (chunksOfNE (claimBatchSize statements)) . NE.groupAllWith groupKey
+    batches = concatMap (chunksOfNE (claimBatchSize statements) . inClaimOrder) . NE.groupAllWith groupKey
+
+-- | Put a group's jobs in the order that the claim takes them, which starts with a retried job.
+-- Ungrouped jobs keep the order of the rows.
+inClaimOrder :: NonEmpty (JobRead payload) -> NonEmpty (JobRead payload)
+inClaimOrder jobs@(job :| _)
+  | isJust (groupKey job) =
+      NE.sortOn (\member -> (Down (JT.attempts member), JT.priority member, JT.primaryKey member)) jobs
+  | otherwise = jobs
 
 -- | Split a NonEmpty list into chunks of at most @size@ elements.
 chunksOfNE :: Int -> NonEmpty a -> [NonEmpty a]

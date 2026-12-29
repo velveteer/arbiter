@@ -8,10 +8,10 @@ module Arbiter.Worker.Dispatcher
 
 import Arbiter.Core.HighLevel (QueueOperation)
 import Arbiter.Core.Job.Types (JobRead)
-import Arbiter.Core.Listen (Notification)
 import Arbiter.Core.MonadArbiter (MonadArbiter, withHeldConnection)
 import Arbiter.Core.Operations qualified as Ops
-import Control.Monad (unless, void, when)
+import Arbiter.Core.Threads (micros)
+import Control.Monad (unless, when)
 import Control.Monad.Class.MonadTime.SI (Time, getMonotonicTime)
 import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (for_, traverse_)
@@ -29,7 +29,6 @@ import Arbiter.Worker.Config
   )
 import Arbiter.Worker.Logger (LogLevel (..), newFailureGate, tryLog, tryReported)
 import Arbiter.Worker.Logger.Internal (withJobContext)
-import Arbiter.Worker.NotificationListener (runNotificationConsumer)
 import Arbiter.Worker.WorkQueue (WorkQueue, awaitFinished, inFlight, pushWork)
 
 -- | Run a claim, with the time read before its statement. The wait for a pool connection
@@ -37,9 +36,10 @@ import Arbiter.Worker.WorkQueue (WorkQueue, awaitFinished, inFlight, pushWork)
 timedClaim :: (MonadArbiter m) => m a -> m (Time, a)
 timedClaim claim = withHeldConnection $ (,) <$> liftIO getMonotonicTime <*> claim
 
--- | Wake on NOTIFY, poll timer, or worker-finished, then claim up to capacity.
--- @notifVar@ is filled from the shared hub in "Arbiter.Core.Listen". Each batch goes on
--- the queue with the time read before its claim statement.
+-- | Claim up to capacity once at startup, then on each NOTIFY, poll timer or finished
+-- worker, until 'ShuttingDown'. A paused pool claims nothing and claims at once when it
+-- resumes. The shared hub in "Arbiter.Core.Listen" sets @notified@. Each batch goes on the
+-- queue with the time read before its claim statement.
 runDispatcher
   :: forall payload m
    . (QueueOperation m payload)
@@ -47,13 +47,12 @@ runDispatcher
   -> Int
   -> Ops.JobStatements
   -> WorkQueue (Time, NonEmpty (JobRead payload))
-  -> STM.TVar (Maybe Notification)
+  -> STM.TVar Bool
   -> m ()
-runDispatcher config workerCapacity statements workQueue notifVar = do
+runDispatcher config workerCapacity statements workQueue notified = do
   claimGate <- newFailureGate
   deadLetterGate <- newFailureGate
   probeGate <- newFailureGate
-  seedGate <- newFailureGate
   retryDelay <- STM.newTVarIO Nothing
   let
     getFreeWorkers :: STM.STM (Maybe Int)
@@ -73,8 +72,7 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
         Right (claimedAt, Ops.Claimed {claimedJobs = jobs, rejectedRows = rejected, unseededKeys}) -> do
           pushWork workQueue (map (claimedAt,) jobs)
           traverse_ deadLetter rejected
-          unless (null unseededKeys) . void $
-            tryReported (logConfig config) Error seedGate "Dispatcher rate-limit bucket seed" (Ops.seedUnseededKeys unseededKeys)
+          Ops.trySeedUnseededKeys unseededKeys
           if null jobs && null rejected
             then retrySoonIfClaimable
             else STM.atomically (STM.writeTVar retryDelay Nothing)
@@ -107,12 +105,35 @@ runDispatcher config workerCapacity statements workQueue notifVar = do
     claimOnWakeup :: m ()
     claimOnWakeup = STM.atomically getFreeWorkers >>= traverse_ claimAndEnqueue
 
-  runNotificationConsumer
-    (readEffectiveState config)
-    nextPollDelay
-    notifVar
-    (awaitFinished workQueue)
-    (const claimOnWakeup)
+    -- The timer reads a fresh delay for each wait.
+    awaitWake :: m WorkerState
+    awaitWake = do
+      timerElapsed <- STM.registerDelay . micros =<< STM.atomically nextPollDelay
+      woken <- STM.atomically $ do
+        state <- readEffectiveState config
+        when (state == Running) $
+          takeNotified `STM.orElse` (STM.readTVar timerElapsed >>= STM.checkSTM) `STM.orElse` awaitFinished workQueue
+        pure state
+      if woken == Paused then STM.atomically awaitResume else pure woken
+
+    takeNotified :: STM.STM ()
+    takeNotified = do
+      STM.readTVar notified >>= STM.checkSTM
+      STM.writeTVar notified False
+
+    awaitResume :: STM.STM WorkerState
+    awaitResume = do
+      state <- readEffectiveState config
+      state <$ STM.checkSTM (state /= Paused)
+
+    serve :: m ()
+    serve = do
+      state <- awaitWake
+      unless (state == ShuttingDown) $ claimOnWakeup *> serve
+
+  startState <- STM.atomically (readEffectiveState config)
+  when (startState == Running) claimOnWakeup
+  serve
 
 -- | The first wait before claiming again after an empty claim beside claimable work.
 -- Each further empty claim doubles it, up to the poll interval.

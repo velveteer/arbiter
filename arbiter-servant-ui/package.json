@@ -3,7 +3,7 @@
   "description": "Type checking and formatting for the dashboard. Nothing here is built or served.",
   "scripts": {
     "types": "openapi-typescript test/golden/openapi.json -o types/api.d.ts",
-    "check": "tsc -p .",
+    "check": "npm run types && tsc -p .",
     "format": "prettier --write static/js",
     "format:check": "prettier --check static/js"
   },

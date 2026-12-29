@@ -18,10 +18,11 @@ import Arbiter.Core.Exceptions
   )
 import Arbiter.Core.HighLevel (SetVisibilityResult (..))
 import Arbiter.Core.Operations (cancelTokenBump)
+import Control.Concurrent.Async (ExceptionInLinkedThread (..), async)
 import Control.Concurrent.Class.MonadSTM (TVar, atomically, newTVarIO, readTVarIO, stateTVar)
-import Control.Monad (unless, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.Class.MonadAsync (concurrently_)
-import Control.Monad.Class.MonadFork (MonadFork (..))
+import Control.Monad.Class.MonadFork (MonadFork (..), MonadThread (..))
 import Control.Monad.Class.MonadTest (exploreRaces)
 import Control.Monad.Class.MonadThrow
   ( MonadCatch (..)
@@ -44,7 +45,7 @@ import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
-import Test.Hspec (Spec, describe, it)
+import Test.Hspec (Spec, describe, it, runIO)
 import Test.QuickCheck
   ( Gen
   , Property
@@ -191,17 +192,11 @@ statement rows run = do
   now <- getMonotonicTime
   atomically (stateTVar rows (run now))
 
--- | Ack: delete the row the token still matches.
-ackRow :: Job -> Statement Bool
-ackRow job _ rows = case Map.lookup (jobId job) rows of
+-- | Ack or dead-letter: delete the row the token still matches.
+deleteRow :: Job -> Statement Bool
+deleteRow job _ rows = case Map.lookup (jobId job) rows of
   Just row
     | rowSeq row == jobSeq job -> (True, Map.delete (jobId job) rows)
-  _ -> (False, rows)
-
--- | Dead-letter: delete the row the token still matches.
-dlqRow :: Job -> Statement Bool
-dlqRow job _ rows = case Map.lookup (jobId job) rows of
-  Just row | rowSeq row == jobSeq job -> (True, Map.delete (jobId job) rows)
   _ -> (False, rows)
 
 -- | Retry: park the row and release the claim when the token matches.
@@ -302,7 +297,7 @@ failWrite (_, kind) job now rows
   | cancelsTree kind =
       let (deleted, rows') = cancelTreeRows now rows
        in ((Right (TreeCancelled deleted), [(gone, Deleted) | gone <- deleted]), rows')
-  | kind == PermanentFailure = write Dlqed DeadLettered dlqRow unwrittenDlq
+  | kind == PermanentFailure = write Dlqed DeadLettered deleteRow unwrittenDlq
   | RetryAfterFailure delay <- kind = write Retried (Retrying delay) retryRow unwrittenRetry
   | otherwise = write Retried (Retrying modelBackoff) retryRow unwrittenRetry
   where
@@ -374,7 +369,7 @@ landedIds rows recorder op run jobs = do
 -- | The ack inside the pool's transaction. Throws for a job held elsewhere.
 ackOrGone :: Rows s -> Recorder s Event -> Job -> IOSim s ()
 ackOrGone rows recorder job = do
-  acked <- landing rows recorder Acked ackRow job
+  acked <- landing rows recorder Acked deleteRow job
   unless acked (throwIO (JobGoneException reclaimedReason [jobId job]))
 
 modelEffects :: Rows s -> Recorder s Event -> Effects (IOSim s) () Job () ()
@@ -385,7 +380,7 @@ modelEffects rows recorder =
     , effectAck = \() job _ -> ackOrGone rows recorder job
     , effectAckAll = \() pairs -> do
         let jobs = map fst pairs
-        acked <- landedIds rows recorder Acked ackRow jobs
+        acked <- landedIds rows recorder Acked deleteRow jobs
         pure (partition ((`Set.member` acked) . jobId) jobs)
     , effectFail = \() failure job -> failRow failure job
     , effectFailAll = \() failure unhandled unowned -> do
@@ -616,7 +611,7 @@ worker
   -> IOSim s ()
 worker effects guard mode claimedAt batch recorder = do
   handoff <- newHandoff guard claimedAt
-  result <- try (runBatch effects guard mode handoff batch)
+  result <- try (interruptible (runBatch effects guard mode handoff batch))
   case result of
     Right () -> recorder (Ended Returned)
     Left exception -> recorder (Ended (ending exception))
@@ -915,6 +910,31 @@ spec = describe "Batch simulation" $ do
             ]
       )
       (claimHookScenario Nothing Refuses 10)
+  helper <- runIO (async (pure ()))
+  let linkFailure = toException (ExceptionInLinkedThread helper (toException (userError "helper failed")))
+  it "fails the batch when a linked async fails" $
+    exploreScenario
+      ( \events ->
+          conjoin
+            [ [map snd (reportedKinds events job) | job <- [1, 2]] === [[RetryK], [RetryK]]
+            , [ending | Ended ending _ <- events] === [Returned]
+            ]
+      )
+      (linkedScenario linkFailure [] (\failLinked -> forkIO (threadDelay 0.5 >> failLinked) >> threadDelay 2))
+  it "keeps a force-cancel when a linked async fails as the handler unwinds" $
+    exploreScenario
+      ( \events ->
+          conjoin
+            [ map snd (reportedKinds events 1) === [CancelledK]
+            , [op | Landed 2 op _ <- events] === [Released]
+            , [message | Ended (Escaped message) _ <- events, message /= show linkFailure] === []
+            ]
+      )
+      (linkedScenario linkFailure [(0.5, Flag 1)] (\failLinked -> threadDelay 2 `onException` forkIO failLinked))
+  it "settles each job once when a linked async fails next to a force-cancel" $
+    exploreScenario
+      (\events -> [length (reportedKinds events job) + fromEnum (landedOp events job Released) | job <- [1, 2]] === [1, 1])
+      (linkedScenario linkFailure [(0.5, Flag 1)] (\failLinked -> forkIO (threadDelay 0.52 >> failLinked) >> threadDelay 2))
   it "pairs claim hooks with the reports of a batch refused on arrival" $
     exploreScenario
       ( \events ->
@@ -973,6 +993,30 @@ hookOf = \case
   ClaimReported j _ -> Just (j, Nothing)
   Reported j kind _ -> Just (j, Just kind)
   _ -> Nothing
+
+-- | A batch of two whose handler can have the failure of a linked async thrown at its thread.
+-- As in the pool, the thread is masked outside the batch.
+linkedScenario :: SomeException -> [(DiffTime, Move)] -> (IOSim s () -> IOSim s a) -> IOSim s [Event]
+linkedScenario linkFailure moves handler = do
+  exploreRaces
+  (recorder, events) <- newRecorder
+  let batch = Job 1 1 1 :| [Job 2 1 1]
+  rows <-
+    newTVarIO (Map.fromList [(jobId job, Row 1 (Just Us) (Just (Time leaseTimeout)) False 1 False) | job <- toList batch])
+  script <- newTVarIO [Extends]
+  guard <- startGuard (guardConfigFor rows recorder script Nothing)
+  for_ moves $ \(delay, move) -> forkIO (threadDelay delay >> act rows recorder guard move)
+  void . forkIO . mask_ $ do
+    self <- myThreadId
+    worker
+      (modelEffects rows recorder)
+      guard
+      (\_ _ -> void (handler (throwTo self linkFailure)))
+      (Time 0)
+      batch
+      recorder
+  threadDelay horizon
+  events
 
 -- | The claim response arrives after the row's lease ran out.
 expiredOnArrivalScenario :: IOSim s [Event]

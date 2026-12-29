@@ -3004,7 +3004,7 @@
                         "description": ""
                     },
                     "400": {
-                        "description": "Invalid `sort_dir` or `sort_by` or `completed_before` or `completed_after` or `payload` or `kind` or `group_key` or `job_id` or `parent_id` or `offset` or `limit`"
+                        "description": "A completed time is not from year 1 to year 294276. Invalid `sort_dir` or `sort_by` or `completed_before` or `completed_after` or `payload` or `kind` or `group_key` or `job_id` or `parent_id` or `offset` or `limit`."
                     }
                 },
                 "summary": "List archived jobs",
@@ -3120,6 +3120,9 @@
                     },
                     "404": {
                         "description": "`id` not found"
+                    },
+                    "409": {
+                        "description": "The payload type of the queue rejects the stored payload, and the request has no payload to replace it."
                     }
                 },
                 "summary": "Run an archived job again",
@@ -3571,7 +3574,7 @@
                         "description": "`id` not found"
                     },
                     "409": {
-                        "description": "The parent of the job is gone from the queue and the DLQ."
+                        "description": "The parent of the job is gone from the queue and the DLQ. The payload type of the queue rejects the stored payload, and the request has no payload to replace it."
                     }
                 },
                 "summary": "Retry a dead-lettered job",

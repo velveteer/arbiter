@@ -8,12 +8,10 @@
 module Arbiter.Core.Sql.RateLimit
   ( defaultThrottleWaitSeconds
   , addRateLimitTokensSQL
-  , seedRateLimitBucketSQL
   , seedRateLimitBucketsSQL
   , pruneRateLimitBucketsSQL
   , resetRateLimitBucketsSQL
   , wakeThrottledJobsSQL
-  , wakeThrottledJobsForKeySQL
   , refillTimeExpr
   , refilledExpr
   , refilledBucketTokens
@@ -61,20 +59,6 @@ addRateLimitTokensSQL schemaName prefix key amount =
         WHERE policy.prefix_id = #{prefix :: CText} AND bucket.rate_limit_key = #{key :: CText}
       |]
 
--- | Create a key's bucket at full if it has none. A no-op without a policy.
-seedRateLimitBucketSQL :: SchemaName -> Text -> Text -> Query ()
-seedRateLimitBucketSQL schemaName prefix key =
-  let buckets = arbiterRateLimitsTable schemaName
-      policies = arbiterRateLimitPoliciesTable schemaName
-      effMax = effectivePolicyCol "policy" "max_tokens"
-   in [sql|
-        INSERT INTO ${buckets} (rate_limit_key, policy_prefix, tokens, last_refill)
-        SELECT #{key :: CText}, policy.prefix_id, ${effMax}, NOW()
-        FROM ${policies} policy
-        WHERE policy.prefix_id = #{prefix :: CText}
-        ON CONFLICT (rate_limit_key) DO NOTHING
-      |]
-
 -- | Create a full bucket for each missing key of the given @(key, prefix)@ pairs, in key
 -- order. A prefix without a policy gets none.
 seedRateLimitBucketsSQL :: SchemaName -> [(Text, Text)] -> Query ()
@@ -117,17 +101,13 @@ resetRateLimitBucketsSQL schemaName prefix =
         WHERE policy.prefix_id = bucket.policy_prefix AND bucket.policy_prefix = #{prefix :: CText}
       |]
 
--- | Clear the rate-limit deferral on a prefix's throttled jobs. One statement over
--- all given queue tables.
-wakeThrottledJobsSQL :: SchemaName -> [TableName] -> Text -> Query Int64
-wakeThrottledJobsSQL schemaName tableNames prefix =
-  wakeThrottledAcrossSQL [wakeThrottledBody schemaName tableName prefix mempty | tableName <- tableNames]
-
--- | Like 'wakeThrottledJobsSQL' but for one key, after a top-up.
-wakeThrottledJobsForKeySQL :: SchemaName -> [TableName] -> Text -> Text -> Query Int64
-wakeThrottledJobsForKeySQL schemaName tableNames prefix key =
-  wakeThrottledAcrossSQL
-    [wakeThrottledBody schemaName tableName prefix [sql|AND rate_limit_key = #{key :: CText}|] | tableName <- tableNames]
+-- | Clear the rate-limit deferral on a prefix's throttled jobs, or on one key's. One
+-- statement over all given queue tables.
+wakeThrottledJobsSQL :: SchemaName -> [TableName] -> Text -> Maybe Text -> Query Int64
+wakeThrottledJobsSQL schemaName tableNames prefix mKey =
+  wakeThrottledAcrossSQL [wakeThrottledBody schemaName tableName prefix keyFrag | tableName <- tableNames]
+  where
+    keyFrag = foldMap (\key -> [sql|AND rate_limit_key = #{key :: CText}|]) mKey
 
 -- | One wake UPDATE CTE per queue table, summed.
 wakeThrottledAcrossSQL :: [Query ()] -> Query Int64

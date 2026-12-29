@@ -1,11 +1,10 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Cron schedule reconciliation and execution.
+-- | Cron schedule execution.
 module Arbiter.Worker.Cron.Scheduler
   ( CronLog
   , newCronLog
   , runCronScheduler
-  , initCronSchedules
   , processCronCatchUp
   , processRunRequests
   , enumerateCatchUpTicks
@@ -13,6 +12,7 @@ module Arbiter.Worker.Cron.Scheduler
   , computeDelayMicros
   ) where
 
+import Arbiter.Core.Cron (Cron, CronDeclaration (..), cronBuilder, cronDeclaration)
 import Arbiter.Core.CronSchedule qualified as CS
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (displayEx)
@@ -21,19 +21,20 @@ import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Job.Types (DedupKey (IgnoreDuplicate), JobWrite, dedupKey, setDedupKey)
-import Arbiter.Core.MonadArbiter (MonadArbiter, getSchema, withDbTransaction)
+import Arbiter.Core.MonadArbiter (withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Threads (micros)
 import Control.Applicative ((<|>))
 import Control.Monad (unless, void, when)
 import Control.Monad.IO.Class (MonadIO)
 import Data.Either (fromRight)
-import Data.Foldable (for_, traverse_)
+import Data.Foldable (traverse_)
 import Data.Maybe (isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
+import Numeric.Natural (Natural)
 import System.Cron (CronSchedule, parseCronSchedule)
 import UnliftIO
   ( MonadUnliftIO
@@ -53,31 +54,6 @@ import Arbiter.Worker.Cron.Types
 import Arbiter.Worker.Logger (FailureGates, LogConfig, LogLevel (..), newFailureGates, tryLog, tryReportedOn)
 import Arbiter.Worker.WorkerState (WorkerState (..), isShuttingDown)
 
--- | Upsert the default expression, overlap, timezone and initial enabled flag of
--- each 'CronJob' into the @cron_schedules@ table. Preserves user overrides. An
--- existing row keeps its enabled state. Migrations write each payload's 'Arbiter.Core.QueuePayload.cronSchedules'.
--- This writes rows for schedules outside a migration, such as in tests.
-initCronSchedules
-  :: (MonadArbiter m)
-  => LogConfig
-  -> Text
-  -- ^ Queue name
-  -> [CronJob payload]
-  -> m ()
-initCronSchedules logCfg queueName jobs = do
-  schemaName <- getSchema
-  for_ jobs $ \cron ->
-    Ops.upsertCronDefault
-      schemaName
-      (name cron)
-      queueName
-      (cronExpression cron)
-      (overlap cron)
-      (timezone cron)
-      (initiallyEnabled cron)
-  tryLog logCfg Info $
-    "Cron schedules initialized: " <> showText (length jobs) <> " schedule(s) upserted"
-
 -- | Scheduler entry point. Exits when the worker state becomes 'ShuttingDown'.
 runCronScheduler
   :: (QueueOperation m payload)
@@ -88,7 +64,7 @@ runCronScheduler
   -> SchemaName
   -> Text
   -- ^ Queue name (recorded on each schedule row).
-  -> [CronJob payload]
+  -> [Cron payload]
   -> m ()
 runCronScheduler logCfg stateVar runNowVar schemaName queueName jobs = do
   cronLog <- newCronLog logCfg
@@ -96,22 +72,23 @@ runCronScheduler logCfg stateVar runNowVar schemaName queueName jobs = do
   shuttingDown <- atomically (isShuttingDown stateVar)
   unless shuttingDown $ catchUp cronLog startupNow
   logCron cronLog Info $ "Cron scheduler started with " <> showText (length jobs) <> " schedule(s)"
-  loop cronLog
+  loop cronLog startupNow
   where
     catchUp cronLog now = do
       processRunRequests cronLog schemaName jobs now
       processCronCatchUp cronLog schemaName queueName jobs now
-    loop cronLog = do
+    loop cronLog evaluated = do
       now <- liftIO getCurrentTime
-      timerVar <- registerDelay (computeDelayMicros now)
+      timerVar <- registerDelay (computeDelayMicros evaluated now)
       serve cronLog timerVar
     serve cronLog timerVar = do
       wake <- waitForWake stateVar runNowVar timerVar
       case wake of
         WakeShutdown -> pure ()
         WakeMinute -> do
-          liftIO getCurrentTime >>= catchUp cronLog
-          loop cronLog
+          now <- liftIO getCurrentTime
+          catchUp cronLog now
+          loop cronLog now
         WakeRunNow -> do
           now <- liftIO getCurrentTime
           processRunRequests cronLog schemaName jobs now
@@ -129,7 +106,7 @@ processCronCatchUp
   -> SchemaName
   -> Text
   -- ^ Queue name
-  -> [CronJob payload]
+  -> [Cron payload]
   -> UTCTime
   -- ^ Current wall-clock time
   -> m ()
@@ -138,12 +115,12 @@ processCronCatchUp cronLog schemaName queueName jobs now = traverse_ processOneC
     currentTick = truncateToMinute now
     processOneCron cron = do
       void $ tryCron cronLog (cronLabel cron <> " tick") $ do
-        mRow <- Ops.getCronScheduleByName schemaName (name cron)
+        mRow <- Ops.getCronScheduleByName schemaName (cronName cron)
         when (isNothing mRow)
           $ logCron cronLog Warning
           $ cronLabel cron <> " has no schedule row and does not fire until a migration writes it"
         completed <- processOne mRow cron
-        when completed $ void $ Ops.touchCronChecked schemaName [name cron] currentTick
+        when completed $ void $ Ops.touchCronChecked schemaName [cronName cron] currentTick
     processOne mRow cron = case resolveAndParse cron mRow of
       Disabled -> pure True
       ParseError expr err ->
@@ -153,23 +130,23 @@ processCronCatchUp cronLog schemaName queueName jobs now = traverse_ processOneC
       Effective effectiveOv sched effectiveTz -> do
         let ticksToFire =
               filter (matchesInTimezone effectiveTz sched) $
-                enumerateCatchUpTicks (backfill cron) (mRow >>= CS.lastCheckedAt) currentTick
+                enumerateCatchUpTicks (backfillSeconds cron) (mRow >>= CS.lastCheckedAt) currentTick
             fire = fireCronTick cronLog schemaName queueName cron effectiveOv currentTick
         (replayed, lastOutcome) <- fireTicks (stopsAt effectiveOv) fire currentTick ticksToFire
         when (replayed > 0)
           $ logCron cronLog Info
           $ cronLabel cron <> " replayed " <> showText replayed <> " missed tick(s)"
-        pure (advancesWatermark (backfill cron) lastOutcome)
+        pure (advancesWatermark (backfillSeconds cron) lastOutcome)
 
 -- | Fire one catch-up tick in its own transaction and log how it ended.
 fireCronTick
   :: (QueueOperation m payload)
-  => CronLog -> SchemaName -> Text -> CronJob payload -> OverlapPolicy -> UTCTime -> UTCTime -> m TickOutcome
+  => CronLog -> SchemaName -> Text -> Cron payload -> OverlapPolicy -> UTCTime -> UTCTime -> m TickOutcome
 fireCronTick cronLog schemaName queueName cron effectiveOv currentTick tick = do
   result <- tryCron cronLog (cronLabel cron <> " insert") . withDbTransaction $ do
-    haveLeader <- case backfill cron of
-      NoBackfill -> pure True
-      Backfill _ -> Ops.tryAcquireCronLeader schemaName queueName (name cron)
+    haveLeader <- case backfillSeconds cron of
+      Nothing -> pure True
+      Just _ -> Ops.tryAcquireCronLeader schemaName queueName (cronName cron)
     if haveLeader
       then TickHandled <$> insertCronJob schemaName cron effectiveOv Tick {kind = tickKindFor currentTick tick, time = tick}
       else pure TickNoLeader
@@ -198,9 +175,9 @@ stopsAt AllowOverlap = (== TickNoLeader)
 stopsAt SkipOverlap = (/= TickFailed)
 
 -- | Whether the last tick outcome lets the pass advance the watermark to the current tick.
-advancesWatermark :: BackfillPolicy -> TickOutcome -> Bool
+advancesWatermark :: Maybe Natural -> TickOutcome -> Bool
 advancesWatermark _ (TickHandled _) = True
-advancesWatermark NoBackfill TickFailed = True
+advancesWatermark Nothing TickFailed = True
 advancesWatermark _ _ = False
 
 -- | How one tick's transaction ended. 'TickHandled' carries whether this pool
@@ -213,16 +190,16 @@ tickKindFor :: UTCTime -> UTCTime -> TickKind
 tickKindFor currentTick tick = if tick == currentTick then OnSchedule else Replayed
 
 -- | Minutes to evaluate for a 'processCronCatchUp' call. Returns @[]@ when
--- the watermark is at or past @currentTick@.
-enumerateCatchUpTicks :: BackfillPolicy -> Maybe UTCTime -> UTCTime -> [UTCTime]
+-- the watermark is at or past @currentTick@. The first argument is the replay window in seconds.
+enumerateCatchUpTicks :: Maybe Natural -> Maybe UTCTime -> UTCTime -> [UTCTime]
 enumerateCatchUpTicks _ (Just lastChecked) currentTick
   | truncateToMinute lastChecked >= currentTick = []
-enumerateCatchUpTicks NoBackfill _ currentTick = [currentTick]
+enumerateCatchUpTicks Nothing _ currentTick = [currentTick]
 enumerateCatchUpTicks _ Nothing currentTick = [currentTick]
-enumerateCatchUpTicks (Backfill window) (Just lastChecked) currentTick =
+enumerateCatchUpTicks (Just window) (Just lastChecked) currentTick =
   let truncatedLast = truncateToMinute lastChecked
       -- Truncate the window floor to a minute boundary.
-      windowFloor = truncateToMinute (addUTCTime (negate window) currentTick)
+      windowFloor = truncateToMinute (addUTCTime (negate (fromIntegral window)) currentTick)
       startMinute = max (addUTCTime oneMinute truncatedLast) windowFloor
    in enumMinutes startMinute currentTick
 
@@ -234,13 +211,14 @@ data Resolved
   | InvalidTimezone Text
   | Effective OverlapPolicy CronSchedule (Maybe Text)
 
-resolveAndParse :: CronJob payload -> Maybe CS.CronScheduleRow -> Resolved
+resolveAndParse :: Cron payload -> Maybe CS.CronScheduleRow -> Resolved
 resolveAndParse cron mRow
   | not isEnabled = Disabled
   | otherwise = either (ParseError expr) withSchedule (parseCronSchedule expr)
   where
+    decl = cronDeclaration cron
     (expr, overlapPolicy, zone, isEnabled) = case mRow of
-      Nothing -> (cronExpression cron, overlap cron, timezone cron, initiallyEnabled cron)
+      Nothing -> (declaredExpression decl, declaredOverlap decl, declaredTimezone decl, declaredEnabled decl)
       Just row@CS.CronScheduleRow {CS.enabled = rowEnabled} ->
         ( CS.effectiveExpression row
         , CS.effectiveOverlap row
@@ -255,14 +233,14 @@ resolveAndParse cron mRow
 -- the watermark to its minute. Returns whether this call fired the gate.
 insertCronJob
   :: (QueueOperation m payload)
-  => SchemaName -> CronJob payload -> OverlapPolicy -> Tick -> m Bool
+  => SchemaName -> Cron payload -> OverlapPolicy -> Tick -> m Bool
 insertCronJob schemaName cron effectiveOv tick@Tick {time = minute} = do
   -- Gate first. Another pool may have fired this minute.
-  fired <- Ops.tryFireCronGate schemaName (name cron) minute
+  fired <- Ops.tryFireCronGate schemaName (cronName cron) minute
   when fired $ do
-    let tickKey = IgnoreDuplicate (mkDedupKeyFromParts (name cron) effectiveOv minute)
-    void . HL.insertJob . withScheduleKey cron effectiveOv (Just tickKey) $ builder cron tick
-  void $ Ops.touchCronChecked schemaName [name cron] minute
+    let tickKey = IgnoreDuplicate (mkDedupKeyFromParts (cronName cron) effectiveOv minute)
+    void . HL.insertJob . withScheduleKey cron effectiveOv (Just tickKey) $ cronBuilder cron tick
+  void $ Ops.touchCronChecked schemaName [cronName cron] minute
   pure fired
 
 data RunNowOutcome payload = Fired | RunSkipped (SkipReason payload) | NotRequested
@@ -275,18 +253,18 @@ data RunNowOutcome payload = Fired | RunSkipped (SkipReason payload) | NotReques
 processRunRequests
   :: forall payload m
    . (QueueOperation m payload)
-  => CronLog -> SchemaName -> [CronJob payload] -> UTCTime -> m ()
+  => CronLog -> SchemaName -> [Cron payload] -> UTCTime -> m ()
 processRunRequests cronLog schemaName jobs now = do
-  scan <- tryCron cronLog "Cron run-request scan" $ Ops.pendingCronRuns schemaName (map name jobs)
+  scan <- tryCron cronLog "Cron run-request scan" $ Ops.pendingCronRuns schemaName (map cronName jobs)
   traverse_ (fireRequested . Set.fromList) scan
   where
     fireRequested requested =
-      traverse_ claimAndFire (filter (\cron -> Set.member (name cron) requested) jobs)
+      traverse_ claimAndFire (filter (\cron -> Set.member (cronName cron) requested) jobs)
     tick = truncateToMinute now
     -- Every run-now failure is reported.
     claimAndFire cron = do
       outcome <- tryAny . withDbTransaction $ do
-        claimed <- Ops.claimCronRun schemaName (name cron)
+        claimed <- Ops.claimCronRun schemaName (cronName cron)
         maybe (pure NotRequested) (fireClaimed cron) claimed
       case outcome of
         Left exception ->
@@ -298,11 +276,12 @@ processRunRequests cronLog schemaName jobs now = do
           logCron cronLog Warning $ cronLabel cron <> " run-now skipped, " <> skipText reason
     fireClaimed cron row = do
       result <-
-        HL.insertJob . withScheduleKey cron (CS.effectiveOverlap row) Nothing $ builder cron Tick {kind = Manual, time = tick}
+        HL.insertJob . withScheduleKey cron (CS.effectiveOverlap row) Nothing $
+          cronBuilder cron Tick {kind = Manual, time = tick}
       case result of
         Skipped reason -> pure (RunSkipped reason)
         _ -> do
-          void $ Ops.touchCronManualRun schemaName (name cron) tick
+          void $ Ops.touchCronManualRun schemaName (cronName cron) tick
           pure Fired
 
 -- | What held a skipped run's dedup key.
@@ -322,9 +301,13 @@ data CronLog = CronLog
 newCronLog :: (MonadIO m) => LogConfig -> m CronLog
 newCronLog logCfg = CronLog logCfg <$> newFailureGates
 
+-- | A schedule's window of missed ticks to replay. 'Nothing' replays none.
+backfillSeconds :: Cron payload -> Maybe Natural
+backfillSeconds = declaredBackfillSeconds . cronDeclaration
+
 -- | A schedule's name as a log prefix.
-cronLabel :: CronJob payload -> Text
-cronLabel cron = "Cron '" <> name cron <> "'"
+cronLabel :: Cron payload -> Text
+cronLabel cron = "Cron '" <> cronName cron <> "'"
 
 -- | Log a cron message, swallowing logger failures.
 logCron :: (MonadIO m) => CronLog -> LogLevel -> Text -> m ()
@@ -337,9 +320,9 @@ tryCron cronLog = tryReportedOn (cronLogConfig cronLog) Error (cronLogGates cron
 
 -- | Set the dedup key of a schedule's job. 'SkipOverlap' always uses the schedule's own
 -- key. 'AllowOverlap' keeps the builder's key and uses @fallback@ when there is none.
-withScheduleKey :: CronJob payload -> OverlapPolicy -> Maybe DedupKey -> JobWrite payload -> JobWrite payload
+withScheduleKey :: Cron payload -> OverlapPolicy -> Maybe DedupKey -> JobWrite payload -> JobWrite payload
 withScheduleKey cron overlapPolicy fallback job = case overlapPolicy of
-  SkipOverlap -> setDedupKey (Just (IgnoreDuplicate (skipOverlapKey (name cron)))) job
+  SkipOverlap -> setDedupKey (Just (IgnoreDuplicate (skipOverlapKey (cronName cron)))) job
   AllowOverlap -> setDedupKey (dedupKey job <|> fallback) job
 
 -- | The scheduler's dedup key for a tick. An 'AllowOverlap' key includes the UTC tick minute.
@@ -357,11 +340,11 @@ skipOverlapKey jobName = "arbiter_cron:" <> jobName
 maxTickDelay :: NominalDiffTime
 maxTickDelay = 120
 
--- | Delay in microseconds until the next minute boundary, clamped to
--- zero through 'maxTickDelay'.
-computeDelayMicros :: UTCTime -> Int
-computeDelayMicros now =
-  let nextMinute = truncateToMinute (addUTCTime oneMinute now)
+-- | Delay in microseconds from @now@ until the minute after the evaluated one, clamped
+-- to zero through 'maxTickDelay'.
+computeDelayMicros :: UTCTime -> UTCTime -> Int
+computeDelayMicros evaluated now =
+  let nextMinute = truncateToMinute (addUTCTime oneMinute evaluated)
    in max 0 (min (micros maxTickDelay) (micros (diffUTCTime nextMinute now)))
 
 -- | Why the scheduler woke.

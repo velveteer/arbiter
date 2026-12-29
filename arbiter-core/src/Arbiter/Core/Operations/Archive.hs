@@ -3,16 +3,12 @@
 -- | Archive queries, results, deletes and re-enqueues.
 module Arbiter.Core.Operations.Archive
   ( listArchiveFilteredOrdered
-  , listArchiveFiltered
-  , listArchiveJobs
   , getArchiveJobById
   , deleteArchiveJob
   , deleteArchiveJobsBatch
   , reEnqueueFromArchive
-  , reEnqueueFromArchiveWithPayload
   , updateArchiveResult
   , updateArchiveResultsBatch
-  , listArchiveJobsByGroup
   , countArchiveFiltered
   , purgeArchives
   ) where
@@ -26,10 +22,10 @@ import Data.Time (UTCTime)
 
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
-import Arbiter.Core.Job.Types (JobId (..), QueuePayload, Stored, StoredJob)
+import Arbiter.Core.Job.Types (JobId (..), Stored, StoredJob)
 import Arbiter.Core.MonadArbiter (MonadArbiter, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
-import Arbiter.Core.Operations.Rows (payloadEdit, queryOne)
+import Arbiter.Core.Operations.Rows (queryOne)
 import Arbiter.Core.Operations.Sweep (sweepQueues)
 import Arbiter.Core.Sql.Archive qualified as Tmpl
 import Arbiter.Core.Sql.Insert (RowEdit)
@@ -62,33 +58,6 @@ listArchiveFilteredOrdered schemaName tableName filters mSortBy mSortDir limit o
           (fromIntegral offset)
       )
 
--- | List filtered archived jobs, most recent first.
-listArchiveFiltered
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> [Tmpl.JobFilter payload]
-  -- ^ Composable filters
-  -> Int
-  -- ^ Limit
-  -> Int
-  -- ^ Offset
-  -> m [Archive.ArchiveJob (Stored payload)]
-listArchiveFiltered schemaName tableName filters =
-  listArchiveFilteredOrdered schemaName tableName filters Nothing Nothing
-
--- | List archived jobs (most recent first).
-listArchiveJobs
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> Int
-  -> Int
-  -> m [Archive.ArchiveJob (Stored payload)]
-listArchiveJobs schemaName tableName = listArchiveFiltered schemaName tableName []
-
 -- | Fetch a single archived job by its original job id.
 getArchiveJobById
   :: forall m payload
@@ -99,7 +68,7 @@ getArchiveJobById
   -> m (Maybe (Archive.ArchiveJob (Stored payload)))
 getArchiveJobById schemaName tableName jobId =
   listToMaybe
-    <$> listArchiveFiltered schemaName tableName [Tmpl.FilterJobId (JobId jobId)] 1 0
+    <$> listArchiveFilteredOrdered schemaName tableName [Tmpl.FilterJobId (JobId jobId)] Nothing Nothing 1 0
 
 -- | Delete one archived job by its archive primary key. Returns rows deleted.
 deleteArchiveJob :: (MonadArbiter m) => SchemaName -> TableName -> Int64 -> m Int64
@@ -111,28 +80,13 @@ deleteArchiveJobsBatch _ _ [] = pure 0
 deleteArchiveJobsBatch schemaName tableName archiveIds =
   MA.executeStatement (Tmpl.deleteArchiveJobsBatchSQL schemaName tableName archiveIds)
 
--- | Re-enqueue an archived job as a fresh standalone job, keeping the archive
--- row. Returns the new job, or @Nothing@ when the archive row no longer exists.
+-- | Re-enqueue an archived job as a fresh standalone job, with an optional edit of the
+-- stored row. The archive row stays as it is. Returns the new job, or @Nothing@ when the
+-- archive row no longer exists.
 reEnqueueFromArchive
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName -> TableName -> Int64 -> m (Maybe (StoredJob payload))
-reEnqueueFromArchive schemaName tableName archiveId = reEnqueueFromArchiveEditing schemaName tableName archiveId Nothing
-
--- | 'reEnqueueFromArchive' with an optional replacement payload. The columns the
--- payload derives are derived again from it. The archive row keeps its payload.
--- 'Nothing' re-enqueues the stored payload.
-reEnqueueFromArchiveWithPayload
-  :: forall m payload
-   . (MonadArbiter m, QueuePayload payload)
-  => SchemaName -> TableName -> Int64 -> Maybe payload -> m (Maybe (StoredJob payload))
-reEnqueueFromArchiveWithPayload schemaName tableName archiveId =
-  reEnqueueFromArchiveEditing schemaName tableName archiveId . fmap payloadEdit
-
-reEnqueueFromArchiveEditing
   :: (MonadArbiter m)
   => SchemaName -> TableName -> Int64 -> Maybe RowEdit -> m (Maybe (StoredJob payload))
-reEnqueueFromArchiveEditing schemaName tableName archiveId edit =
+reEnqueueFromArchive schemaName tableName archiveId edit =
   withDbTransaction $ MA.queryMaybe (Tmpl.reEnqueueFromArchiveSQL schemaName tableName archiveId edit)
 
 -- | Store a completed root job's result on its archive row. No-ops when the job
@@ -150,19 +104,6 @@ updateArchiveResultsBatch _ _ [] = pure 0
 updateArchiveResultsBatch schemaName tableName pairs =
   MA.executeStatement
     (uncurry (Tmpl.updateArchiveResultsBatchSQL schemaName tableName) (unzip pairs))
-
--- | List archived jobs in a group, most recent first.
-listArchiveJobsByGroup
-  :: forall m payload
-   . (MonadArbiter m)
-  => SchemaName
-  -> TableName
-  -> Text
-  -> Int
-  -> Int
-  -> m [Archive.ArchiveJob (Stored payload)]
-listArchiveJobsByGroup schemaName tableName key =
-  listArchiveFiltered schemaName tableName [Tmpl.FilterGroupKey key]
 
 -- | Count archived jobs with composable filters.
 countArchiveFiltered

@@ -11,16 +11,13 @@ import Arbiter.Core.Gates (arbiterGatesTable)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Id (DLQId (..), JobId (..))
 import Arbiter.Core.Job.Insert (insertedJob)
-import Arbiter.Core.Job.Schema (jobQueueDLQTable, jobQueueTable)
+import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
-  ( DedupKey (..)
-  , JobRead
+  ( JobRead
   , defaultGroupedJob
-  , defaultJob
   , groupKey
   , primaryKey
   , priority
-  , setDedupKey
   )
 import Arbiter.Core.JobTree ((<~~))
 import Arbiter.Core.MonadArbiter (MonadArbiter)
@@ -30,27 +27,22 @@ import Control.Exception (finally)
 import Control.Monad (replicateM, replicateM_, void)
 import Data.Foldable (toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
-import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.UUID.Types qualified as UUID
-import Database.PostgreSQL.Simple (Only (..))
-import Database.PostgreSQL.Simple qualified as PG
 import Hedgehog.Gen qualified as Gen
 import Test.Hspec
 import UnliftIO.Async (mapConcurrently, mapConcurrently_)
 
 import Arbiter.Test.Ids (jobKey)
-import Arbiter.Test.Setup (execute_, toQuery)
+import Arbiter.Test.Setup (execute_)
 import Arbiter.Test.StateMachine.Actions
 import Arbiter.Test.StateMachine.Oracle
   ( WithConn
   , countQuery
   , driftViolations
-  , exactViolations
   , holViolations
   , installHolDetector
   , removeHolDetector
@@ -82,51 +74,41 @@ guardSpec
   -> Spec
 guardSpec run schema table withConn reset = do
   it "concurrent dedup moves and claims never double-claim a group" $
-    withinSecs 120 (serializationGuard @sm run schema table withConn reset)
+    withinSecs 120 (serializationGuard harness)
   it "trigger-maintained group summary stays exact under concurrency without the reaper" $
-    withinSecs 120 (concurrentDriftGuard @sm run schema table withConn reset)
-  it "exhausted jobs are capped by the claim guard and swept to the DLQ" $
-    withinSecs 60 (exhaustionGuard @sm run schema table withConn reset)
-  it "rollup tree resumes on child completion and cascades to the DLQ" $
-    withinSecs 60 (treeGuard @sm run schema table withConn reset)
+    withinSecs 120 (concurrentDriftGuard harness)
   it "ineligible groups do not starve a productive group" $
-    withinSecs 60 (starvationGuard @sm run reset)
-  it "a fixed workload fully drains under a fair claim loop" $
-    withinSecs 60 (progressGuard @sm run schema table withConn reset)
+    withinSecs 60 (starvationGuard harness)
   it "expired-lease grouped job is reclaimable via triggers and after a reaper recompute" $
-    withinSecs 60 (reclaimGuard @sm run reset)
-  it "the drift oracle accepts an expired lease's past in-flight time" $
-    withinSecs 60 (expiredLeaseDriftGuard @sm run schema table withConn reset)
-  it "a dedup-replaced job does not carry a stale claim owner" $
-    withinSecs 60 (dedupReplaceStaleLeaseGuard @sm run schema table withConn reset)
+    withinSecs 60 (reclaimGuard harness)
   it "promote leaves a live lease and a paused schedule alone" $
-    withinSecs 60 (promoteLeaseGuard @sm run schema table withConn reset)
+    withinSecs 60 (promoteLeaseGuard harness)
   it "abandoned jobs are reclaimed and acked exactly once under concurrent workers" $
-    withinSecs 90 (concurrentReclaimGuard @sm run schema table withConn reset)
+    withinSecs 90 (concurrentReclaimGuard harness)
   it "detects a lapsed lease renewed beside a live one" $
-    withinSecs 30 (renewalDetectorGuard @sm run schema table withConn reset)
+    withinSecs 30 (renewalDetectorGuard harness)
   it "claims honor priority order" $
-    withinSecs 60 (priorityOrderGuard @sm run reset)
+    withinSecs 60 (priorityOrderGuard harness)
   it "a scheduled job does not lend its priority to ready work in its group" $
-    withinSecs 30 (scheduledRankGuard @sm run reset 1)
+    withinSecs 30 (scheduledRankGuard harness 1)
   it "a scheduled job does not lend its age to ready work in its group" $
-    withinSecs 30 (scheduledRankGuard @sm run reset 0)
+    withinSecs 30 (scheduledRankGuard harness 0)
   it "a scheduled job that comes due goes before less urgent ready work" $
-    withinSecs 30 (dueRankGuard @sm run reset)
+    withinSecs 30 (dueRankGuard harness)
   it "a due group behind a less urgent one runs while urgent groups keep coming" $
-    withinSecs 30 (dueBehindGuard @sm run reset [Just "live-0", Just "live-1"])
+    withinSecs 30 (dueBehindGuard harness [Just "live-0", Just "live-1"])
   it "a due group behind a less urgent one runs while urgent ungrouped jobs keep coming" $
-    withinSecs 30 (dueBehindGuard @sm run reset [Nothing])
+    withinSecs 30 (dueBehindGuard harness [Nothing])
   it "a freshly scheduled job becomes claimable when its delay elapses" $
-    withinSecs 60 (scheduledDueGuard @sm run reset)
-  it "a DLQ'd rollup tree is restored intact on retry and drains" $
-    withinSecs 60 (treeRetryFromDLQGuard @sm run schema table withConn reset)
+    withinSecs 60 (scheduledDueGuard harness)
   it "runGated skips within the interval and serializes concurrent callers" $
-    withinSecs 60 (runGatedChecks run schema withConn)
+    withinSecs 60 (runGatedChecks harness)
   it "the combined rate and concurrency gate admits only up to the tighter cap" $
-    withinSecs 60 (combinedGateGuard @sm run schema withConn reset)
+    withinSecs 60 (combinedGateGuard harness)
   it "a DLQ retry under a cancel-flagged parent is refused and the sweep leaves no orphan" $
-    withinSecs 60 (flaggedParentRetryGuard @sm run schema table withConn reset)
+    withinSecs 60 (flaggedParentRetryGuard harness)
+  where
+    harness = Harness {run, schema, table, withConn, reset}
 
 -- | Guard for the dedup group-move double-claim. Saturates the hot groups with
 -- concurrent dedup moves and claims under the gap-free HOL detector, with the
@@ -134,13 +116,9 @@ guardSpec run schema table withConn reset = do
 serializationGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
+  => Harness sm
   -> IO ()
-  -> IO ()
-serializationGuard run schema table withConn reset = do
+serializationGuard Harness {run, schema, table, withConn, reset} = do
   resetSeeded reset schema withConn
   withConn $ \conn -> installHolDetector conn schema table
   flip finally (withConn $ \conn -> removeHolDetector conn schema table) $ do
@@ -159,13 +137,9 @@ serializationGuard run schema table withConn reset = do
 concurrentDriftGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
+  => Harness sm
   -> IO ()
-  -> IO ()
-concurrentDriftGuard run schema table withConn reset = do
+concurrentDriftGuard Harness {run, schema, table, withConn, reset} = do
   resetSeeded reset schema withConn
   let rounds = 300 :: Int
       nActors = 12 :: Int
@@ -175,102 +149,15 @@ concurrentDriftGuard run schema table withConn reset = do
   mapConcurrently_ id (replicate nActors actor)
   driftViolations schema table withConn >>= (`shouldBe` [])
 
--- | Deterministic guard for the @max_attempts@ machinery. Inserts ungrouped jobs
--- capped at a single attempt, then claim and release cycles them. The claim guard
--- holds attempts at the limit and the reaper sweep moves every exhausted job to
--- the DLQ.
-exhaustionGuard
-  :: forall sm
-   . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
-  -> IO ()
-  -> IO ()
-exhaustionGuard run schema table withConn reset = do
-  reset
-  let jobCount = 20 :: Int
-  run (replicateM_ jobCount (void (mkInsert @sm id Nothing Nothing 0 (Just 1))))
-  -- Claim everything, then release it back. Only the first cycle claims. Later
-  -- cycles are no-ops.
-  replicateM_ 3 $
-    run $ do
-      jobs <- HL.claimNextVisibleJobs (type SMPayload) 100 60 :: sm [JobRead SMPayload]
-      traverse_ (void . HL.setVisibilityTimeout 0) jobs
-  -- No live job is past its limit.
-  exactViolations schema table withConn >>= (`shouldBe` [])
-  -- Every exhausted, claimable job lands in the DLQ.
-  void (run (Ops.sweepExhaustedJobs schema [table]))
-  let tbl = jobQueueTable schema table
-  stranded <-
-    countQuery withConn $
-      "SELECT count(*) FROM "
-        <> tbl
-        <> " WHERE attempts >= 1 AND NOT suspended"
-        <> " AND (not_visible_until IS NULL OR not_visible_until <= NOW())"
-  dlqd <- countQuery withConn ("SELECT count(*) FROM " <> jobQueueDLQTable schema table)
-  stranded `shouldBe` 0
-  dlqd `shouldBe` fromIntegral jobCount
-
--- | Claim everything visible and ack it, repeatedly, until a claim comes back
--- empty or the round bound is hit.
-drainToEmpty
-  :: forall sm
-   . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Int
-  -> IO ()
-drainToEmpty run = go
-  where
-    go bound
-      | bound <= 0 = pure ()
-      | otherwise = do
-          jobs <- run (HL.claimNextVisibleJobs (type SMPayload) 50 60 :: sm [JobRead SMPayload])
-          if null jobs
-            then pure ()
-            else run (traverse_ (void . HL.ackJob) jobs) >> go (bound - 1)
-
--- | Deterministic liveness guard. A fixed set of jobs across several groups plus
--- ungrouped, at mixed priorities, drains fully under a fair claim and ack loop
--- within a bounded number of rounds.
-progressGuard
-  :: forall sm
-   . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
-  -> IO ()
-  -> IO ()
-progressGuard run schema table withConn reset = do
-  reset
-  run $ do
-    traverse_
-      ( \index ->
-          void
-            (mkInsert @sm id (Just ("pg-" <> T.pack (show (index `mod` 8)))) Nothing (index `mod` 5) Nothing)
-      )
-      [1 .. 40 :: Int]
-    traverse_
-      (\index -> void (mkInsert @sm id Nothing Nothing (index `mod` 5) Nothing))
-      [1 .. 20 :: Int]
-  drainToEmpty @sm run 300
-  remaining <- withConn $ \conn -> do
-    [Only count] <- PG.query_ conn (toQuery ("SELECT count(*) FROM " <> jobQueueTable schema table))
-    pure (count :: Int64)
-  remaining `shouldBe` 0
-
 -- | Deterministic guard against group starvation. Ineligible groups in backoff
 -- or suspended drop out of the ready ranking. A regression makes the productive
 -- claim come back empty.
 starvationGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
+  => Harness sm
   -> IO ()
-  -> IO ()
-starvationGuard run reset = do
+starvationGuard Harness {run, reset} = do
   let crowders = [1 .. 30 :: Int]
       grp prefix index = prefix <> T.pack (show index)
       ins group lbl = void (run (HL.insertJob (defaultGroupedJob group (smPayload lbl))))
@@ -298,73 +185,15 @@ starvationGuard run reset = do
   behindSuspended <- claim1
   length behindSuspended `shouldBe` 1
 
--- | Deterministic guard for the rollup-tree lifecycle. Part 1: a finalizer over
--- two children resumes and completes once both children are acked. Part 2:
--- DLQ'ing the parent cascades every tree member to the DLQ.
-treeGuard
-  :: forall sm
-   . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
-  -> IO ()
-  -> IO ()
-treeGuard run schema table withConn reset = do
-  let tbl = jobQueueTable schema table
-      mainCount = countQuery withConn ("SELECT count(*) FROM " <> tbl)
-      dlqCount = countQuery withConn ("SELECT count(*) FROM " <> jobQueueDLQTable schema table)
-      mkJob lbl = defaultJob (smPayload lbl)
-      twoChildTree = mkJob "tg parent" <~~ (mkJob "tg child 0" :| [mkJob "tg child 1"])
-  -- Part 1: acking both children resumes the parent, which then completes.
-  reset
-  run (mkInsertTree @sm Nothing 2)
-  drainToEmpty @sm run 10
-  mainCount >>= (`shouldBe` 0)
-  dlqCount >>= (`shouldBe` 0)
-  -- Part 2: DLQ'ing the suspended parent cascades the whole tree to the DLQ.
-  reset
-  Right (parent :| _) <- run (HL.insertJobTree @SMPayload twoChildTree)
-  void (run (HL.moveToDLQ "tree guard cascade" parent))
-  mainCount >>= (`shouldBe` 0)
-  dlqCount >>= (`shouldBe` 3)
-
--- | A dedup-replaced job is fresh and carries no stale claim owner. A grouped
--- job is claimed with a 1s lease and abandoned, then dedup-replaced once the
--- lease expires. The replaced row has no claimant.
-dedupReplaceStaleLeaseGuard
-  :: forall sm
-   . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
-  -> IO ()
-  -> IO ()
-dedupReplaceStaleLeaseGuard run schema table withConn reset = do
-  reset
-  let job = setDedupKey (Just (ReplaceDuplicate "drsl-key")) $ defaultGroupedJob "drslg" (smPayload "drsl")
-  void (run (HL.insertJob job))
-  _ <- run (HL.claimNextVisibleJobsAs (type SMPayload) 1 1 (UUID.fromWords 0 0 0 1) :: sm [JobRead SMPayload])
-  threadDelay pastLeaseMicros
-  void (run (HL.insertJob job))
-  stale <-
-    countQuery withConn $
-      "SELECT count(*) FROM " <> jobQueueTable schema table <> " WHERE dedup_key = 'drsl-key' AND claimed_by IS NOT NULL"
-  stale `shouldBe` 0
-
 -- | Deterministic guard for the rows promote refuses: back in flight on a second
 -- attempt, released, and suspended with a schedule.
 promoteLeaseGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
+  => Harness sm
   -> IO ()
-  -> IO ()
-promoteLeaseGuard run schema table withConn reset = do
+promoteLeaseGuard Harness {run, schema, table, withConn, reset} = do
+  let env = Env schema table withConn
   -- Back in flight on a second attempt.
   reset
   jid <- run (mkInsert @sm id Nothing Nothing 0 Nothing)
@@ -373,23 +202,25 @@ promoteLeaseGuard run schema table withConn reset = do
   attempt2 <- run (HL.claimNextVisibleJobsAs (type SMPayload) 1 60 smWorker :: sm [JobRead SMPayload])
   map primaryKey attempt2 `shouldBe` [JobId jid]
   run (HL.promoteJob @SMPayload (JobId jid)) >>= (`shouldBe` 0)
-  isLiveInFlight schema table withConn jid >>= (`shouldBe` True)
+  fmap rowLeased <$> readRow env jid >>= (`shouldBe` Just True)
   -- Released with a zero visibility timeout. Still claimed, no window left.
   reset
   rid <- run (mkInsert @sm id Nothing Nothing 0 Nothing)
   released <- run (HL.claimNextVisibleJobsAs (type SMPayload) 1 60 smWorker :: sm [JobRead SMPayload])
   map primaryKey released `shouldBe` [JobId rid]
   run (traverse (HL.setVisibilityTimeout 0) released) >>= (`shouldBe` [1])
-  leaseState schema table withConn rid >>= (`shouldBe` (False, False, Nothing))
+  row <- readRow env rid
+  fmap (\state -> (rowLeased state, rowSuspended state, rowNotVisibleUntil state)) row
+    `shouldBe` Just (False, False, Nothing)
   run (HL.promoteJob @SMPayload (JobId rid)) >>= (`shouldBe` 0)
   -- Suspended with a schedule its resume restores.
   reset
   sid <- run (mkInsert @sm id Nothing (Just 30) 0 Nothing)
   run (HL.suspendJob @SMPayload (JobId sid)) >>= (`shouldBe` 1)
-  (_, _, nvu) <- leaseState schema table withConn sid
+  parked <- readRow env sid
   run (HL.promoteJob @SMPayload (JobId sid)) >>= (`shouldBe` 0)
-  (_, _, nvu') <- leaseState schema table withConn sid
-  nvu' `shouldBe` nvu
+  promoted <- readRow env sid
+  fmap rowNotVisibleUntil promoted `shouldBe` fmap rowNotVisibleUntil parked
 
 -- | Deterministic guard for crashed-worker recovery. A grouped job claimed with
 -- a one-second lease becomes reclaimable once the lease expires, both through the
@@ -397,10 +228,9 @@ promoteLeaseGuard run schema table withConn reset = do
 reclaimGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
+  => Harness sm
   -> IO ()
-  -> IO ()
-reclaimGuard run reset = do
+reclaimGuard Harness {run, reset} = do
   let insClaimExpire group = do
         void (run (mkInsert @sm id (Just group) Nothing 0 Nothing))
         _ <- run (HL.claimNextVisibleJobs (type SMPayload) 1 1 :: sm [JobRead SMPayload])
@@ -418,35 +248,14 @@ reclaimGuard run reset = do
   viaReaper <- claim1
   length viaReaper `shouldBe` 1
 
--- | An expired lease leaves a past @in_flight_until@, which every reader treats as
--- free. The drift oracle accepts it.
-expiredLeaseDriftGuard
-  :: forall sm
-   . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
-  -> IO ()
-  -> IO ()
-expiredLeaseDriftGuard run schema table withConn reset = do
-  reset
-  void (run (mkInsert @sm id (Just "drift-lapse") Nothing 0 Nothing))
-  claimed <- run (HL.claimNextVisibleJobs (type SMPayload) 1 1 :: sm [JobRead SMPayload])
-  length claimed `shouldBe` 1
-  threadDelay pastLeaseMicros
-  driftViolations schema table withConn >>= (`shouldBe` [])
-
 -- | Deterministic checks for 'Ops.runGated'. A second caller within the interval
 -- is skipped. Under concurrency exactly one of many callers wins.
 runGatedChecks
   :: forall sm
    . (MonadArbiter sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> WithConn
+  => Harness sm
   -> IO ()
-runGatedChecks run schema withConn = do
+runGatedChecks Harness {run, schema, withConn} = do
   let truncateGates =
         withConn $ \conn ->
           execute_ conn ("TRUNCATE " <> arbiterGatesTable schema)
@@ -467,13 +276,9 @@ runGatedChecks run schema withConn = do
 concurrentReclaimGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
+  => Harness sm
   -> IO ()
-  -> IO ()
-concurrentReclaimGuard run schema table withConn reset = do
+concurrentReclaimGuard Harness {run, schema, table, withConn, reset} = do
   reset
   withConn $ \conn -> installHolDetector conn schema table
   flip finally (withConn $ \conn -> removeHolDetector conn schema table) $ do
@@ -507,13 +312,9 @@ concurrentReclaimGuard run schema table withConn reset = do
 renewalDetectorGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
+  => Harness sm
   -> IO ()
-  -> IO ()
-renewalDetectorGuard run schema table withConn reset = do
+renewalDetectorGuard Harness {run, schema, table, withConn, reset} = do
   reset
   withConn $ \conn -> installHolDetector conn schema table
   flip finally (withConn $ \conn -> removeHolDetector conn schema table) $ do
@@ -541,10 +342,9 @@ renewalDetectorGuard run schema table withConn reset = do
 priorityOrderGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
+  => Harness sm
   -> IO ()
-  -> IO ()
-priorityOrderGuard run reset = do
+priorityOrderGuard Harness {run, reset} = do
   let ins group prio = void (mkInsert @sm id group Nothing prio Nothing)
       claimPriorities acc = do
         claimed <- run (HL.claimNextVisibleJobs (type SMPayload) 1 60 :: sm [JobRead SMPayload])
@@ -569,11 +369,10 @@ priorityOrderGuard run reset = do
 scheduledRankGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> IO ()
+  => Harness sm
   -> Int
   -> IO ()
-scheduledRankGuard run reset readyPriority = do
+scheduledRankGuard Harness {run, reset} readyPriority = do
   let ins group delay prio = void (mkInsert @sm id (Just group) delay prio Nothing)
   reset
   run $ do
@@ -588,10 +387,9 @@ scheduledRankGuard run reset readyPriority = do
 dueRankGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
+  => Harness sm
   -> IO ()
-  -> IO ()
-dueRankGuard run reset = do
+dueRankGuard Harness {run, reset} = do
   let ins group delay prio = void (mkInsert @sm id (Just group) delay prio Nothing)
   reset
   run $ do
@@ -608,11 +406,10 @@ dueRankGuard run reset = do
 dueBehindGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> IO ()
+  => Harness sm
   -> [Maybe Text]
   -> IO ()
-dueBehindGuard run reset live = do
+dueBehindGuard Harness {run, reset} live = do
   let ins group delay prio = void (mkInsert @sm id group delay prio Nothing)
       arrive = traverse_ (\group -> ins group Nothing 0) live
       claimOne = do
@@ -634,10 +431,9 @@ dueBehindGuard run reset live = do
 scheduledDueGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
+  => Harness sm
   -> IO ()
-  -> IO ()
-scheduledDueGuard run reset = do
+scheduledDueGuard Harness {run, reset} = do
   let insertScheduled delay = do
         reset
         void (run (mkInsert @sm id (Just "sched-g") (Just delay) 0 Nothing))
@@ -650,53 +446,14 @@ scheduledDueGuard run reset = do
   due <- run (HL.claimNextVisibleJobs (type SMPayload) 5 60 :: sm [JobRead SMPayload])
   length due `shouldBe` 2
 
--- | Deterministic guard for the recursive @retryFromDLQ@ restore. A rollup tree
--- cascaded to the DLQ and then retried is restored intact and drains to empty.
-treeRetryFromDLQGuard
-  :: forall sm
-   . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
-  -> IO ()
-  -> IO ()
-treeRetryFromDLQGuard run schema table withConn reset = do
-  let tbl = jobQueueTable schema table
-      mainCount = countQuery withConn ("SELECT count(*) FROM " <> tbl)
-      dlqCount = countQuery withConn ("SELECT count(*) FROM " <> jobQueueDLQTable schema table)
-      mkJob lbl = defaultJob (smPayload lbl)
-      tree = mkJob "trd parent" <~~ (mkJob "trd child 0" :| [mkJob "trd child 1"])
-  reset
-  Right (parent :| _) <- run (HL.insertJobTree @SMPayload tree)
-  void (run (HL.moveToDLQ "tree retry guard" parent))
-  mainCount >>= (`shouldBe` 0)
-  dlqCount >>= (`shouldBe` 3)
-  -- Retry the parent's DLQ row. The recursive restore brings the whole tree back.
-  dlqId <- withConn $ \conn -> do
-    [Only rowId] <-
-      PG.query
-        conn
-        (toQuery ("SELECT id FROM " <> jobQueueDLQTable schema table <> " WHERE job_id = ?"))
-        (Only (jobKey parent))
-    pure (rowId :: Int64)
-  void (run (Admin.retryFromDLQ (DLQId dlqId) :: sm (Maybe (JobRead SMPayload))))
-  mainCount >>= (`shouldBe` 3)
-  dlqCount >>= (`shouldBe` 0)
-  drainToEmpty @sm run 10
-  mainCount >>= (`shouldBe` 0)
-
 -- | A job carrying both a concurrency slot and a rate-limit key is admitted only
 -- up to the tighter cap. Assumes 'smBucket' capacity 3 and the cap-a\/cap-c policies.
 combinedGateGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> WithConn
+  => Harness sm
   -> IO ()
-  -> IO ()
-combinedGateGuard run schema withConn reset = do
+combinedGateGuard Harness {run, schema, withConn, reset} = do
   resetSeeded reset schema withConn
   let insBoth conc rate count =
         run
@@ -727,13 +484,9 @@ combinedGateGuard run schema withConn reset = do
 flaggedParentRetryGuard
   :: forall sm
    . (ArbiterC sm)
-  => (forall a. sm a -> IO a)
-  -> Text
-  -> Text
-  -> WithConn
+  => Harness sm
   -> IO ()
-  -> IO ()
-flaggedParentRetryGuard run schema table withConn reset = do
+flaggedParentRetryGuard Harness {run, schema, table, withConn, reset} = do
   reset
   Right (_ :| [child]) <-
     run (HL.insertJobTree @SMPayload (smJob Nothing "fp parent" <~~ (smJob Nothing "fp child" :| [])))

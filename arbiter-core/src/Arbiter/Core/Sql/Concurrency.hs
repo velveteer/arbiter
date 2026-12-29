@@ -74,18 +74,22 @@ liveConcurrencyKeysUnion schemaName tableNames =
   unionAllOverQueueTables schemaName tableNames $ \_ table ->
     [text|SELECT concurrency_key FROM ${table} WHERE concurrency_key IS NOT NULL|]
 
--- | Lock count rows with no live job, in the triggers' key order. Returns the locked keys.
-lockDeadConcurrencyKeysSQL :: SchemaName -> [TableName] -> Query Text
-lockDeadConcurrencyKeysSQL schemaName tableNames =
+-- | Lock at most @lim@ count rows past @cursor@ with no live job, in the triggers' key
+-- order. Returns the locked keys in that order.
+lockDeadConcurrencyKeysSQL :: SchemaName -> [TableName] -> Maybe Text -> Int64 -> Query Text
+lockDeadConcurrencyKeysSQL schemaName tableNames cursor lim =
   let concTbl = arbiterConcurrencyTable schemaName
       live = liveConcurrencyKeysUnion schemaName tableNames
+      after = foldMap (\key -> [sql|AND counts.concurrency_key > #{key :: CText}|]) cursor
    in [sql|
         SELECT @{concurrency_key :: CText}
         FROM ${concTbl} counts
         WHERE NOT EXISTS (
           SELECT 1 FROM ( ${live} ) live WHERE live.concurrency_key = counts.concurrency_key
         )
+        ${after}
         ORDER BY counts.concurrency_key
+        LIMIT #{lim :: CInt8}
         FOR UPDATE
       |]
 
@@ -153,7 +157,7 @@ reconcileConcurrencyCountsSQL schemaName tableNames heldKeys =
           INSERT INTO ${concTbl} (concurrency_key, concurrency_prefix, in_flight)
           SELECT live_row.concurrency_key, live_row.prefix, live_row.inflight
           FROM live live_row
-          WHERE live_row.concurrency_key NOT IN (SELECT concurrency_key FROM held)
+          WHERE NOT EXISTS (SELECT 1 FROM held WHERE held.concurrency_key = live_row.concurrency_key)
             AND NOT EXISTS (SELECT 1 FROM ${concTbl} counts WHERE counts.concurrency_key = live_row.concurrency_key)
           ORDER BY live_row.concurrency_key
           ON CONFLICT (concurrency_key) DO NOTHING

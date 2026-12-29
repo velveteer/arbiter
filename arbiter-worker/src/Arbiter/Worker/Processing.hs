@@ -17,9 +17,11 @@ import Data.List.NonEmpty (NonEmpty)
 import Data.Time (NominalDiffTime)
 import UnliftIO
   ( MonadUnliftIO
+  , SomeException
   , atomically
   , finally
-  , mask
+  , mask_
+  , withRunInIO
   )
 import UnliftIO.Concurrent (threadDelay)
 import UnliftIO.Exception (isAsyncException)
@@ -27,6 +29,7 @@ import UnliftIO.Exception (isAsyncException)
 import Arbiter.Worker.Batch (newHandoff, runBatch)
 import Arbiter.Worker.Config
 import Arbiter.Worker.Heartbeat (PoolGuard)
+import Arbiter.Worker.Heartbeat.Guard (linkedFailure)
 import Arbiter.Worker.Logger
 import Arbiter.Worker.Settlement (PoolEffects, PoolMode, batchLog)
 import Arbiter.Worker.WorkQueue (WorkQueue, finishWork, popWork)
@@ -46,20 +49,33 @@ workerLoop
   -> WorkQueue (Time, NonEmpty (Job.JobRead payload))
   -> m ()
 workerLoop config guard mode effectsFor workQueue =
-  forever $ mask $ \restore -> do
+  forever $ mask_ $ do
     -- Mask covers the window between taking a batch (which moves it from queued
     -- to busy) and entering the finally block that frees the busy slot.
-    (claimedAt, jobBatch) <- popWork workQueue
+    (claimedAt, jobBatch) <- absorbing (logConfig config) (popWork workQueue)
 
     let process = do
           handoff <- liftIO (newHandoff guard claimedAt)
-          result <- restore (liftIO (E.try (runBatch (effectsFor jobBatch) guard mode handoff jobBatch)))
+          result <- liftIO . E.try . E.interruptible $ runBatch (effectsFor jobBatch) guard mode handoff jobBatch
+          -- A linked failure still pending lands here, before the thread takes the next batch.
+          absorbing (batchLog config jobBatch) (liftIO E.allowInterrupt)
           case result of
             Right () -> pure ()
             Left exception
               | Just JobForceCancelled {} <- E.fromException exception -> pure ()
+              | Just failure <- linkedFailure exception -> logLate (batchLog config jobBatch) failure
               | isAsyncException exception -> liftIO (E.throwIO exception)
               | otherwise -> do
                   tryLog (batchLog config jobBatch) Error $ "Worker exception: " <> displayEx exception
                   threadDelay (micros exceptionPause)
     process `finally` atomically (finishWork workQueue)
+
+-- | Run an action, and run it again when the late failure of an async that an earlier
+-- handler linked interrupts it. The action must be safe to repeat after an interrupt.
+absorbing :: (MonadUnliftIO m) => LogConfig -> m a -> m a
+absorbing logCfg action = withRunInIO $ \run ->
+  let go attempt = E.tryJust linkedFailure (run attempt) >>= either (\failure -> go (logLate logCfg failure *> action)) pure
+   in go action
+
+logLate :: (MonadUnliftIO m) => LogConfig -> SomeException -> m ()
+logLate logCfg = warnEx logCfg "A linked async failed after its batch settled"

@@ -6,18 +6,23 @@ module Arbiter.Core.Operations.Concurrency
   , concurrencyPolicyExists
   , listConcurrencyKeys
   , pruneConcurrencyKeys
+  , pruneConcurrencyKeysBounded
   , reconcileConcurrencyCounts
+  , reconcileConcurrencyCountsIfKeyed
   , reconcileConcurrencyCountsIfStale
   , reconcileAndPruneConcurrency
   ) where
 
 import Data.Int (Int64)
+import Data.Maybe (listToMaybe)
 import Data.Text (Text)
+import Data.Time (NominalDiffTime)
 
 import Arbiter.Core.Concurrency.Stats (ConcurrencyKeyView, ConcurrencyPolicyUpdate (..), ConcurrencyPolicyView)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.MonadArbiter (MonadArbiter, countOr0, withDbTransaction)
 import Arbiter.Core.MonadArbiter qualified as MA
+import Arbiter.Core.Operations.Gates (setLocalStatementTimeout)
 import Arbiter.Core.Sql.Concurrency qualified as Tmpl
 
 -- | Apply a concurrency policy's override-limit patch (retunes every key under the prefix).
@@ -52,14 +57,39 @@ listConcurrencyKeys schemaName prefix limit offset =
 
 -- | Delete drained concurrency rows with no live job across the given tables. Returns
 -- the number pruned. A key whose advisory try-lock is contended is skipped until the next pass.
+-- Each batch of 'pruneBatchSize' keys has its own transaction. In a caller's transaction, the
+-- locks of every batch are held until the caller commits.
 pruneConcurrencyKeys :: (MonadArbiter m) => SchemaName -> [TableName] -> m Int64
-pruneConcurrencyKeys _ [] = pure 0
-pruneConcurrencyKeys schemaName tableNames = withDbTransaction $ do
-  dead <- MA.executeQuery (Tmpl.lockDeadConcurrencyKeysSQL schemaName tableNames)
-  locked <- if null dead then pure [] else MA.executeQuery (Tmpl.tryLockDeadConcurrencyAdvisorySQL dead)
-  if null locked
-    then pure 0
-    else MA.executeStatement (Tmpl.pruneLockedConcurrencyKeysSQL schemaName tableNames locked)
+pruneConcurrencyKeys = pruneConcurrencyKeysAfter (pure ())
+
+-- | 'pruneConcurrencyKeys' with each statement bounded by a limit.
+pruneConcurrencyKeysBounded :: (MonadArbiter m) => NominalDiffTime -> SchemaName -> [TableName] -> m Int64
+pruneConcurrencyKeysBounded = pruneConcurrencyKeysAfter . setLocalStatementTimeout
+
+-- | 'pruneConcurrencyKeys' with an action that starts each batch's transaction.
+pruneConcurrencyKeysAfter :: forall m. (MonadArbiter m) => m () -> SchemaName -> [TableName] -> m Int64
+pruneConcurrencyKeysAfter _ _ [] = pure 0
+pruneConcurrencyKeysAfter begin schemaName tableNames = go 0 Nothing
+  where
+    go :: Int64 -> Maybe Text -> m Int64
+    go total cursor = do
+      (dead, pruned) <- withDbTransaction (begin *> pruneBatch cursor)
+      let total' = total + pruned
+      if length dead < pruneBatchSize then pure total' else go total' (listToMaybe (reverse dead))
+
+    pruneBatch :: Maybe Text -> m ([Text], Int64)
+    pruneBatch cursor = do
+      dead <- MA.executeQuery (Tmpl.lockDeadConcurrencyKeysSQL schemaName tableNames cursor (fromIntegral pruneBatchSize))
+      locked <- if null dead then pure [] else MA.executeQuery (Tmpl.tryLockDeadConcurrencyAdvisorySQL dead)
+      (dead,)
+        <$> if null locked
+          then pure 0
+          else MA.executeStatement (Tmpl.pruneLockedConcurrencyKeysSQL schemaName tableNames locked)
+
+-- | The dead keys one prune transaction takes. Each needs an advisory lock, and the lock
+-- table of a default Postgres server has space for only a few thousand.
+pruneBatchSize :: Int
+pruneBatchSize = 1000
 
 -- | Lock the count rows, then recount those keys under the lock. A key seeded after
 -- the lock pass is left to its triggers. Seeds a count row for a live key that has none.
@@ -80,14 +110,15 @@ reconcileConcurrencyCountsIfStale schemaName tableNames = do
     if hasPolicies then MA.queryAny (Tmpl.concurrencyCountsStaleSQL schemaName tableNames) else pure False
   if stale then reconcileConcurrencyCounts schemaName tableNames else pure 0
 
--- | Reconcile then prune, skipped when no concurrency key exists. Returns
--- the rows repaired and pruned.
-reconcileAndPruneConcurrency :: (MonadArbiter m) => SchemaName -> [TableName] -> m Int64
-reconcileAndPruneConcurrency schemaName tableNames = do
+-- | 'reconcileConcurrencyCounts', skipped when no concurrency key exists.
+reconcileConcurrencyCountsIfKeyed :: (MonadArbiter m) => SchemaName -> [TableName] -> m Int64
+reconcileConcurrencyCountsIfKeyed schemaName tableNames = do
   hasKeys <- MA.queryAny (Tmpl.concurrencyHasAnyKeySQL schemaName)
-  if hasKeys
-    then
-      (+)
-        <$> reconcileConcurrencyCounts schemaName tableNames
-        <*> pruneConcurrencyKeys schemaName tableNames
-    else pure 0
+  if hasKeys then reconcileConcurrencyCounts schemaName tableNames else pure 0
+
+-- | Reconcile then prune. Returns the rows repaired and pruned.
+reconcileAndPruneConcurrency :: (MonadArbiter m) => SchemaName -> [TableName] -> m Int64
+reconcileAndPruneConcurrency schemaName tableNames =
+  (+)
+    <$> reconcileConcurrencyCountsIfKeyed schemaName tableNames
+    <*> pruneConcurrencyKeys schemaName tableNames

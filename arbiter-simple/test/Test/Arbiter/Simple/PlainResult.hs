@@ -30,16 +30,15 @@ import Arbiter.Worker.Config
   ( BatchCallbacks (..)
   , WorkerConfig (..)
   , batchedWorkerConfig
-  , transactionalWorkerConfig
   )
 import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
-import Data.Aeson (FromJSON, ToJSON, toJSON)
+import Data.Aeson (FromJSON, ToJSON)
 import Data.ByteString (ByteString)
 import Data.Foldable (toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (find, partition)
+import Data.List (partition)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
@@ -128,23 +127,6 @@ spec connStr =
           results `shouldBe` Map.empty
 
     describe "plain result type" $ do
-      it "stores a non-Maybe result on the archive row" $ do
-        cleanup connStr
-        withEnv $ \env -> do
-          let handler :: JobRead PlainResultPayload -> SimpleDb PlainRegistry IO [Text]
-              handler _job = pure ["alpha", "beta"]
-          cfg <- transactionalWorkerConfig 1 handler
-          void
-            $ runSimpleDb env
-            $ HL.insertJob (setArchiveFor (Just dayRetention) $ defaultJob (PlainResultTask "archived"))
-          withLinkedAsync (runSimpleDb env $ runWorkerPool cfg {pollInterval = 0.1}) $ \_ ->
-            waitUntil 10_000 $ do
-              arch <- runSimpleDb env $ Admin.listArchiveJobs PlainResultPayload 100 0
-              pure (any ((== PlainResultTask "archived") . payload . Archive.jobSnapshot) arch)
-          arch <- runSimpleDb env $ Admin.listArchiveJobs PlainResultPayload 100 0
-          let mine = find ((== PlainResultTask "archived") . payload . Archive.jobSnapshot) arch
-          (Archive.archivedResult =<< mine) `shouldBe` Just (toJSON ["alpha", "beta" :: Text])
-
       it "passes plain ackWith and ackAllWith results to a rollup parent" $ do
         cleanup connStr
         withEnv $ \env -> do

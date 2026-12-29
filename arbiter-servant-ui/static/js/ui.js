@@ -647,6 +647,22 @@ export const SkeletonRows = {
     </tbody>`,
 };
 
+const ICON_PATHS = {
+  refresh: 'M20 12a8 8 0 1 1-2.34-5.66L20 8.7M20 4v4.7h-4.7',
+  sun: 'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4',
+  moon: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z',
+};
+
+// An icon centered on its viewBox, so it aligns and rotates the same with every font.
+export const Icon = {
+  props: { name: { type: String, required: true } },
+  setup() {
+    return { ICON_PATHS };
+  },
+  template: /* html */ `
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path :d="ICON_PATHS[name]"/></svg>`,
+};
+
 // The panel a view shows in place of its rows when its first load failed.
 export const LoadError = {
   props: { view: Object, t: Object },
@@ -659,7 +675,7 @@ export const LoadError = {
       <p class="empty-state-title">Could not load {{ view.noun }}</p>
       <p class="empty-state-note">{{ view.error }}</p>
       <button type="button" class="btn btn-outline-secondary btn-sm empty-state-action" :disabled="view.loading" @click="view.reload()"
-        ><span :class="view.loading ? 'spin' : 'd-none'" aria-hidden="true">&#x21bb;</span> {{ view.loading ? 'Trying…' : 'Try again' }}</button>
+        ><icon v-if="view.loading" name="refresh" class="spin"/> {{ view.loading ? 'Trying…' : 'Try again' }}</button>
       <button v-if="t?.filtered" type="button" class="btn btn-outline-secondary btn-sm empty-state-action" :disabled="view.loading" @click="t.clear()">Clear filters</button>
     </div>`,
 };
@@ -672,7 +688,7 @@ export const RefreshControl = {
   },
   template: /* html */ `
     <div class="btn-group btn-group-sm">
-      <button class="btn btn-outline-secondary" :disabled="view.spinning" @click="view.reload()" title="Refresh now" aria-label="Refresh now"><span :class="{ spin: view.spinning }">&#x21bb;</span></button>
+      <button class="btn btn-outline-secondary d-inline-flex align-items-center" :disabled="view.spinning" @click="view.reload()" title="Refresh now" aria-label="Refresh now"><icon name="refresh" :class="{ spin: view.spinning }"/></button>
       <drop-down toggle-class="btn btn-outline-secondary dropdown-toggle refresh-interval" title="Auto-refresh interval" end :label="view.mode === 'paused' ? 'Off' : view.mode">
         <button v-for="m in modes" :key="m" type="button" class="dropdown-item" :class="{ active: view.mode === m }" @click="view.setMode(m)">Every {{ m }}</button>
         <hr class="dropdown-divider">

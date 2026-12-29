@@ -28,6 +28,7 @@ import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.JobResult (EncodeJobResult)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf)
 import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
+import Arbiter.Core.QueuePayload (QueuePayload (cronSchedules))
 import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload)
 import Arbiter.Core.Threads (labelArbiterThread)
 import Control.Exception qualified as E
@@ -56,7 +57,6 @@ import Arbiter.Worker.Config
   , validateMaintenanceConfig
   , workerStateVar
   )
-import Arbiter.Worker.Cron.Types (queueCronJobs)
 import Arbiter.Worker.EnabledQueues (WorkerPoolSelectionException (..), requestedQueues)
 import Arbiter.Worker.Logger (LogLevel (..), tryLog, withIdentity, (.=))
 import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalid)
@@ -145,12 +145,6 @@ instance (WorkerPools m pools) => GWorkerPools m (M1 S meta (K1 R pools)) where
 type family PoolPayloads (pools :: Type) :: [Type] where
   PoolPayloads (WorkerConfig _m payload) = '[payload]
   PoolPayloads (WithMaintenance _m pools) = PoolPayloads pools
-  PoolPayloads (a, b) = Append (PoolPayloads a) (PoolPayloads b)
-  PoolPayloads (a, b, c) = Append (PoolPayloads a) (PoolPayloads (b, c))
-  PoolPayloads (a, b, c, d) = Append (PoolPayloads a) (PoolPayloads (b, c, d))
-  PoolPayloads (a, b, c, d, e) = Append (PoolPayloads a) (PoolPayloads (b, c, d, e))
-  PoolPayloads (a, b, c, d, e, f) = Append (PoolPayloads a) (PoolPayloads (b, c, d, e, f))
-  PoolPayloads (a, b, c, d, e, f, g) = Append (PoolPayloads a) (PoolPayloads (b, c, d, e, f, g))
   PoolPayloads (Generically pools) = GPoolPayloads (Rep pools)
   PoolPayloads pools = GPoolPayloads (Rep pools)
 
@@ -171,23 +165,13 @@ instance (PoolPayload m payload) => WorkerPools m (WorkerConfig m payload) where
   poolList cfg = [NamedWorkerPool (Arb.queueTable payload m) cfg]
   adjustMaintenance _ = id
 
-instance (Distinct m (PoolPayloads (a, b)), WorkerPools m a, WorkerPools m b) => WorkerPools m (a, b) where
-  mapWorkerPools change (a, b) = (mapWorkerPools change a, mapWorkerPools change b)
-  poolList (a, b) = poolList a <> poolList b
-  adjustMaintenance (a, b) = adjustMaintenance b . adjustMaintenance a
+instance (Distinct m (PoolPayloads (a, b)), WorkerPools m a, WorkerPools m b) => WorkerPools m (a, b)
 
-instance (Distinct m (PoolPayloads (a, b, c)), WorkerPools m a, WorkerPools m b, WorkerPools m c) => WorkerPools m (a, b, c) where
-  mapWorkerPools change (a, b, c) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c)
-  poolList (a, b, c) = poolList a <> poolList b <> poolList c
-  adjustMaintenance (a, b, c) = adjustMaintenance c . adjustMaintenance b . adjustMaintenance a
+instance (Distinct m (PoolPayloads (a, b, c)), WorkerPools m a, WorkerPools m b, WorkerPools m c) => WorkerPools m (a, b, c)
 
 instance
   (Distinct m (PoolPayloads (a, b, c, d)), WorkerPools m a, WorkerPools m b, WorkerPools m c, WorkerPools m d)
   => WorkerPools m (a, b, c, d)
-  where
-  mapWorkerPools change (a, b, c, d) = (mapWorkerPools change a, mapWorkerPools change b, mapWorkerPools change c, mapWorkerPools change d)
-  poolList (a, b, c, d) = poolList a <> poolList b <> poolList c <> poolList d
-  adjustMaintenance (a, b, c, d) = adjustMaintenance d . adjustMaintenance c . adjustMaintenance b . adjustMaintenance a
 
 instance
   ( Distinct m (PoolPayloads (a, b, c, d, e))
@@ -198,16 +182,6 @@ instance
   , WorkerPools m e
   )
   => WorkerPools m (a, b, c, d, e)
-  where
-  mapWorkerPools change (a, b, c, d, e) =
-    ( mapWorkerPools change a
-    , mapWorkerPools change b
-    , mapWorkerPools change c
-    , mapWorkerPools change d
-    , mapWorkerPools change e
-    )
-  poolList (a, b, c, d, e) = poolList a <> poolList b <> poolList c <> poolList d <> poolList e
-  adjustMaintenance (a, b, c, d, e) = adjustMaintenance e . adjustMaintenance d . adjustMaintenance c . adjustMaintenance b . adjustMaintenance a
 
 instance
   ( Distinct m (PoolPayloads (a, b, c, d, e, f))
@@ -219,23 +193,6 @@ instance
   , WorkerPools m f
   )
   => WorkerPools m (a, b, c, d, e, f)
-  where
-  mapWorkerPools change (a, b, c, d, e, f) =
-    ( mapWorkerPools change a
-    , mapWorkerPools change b
-    , mapWorkerPools change c
-    , mapWorkerPools change d
-    , mapWorkerPools change e
-    , mapWorkerPools change f
-    )
-  poolList (a, b, c, d, e, f) = poolList a <> poolList b <> poolList c <> poolList d <> poolList e <> poolList f
-  adjustMaintenance (a, b, c, d, e, f) =
-    adjustMaintenance f
-      . adjustMaintenance e
-      . adjustMaintenance d
-      . adjustMaintenance c
-      . adjustMaintenance b
-      . adjustMaintenance a
 
 instance
   ( Distinct m (PoolPayloads (a, b, c, d, e, f, g))
@@ -248,25 +205,6 @@ instance
   , WorkerPools m g
   )
   => WorkerPools m (a, b, c, d, e, f, g)
-  where
-  mapWorkerPools change (a, b, c, d, e, f, g) =
-    ( mapWorkerPools change a
-    , mapWorkerPools change b
-    , mapWorkerPools change c
-    , mapWorkerPools change d
-    , mapWorkerPools change e
-    , mapWorkerPools change f
-    , mapWorkerPools change g
-    )
-  poolList (a, b, c, d, e, f, g) = poolList a <> poolList b <> poolList c <> poolList d <> poolList e <> poolList f <> poolList g
-  adjustMaintenance (a, b, c, d, e, f, g) =
-    adjustMaintenance g
-      . adjustMaintenance f
-      . adjustMaintenance e
-      . adjustMaintenance d
-      . adjustMaintenance c
-      . adjustMaintenance b
-      . adjustMaintenance a
 
 -- | Pools with changes to their run's reaper settings. Built by 'withMaintenance'.
 data WithMaintenance m pools = WithMaintenance (MaintenanceConfig m -> MaintenanceConfig m) pools
@@ -502,7 +440,7 @@ poolConnections :: NamedWorkerPool m -> Int
 poolConnections (NamedWorkerPool _ (cfg :: WorkerConfig m payload)) =
   connectionsPerWorker * workerCount cfg
     + backgroundConnections
-    + (if cronEnabled cfg && not (null (queueCronJobs @payload)) then cronConnections else 0)
+    + (if cronEnabled cfg && not (null (cronSchedules @payload)) then cronConnections else 0)
 
 -- | The pools @ARBITER_ENABLED_QUEUES@ selects, or every pool when it is unset or
 -- blank. Throws for a bad selection or an invalid selected config.

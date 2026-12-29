@@ -17,11 +17,6 @@ module Arbiter.Worker.Cron
     -- * Testing internals
 
     -- | Exposed for the arbiter test suites. Not covered by the PVP.
-  , CronJob (..)
-  , queueCronJobs
-  , BackfillPolicy (..)
-  , cronJob
-  , cronJobInTimezone
   , formatMinute
   , resolveTZ
   , matchesInTimezone
@@ -35,7 +30,6 @@ module Arbiter.Worker.Cron
   , runCronScheduler
   , processCronCatchUp
   , processRunRequests
-  , initCronSchedules
   ) where
 
 import Arbiter.Core.QueuePayload (QueuePayload (..))
@@ -44,7 +38,6 @@ import Arbiter.Worker.Cron.Scheduler
   ( CronLog
   , computeDelayMicros
   , enumerateCatchUpTicks
-  , initCronSchedules
   , mkDedupKeyFromParts
   , newCronLog
   , processCronCatchUp
@@ -52,19 +45,14 @@ import Arbiter.Worker.Cron.Scheduler
   , runCronScheduler
   )
 import Arbiter.Worker.Cron.Types
-  ( BackfillPolicy (..)
-  , CronJob (..)
-  , OverlapPolicy (..)
+  ( OverlapPolicy (..)
   , Tick (..)
   , TickKind (..)
-  , cronJob
-  , cronJobInTimezone
   , enumMinutes
   , formatMinute
   , matchesInTimezone
   , nextRunFromExpression
   , nextRunInTimezone
-  , queueCronJobs
   , resolveTZ
   , truncateToMinute
   , updateCronScheduleChecked

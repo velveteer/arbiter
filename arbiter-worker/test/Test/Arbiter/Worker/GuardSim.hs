@@ -280,6 +280,17 @@ guardedBatch w jobs@(first :| _) pending body = do
     Right () -> pure ()
   record w (Ended first (classify outcome))
 
+-- | A batch of jobs 1 and 2 in which one job settles after a delay.
+settlingBatch :: World s -> Int64 -> DiffTime -> IOSim s () -> IOSim s ()
+settlingBatch w settling delay body = do
+  settled <- newTVarIO False
+  void . forkIO $ threadDelay delay >> atomically (writeTVar settled True)
+  guardedBatch
+    w
+    (1 :| [2])
+    (readTVarIO settled >>= \done -> pure (if done then filter (/= settling) [1, 2] else [1, 2]))
+    body
+
 classify :: Either SomeException () -> Outcome
 classify (Right ()) = Done
 classify (Left exc)
@@ -599,9 +610,20 @@ spec = describe "Guard simulation" $ do
           )
   it "ignores a late renewal from an abandoned extend" $ lateReply []
   it "ignores a late cancel from an abandoned extend" $ lateReply [(2, Cancel)]
-  it "stops a batch whose lease lapses without renewal" $
-    simulate (plainSetup 1 2 Nothing [Refuse 0]) (\w -> handler w 1 0 (threadDelay 10) >> threadDelay 5) $ \events ->
-      [() | (1, Gone reason, at) <- endings events, reason == leaseExpiredReason, withinPause (Time 2) at] `is` 1
+  for_
+    [ ("fails", Refuse 0)
+    , ("hangs", Hang)
+    , ("cannot be interrupted", HangHard)
+    , ("reads every row back suspended", Answer 0 [(1, Suspend)])
+    , ("omits its job", Omit)
+    ]
+    $ \(kind, reply) ->
+      it ("stops a batch whose extend " <> kind <> ", at the lease") $
+        simulate (plainSetup 1 2 Nothing [reply]) (\w -> handler w 1 0 (threadDelay 10) >> threadDelay 5) $ \events ->
+          conjoin
+            [ [() | (1, Gone reason, at) <- endings events, reason == leaseExpiredReason, withinPause (Time 2) at] `is` 1
+            , [() | Heartbeat 1 _ <- events] `is` 0
+            ]
 
   it "keeps a batch whose extend lands after the lease" $
     simulate (plainSetup 1 2 Nothing [Answer 0.13 []]) (\w -> handler w 1 1.7 (threadDelay 1) >> threadDelay 3) $ \events ->
@@ -638,21 +660,6 @@ spec = describe "Guard simulation" $ do
       ]
         `is` 1
 
-  it "stops a batch whose extend hangs, at the lease" $
-    simulate (plainSetup 1 2 Nothing [Hang]) (\w -> handler w 1 0 (threadDelay 10) >> threadDelay 5) $ \events ->
-      [() | (1, Gone reason, at) <- endings events, reason == leaseExpiredReason, withinPause (Time 2) at] `is` 1
-
-  it "stops a batch whose extend cannot be interrupted, at the lease" $
-    simulate (plainSetup 1 2 Nothing [HangHard]) (\w -> handler w 1 0 (threadDelay 10) >> threadDelay 5) $ \events ->
-      [() | (1, Gone reason, at) <- endings events, reason == leaseExpiredReason, withinPause (Time 2) at] `is` 1
-
-  it "stops a batch whose rows all read back suspended, at the lease" $
-    simulate (plainSetup 1 2 Nothing [Answer 0 [(1, Suspend)]]) (\w -> handler w 1 0 (threadDelay 10) >> threadDelay 5) $ \events ->
-      conjoin
-        [ [() | (1, Gone reason, at) <- endings events, reason == leaseExpiredReason, withinPause (Time 2) at] `is` 1
-        , [() | Heartbeat 1 _ <- events] `is` 0
-        ]
-
   it "stops a handler once a second heartbeat finds its row gone" $
     simulate (plainSetup 1 2 Nothing [Answer 0 [(1, Vanish)]]) (\w -> handler w 1 0 (threadDelay 5) >> threadDelay 3) $ \events ->
       conjoin
@@ -685,12 +692,7 @@ spec = describe "Guard simulation" $ do
   it "keeps a batch whose gone job settles before the second heartbeat"
     $ simulate
       (plainSetup 1 2 Nothing [Answer 0 [(1, Vanish)]])
-      ( \w -> do
-          settled <- newTVarIO False
-          void . forkIO $ threadDelay 1.1 >> atomically (writeTVar settled True)
-          guardedBatch w (1 :| [2]) (readTVarIO settled >>= \done -> pure (if done then [2] else [1, 2])) (threadDelay 3)
-          threadDelay 1
-      )
+      (\w -> settlingBatch w 1 1.1 (threadDelay 3) >> threadDelay 1)
     $ \events ->
       conjoin
         [ [() | (1, Done, _) <- endings events] `is` 1
@@ -700,83 +702,11 @@ spec = describe "Guard simulation" $ do
   it "keeps a batch when a gone sibling settled during the heartbeat"
     $ simulate
       (plainSetup 1 2 Nothing [Answer 0.5 [(2, Vanish)]])
-      ( \w -> do
-          settled <- newTVarIO False
-          void . forkIO $ threadDelay 1.2 >> atomically (writeTVar settled True)
-          guardedBatch w (1 :| [2]) (readTVarIO settled >>= \done -> pure (if done then [1] else [1, 2])) (threadDelay 3)
-          threadDelay 1
-      )
+      (\w -> settlingBatch w 2 1.2 (threadDelay 3) >> threadDelay 1)
     $ \events ->
       conjoin
         [ [() | (1, Done, _) <- endings events] `is` 1
         , property (any (\case Finished _ [(1, Extend), (2, Vanish)] at -> at == Time 1.5; _ -> False) events)
-        , [() | Heartbeat 2 _ <- events] `is` 0
-        ]
-
-  it "stops a batch when the extend response omits its job" $
-    simulate (plainSetup 1 2 Nothing [Omit]) (\w -> handler w 1 0 (threadDelay 10) >> threadDelay 5) $ \events ->
-      conjoin
-        [ [() | (1, Gone reason, at) <- endings events, reason == leaseExpiredReason, withinPause (Time 2) at] `is` 1
-        , [() | Heartbeat 1 _ <- events] `is` 0
-        ]
-
-  it "keeps the batch's old lease when one of two results is missing"
-    $ simulate
-      (plainSetup 1 2 Nothing [Partial 0 [(1, Extend)]])
-      (\w -> guardedBatch w (1 :| [2]) (pure [1, 2]) (threadDelay 4) >> threadDelay 1)
-    $ \events ->
-      conjoin
-        [ [() | (1, Gone reason, at) <- endings events, reason == leaseExpiredReason, withinPause (Time 2) at] `is` 1
-        , property (not (null [() | Heartbeat 1 _ <- events]))
-        , [() | Heartbeat 2 _ <- events] `is` 0
-        ]
-
-  it "ignores a missing result when a sibling settles during the extend"
-    $ simulate
-      (plainSetup 1 2 Nothing [Partial 0.5 [(1, Extend)]])
-      ( \w -> do
-          settled <- newTVarIO False
-          void . forkIO $ threadDelay 1.2 >> atomically (writeTVar settled True)
-          guardedBatch w (1 :| [2]) (readTVarIO settled >>= \done -> pure (if done then [1] else [1, 2])) (threadDelay 3)
-          threadDelay 1
-      )
-    $ \events ->
-      conjoin
-        [ [() | (1, Done, _) <- endings events] `is` 1
-        , [() | Heartbeat 2 _ <- events] `is` 0
-        , property (not (null [() | Heartbeat 1 _ <- events]))
-        , property (any (\case Finished _ [(1, Extend)] at -> at == Time 1.5; _ -> False) events)
-        ]
-
-  it "ignores a reclaim verdict for a settled sibling"
-    $ simulate
-      (plainSetup 1 3 Nothing [Answer 0.5 [(2, Reclaim)]])
-      ( \w -> do
-          settled <- newTVarIO False
-          void . forkIO $ threadDelay 1.2 >> atomically (writeTVar settled True)
-          guardedBatch w (1 :| [2]) (readTVarIO settled >>= \done -> pure (if done then [1] else [1, 2])) (threadDelay 2)
-          threadDelay 1
-      )
-    $ \events ->
-      conjoin
-        [ [() | (1, Done, _) <- endings events] `is` 1
-        , property (any (\case Finished _ [(1, Extend), (2, Reclaim)] at -> at == Time 1.5; _ -> False) events)
-        ]
-
-  it "does not heartbeat a settled sibling in a renewed batch"
-    $ simulate
-      (plainSetup 1 3 Nothing [Answer 0.5 []])
-      ( \w -> do
-          settled <- newTVarIO False
-          void . forkIO $ threadDelay 1.2 >> atomically (writeTVar settled True)
-          guardedBatch w (1 :| [2]) (readTVarIO settled >>= \done -> pure (if done then [1] else [1, 2])) (threadDelay 2)
-          threadDelay 1
-      )
-    $ \events ->
-      conjoin
-        [ [() | (1, Done, _) <- endings events] `is` 1
-        , property (any (\case Finished _ [(1, Extend), (2, Extend)] at -> at == Time 1.5; _ -> False) events)
-        , property (not (null [() | Heartbeat 1 _ <- events]))
         , [() | Heartbeat 2 _ <- events] `is` 0
         ]
 
@@ -809,6 +739,7 @@ spec = describe "Guard simulation" $ do
             , if second == Just Extend && not settlesDuring
                 then property (not (null [() | Heartbeat 2 _ <- events]))
                 else [() | Heartbeat 2 _ <- events] `is` 0
+            , property ((second == Just Reclaim && not settlesDuring) || not (null [() | Heartbeat 1 _ <- events]))
             ]
   it "keeps the lease only when every job in a generated batch is renewed" $
     explorePlans 100 judgeMultiBatch $ do

@@ -33,7 +33,7 @@ import Control.Concurrent.STM
   , readTVarIO
   , writeTVar
   )
-import Control.Exception (bracket, uninterruptibleMask_)
+import Control.Exception (SomeException, bracket, throwIO, try, uninterruptibleMask_)
 import Control.Monad (unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
@@ -46,7 +46,6 @@ import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
-import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (NominalDiffTime)
 import GHC.Clock (getMonotonicTime)
@@ -55,7 +54,7 @@ import System.Posix.Types (Fd)
 import System.Timeout (timeout)
 import UnliftIO (MonadUnliftIO, withRunInIO)
 import UnliftIO.Async qualified as Async
-import UnliftIO.Exception (tryAny)
+import UnliftIO.Exception (isAsyncException)
 
 import Arbiter.Core.Exceptions (displayEx, throwInternal)
 import Arbiter.Core.FailureGate
@@ -244,7 +243,7 @@ hubLoop listener hub = newFailureGate >>= go baseBackoff
       -- Set once the channels are subscribed.
       readyAt <- newIORef Nothing
       result <-
-        tryAny $
+        tryHub hub $
           listenerWithConn listener $ \conn ->
             connectionLoop hub conn $ do
               getMonotonicTime >>= writeIORef readyAt . Just
@@ -300,7 +299,7 @@ connectionLoop hub conn onReady = do
               getMonotonicTime >>= writeIORef lastActive
               loop lastActive changed idle
     consume lastActive = do
-      consumed <- timeout pingTimeoutMicros (listenConsumeInput conn)
+      consumed <- timeout replyTimeoutMicros (listenConsumeInput conn)
       unless (or consumed) . throwInternal $ maybe "read timed out" (const "consumeInput failed") consumed
       getMonotonicTime >>= writeIORef lastActive
     nextIdle lastActive = do
@@ -317,16 +316,21 @@ data Wake = Readable | Changed | Idle
 pingIdleMicros :: Int
 pingIdleMicros = 30 * microsPerSecond
 
--- | How long a ping or a read may run before the hub drops the connection, in microseconds.
-pingTimeoutMicros :: Int
-pingTimeoutMicros = 10 * microsPerSecond
+-- | How long a command or a read may run before the hub drops the connection, in microseconds.
+replyTimeoutMicros :: Int
+replyTimeoutMicros = 10 * microsPerSecond
 
 -- | Run a command that changes none of the hub's subscriptions. A failure or a
 -- timeout fails the connection, and the hub reconnects.
 ping :: ListenConn -> IO ()
 ping conn =
-  timeout pingTimeoutMicros (listenExec conn "UNLISTEN arbiter_listener_ping")
-    >>= maybe (throwInternal "ping timed out") (either (throwInternal . ("ping " <>)) pure)
+  execWithin conn "ping" "UNLISTEN arbiter_listener_ping"
+
+-- | Run a command. A failure or a timeout throws, under the command's label.
+execWithin :: ListenConn -> Text -> ByteString -> IO ()
+execWithin conn label command =
+  timeout replyTimeoutMicros (listenExec conn command)
+    >>= maybe (throwInternal (label <> " timed out")) (either (throwInternal . ((label <> " ") <>)) pure)
 
 -- | Synchronize wire subscriptions with registered channels.
 reconcile :: RunningHub -> ListenConn -> IO (Set ByteString)
@@ -344,8 +348,7 @@ reconcile hub conn = do
     issue _ [] = pure ()
     issue verb chans = do
       escaped <- traverse escapeChannel chans
-      listenExec conn (BSC.intercalate "; " [verb <> " " <> ident | ident <- escaped])
-        >>= either (\reason -> throwInternal (T.pack (BSC.unpack verb) <> " " <> reason)) pure
+      execWithin conn (TE.decodeUtf8 verb) (BSC.intercalate "; " [verb <> " " <> ident | ident <- escaped])
     escapeChannel chan =
       fromMaybe (quoteChannel chan) <$> listenEscapeIdentifier conn chan
 
@@ -353,8 +356,19 @@ dispatch :: RunningHub -> Notification -> IO ()
 dispatch hub notification = do
   handlers <- Map.findWithDefault [] (notificationChannel notification) <$> readTVarIO (hubHandlers hub)
   for_ handlers $ \(_, logger, handler) ->
-    tryAny (handler notification)
-      >>= either (void . tryAny . hubWarn logger . ("channel handler exception: " <>) . displayEx) pure
+    tryHub hub (handler notification)
+      >>= either (void . tryHub hub . hubWarn logger . ("channel handler exception: " <>) . displayEx) pure
+
+-- | Run an action of the hub thread, and return what it throws. An async exception that it
+-- throws is a failure too. The hub's own cancel passes through. It comes only after the last
+-- registrant leaves.
+tryHub :: RunningHub -> IO a -> IO (Either SomeException a)
+tryHub hub action =
+  try action >>= \case
+    Left exception | isAsyncException exception -> do
+      refs <- readTVarIO (hubRefs hub)
+      if refs > 0 then pure (Left exception) else throwIO exception
+    result -> pure result
 
 -- | Report a hub event through the first registrant whose logger takes it. False
 -- when it reached no one.
@@ -363,7 +377,7 @@ logHub channel hub msg = hubLoggers hub >>= emitFirst
   where
     emitFirst [] = pure False
     emitFirst (logger : rest) =
-      tryAny (channel logger msg) >>= either (const (emitFirst rest)) (const (pure True))
+      tryHub hub (channel logger msg) >>= either (const (emitFirst rest)) (const (pure True))
 
 -- | One logger per registration.
 hubLoggers :: RunningHub -> IO [HubLog]

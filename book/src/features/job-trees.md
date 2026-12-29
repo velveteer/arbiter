@@ -84,6 +84,7 @@ handler job = do
       saveResults results
       pure results
     Just cs -> do
+      -- Last, after all slow work. The lease is not renewed from here to the commit.
       Arb.spawnChildren job (fmap (Arb.defaultJob . ProcessChunk) cs)
       pure mempty
 ```

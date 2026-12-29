@@ -11,7 +11,6 @@ module Arbiter.Core.Sql.Lifecycle
   , setVisibilityTimeoutSQL
   , setVisibilityTimeoutBatchSQL
   , updateJobForRetrySQL
-  , releaseJobSQL
   , releaseJobsBatchSQL
   , promoteJobSQL
   , rescheduleJobSQL
@@ -23,6 +22,7 @@ import Data.Time (UTCTime)
 import NeatInterpolation (text)
 
 import Arbiter.Core.Codec (storableText)
+import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueGroupsTable, jobQueueTable)
 import Arbiter.Core.Job.Schema.Groups (inFlightPredicate)
 import Arbiter.Core.Job.Types (JobId (..), JobRead, claimSeq, claimedBy, primaryKey)
@@ -73,19 +73,21 @@ smartAckJobSQL schemaName tableName archiveEnabled =
 -- whose last child completed. A finalizer acked with its last children is left ready
 -- instead. The wake check excludes acked children explicitly. Returns the ids acked,
 -- suspended or left ready. Gone, already acked or reclaimed jobs are absent. Locks rows in
--- descending id order. The caller holds the parent locks.
+-- descending id order. An ack that suspends a row then locks the group summaries and the
+-- concurrency count rows, each in key order. The caller holds the parent locks.
 smartAckJobsBatchSQL :: SchemaName -> TableName -> Bool -> [Int64] -> [Int64] -> Query Int64
 smartAckJobsBatchSQL schemaName tableName archiveEnabled =
   let tbl = jobQueueTable schemaName tableName
       returning = if archiveEnabled then "job.*" else "job.id, job.parent_id, job.group_key" :: Text
       archived = mwhen archiveEnabled (archiveAckCte schemaName tableName "ack")
       groupLocks = settleGroupLocksCte schemaName tableName "ack" ["suspend", "wake_parent"]
+      countsTbl = arbiterConcurrencyTable schemaName
    in [stmt|
         WITH input AS (
           SELECT unnest(#{ids :: [CInt8]}::bigint[]) AS id, unnest(#{cseqs :: [CInt8]}::bigint[]) AS cseq
         ),
         locked AS (
-          SELECT id FROM ${tbl} WHERE id = ANY(#{ids :: [CInt8]})
+          SELECT id, concurrency_key, claimed_by FROM ${tbl} WHERE id = ANY(#{ids :: [CInt8]})
           ORDER BY id DESC
           FOR UPDATE
         ),
@@ -125,9 +127,25 @@ smartAckJobsBatchSQL schemaName tableName archiveEnabled =
             )
           RETURNING parent.id, parent.group_key
         ),
-        ${groupLocks}
-        SELECT @{id :: CInt8} FROM (SELECT id FROM ack UNION SELECT id FROM suspend) settled
-        CROSS JOIN (SELECT count(*) FROM group_locks) held
+        ${groupLocks},
+        settled AS (
+          SELECT id FROM ack UNION SELECT id FROM suspend
+        ),
+        count_locks AS (
+          SELECT 1 FROM ${countsTbl} locked_count
+          WHERE EXISTS (SELECT 1 FROM suspend)
+            AND locked_count.concurrency_key = ANY(ARRAY(
+              SELECT locked.concurrency_key
+              FROM locked CROSS JOIN (SELECT count(*) FROM group_locks) grouped
+              WHERE locked.concurrency_key IS NOT NULL AND locked.claimed_by IS NOT NULL
+                AND locked.id IN (SELECT id FROM settled)
+            ))
+          ORDER BY locked_count.concurrency_key
+          FOR UPDATE
+        )
+        SELECT @{id :: CInt8} FROM settled
+        CROSS JOIN (SELECT count(*) FROM group_locks) held_groups
+        CROSS JOIN (SELECT count(*) FROM count_locks) held_counts
       |]
 
 -- | Whether a positive extension may push out the row: its deadline is still ahead, or has
@@ -282,9 +300,10 @@ updateJobForRetrySQL schemaName tableName finalizers backoff errorMsg jobId cseq
   let tbl = jobQueueTable schemaName tableName
       storedError = storableText errorMsg
       waiting = awaitsChildren tbl finalizers
+      parkedUntil = delayDeadline (Just backoff)
    in [sql|
         UPDATE ${tbl} job
-        SET not_visible_until = NOW() + (#{backoff :: CInt8} * interval '1 second'),
+        SET not_visible_until = ${parkedUntil},
             suspended = ${waiting},
             last_error = #{storedError :: CText},
             updated_at = NOW(),
@@ -293,31 +312,16 @@ updateJobForRetrySQL schemaName tableName finalizers backoff errorMsg jobId cseq
           AND claimed_by IS NOT NULL
       |]
 
--- | Releases the claim and hands back the attempt it consumed, recording no
--- failure. A delay in seconds parks the job for that long. Without one,
--- @not_visible_until@ stands. Suspends a named finalizer that has children in the main queue.
-releaseJobSQL :: SchemaName -> TableName -> [Int64] -> Maybe Int64 -> Int64 -> Int64 -> Int32 -> Query ()
-releaseJobSQL schemaName tableName finalizers delay jobId cseq att =
-  let tbl = jobQueueTable schemaName tableName
-      waiting = awaitsChildren tbl finalizers
-   in [sql|
-        UPDATE ${tbl} job
-        SET suspended = ${waiting},
-            attempts = LEAST(GREATEST(#{att :: CInt4} - 1, attempts - 1, 0), attempts),
-            not_visible_until = COALESCE(NOW() + (#{delay :: Maybe CInt8}::bigint * interval '1 second'), not_visible_until),
-            claimed_by = NULL,
-            updated_at = NOW()
-        WHERE id = #{jobId :: CInt8} AND claim_seq = #{cseq :: CInt8} AND NOT suspended
-          AND claimed_by IS NOT NULL
-      |]
-
--- | 'releaseJobSQL' over @unnest@ed @(id, claim_seq, attempts)@ arrays. Locks rows in
--- descending id order. Returns the ids released.
+-- | Release the claims of @unnest@ed @(id, claim_seq, attempts)@ arrays and hand back the
+-- attempts they consumed, recording no failure. A delay in seconds parks each job for that
+-- long. Without one, @not_visible_until@ stands. Suspends a named finalizer that has children
+-- in the main queue. Locks rows in descending id order. Returns the ids released.
 releaseJobsBatchSQL :: SchemaName -> TableName -> [Int64] -> Maybe Int64 -> [Int64] -> [Int64] -> [Int32] -> Query Int64
 releaseJobsBatchSQL schemaName tableName finalizers delay ids cseqs atts =
   let tbl = jobQueueTable schemaName tableName
       locked = lockedByIdsCte tbl ids
       waiting = awaitsChildren tbl finalizers
+      parkedUntil = delayDeadline delay
    in [sql|
         WITH input AS (
           SELECT unnest(#{ids :: [CInt8]}::bigint[]) AS in_id,
@@ -328,7 +332,7 @@ releaseJobsBatchSQL schemaName tableName finalizers delay ids cseqs atts =
         UPDATE ${tbl} job
         SET suspended = ${waiting},
             attempts = LEAST(GREATEST(input_row.att - 1, job.attempts - 1, 0), job.attempts),
-            not_visible_until = COALESCE(NOW() + (#{delay :: Maybe CInt8}::bigint * interval '1 second'), job.not_visible_until),
+            not_visible_until = COALESCE(${parkedUntil}, job.not_visible_until),
             claimed_by = NULL,
             updated_at = NOW()
         FROM input input_row
@@ -368,7 +372,7 @@ rescheduleJobSQL schemaName tableName jobId runAt =
             updated_at = NOW()
         WHERE id = #{jobId :: CInt8}
           AND NOT suspended
-          AND (claimed_by IS NULL OR not_visible_until <= NOW())
+          AND (claimed_by IS NULL OR not_visible_until IS NULL OR not_visible_until <= NOW())
           AND cancel_requested_at IS NULL
           AND ${attemptsLeft}
       |]
@@ -378,3 +382,9 @@ rescheduleJobSQL schemaName tableName jobId runAt =
 leaseDeadline :: Double -> Query ()
 leaseDeadline secs =
   [sql|CASE WHEN #{secs :: CFloat8}::double precision <= 0 THEN NULL ELSE clock_timestamp() + (#{secs :: CFloat8}::double precision * interval '1 second') END|]
+
+-- | The time @delay@ seconds from now, or NULL without a delay. Reads the clock, as
+-- 'leaseDeadline' does.
+delayDeadline :: Maybe Int64 -> Query ()
+delayDeadline delay =
+  [sql|clock_timestamp() + (#{delay :: Maybe CInt8}::bigint * interval '1 second')|]

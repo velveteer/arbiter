@@ -445,11 +445,10 @@ data TableSnap = TableSnap
   , tnAutovac :: Int64
   }
 
--- | WAL position (bytes from 0\/0) plus per-table churn counters at one instant.
+-- | WAL position (bytes from 0\/0) plus churn counters by table name at one instant.
 data DbSnapshot = DbSnapshot
   { dsWal :: Int64
-  , dsQueue :: TableSnap
-  , dsGroups :: TableSnap
+  , dsTable :: Text -> TableSnap
   }
 
 -- | HOT-update percentage of total updates between two snapshots of a table.
@@ -459,10 +458,6 @@ hotPct before after =
       hotUpdates = fromIntegral (tnHot after - tnHot before) :: Double
    in if updates > 0 then hotUpdates / updates * 100 else 0
 
--- | Dead tuples per 1000 jobs.
-deadPerK :: TableSnap -> Double -> Double
-deadPerK snap jobs = fromIntegral (tnDead snap) / jobs * 1000
-
 -- | A table's snapshot row by relname from a pg_stat_user_tables result.
 snapRow :: [(Text, Int64, Int64, Int64, Int64)] -> Text -> TableSnap
 snapRow rows name =
@@ -470,9 +465,9 @@ snapRow rows name =
     Just (_, updates, hotUpdates, dead, autovac) -> TableSnap updates hotUpdates dead autovac
     Nothing -> TableSnap 0 0 0 0
 
--- | WAL position plus a per-table snapshot lookup over the named tables.
-captureTableSnaps :: Connection -> [Text] -> IO (Int64, Text -> TableSnap)
-captureTableSnaps conn names = do
+-- | Snapshot the WAL position and the named tables.
+captureSnapshot :: Connection -> [Text] -> IO DbSnapshot
+captureSnapshot conn names = do
   [Only wal] <- PG.query_ conn "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::bigint"
   rows <-
     PG.query
@@ -481,96 +476,110 @@ captureTableSnaps conn names = do
       \FROM pg_stat_user_tables \
       \WHERE schemaname = ? AND relname IN ?"
       (benchSchema, In names)
-  pure (wal, snapRow rows)
+  pure DbSnapshot {dsWal = wal, dsTable = snapRow rows}
 
-captureDbSnapshot :: Connection -> IO DbSnapshot
-captureDbSnapshot conn = do
-  (wal, snapFor) <- captureTableSnaps conn ["bench_queue", "bench_queue_groups"]
-  pure $ DbSnapshot wal (snapFor "bench_queue") (snapFor "bench_queue_groups")
-
--- | One trial's throughput plus write-amplification\/autovacuum metrics, all
--- measured over the post-warmup window.
-data SteadyResult = SteadyResult
-  { srThroughput :: Double
-  , srGroupTriggerUsPerJob :: Double
-  , srWalPerJob :: Double
-  , srQueueHotPct :: Double
-  , srQueueUpdPerJob :: Double
-  , srQueueDead :: Int64
-  , srQueueDeadPerK :: Double
-  , srQueueAutovac :: Int64
-  , srGroupsHotPct :: Double
-  , srGroupsDead :: Int64
-  , srGroupsDeadPerK :: Double
-  , srGroupsAutovac :: Int64
-  , srTriggers :: [TriggerStats]
+-- | What a trial samples: the tables whose churn it reports, and its triggers.
+data Sampling = Sampling
+  { sampledTables :: [Text]
+  , sampledTriggers :: TriggerPredicate
   }
 
-mkSteadyResult :: Double -> Int -> DbSnapshot -> DbSnapshot -> [TriggerStats] -> SteadyResult
-mkSteadyResult throughput processed before after triggers =
-  SteadyResult
-    { srThroughput = throughput
-    , srGroupTriggerUsPerJob = sum (map tsTotalTimeMs triggers) * 1000 / jobs
-    , srWalPerJob = fromIntegral (dsWal after - dsWal before) / jobs
-    , srQueueHotPct = hotPct (dsQueue before) (dsQueue after)
-    , srQueueUpdPerJob = fromIntegral (tnUpd (dsQueue after) - tnUpd (dsQueue before)) / jobs
-    , srQueueDead = tnDead (dsQueue after)
-    , srQueueDeadPerK = deadPerK (dsQueue after) jobs
-    , srQueueAutovac = tnAutovac (dsQueue after) - tnAutovac (dsQueue before)
-    , srGroupsHotPct = hotPct (dsGroups before) (dsGroups after)
-    , srGroupsDead = tnDead (dsGroups after)
-    , srGroupsDeadPerK = deadPerK (dsGroups after) jobs
-    , srGroupsAutovac = tnAutovac (dsGroups after) - tnAutovac (dsGroups before)
-    , srTriggers = triggers
+-- | The queue table, its group summaries and the group-maintenance triggers.
+queueSampling :: Sampling
+queueSampling = Sampling {sampledTables = ["bench_queue", "bench_queue_groups"], sampledTriggers = groupTriggers}
+
+-- | The shared count and bucket tables and the gate triggers.
+gateSampling :: Sampling
+gateSampling = Sampling {sampledTables = ["arbiter_concurrency", "arbiter_rate_limits"], sampledTriggers = gateTriggers}
+
+-- | One table's churn over a window.
+data TableChurn = TableChurn
+  { tcHotPct :: Double
+  , tcUpdPerJob :: Double
+  , tcDead :: Double
+  , tcDeadPerK :: Double
+  , tcAutovac :: Double
+  }
+
+-- | One trial's throughput, WAL, trigger time and churn by table name, all measured over
+-- the post-warmup window.
+data WindowResult = WindowResult
+  { wrThroughput :: Double
+  , wrTriggerUsPerJob :: Double
+  , wrWalPerJob :: Double
+  , wrTable :: Text -> TableChurn
+  , wrTriggers :: [TriggerStats]
+  }
+
+mkWindowResult :: Double -> Int -> DbSnapshot -> DbSnapshot -> [TriggerStats] -> WindowResult
+mkWindowResult throughput processed before after triggers =
+  WindowResult
+    { wrThroughput = throughput
+    , wrTriggerUsPerJob = sum (map tsTotalTimeMs triggers) * 1000 / jobs
+    , wrWalPerJob = fromIntegral (dsWal after - dsWal before) / jobs
+    , wrTable = \name -> churn (dsTable before name) (dsTable after name)
+    , wrTriggers = triggers
     }
   where
     jobs = fromIntegral (max 1 processed) :: Double
+    churn old new =
+      TableChurn
+        { tcHotPct = hotPct old new
+        , tcUpdPerJob = fromIntegral (tnUpd new - tnUpd old) / jobs
+        , tcDead = fromIntegral (tnDead new)
+        , tcDeadPerK = fromIntegral (tnDead new) / jobs * 1000
+        , tcAutovac = fromIntegral (tnAutovac new - tnAutovac old)
+        }
 
-formatSteady :: [SteadyResult] -> String
+-- | The mean of a field over the trials.
+meanOf :: [WindowResult] -> (WindowResult -> Double) -> Double
+meanOf results field = sum (map field results) / fromIntegral (length results)
+
+formatSteady :: [WindowResult] -> String
 formatSteady [] = "(no samples)"
 formatSteady results =
-  formatStats "jobs/sec" (computeStats (map srThroughput results))
+  formatStats "jobs/sec" (computeStats (map wrThroughput results))
     <> "\n  group triggers: "
-    <> showFFloat (Just 2) (meanOf srGroupTriggerUsPerJob) ""
+    <> showFFloat (Just 2) (mean wrTriggerUsPerJob) ""
     <> " us/job"
     <> "\n  write-amp: "
-    <> showFFloat (Just 0) (meanOf srWalPerJob) ""
+    <> showFFloat (Just 0) (mean wrWalPerJob) ""
     <> " B WAL/job | queue HOT "
-    <> showFFloat (Just 0) (meanOf srQueueHotPct) ""
+    <> showFFloat (Just 0) (queue tcHotPct) ""
     <> "% ("
-    <> showFFloat (Just 2) (meanOf srQueueUpdPerJob) ""
+    <> showFFloat (Just 2) (queue tcUpdPerJob) ""
     <> " upd/job) | groups HOT "
-    <> showFFloat (Just 0) (meanOf srGroupsHotPct) ""
+    <> showFFloat (Just 0) (groups tcHotPct) ""
     <> "%"
     <> "\n  autovacuum: queue "
-    <> showFFloat (Just 0) (meanOf (fromIntegral . srQueueDead)) ""
+    <> showFFloat (Just 0) (queue tcDead) ""
     <> " dead ("
-    <> showFFloat (Just 0) (meanOf srQueueDeadPerK) ""
+    <> showFFloat (Just 0) (queue tcDeadPerK) ""
     <> "/1k jobs), "
-    <> showFFloat (Just 1) (meanOf (fromIntegral . srQueueAutovac)) ""
+    <> showFFloat (Just 1) (queue tcAutovac) ""
     <> " autovac/trial | groups "
-    <> showFFloat (Just 0) (meanOf (fromIntegral . srGroupsDead)) ""
+    <> showFFloat (Just 0) (groups tcDead) ""
     <> " dead ("
-    <> showFFloat (Just 0) (meanOf srGroupsDeadPerK) ""
+    <> showFFloat (Just 0) (groups tcDeadPerK) ""
     <> "/1k jobs), "
-    <> showFFloat (Just 1) (meanOf (fromIntegral . srGroupsAutovac)) ""
+    <> showFFloat (Just 1) (groups tcAutovac) ""
     <> " autovac/trial\n"
-    <> formatTriggerStats (srTriggers (last results))
+    <> formatTriggerStats (wrTriggers (last results))
   where
-    meanOf :: (SteadyResult -> Double) -> Double
-    meanOf field = sum (map field results) / fromIntegral (length results)
+    mean = meanOf results
+    queue field = mean (\result -> field (wrTable result "bench_queue"))
+    groups field = mean (\result -> field (wrTable result "bench_queue_groups"))
 
 -- | Bracket an action returning (throughput, jobs processed) with trigger-stat
--- reset and WAL/churn snapshots, yielding a 'SteadyResult'. For trials whose
+-- reset and WAL/churn snapshots, yielding a 'WindowResult'. For trials whose
 -- whole duration is the measurement window, such as the worker benches.
-captureWindow :: Connection -> IO (Double, Int) -> IO SteadyResult
+captureWindow :: Connection -> IO (Double, Int) -> IO WindowResult
 captureWindow statsConn body = do
-  resetTriggerStatsWhere groupTriggers statsConn
-  snap0 <- captureDbSnapshot statsConn
+  resetTriggerStatsWhere (sampledTriggers queueSampling) statsConn
+  snap0 <- captureSnapshot statsConn (sampledTables queueSampling)
   (throughput, processed) <- body
-  snap1 <- captureDbSnapshot statsConn
-  trg <- readTriggerStatsWhere groupTriggers statsConn
-  pure (mkSteadyResult throughput processed snap0 snap1 trg)
+  snap1 <- captureSnapshot statsConn (sampledTables queueSampling)
+  mkWindowResult throughput processed snap0 snap1 <$> readTriggerStatsWhere (sampledTriggers queueSampling) statsConn
 
 type RunM m = forall a. m a -> IO a
 
@@ -591,43 +600,27 @@ benchConfigs runM numPools mkConfig = replicateM numPools (benchTune <$> runM mk
 benchTune :: WorkerConfig m payload -> WorkerConfig m payload
 benchTune config = config {pollInterval = 0.1, logConfig = silentLogConfig}
 
--- | A worker trial for one backend. @mkSingle@ builds that backend's single-job config.
+-- | A worker trial for one backend.
 workerTrial
   :: (HasRegistry m BenchRegistry)
   => RunM m
   -> Connection
-  -> (Int -> m (WorkerConfig m BenchPayload))
   -> Int
   -> Int
   -> Int
   -> Int
   -> BenchMode
-  -> IO SteadyResult
-workerTrial runM statsConn mkSingle totalJobs durationUs numPools workersPerPool modeConfig = do
+  -> IO WindowResult
+workerTrial runM statsConn totalJobs durationUs numPools workersPerPool modeConfig = do
   configs <- benchConfigs runM numPools $ case modeConfig of
-    BenchSingleJobMode -> mkSingle workersPerPool
+    BenchSingleJobMode -> transactionalWorkerConfig workersPerPool (flakyGate (pure ()))
     BenchBatchedJobsMode batchSize ->
       batchedWorkerConfig workersPerPool batchSize (\jobs callbacks -> void $ flakyBatch callbacks jobs)
   runWorkerTrial runM statsConn configs totalJobs durationUs
 
-simpleWorkerTrial :: RunM SimpleM -> Connection -> Int -> Int -> Int -> Int -> BenchMode -> IO SteadyResult
-simpleWorkerTrial runM statsConn =
-  workerTrial runM statsConn $ \workersPerPool ->
-    transactionalWorkerConfig workersPerPool (\job -> flakyGate (pure ()) job)
-
-hasqlWorkerTrial :: RunM HasqlM -> Connection -> Int -> Int -> Int -> Int -> BenchMode -> IO SteadyResult
-hasqlWorkerTrial runM statsConn =
-  workerTrial runM statsConn $ \workersPerPool ->
-    transactionalWorkerConfig workersPerPool (\job -> flakyGate (pure ()) job)
-
-orvilleWorkerTrial :: RunM OrvilleM -> Connection -> Int -> Int -> Int -> Int -> BenchMode -> IO SteadyResult
-orvilleWorkerTrial runM statsConn =
-  workerTrial runM statsConn $ \workersPerPool ->
-    transactionalWorkerConfig workersPerPool (\job -> flakyGate (pure ()) job)
-
 runWorkerTrial
   :: (HasRegistry m BenchRegistry)
-  => RunM m -> Connection -> [WorkerConfig m BenchPayload] -> Int -> Int -> IO SteadyResult
+  => RunM m -> Connection -> [WorkerConfig m BenchPayload] -> Int -> Int -> IO WindowResult
 runWorkerTrial runM statsConn configs totalJobs durationUs =
   captureWindow statsConn $ do
     start <- getCurrentTime
@@ -644,16 +637,16 @@ runWorkerTrial runM statsConn configs totalJobs durationUs =
 -- measure one snapshot-bounded interval and report throughput. @insertBatch@ inserts
 -- 'steadyProducerBatch' jobs after an index.
 runMeasuredWindow
-  :: (Connection -> IO snap)
-  -> TriggerPredicate
+  :: Sampling
   -> [Text]
+  -- ^ Tables to ANALYZE before the window
   -> Connection
   -> IORef Int
   -> (Int -> IO ())
   -> [IO ()]
   -> Int
-  -> IO (Double, Int, snap, snap, [TriggerStats])
-runMeasuredWindow captureSnap triggers analyzeTables statsConn processedCounter insertBatch workers durationUs = do
+  -> IO WindowResult
+runMeasuredWindow sampling analyzeTables statsConn processedCounter insertBatch workers durationUs = do
   insertedCounter <- newIORef (0 :: Int)
   let waiting = (-) <$> readIORef insertedCounter <*> readIORef processedCounter
       topUp = do
@@ -670,23 +663,23 @@ runMeasuredWindow captureSnap triggers analyzeTables statsConn processedCounter 
       threadDelay steadyStateWarmupUs
       -- Window start. Reset trigger stats and ANALYZE the tables. The WAL/churn
       -- snapshot follows the ANALYZE.
-      resetTriggerStatsWhere triggers statsConn
+      resetTriggerStatsWhere (sampledTriggers sampling) statsConn
       traverse_ (\table -> execute_ statsConn ("ANALYZE " <> benchSchema <> "." <> table)) analyzeTables
-      snap0 <- captureSnap statsConn
+      snap0 <- captureSnapshot statsConn (sampledTables sampling)
       processedBefore <- readIORef processedCounter
       start <- getCurrentTime
       threadDelay durationUs
       end <- getCurrentTime
       processedAfter <- readIORef processedCounter
       depth <- waiting
-      snap1 <- captureSnap statsConn
-      trg <- readTriggerStatsWhere triggers statsConn
+      snap1 <- captureSnapshot statsConn (sampledTables sampling)
+      trg <- readTriggerStatsWhere (sampledTriggers sampling) statsConn
       when (depth < steadyBacklog `div` 2)
         $ putStrLn
         $ "WARNING: the producers fell behind, with " <> show depth <> " jobs waiting"
       let elapsed = realToFrac (diffUTCTime end start) :: Double
           processed = processedAfter - processedBefore
-      pure (fromIntegral processed / elapsed, processed, snap0, snap1, trg)
+      pure (mkWindowResult (fromIntegral processed / elapsed) processed snap0 snap1 trg)
 
 -- | Steady-state trial. Producers insert continuously while workers consume.
 -- Workers increment a counter per job.
@@ -704,32 +697,27 @@ runSteadyStateTrial
   -> QueueFlavor
   -> Int
   -- ^ Trial duration (microseconds)
-  -> IO SteadyResult
+  -> IO WindowResult
 runSteadyStateTrial runM producerRunM statsConn configs processedCounter flavor durationUs = do
   let insertBatch offset = do
         now <- getCurrentTime
         producerRunM $ void $ HL.insertJobsBatch_ (map (flavorJob flavor now . (offset +)) [1 .. steadyProducerBatch])
-  (throughput, processed, snap0, snap1, trg) <-
-    runMeasuredWindow
-      captureDbSnapshot
-      groupTriggers
-      ["bench_queue", "bench_queue_groups"]
-      statsConn
-      processedCounter
-      insertBatch
-      (map (runM . runWorkerPool) configs)
-      durationUs
-  pure (mkSteadyResult throughput processed snap0 snap1 trg)
+  runMeasuredWindow
+    queueSampling
+    (sampledTables queueSampling)
+    statsConn
+    processedCounter
+    insertBatch
+    (map (runM . runWorkerPool) configs)
+    durationUs
 
--- | A steady-state trial for one backend. @mkSingle@ builds that backend's single-job
--- config, counting each job it processes.
+-- | A steady-state trial for one backend.
 steadyStateTrial
-  :: (HasRegistry m BenchRegistry, QueueOperation m BenchPayload)
+  :: (HasRegistry m BenchRegistry)
   => IO (TracerProvider, Otel.Telemetry)
   -> RunM m
   -> RunM SimpleM
   -> Connection
-  -> (Int -> IORef Int -> m (WorkerConfig m BenchPayload))
   -> Int
   -- ^ Trial duration (microseconds)
   -> Int
@@ -739,11 +727,11 @@ steadyStateTrial
   -> BenchMode
   -> QueueFlavor
   -> Instrumentation
-  -> IO SteadyResult
-steadyStateTrial telemetry runM producerRunM statsConn mkSingle durationUs numPools workersPerPool modeConfig flavor otel = do
+  -> IO WindowResult
+steadyStateTrial telemetry runM producerRunM statsConn durationUs numPools workersPerPool modeConfig flavor otel = do
   processedCounter <- newIORef (0 :: Int)
   configs <- benchConfigs runM numPools $ case modeConfig of
-    BenchSingleJobMode -> mkSingle workersPerPool processedCounter
+    BenchSingleJobMode -> transactionalWorkerConfig workersPerPool (flakyGate (countProcessed processedCounter))
     BenchBatchedJobsMode batchSize -> batchedWorkerConfig workersPerPool batchSize $ \jobs callbacks -> do
       acked <- flakyBatch callbacks jobs
       countProcessedN processedCounter acked
@@ -832,57 +820,26 @@ cleanupGatedFresh table = withBenchConn $ \conn -> do
       <> benchSchema
       <> ".arbiter_concurrency CASCADE"
 
--- | WAL plus churn on the shared count and bucket tables over one window.
-data GatedResult = GatedResult
-  { grThroughput :: Double
-  , grWalPerJob :: Double
-  , grCcHotPct :: Double
-  , grCcUpdPerJob :: Double
-  , grRlHotPct :: Double
-  , grRlUpdPerJob :: Double
-  , grTriggers :: [TriggerStats]
-  }
-
-data GatedSnap = GatedSnap Int64 TableSnap TableSnap
-
-captureGatedSnap :: Connection -> IO GatedSnap
-captureGatedSnap conn = do
-  (wal, snapFor) <- captureTableSnaps conn ["arbiter_concurrency", "arbiter_rate_limits"]
-  pure $ GatedSnap wal (snapFor "arbiter_concurrency") (snapFor "arbiter_rate_limits")
-
-mkGatedResult :: Double -> Int -> GatedSnap -> GatedSnap -> [TriggerStats] -> GatedResult
-mkGatedResult throughput processed (GatedSnap walBefore concBefore rateBefore) (GatedSnap walAfter concAfter rateAfter) triggers =
-  GatedResult
-    { grThroughput = throughput
-    , grWalPerJob = fromIntegral (walAfter - walBefore) / jobs
-    , grCcHotPct = hotPct concBefore concAfter
-    , grCcUpdPerJob = fromIntegral (tnUpd concAfter - tnUpd concBefore) / jobs
-    , grRlHotPct = hotPct rateBefore rateAfter
-    , grRlUpdPerJob = fromIntegral (tnUpd rateAfter - tnUpd rateBefore) / jobs
-    , grTriggers = triggers
-    }
-  where
-    jobs = fromIntegral (max 1 processed) :: Double
-
-formatGated :: [GatedResult] -> String
+formatGated :: [WindowResult] -> String
 formatGated [] = "(no samples)"
 formatGated results =
-  formatStats "jobs/sec" (computeStats (map grThroughput results))
+  formatStats "jobs/sec" (computeStats (map wrThroughput results))
     <> "\n  "
-    <> showFFloat (Just 0) (meanOf grWalPerJob) ""
+    <> showFFloat (Just 0) (mean wrWalPerJob) ""
     <> " B WAL/job | count HOT "
-    <> showFFloat (Just 0) (meanOf grCcHotPct) ""
+    <> showFFloat (Just 0) (counts tcHotPct) ""
     <> "% ("
-    <> showFFloat (Just 2) (meanOf grCcUpdPerJob) ""
+    <> showFFloat (Just 2) (counts tcUpdPerJob) ""
     <> " upd/job) | bucket HOT "
-    <> showFFloat (Just 0) (meanOf grRlHotPct) ""
+    <> showFFloat (Just 0) (buckets tcHotPct) ""
     <> "% ("
-    <> showFFloat (Just 2) (meanOf grRlUpdPerJob) ""
+    <> showFFloat (Just 2) (buckets tcUpdPerJob) ""
     <> " upd/job)\n"
-    <> formatTriggerStats (grTriggers (last results))
+    <> formatTriggerStats (wrTriggers (last results))
   where
-    meanOf :: (GatedResult -> Double) -> Double
-    meanOf field = sum (map field results) / fromIntegral (length results)
+    mean = meanOf results
+    counts field = mean (\result -> field (wrTable result "arbiter_concurrency"))
+    buckets field = mean (\result -> field (wrTable result "arbiter_rate_limits"))
 
 -- | One steady-state window over a gated queue: 10 producers insert, each 10-worker pool acks.
 runGatedSteadyTrial
@@ -898,21 +855,18 @@ runGatedSteadyTrial
   -> Text
   -> (Int -> JobWrite payload)
   -> Int
-  -> IO GatedResult
+  -> IO WindowResult
 runGatedSteadyTrial runM producerRunM statsConn cfgs processedCounter table mkJob durationUs = do
   let insertBatch offset =
         producerRunM $ void $ HL.insertJobsBatch_ [mkJob (offset + index) | index <- [1 .. steadyProducerBatch]]
-  (throughput, processed, snap0, snap1, trg) <-
-    runMeasuredWindow
-      captureGatedSnap
-      gateTriggers
-      [table, table <> "_groups"]
-      statsConn
-      processedCounter
-      insertBatch
-      (map (runM . runWorkerPool) cfgs)
-      durationUs
-  pure (mkGatedResult throughput processed snap0 snap1 trg)
+  runMeasuredWindow
+    gateSampling
+    [table, table <> "_groups"]
+    statsConn
+    processedCounter
+    insertBatch
+    (map (runM . runWorkerPool) cfgs)
+    durationUs
 
 -- | What a payload must satisfy to drive the gated benches.
 type GatedPayload payload =
@@ -932,7 +886,7 @@ hasqlGatedSteadyTrial
   -> Text
   -> (Int -> JobWrite payload)
   -> Int
-  -> IO GatedResult
+  -> IO WindowResult
 hasqlGatedSteadyTrial runM producerRunM statsConn mode pools table mkJob durationUs = do
   processedCounter <- newIORef (0 :: Int)
   cfgs <- replicateM pools $ runM $ case mode of
@@ -963,7 +917,7 @@ gatingBenches
   :: IO ()
   -> ( forall payload
         . (GatedPayload payload)
-       => BenchMode -> Int -> Text -> (Int -> JobWrite payload) -> Int -> IO GatedResult
+       => BenchMode -> Int -> Text -> (Int -> JobWrite payload) -> Int -> IO WindowResult
      )
   -> [Benchmark]
 gatingBenches settle trial =
@@ -1079,12 +1033,10 @@ main = do
         let run' :: RunM HasqlM
             run' = runHasqlDb env'
          in [ bgroup ("Worker Throughput (" <> label <> ")") $
-                mkWorkerBenches simpleEnv (hasqlWorkerTrial run' statsConn)
-            , bgroup ("Steady-State Throughput (" <> label <> ")") $
-                steadyStateBenches $
-                  steadyStateTrial telemetry run' producerRun statsConn $ \workers counter ->
-                    transactionalWorkerConfig workers $ \job ->
-                      flakyGate (countProcessed counter) job
+                mkWorkerBenches simpleEnv (workerTrial run' statsConn)
+            , bgroup ("Steady-State Throughput (" <> label <> ")")
+                $ steadyStateBenches
+                $ steadyStateTrial telemetry run' producerRun statsConn
             , bgroup ("Gating Overhead (" <> label <> ")") $
                 gatingBenches settleGated (hasqlGatedSteadyTrial run' producerRun statsConn)
             ]
@@ -1096,20 +1048,17 @@ main = do
     $ map
       (localOption (mkTimeout benchTimeout))
     $ [ bgroup "Worker Throughput (simple)" $
-          mkWorkerBenches simpleEnv (simpleWorkerTrial simpleRun statsConn)
+          mkWorkerBenches simpleEnv (workerTrial simpleRun statsConn)
       , bgroup "Group Cardinality and Skew (hasql)" $
           groupShapeBenches statsConn simpleEnv hasqlRun
       , bgroup "Worker Throughput (orville)" $
-          mkWorkerBenches simpleEnv (orvilleWorkerTrial orvilleRun statsConn)
-      , bgroup "Steady-State Throughput (simple)" $
-          steadyStateBenches $
-            steadyStateTrial telemetry simpleRun producerRun statsConn $ \workers counter ->
-              transactionalWorkerConfig workers $ \job ->
-                flakyGate (countProcessed counter) job
-      , bgroup "Steady-State Throughput (orville)" $
-          steadyStateBenches $
-            steadyStateTrial telemetry orvilleRun producerRun statsConn $ \workers counter ->
-              transactionalWorkerConfig workers $ \job -> flakyGate (countProcessed counter) job
+          mkWorkerBenches simpleEnv (workerTrial orvilleRun statsConn)
+      , bgroup "Steady-State Throughput (simple)"
+          $ steadyStateBenches
+          $ steadyStateTrial telemetry simpleRun producerRun statsConn
+      , bgroup "Steady-State Throughput (orville)"
+          $ steadyStateBenches
+          $ steadyStateTrial telemetry orvilleRun producerRun statsConn
       ]
       <> concatMap hasqlGroups (NE.toList hasqlEnvs)
 
@@ -1121,7 +1070,7 @@ groupShapeBenches statsConn simpleEnv runM = map profile shapes
     totalJobs = 1000000
     shapeTrials = 3
     shapeDurationUs = 5_000_000
-    trial = hasqlWorkerTrial runM statsConn
+    trial = workerTrial runM statsConn
     cardinality jobsPerGroup =
       ( show jobsPerGroup <> " jobs/group"
       , Grouped (max 1 (totalJobs `div` jobsPerGroup))
@@ -1147,18 +1096,11 @@ groupShapeBenches statsConn simpleEnv runM = map profile shapes
 
 mkWorkerBenches
   :: SimpleEnv BenchRegistry
-  -> (Int -> Int -> Int -> Int -> BenchMode -> IO SteadyResult)
+  -> (Int -> Int -> Int -> Int -> BenchMode -> IO WindowResult)
   -> [Benchmark]
 mkWorkerBenches simpleEnv trial =
-  [ bgroup (poolLabel pools <> " x " <> show workers <> " workers") $
-      mkWorkerFlavorBenches simpleEnv trial pools workers defaultFlavors
-  | (pools, workers) <-
-      [(4, 10)]
-  ]
+  [bgroup "4 pools x 10 workers" (mkWorkerFlavorBenches simpleEnv trial 4 10 defaultFlavors)]
   where
-    poolLabel :: Int -> String
-    poolLabel 1 = "1 pool"
-    poolLabel count = show count <> " pools"
     defaultFlavors :: [(String, QueueFlavor)]
     defaultFlavors =
       [ ("ungrouped", Ungrouped)
@@ -1170,7 +1112,7 @@ mkWorkerBenches simpleEnv trial =
 
 mkWorkerFlavorBenches
   :: SimpleEnv BenchRegistry
-  -> (Int -> Int -> Int -> Int -> BenchMode -> IO SteadyResult)
+  -> (Int -> Int -> Int -> Int -> BenchMode -> IO WindowResult)
   -> Int
   -> Int
   -> [(String, QueueFlavor)]
@@ -1200,7 +1142,7 @@ preloadedJobs flavor = case flavor of
   _ -> 1_000_000
 
 steadyStateBenches
-  :: (Int -> Int -> Int -> BenchMode -> QueueFlavor -> Instrumentation -> IO SteadyResult)
+  :: (Int -> Int -> Int -> BenchMode -> QueueFlavor -> Instrumentation -> IO WindowResult)
   -> [Benchmark]
 steadyStateBenches trial =
   [ bgroup "4 pools x 10 workers" $

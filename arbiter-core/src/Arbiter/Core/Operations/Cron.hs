@@ -2,8 +2,7 @@
 
 -- | Cron schedules, their gates and run requests.
 module Arbiter.Core.Operations.Cron
-  ( upsertCronDefault
-  , listCronSchedules
+  ( listCronSchedules
   , getCronScheduleByName
   , updateCronSchedule
   , touchCronChecked
@@ -21,7 +20,7 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import Data.Time (UTCTime)
 
-import Arbiter.Core.CronSchedule (CronScheduleRow, CronScheduleUpdate (..), OverlapPolicy)
+import Arbiter.Core.CronSchedule (CronScheduleRow, CronScheduleUpdate (..))
 import Arbiter.Core.Enum (enumFromText)
 import Arbiter.Core.Exceptions (orThrowParsing)
 import Arbiter.Core.Job.Schema (SchemaName)
@@ -29,28 +28,6 @@ import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Rows (queryOne)
 import Arbiter.Core.Sql.Cron qualified as Tmpl
-
--- | Upsert a cron schedule's default expression, overlap policy and timezone. User
--- overrides and the enabled flag stay. @queue_name@ is overwritten on conflict.
-upsertCronDefault
-  :: (MonadArbiter m)
-  => SchemaName
-  -> Text
-  -- ^ Schedule name
-  -> Text
-  -- ^ Queue name
-  -> Text
-  -- ^ Default cron expression
-  -> OverlapPolicy
-  -- ^ Default overlap policy
-  -> Maybe Text
-  -- ^ Default IANA tz name (@Nothing@ = UTC).
-  -> Bool
-  -- ^ Enabled state for a row this call creates. An existing row keeps its own.
-  -> m Int64
-upsertCronDefault schemaName scheduleName queueName defaultExpr defaultOv defaultTz initialEnabled =
-  MA.executeStatement
-    (Tmpl.upsertCronDefaultSQL schemaName scheduleName queueName defaultExpr defaultOv defaultTz initialEnabled)
 
 -- | List cron schedules ordered by name, optionally filtered by queue.
 listCronSchedules

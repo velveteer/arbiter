@@ -96,15 +96,9 @@ const timeFmt = new Intl.DateTimeFormat(undefined, {
   second: '2-digit',
   timeZoneName: 'short',
 });
-const clockFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
 export function formatTime(iso, fallback = '') {
   return dateString(iso, fallback, (d) => timeFmt.format(d));
-}
-
-// Wall-clock time, for a live log where every row arrived seconds ago.
-export function formatClock(iso, fallback = '') {
-  return dateString(iso, fallback, (d) => clockFmt.format(d));
 }
 
 // Units largest first, with how many parts a duration shows when each one leads.

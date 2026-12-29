@@ -24,7 +24,6 @@ module Arbiter.Servant.OpenApi
 
 import Arbiter.Core.Backoff (Jitter, RetryBackoff (..), defaultBackoff, jitterToText, strategyNames)
 import Arbiter.Core.Concurrency.Spec (ConcurrencyKey (ConcurrencyKey))
-import Arbiter.Core.Concurrency.Stats (ConcurrencyPolicyUpdate (..))
 import Arbiter.Core.CronSchedule (cronScheduleUpdateOptions, overlapPolicyName)
 import Arbiter.Core.Job.Archive qualified as Archive
 import Arbiter.Core.Job.DLQ qualified as DLQ
@@ -41,8 +40,8 @@ import Arbiter.Core.Job.Types
   , jobStatusToText
   )
 import Arbiter.Core.Job.Types.Internal (JobRecord (Job))
+import Arbiter.Core.Json (patchOptions)
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (RateLimitKey))
-import Arbiter.Core.RateLimit.Stats (RateLimitPolicyUpdate (..))
 import Arbiter.Core.Sql.Jobs
   ( ArchiveSortColumn
   , DLQSortColumn
@@ -417,10 +416,6 @@ nullOnly :: Schema
 nullOnly =
   mempty {_schemaType = Just OpenApiObject, _schemaNullable = Just True, _schemaEnum = Just [Null]}
 
--- | One patch field, whose value distinguishes an absent field from an explicit null.
-patch :: forall a. (ToSchema a) => Text -> Fields (Maybe (Maybe a))
-patch name = Just <$> opt @a name
-
 -- | One field with an inline schema for a shape used in one location.
 inlineProp :: forall a. Text -> Schema -> Fields a
 inlineProp name schema = Fields (pure [(name, Inline schema)])
@@ -774,26 +769,6 @@ instance ToSchema CronScheduleView where
             Just "A schedule row plus the next tick it fires at. It is null when the schedule is disabled or has no next tick."
         }
 
-instance ToSchema QueueStats where
-  declareNamedSchema _ =
-    closedSchema "QueueStats" $
-      QueueStats
-        <$> prop @Int64 "totalJobs"
-        <*> prop @Int64 "readyJobs"
-        <*> prop @Int64 "inFlightJobs"
-        <*> prop @Int64 "scheduledJobs"
-        <*> prop @Int64 "backoffJobs"
-        <*> prop @Int64 "throttledJobs"
-        <*> prop @Int64 "suspendedJobs"
-        <*> prop @Int64 "cancelledJobs"
-        <*> prop @Int64 "exhaustedJobs"
-        <*> prop @Int64 "blockedJobs"
-        <*> opt @Double "oldestReadyAgeSeconds"
-        <*> opt @Double "oldestInFlightAgeSeconds"
-        <*> prop @Int64 "dlqJobs"
-        <*> prop @(Map Text Int64) "kindCounts"
-        <*> prop @(Map Text Int64) "dlqKindCounts"
-
 instance ToSchema QueueOverview where
   declareNamedSchema _ =
     closedSchema "QueueOverview" $
@@ -815,16 +790,6 @@ instance ToSchema RateLimitBucketView where
         <*> opt @Double "fillFraction"
         <*> prop @UTCTime "lastRefill"
 
-instance ToSchema RateLimitPolicyUpdate where
-  declareNamedSchema _ =
-    -- A patch field is Maybe (Maybe a). An absent field leaves the override alone.
-    -- A null clears it. The schema describes the inner value.
-    objectSchema "RateLimitPolicyUpdate" [] $
-      RateLimitPolicyUpdate
-        <$> patch @Double "overrideMaxTokens"
-        <*> patch @Double "overrideRefillAmount"
-        <*> patch @Double "overrideIntervalSeconds"
-
 instance ToSchema ConcurrencyKeyView where
   declareNamedSchema _ =
     closedSchema "ConcurrencyKeyView" $
@@ -834,11 +799,6 @@ instance ToSchema ConcurrencyKeyView where
         <*> prop @Int32 "inFlight"
         <*> prop @Int32 "effectiveLimit"
         <*> opt @Double "fillFraction"
-
-instance ToSchema ConcurrencyPolicyUpdate where
-  declareNamedSchema _ =
-    objectSchema "ConcurrencyPolicyUpdate" [] $
-      ConcurrencyPolicyUpdate <$> patch @Int32 "overrideLimit"
 
 -- ---------------------------------------------------------------------------
 -- Generic schemas, matching the generic JSON these types derive
@@ -879,10 +839,26 @@ genericWith options proxy = orNull <$> genericDeclareNamedSchema options proxy
       | field `elem` _schemaRequired schema = ref
       | otherwise = nullable ref
 
+-- | 'generic' with every property required, the nullable ones included.
+genericClosed
+  :: forall a
+   . (GToSchema (Rep a), Generic a, Typeable a)
+  => Proxy a
+  -> Declare (Definitions Schema) NamedSchema
+genericClosed proxy = requireAll <$> generic proxy
+  where
+    requireAll (NamedSchema name schema) =
+      NamedSchema name schema {_schemaRequired = InsOrd.keys (_schemaProperties schema)}
+
+instance ToSchema QueueStats where declareNamedSchema = genericClosed
 instance ToSchema WorkerRow where declareNamedSchema = generic
 instance ToSchema CronScheduleRow where declareNamedSchema = generic
 instance ToSchema CronScheduleUpdate where
   declareNamedSchema = genericWith (fromAesonOptions cronScheduleUpdateOptions)
+instance ToSchema RateLimitPolicyUpdate where
+  declareNamedSchema = genericWith (fromAesonOptions patchOptions)
+instance ToSchema ConcurrencyPolicyUpdate where
+  declareNamedSchema = genericWith (fromAesonOptions patchOptions)
 
 instance ToSchema PgDbHealth where declareNamedSchema = generic
 instance ToSchema RateLimitPolicyView where declareNamedSchema = generic
@@ -946,7 +922,7 @@ instance (ToSchema payload) => ToSchema (InsertResponse payload) where
   declareNamedSchema _ =
     carrying @payload
       $ closedSchema "InsertResponse"
-      $ InsertResponse @payload <$> prop @InsertOutcome "outcome" <*> prop @(JobRead payload) "job"
+      $ InsertResponse @payload <$> prop @InsertOutcome "outcome" <*> prop @(StoredJob payload) "job"
 
 instance (ToSchema payload) => ToSchema (BatchInsertResult payload) where
   declareNamedSchema _ =

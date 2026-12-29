@@ -23,7 +23,7 @@ _ <- ArbH.inTransaction AppRegistry conn $
 _ <- Hasql.use conn (Session.script "COMMIT")
 
 -- Your own sessions inside Worker.Commit or a transactional handler. orThrowHasql rolls
--- back on a Left, with no parameter values in the error text.
+-- back on a Left. The error text has no parameter list, but the server can quote a bad value.
 ArbH.withConn $ \conn ->
   liftIO $ Hasql.use conn (insertOrder orderId) >>= ArbH.orThrowHasql
 

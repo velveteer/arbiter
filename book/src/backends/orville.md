@@ -29,8 +29,6 @@ runAppM st (AppM action) = runReaderT action st
 
 ## Enqueue
 
-`runArbiter` runs arbiter operations in `AppM`, on its current connection.
-
 ```haskell
 arbiterEnv :: ArbO.OrvilleEnv AppRegistry
 arbiterEnv = ArbO.toOrvilleEnv AppRegistry
@@ -38,6 +36,7 @@ arbiterEnv = ArbO.toOrvilleEnv AppRegistry
 -- AppM with arbiter operations
 type App = ArbO.OrvilleDb AppRegistry AppM
 
+-- On AppM's current connection
 runArbiter :: App a -> AppM a
 runArbiter = ArbO.runOrvilleDb arbiterEnv
 
@@ -50,10 +49,9 @@ placeOrder order = O.withTransaction $ do
 
 ## Handlers
 
-Handlers run in `App`. Orville and arbiter operations work in it. `lift` runs an `AppM`
-action in `App`.
-
 ```haskell
+-- App runs Orville and arbiter operations. lift runs an AppM action in it.
+
 -- Database work: runs in the worker's transaction and commits with the ack
 processOrder :: Arb.JobRead OrderPayload -> App ()
 processOrder job = case Arb.payload job of
@@ -97,8 +95,7 @@ Adapters for handlers and hooks already written in `AppM`:
 
 ## Without `OrvilleDb`
 
-To call arbiter in `AppM` directly, give `AppM` a `MonadArbiter` instance, as
-[Writing a Backend](custom.md) shows. Then write every handler in `AppM`, with no `runArbiter`, `lift` or adapters:
+With a [`MonadArbiter` instance](custom.md) for `AppM`, handlers need no `runArbiter`, `lift` or adapters:
 
 ```haskell
 orders <- Worker.transactionalWorkerConfig 5 processOrder
