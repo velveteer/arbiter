@@ -5,7 +5,7 @@
 module Arbiter.Core.Operations.RateLimit
   ( addRateLimitTokens
   , seedRateLimitBucket
-  , trySeedRateLimitBucket
+  , withoutLockWait
   , pruneRateLimitBuckets
   , resetRateLimitBuckets
   , wakeThrottledJobs
@@ -47,14 +47,14 @@ seedRateLimitBucket schemaName key =
     MA.executeStatement
       (Tmpl.seedRateLimitBucketsSQL schemaName [(rateLimitKeyText key, rlkPrefix key)])
 
--- | 'seedRateLimitBucket' that fails instead of waiting for another transaction. Run it in a
--- transaction or savepoint of its own. The caller's @lock_timeout@ is put back after the seed.
-trySeedRateLimitBucket :: (MonadArbiter m) => SchemaName -> RateLimitKey -> m ()
-trySeedRateLimitBucket schemaName key = do
-  previous <- queryOne "trySeedRateLimitBucket" [sql|SELECT current_setting('lock_timeout') AS @{setting :: CText}|]
+-- | Run work that fails instead of waiting for another transaction. Run it in a transaction or
+-- savepoint of its own. The caller's @lock_timeout@ is put back after the work.
+withoutLockWait :: (MonadArbiter m) => m a -> m a
+withoutLockWait work = do
+  previous <- queryOne "withoutLockWait" [sql|SELECT current_setting('lock_timeout') AS @{setting :: CText}|]
   setLocalLockTimeout shortestLockTimeout
-  seedRateLimitBucket schemaName key
-  setLocalLockTimeout previous
+  result <- work
+  result <$ setLocalLockTimeout previous
 
 -- | Set the @lock_timeout@ of the current transaction.
 setLocalLockTimeout :: (MonadArbiter m) => Text -> m ()

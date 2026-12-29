@@ -13,7 +13,7 @@ Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) $
   Worker.withMaintenance maintenance workers
 
 -- Per pool
-config {Worker.workerStaleThreshold = 300} -- heartbeat age before its worker row is swept
+config {Worker.workerStaleThreshold = 300} -- heartbeat age before its row is swept, unless paused
 ```
 
 Each operation runs once per window across every run and replica on the schema.

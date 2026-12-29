@@ -18,25 +18,26 @@ module Arbiter.Orville.Worker
 import Arbiter.Core.Job.Types (ObservabilityHooks, hoistObservabilityHooks)
 import Arbiter.Worker (DbBracket)
 import Arbiter.Worker.Config (BatchCallbacks, Outcome, hoistBatchCallbacks, hoistOutcome)
+import Control.Exception (bracket)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Reader (ReaderT (..))
 import Data.ByteString (ByteString)
 import Orville.PostgreSQL qualified as O
+import Orville.PostgreSQL.Raw.Connection (destroyIdleConnections)
 
 import Arbiter.Orville.OrvilleDb (OrvilleDb (..), runOrvilleDb, toOrvilleConnectionOptions)
 
 -- | A 'DbBracket' that opens an Orville pool at the size the workers need and runs
--- their monad over it. Orville cannot close a pool. Its idle connections close after
--- the pool's idle timeout.
+-- their monad over it. The pool's idle connections close when the body ends.
 withOrvilleDb
   :: ByteString
   -- ^ PostgreSQL connection string
   -> (forall a. O.OrvilleState -> n a -> IO a)
   -- ^ Run the workers' monad over the pool's Orville state
   -> DbBracket n
-withOrvilleDb connStr runWith poolCfg body = do
-  pool <- O.createConnectionPool (toOrvilleConnectionOptions connStr poolCfg)
-  body (runWith (O.newOrvilleState O.defaultErrorDetailLevel pool))
+withOrvilleDb connStr runWith poolCfg body =
+  bracket (O.createConnectionPool (toOrvilleConnectionOptions connStr poolCfg)) destroyIdleConnections $ \pool ->
+    body (runWith (O.newOrvilleState O.defaultErrorDetailLevel pool))
 
 -- | A 'Arbiter.Worker.Config.workerConfig' handler written in the base monad. A
 -- 'Arbiter.Worker.Config.Commit' action runs on the connection that acks the job.

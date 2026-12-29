@@ -35,6 +35,7 @@ import Arbiter.Core.Job.Types
   , setPriority
   )
 import Arbiter.Core.MonadArbiter (HasRegistry, getSchema, withDbTransaction)
+import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)
 import Arbiter.Core.QueueRegistry.Seeds (registryRateLimitPolicies)
@@ -52,6 +53,7 @@ import Arbiter.Core.RateLimit.Spec
   , limitBy
   , limitByCase
   , noLimit
+  , rateLimitKeyText
   , tokenBucket
   )
 import Arbiter.Core.RateLimit.Stats
@@ -337,6 +339,15 @@ rateLimitSpec runM = do
       ranAtLeast 1
       enqueue env [job "free"]
       ranAtLeast 2
+
+  it "seeds the other keys and reports the key it cannot seed" $ \env -> do
+    enqueue env [job "held", job "open"]
+    deleteBuckets env
+    whileSeeding env "held" $ do
+      runM env (Ops.trySeedUnseededKeys (Set.fromList (map (Ops.UnseededBucket . rlKey) ["held", "open"])))
+        `shouldThrow` anyException
+      buckets <- runM env (Admin.listRateLimitBuckets "rl" 10 0)
+      map rateLimitKey buckets `shouldBe` [rateLimitKeyText (rlKey "open")]
 
   it "keeps the caller's transaction usable when a seed fails" $ \env -> do
     enqueue env [job "held"]

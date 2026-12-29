@@ -124,7 +124,7 @@ import Arbiter.Worker.WorkerState (WorkerState (..))
 data MaintenanceOp
   = -- | Refresh the group summary rows.
     RefreshGroups
-  | -- | Delete worker rows whose heartbeat is stale.
+  | -- | Delete the rows of unpaused workers whose heartbeat is stale.
     SweepStaleWorkers
   | -- | Move exhausted jobs to the DLQ. The count includes the descendants a rollup
     -- takes with it.
@@ -231,8 +231,9 @@ data WorkerConfig m payload = WorkerConfig
   -- git SHA, deploy id, etc.). Default: @Nothing@.
   , workerStaleThreshold :: NominalDiffTime
   -- ^ The reaper's stale-worker sweep removes this worker's row when its heartbeat
-  -- is older than this many seconds. Keep it well above 'workerHeartbeatInterval',
-  -- 'pollInterval' and 'jobHeartbeatInterval'. Default: @300@ (5 minutes).
+  -- is older than this many seconds. A paused worker keeps its row. Keep it well above
+  -- 'workerHeartbeatInterval', 'pollInterval' and 'jobHeartbeatInterval'. Default: @300@
+  -- (5 minutes).
   , cronEnabled :: Bool
   -- ^ Whether this pool fires its queue's cron schedules and "run now" requests. The pool
   -- runs the jobs of a schedule either way. A queue whose pools all turn it off fires no
@@ -372,7 +373,7 @@ data Outcome m payload result
     Spawn (NonEmpty (JobWrite payload))
   | -- | Retry with the job's backoff, or move to the DLQ when no attempts are left.
     Retry Text
-  | -- | 'Retry' after this delay in seconds in place of the backoff.
+  | -- | 'Retry' after this delay in seconds, at most one year, in place of the backoff.
     RetryAfter NominalDiffTime Text
   | -- | Move to the DLQ now.
     DeadLetter Text
@@ -382,7 +383,7 @@ data Outcome m payload result
     -- delete the job with its descendants.
     CancelBranch Text
   | -- | Give the job back without using its attempt. It runs again after this delay in
-    -- seconds. With no failed attempt, the job does not hold its group while it waits.
+    -- seconds, at most one year. With no failed attempt, the job does not hold its group while it waits.
     -- 'RetryAfter' holds the group.
     ReleaseAfter NominalDiffTime
   deriving stock (Functor)

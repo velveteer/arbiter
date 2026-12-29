@@ -343,7 +343,7 @@ main = hspec $ do
     it "probes the count table per candidate, never hashing it per claim" $ do
       let rendered = squished (claimSQL concurrencyOnly)
       rendered
-        `shouldSatisfy` T.isInfixOf "OR counts.in_flight < COALESCE(policy.override_limit, policy.default_limit)) OFFSET 0 ))"
+        `shouldSatisfy` T.isInfixOf "AND counts.in_flight >= COALESCE(policy.override_limit, policy.default_limit) OFFSET 0 ))"
 
     it "binds the claimant, so one statement serves every claimer" $ do
       let rendered = squished (claimSQL noGates)

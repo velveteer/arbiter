@@ -10,8 +10,9 @@ module Arbiter.Core.Sql.Concurrency
   , seedConcurrencyCountsSQL
   , lockDeadConcurrencyKeysSQL
   , pruneLockedConcurrencyKeysSQL
-  , tryLockDeadConcurrencyAdvisorySQL
   , lockConcurrencyCountsSQL
+  , lockClaimedOfKeySQL
+  , recreateConcurrencyCountsSQL
   , reconcileConcurrencyCountsSQL
   , concurrencyPoliciesSQL
   , concurrencyPolicyExistsSQL
@@ -32,11 +33,10 @@ import Arbiter.Core.Codec (concurrencyKeyViewCodec, concurrencyPolicyViewCodec)
 import Arbiter.Core.Concurrency.Schema
   ( arbiterConcurrencyPoliciesTable
   , arbiterConcurrencyTable
-  , concurrencyAdvisoryLockExpr
   , countSeedInsert
   )
 import Arbiter.Core.Concurrency.Stats (ConcurrencyKeyView, ConcurrencyPolicyView)
-import Arbiter.Core.Job.Schema (SchemaName, TableName)
+import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueTable)
 import Arbiter.Core.Sql.Jobs (unionAllOverQueueTables)
 import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query, rows)
@@ -106,17 +106,6 @@ pruneLockedConcurrencyKeysSQL schemaName tableNames lockedKeys =
           )
       |]
 
--- | Try an exclusive per-key advisory lock over the dead keys, pairing the insert trigger's shared lock.
--- Never waits. Returns the keys acquired.
-tryLockDeadConcurrencyAdvisorySQL :: [Text] -> Query Text
-tryLockDeadConcurrencyAdvisorySQL deadKeys =
-  let lockExpr = concurrencyAdvisoryLockExpr "dead_key"
-   in [sql|
-        SELECT dead_key AS @{concurrency_key :: CText}
-        FROM unnest(#{deadKeys :: [CText]}::text[]) AS dead(dead_key)
-        WHERE pg_try_advisory_xact_lock(${lockExpr})
-      |]
-
 -- | Lock every count row in key order.
 lockConcurrencyCountsSQL :: SchemaName -> Query Text
 lockConcurrencyCountsSQL schemaName =
@@ -125,19 +114,50 @@ lockConcurrencyCountsSQL schemaName =
         SELECT @{concurrency_key :: CText} FROM ${concTbl} ORDER BY concurrency_key FOR UPDATE
       |]
 
--- | Recount @in_flight@ for the passed locked keys and seed a row for a live key that
--- has none. Writes the rows the caller locked and fresh inserts. Run after
--- 'lockConcurrencyCountsSQL' in one transaction. Returns the number repaired.
+-- | Lock a queue's claimed jobs of one concurrency key, descending by id.
+lockClaimedOfKeySQL :: SchemaName -> TableName -> Text -> Query Int64
+lockClaimedOfKeySQL schemaName tableName key =
+  let tbl = jobQueueTable schemaName tableName
+   in [sql|
+        SELECT @{id :: CInt8} FROM ${tbl}
+        WHERE concurrency_key = #{key :: CText} AND claimed_by IS NOT NULL
+        ORDER BY id DESC
+        FOR UPDATE
+      |]
+
+-- | Create the missing count row of each live key, or of the one key given, at its count of
+-- claimed jobs, in key order. No job of a key is claimed while the key has no row.
+recreateConcurrencyCountsSQL :: SchemaName -> [TableName] -> Maybe Text -> Query ()
+recreateConcurrencyCountsSQL schemaName tableNames mKey =
+  let concTbl = arbiterConcurrencyTable schemaName
+      union = keyedJobsUnion schemaName tableNames
+      only = foldMap (\key -> [sql|AND job.concurrency_key = #{key :: CText}|]) mKey
+   in [sql|
+        INSERT INTO ${concTbl} (concurrency_key, concurrency_prefix, in_flight)
+        SELECT job.concurrency_key, MAX(job.concurrency_prefix), COUNT(job.claimed_by)
+        FROM ( ${union} ) job
+        WHERE NOT EXISTS (SELECT 1 FROM ${concTbl} counts WHERE counts.concurrency_key = job.concurrency_key)
+          ${only}
+        GROUP BY job.concurrency_key
+        ORDER BY job.concurrency_key
+        ON CONFLICT (concurrency_key) DO NOTHING
+      |]
+
+-- | The key, claimant and prefix of every keyed job, unioned across the queue tables.
+keyedJobsUnion :: SchemaName -> [TableName] -> Text
+keyedJobsUnion schemaName tableNames =
+  unionAllOverQueueTables schemaName tableNames $ \_ table ->
+    [text|SELECT concurrency_key, claimed_by, concurrency_prefix FROM ${table} WHERE concurrency_key IS NOT NULL|]
+
+-- | Recount @in_flight@ for the passed locked keys. Run after 'lockConcurrencyCountsSQL' in one
+-- transaction. Returns the number repaired.
 reconcileConcurrencyCountsSQL :: SchemaName -> [TableName] -> [Text] -> Query Int64
 reconcileConcurrencyCountsSQL schemaName tableNames heldKeys =
   let concTbl = arbiterConcurrencyTable schemaName
-      union = unionAllOverQueueTables schemaName tableNames $ \_ table ->
-        [text|SELECT concurrency_key, claimed_by, concurrency_prefix FROM ${table} WHERE concurrency_key IS NOT NULL|]
+      union = keyedJobsUnion schemaName tableNames
    in [sql|
         WITH live AS (
-          SELECT concurrency_key,
-                 COUNT(*) FILTER (WHERE claimed_by IS NOT NULL) AS inflight,
-                 MAX(concurrency_prefix) AS prefix
+          SELECT concurrency_key, COUNT(claimed_by) AS inflight
           FROM ( ${union} ) job
           GROUP BY concurrency_key
         ),
@@ -152,18 +172,8 @@ reconcileConcurrencyCountsSQL schemaName tableNames heldKeys =
           WHERE counts.concurrency_key = held_row.concurrency_key
             AND counts.in_flight IS DISTINCT FROM COALESCE(live_row.inflight, 0)
           RETURNING counts.concurrency_key
-        ),
-        seeded AS (
-          INSERT INTO ${concTbl} (concurrency_key, concurrency_prefix, in_flight)
-          SELECT live_row.concurrency_key, live_row.prefix, live_row.inflight
-          FROM live live_row
-          WHERE NOT EXISTS (SELECT 1 FROM held WHERE held.concurrency_key = live_row.concurrency_key)
-            AND NOT EXISTS (SELECT 1 FROM ${concTbl} counts WHERE counts.concurrency_key = live_row.concurrency_key)
-          ORDER BY live_row.concurrency_key
-          ON CONFLICT (concurrency_key) DO NOTHING
-          RETURNING concurrency_key
         )
-        SELECT ((SELECT COUNT(*) FROM fixed) + (SELECT COUNT(*) FROM seeded))::int8 AS @{reconciled :: CInt8}
+        SELECT (SELECT COUNT(*) FROM fixed)::int8 AS @{reconciled :: CInt8}
       |]
 
 -- | Whether a concurrency policy exists for a prefix.

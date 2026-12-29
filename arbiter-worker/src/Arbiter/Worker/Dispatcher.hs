@@ -11,7 +11,7 @@ import Arbiter.Core.Job.Types (JobRead)
 import Arbiter.Core.MonadArbiter (MonadArbiter, withHeldConnection)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.Threads (micros)
-import Control.Monad (unless, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.Class.MonadTime.SI (Time, getMonotonicTime)
 import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (for_, traverse_)
@@ -53,6 +53,7 @@ runDispatcher config workerCapacity statements workQueue notified = do
   claimGate <- newFailureGate
   deadLetterGate <- newFailureGate
   probeGate <- newFailureGate
+  seedGate <- newFailureGate
   retryDelay <- STM.newTVarIO Nothing
   let
     getFreeWorkers :: STM.STM (Maybe Int)
@@ -72,7 +73,13 @@ runDispatcher config workerCapacity statements workQueue notified = do
         Right (claimedAt, Ops.Claimed {claimedJobs = jobs, rejectedRows = rejected, unseededKeys}) -> do
           pushWork workQueue (map (claimedAt,) jobs)
           traverse_ deadLetter rejected
-          Ops.trySeedUnseededKeys unseededKeys
+          unless (null unseededKeys) . void $
+            tryReported
+              (logConfig config)
+              Warning
+              seedGate
+              "Dispatcher seed of an admission key"
+              (Ops.trySeedUnseededKeys unseededKeys)
           if null jobs && null rejected
             then retrySoonIfClaimable
             else STM.atomically (STM.writeTVar retryDelay Nothing)

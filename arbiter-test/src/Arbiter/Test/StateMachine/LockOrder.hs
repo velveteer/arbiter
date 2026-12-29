@@ -4,6 +4,8 @@
 -- | Deterministic lock-order and deadlock regressions for the job engine.
 module Arbiter.Test.StateMachine.LockOrder
   ( lockOrderSpec
+  , whileHeldThen
+  , awaitBlockedBy
   ) where
 
 import Arbiter.Core.Admin qualified as Admin
@@ -1038,7 +1040,9 @@ claimLockOrder size lockCase Harness {run, schema, table, withConn, reset} = do
     waitingClaim =
       let gates = ClaimAdmission {admitRateLimited = True, admitConcurrent = True}
           claim = claimJobsBatchedSQL schema table gates size 2 60 UUID.nil
-          decode = jobRowCodec table <* col "unseeded" CBool :: MA.RowCodec (Job.StoredJob SMPayload)
+          decode =
+            jobRowCodec table <* ncol "unseeded_count" CBool <* ncol "unseeded_bucket" CBool
+              :: MA.RowCodec (Job.StoredJob SMPayload)
        in map primaryKey <$> MA.executeQuery (rows decode (waitingOnLocks claim))
 
 -- | The jobs that each claim of 'claimsSideBySide' and 'claimAfterWrite' asks for.

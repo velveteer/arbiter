@@ -118,6 +118,7 @@ import UnliftIO.Async qualified as Async
 import Arbiter.Test.Ids (jobKey, storedPayload)
 import Arbiter.Test.Poll (bumpRef, waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup (addQueueTable, cronDefaults, execStatement, execute_, toQuery, withConn, writeCronRows)
+import Arbiter.Test.StateMachine.LockOrder (awaitBlockedBy, whileHeldThen)
 import Arbiter.Test.Worker.Backend (TestBackend (..), pushRef)
 import Arbiter.Test.Worker.Rows (reclaimJob, updateJob)
 
@@ -234,7 +235,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
           remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> buckets)) ()
           remaining `shouldBe` [Only (0 :: Int64)]
 
-      it "prunes more dead concurrency keys than one transaction can lock" $ \env -> do
+      it "prunes dead concurrency keys over several transactions" $ \env -> do
         let counts = arbiterConcurrencyTable schema
             deadKeys = 20_000 :: Int64
         runM env . runCommand $
@@ -252,6 +253,59 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
         readIORef prunedRef `shouldReturn` deadKeys
         remaining <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> counts)) ()
         remaining `shouldBe` [Only (0 :: Int64)]
+
+      -- Hold a lock that the pass waits for, then take one that an earlier step of the pass took.
+      let passBeside :: env -> (PG.Connection -> IO ()) -> (PG.Connection -> IO ()) -> IO [MaintenanceOp]
+          passBeside env opening closing =
+            whileHeldThen (withConn connStr) opening closing $ \holderPid release ->
+              withAsync (runM env (runMaintenancePass silentLogConfig everyPass)) $ \pass -> do
+                awaitBlockedBy (withConn connStr) holderPid 1
+                putMVar release ()
+                Async.wait pass
+          lockRows target conn = void (query conn (toQuery ("SELECT 1 FROM " <> target <> " FOR UPDATE")) () :: IO [Only Int])
+
+      for_
+        [ ("exhausted", "attempts = COALESCE(max_attempts, 1000)")
+        , ("cancelled", "cancel_requested_at = NOW()")
+        ]
+        $ \(name, change) ->
+          it ("sweeps " <> name <> " jobs beside a transaction that locks jobs of two queues") $ \env -> do
+            let other = table <> "_ext"
+                own = Schema.jobQueueTable schema table
+                beside = Schema.jobQueueTable schema other
+            addQueueTable connStr schema other False
+            void $ runM env (Ops.ensureQueue schema other)
+            runM env $ for_ [beside, Schema.jobQueueDLQTable schema other] $ \target -> runCommand ("DELETE FROM " <> target)
+            void $ runM env (HL.insertJob (defaultJob (mkSimple "swept")))
+            [_] <- runM env (HL.claimNextVisibleJobs (type payload) 1 60)
+            runM env $ do
+              runCommand ("UPDATE " <> own <> " SET not_visible_until = NOW() - interval '1 second', " <> change)
+              runCommand ("INSERT INTO " <> beside <> " SELECT * FROM " <> own)
+            passBeside env (lockRows beside) (lockRows own) `shouldReturn` []
+            for_ [own, beside] $ \target -> do
+              left <- withConn connStr $ \conn -> query conn (toQuery ("SELECT count(*) FROM " <> target)) ()
+              left `shouldBe` [Only (0 :: Int64)]
+            runM env . runCommand $ "DELETE FROM " <> Schema.jobQueueDLQTable schema other
+
+      it "recreates a count row beside a transaction that inserts the same row" $ \env -> do
+        let own = Schema.jobQueueTable schema table
+            counts = arbiterConcurrencyTable schema
+            countRow suffix = " VALUES ('undeclared:" <> suffix <> "', 'undeclared', 0)"
+            insertCount suffix =
+              "INSERT INTO " <> counts <> " (concurrency_key, concurrency_prefix, in_flight)" <> countRow suffix
+        void $ runM env (HL.insertJob (defaultJob (mkSimple "keyed")))
+        runM env $ do
+          runCommand ("UPDATE " <> own <> " SET concurrency_key = 'undeclared:missing', concurrency_prefix = 'undeclared'")
+          runCommand ("DELETE FROM " <> counts)
+          runCommand (insertCount "held")
+        passBeside
+          env
+          (\conn -> execute_ conn (insertCount "missing"))
+          (lockRows (counts <> " WHERE concurrency_key = 'undeclared:held'"))
+          `shouldReturn` []
+
+      it "accepts a statement timeout past the longest that PostgreSQL takes" $ \env ->
+        runM env (runMaintenancePass silentLogConfig everyPass {maintenanceTimeout = 1e10}) `shouldReturn` []
 
     describe "Reaper op bounding" $ do
       it "completes an op longer than the timeout when each statement is within it" $ \env -> do
@@ -1348,7 +1402,6 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
     describe "Sweeper" $ do
       for_
         [ ("unpaused", const (pure 0))
-        , ("paused", \wid -> Ops.setWorkerPaused schema wid True)
         , ("shutting-down", Ops.markWorkerShuttingDown schema)
         ]
         $ \(state, enter) ->
@@ -1363,6 +1416,16 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
             swept `shouldSatisfy` (>= 1)
             rows <- runM env $ Ops.listWorkers schema (Just table) Nothing
             map WR.workerId rows `shouldNotContain` [wid]
+
+      it "keeps a stale paused worker row, so the worker comes back paused" $ \env -> do
+        wid <- UUID.nextRandom
+        let register = Ops.registerWorker schema wid table Nothing (Just testWorkerThreads) briefStaleAfter Nothing
+        void $ runM env register
+        void $ runM env $ Ops.setWorkerPaused schema wid True
+        threadDelay pastStaleMicros
+        void $ runM env $ Ops.sweepStaleWorkers schema
+        runM env register `shouldReturn` Just True
+        void $ runM env $ Ops.deregisterWorker schema wid
 
       it "preserves paused state across re-registration" $ \env -> do
         wid <- liftIO UUID.nextRandom
@@ -1383,6 +1446,7 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
       for_
         [ ("a freshly-registered worker as live", farStaleAfter, \_ -> pure (), WR.Live)
         , ("a worker past its stale threshold as stale", briefStaleAfter, \_ -> liftIO (threadDelay pastStaleMicros), WR.Stale)
+        , ("a worker with the longest stale threshold as live", 1e15, \_ -> pure (), WR.Live)
         , ("a fresh shutting-down worker as draining", farStaleAfter, void . Ops.markWorkerShuttingDown schema, WR.Draining)
         ]
         $ \(label, staleAfter, change :: UUID -> m (), expected) ->

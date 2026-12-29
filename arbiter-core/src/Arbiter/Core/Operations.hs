@@ -41,6 +41,7 @@ module Arbiter.Core.Operations
   , Claimed (..)
   , seedUnseededKeys
   , trySeedUnseededKeys
+  , UnseededKey (..)
 
     -- * Row decoding
   , decodeRow
@@ -71,6 +72,8 @@ module Arbiter.Core.Operations
   , reconcileConcurrencyCountsIfStale
   , reconcileAndPruneConcurrency
   , reconcileConcurrencyCountsIfKeyed
+  , reconcileConcurrencyCountsIfKeyedBounded
+  , reconcileConcurrencyCountsIfStaleBounded
   , pruneConcurrencyKeysBounded
 
     -- * Ack, release and visibility
@@ -228,8 +231,10 @@ module Arbiter.Core.Operations
   , schemaQueues
 
     -- * Global gate operations
+  , sweepBounded
   , runGated
   , runGatedBounded
+  , runAfterGate
   , runGatedShared
   , runGatedState
   , runGatedStateBounded
@@ -256,6 +261,7 @@ import Arbiter.Core.Operations.Reaper
 import Arbiter.Core.Operations.Results
 import Arbiter.Core.Operations.Rows
 import Arbiter.Core.Operations.Stats
+import Arbiter.Core.Operations.Sweep (sweepBounded)
 import Arbiter.Core.Operations.Tree
 import Arbiter.Core.Operations.Visibility
 import Arbiter.Core.Operations.Workers

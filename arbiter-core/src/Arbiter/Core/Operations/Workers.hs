@@ -16,6 +16,7 @@ import Data.Text (Text)
 import Data.Time (NominalDiffTime)
 import Data.UUID.Types (UUID)
 
+import Arbiter.Core.Codec (maxAge)
 import Arbiter.Core.Exceptions (orThrowParsing)
 import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.MonadArbiter (MonadArbiter, countOr0)
@@ -37,13 +38,13 @@ registerWorker
   -> Maybe Int32
   -- ^ Worker thread count
   -> NominalDiffTime
-  -- ^ Heartbeat age after which the worker counts as stale
+  -- ^ Heartbeat age after which the worker counts as stale, at most 'maxAge'
   -> Maybe Value
   -- ^ Free-form metadata
   -> m (Maybe Bool)
 registerWorker schemaName workerId queue host threads staleThreshold metadata =
   MA.queryMaybe
-    (Sql.upsertWorkerSQL schemaName workerId queue host threads (realToFrac staleThreshold) metadata)
+    (Sql.upsertWorkerSQL schemaName workerId queue host threads (realToFrac (min maxAge staleThreshold)) metadata)
 
 -- | Record a heartbeat and return the worker's effective pause state (worker or queue).
 -- 'Nothing' when the worker has no registry row.
@@ -86,6 +87,7 @@ listWorkers schemaName queue liveSecs = do
       health <- orThrowParsing (workerHealthFromText rawHealth)
       pure worker {health}
 
--- | Delete workers whose last heartbeat is older than their stale threshold.
+-- | Delete workers whose last heartbeat is older than their stale threshold. A paused worker
+-- keeps its row, so that it stays paused when it comes back.
 sweepStaleWorkers :: (MonadArbiter m) => SchemaName -> m Int64
 sweepStaleWorkers schemaName = MA.executeStatement (Sql.deleteStaleWorkersSQL schemaName)

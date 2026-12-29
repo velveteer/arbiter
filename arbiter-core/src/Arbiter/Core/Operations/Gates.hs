@@ -5,6 +5,7 @@
 module Arbiter.Core.Operations.Gates
   ( runGated
   , runGatedBounded
+  , runAfterGate
   , runGatedShared
   , runGatedState
   , runGatedStateBounded
@@ -18,11 +19,12 @@ import Control.Monad (void)
 import Data.Aeson (FromJSON, ToJSON, Value, parseJSON, toJSON)
 import Data.Aeson.Types (parseEither, parseMaybe)
 import Data.Bifunctor (second)
+import Data.Int (Int32)
 import Data.List (sort)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Time (NominalDiffTime)
+import Data.Time (NominalDiffTime, UTCTime)
 import UnliftIO (tryAny, withRunInIO)
 import UnliftIO qualified as UIO
 
@@ -39,10 +41,10 @@ import Arbiter.Core.Threads (micros, millisPerSecond)
 -- ---------------------------------------------------------------------------
 
 -- | Set a wall-clock limit for statements in the current transaction. The
--- database aborts a statement that exceeds the limit.
+-- database aborts a statement that exceeds the limit. The longest limit is about 24 days.
 setLocalStatementTimeout :: (MonadArbiter m) => NominalDiffTime -> m ()
 setLocalStatementTimeout limit =
-  let millis = ceiling (realToFrac limit * millisPerSecond :: Double) :: Int
+  let millis = min (fromIntegral (maxBound :: Int32)) (ceiling (limit * millisPerSecond)) :: Int
       millisText = intLiteral millis
    in void $
         MA.executeQuery
@@ -94,6 +96,27 @@ runGatedStateBounded
   -> m (Maybe a)
 runGatedStateBounded schemaName task interval limit work =
   runGatedState schemaName task interval (\state -> setLocalStatementTimeout limit >> work state)
+
+-- | 'runGated' that commits the gate before @work@ starts. The work then holds its locks only for
+-- its own transactions. Runs can overlap when one takes longer than @interval@. A failed run
+-- restores the watermark, so the next caller runs the work again.
+runAfterGate :: (MonadArbiter m) => SchemaName -> Text -> NominalDiffTime -> m a -> m (Maybe a)
+runAfterGate schemaName task interval work =
+  MA.queryMaybe (Sql.claimOrReadGateSQL schemaName task (realToFrac interval) 0) >>= \case
+    Just (Just claimedAt, Just previous, _, _) ->
+      Just <$> reopeningOnFailure schemaName task interval claimedAt previous work
+    _ -> pure Nothing
+
+-- | Put a claim's watermark back when @work@ fails. The restore is bounded by @interval@.
+reopeningOnFailure
+  :: (MonadArbiter m) => SchemaName -> Text -> NominalDiffTime -> UTCTime -> UTCTime -> m a -> m a
+reopeningOnFailure schemaName task interval claimedAt previous work =
+  -- Base onException. UnliftIO's masks the handler uninterruptibly.
+  withRunInIO $ \run -> run work `E.onException` run reopen
+  where
+    reopen =
+      void
+        (tryAny (UIO.timeout (micros interval) (MA.executeStatement (Sql.releaseGateSQL schemaName task claimedAt previous))))
 
 -- | The gate body both forms share. 'Nothing' back from @work@ leaves the row's state
 -- as it was.
@@ -166,12 +189,7 @@ runGatedShared schemaName task interval maxAge work =
     shared (mClaimedAt, mPrevious, mPayload, mAge) = case (mClaimedAt, mPrevious) of
       (Just claimedAt, Just previous) -> Just . Ran <$> publish claimedAt previous
       _ -> pure (decoded <$> mPayload <*> mAge)
-    -- Base onException. UnliftIO's masks the handler uninterruptibly.
-    publish claimedAt previous = withRunInIO $ \run ->
-      run
-        (work >>= \result -> result <$ MA.executeStatement (Sql.setGateMetadataSQL schemaName task (toJSON result) claimedAt))
-        `E.onException` run (reopen claimedAt previous)
-    reopen claimedAt previous =
-      void
-        (tryAny (UIO.timeout (micros interval) (MA.executeStatement (Sql.releaseGateSQL schemaName task claimedAt previous))))
+    publish claimedAt previous = reopeningOnFailure schemaName task interval claimedAt previous $ do
+      result <- work
+      result <$ MA.executeStatement (Sql.setGateMetadataSQL schemaName task (toJSON result) claimedAt)
     decoded value age = either (Unreadable . (\err -> task <> " gate payload: " <> T.pack err)) (Published age) (parseEither parseJSON value)

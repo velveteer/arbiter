@@ -162,14 +162,16 @@ requestCronRunSQL schemaName name =
   let tbl = cronSchedulesTable schemaName
       chan = textLiteral (cronRunNotifyChannel schemaName)
    in [sql|
-        WITH found AS (SELECT enabled, run_requested_at FROM ${tbl} WHERE name = #{name :: CText} FOR UPDATE),
+        WITH found AS (
+          SELECT name, enabled, ${cronRunPending} AS pending FROM ${tbl} WHERE name = #{name :: CText} FOR UPDATE),
         stamped AS (
-          UPDATE ${tbl} SET run_requested_at = NOW(), updated_at = NOW()
-          WHERE name = #{name :: CText} AND enabled AND NOT ${cronRunPending}
-          RETURNING pg_notify(${chan}, name))
+          UPDATE ${tbl} target SET run_requested_at = NOW(), updated_at = NOW()
+          FROM found
+          WHERE target.name = found.name AND found.enabled AND NOT found.pending
+          RETURNING pg_notify(${chan}, target.name))
         SELECT CASE
           WHEN EXISTS (SELECT 1 FROM stamped) THEN 'stamped'
-          WHEN EXISTS (SELECT 1 FROM found WHERE enabled AND ${cronRunPending}) THEN 'pending'
+          WHEN EXISTS (SELECT 1 FROM found WHERE enabled) THEN 'pending'
           WHEN EXISTS (SELECT 1 FROM found) THEN 'disabled'
           ELSE 'not_found' END AS @{status :: CText}
       |]

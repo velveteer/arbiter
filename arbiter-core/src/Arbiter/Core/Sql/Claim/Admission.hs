@@ -8,6 +8,8 @@ module Arbiter.Core.Sql.Claim.Admission
   , admittedCtes
   , rateSpendCtes
   , unseededRows
+  , missingCount
+  , missingBucket
   , clampedCost
   ) where
 
@@ -176,15 +178,32 @@ lockedBuckets ClaimShape {admission, buckets, ratePolicies} =
         FOR UPDATE OF stored_bucket SKIP LOCKED
       |]
 
--- | The ids of the judged rows whose key has a policy but no bucket. The claim refuses them and
--- does not create the bucket. That insert waits for an open transaction that inserted the same
--- key, and the claim holds locks that the transaction can wait for.
+-- | The ids of the judged rows whose key has no count row, or has a policy but no bucket. The
+-- claim refuses them and does not create the missing row. That insert waits for an open
+-- transaction that inserted the same key, and the claim holds locks that the transaction can
+-- wait for.
 unseededRows :: ClaimShape -> Text
-unseededRows ClaimShape {buckets} =
+unseededRows shape@ClaimShape {admission} =
+  let noCount = missingCount shape "judged"
+      noBucket = missingBucket shape "judged"
+      count = mwhen (admitConcurrent admission) [text|OR (NOT judged.pool_held AND ${noCount})|]
+      bucket = mwhen (admitRateLimited admission) [text|OR (NOT judged.bucket_held AND NOT judged.rl_unpoliced AND ${noBucket})|]
+   in [text|SELECT judged.id FROM judged WHERE FALSE ${count} ${bucket}|]
+
+-- | Whether the concurrency key of the row @alias@ has no count row.
+missingCount :: ClaimShape -> Text -> Text
+missingCount ClaimShape {keyCounts} alias =
   [text|
-    SELECT judged.id FROM judged
-    WHERE NOT judged.bucket_held AND NOT judged.rl_unpoliced
-      AND NOT EXISTS (SELECT 1 FROM ${buckets} bucket WHERE bucket.rate_limit_key = judged.rate_limit_key)
+    (${alias}.concurrency_key IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM ${keyCounts} counts WHERE counts.concurrency_key = ${alias}.concurrency_key))
+  |]
+
+-- | Whether the rate-limit key of the row @alias@ has no bucket.
+missingBucket :: ClaimShape -> Text -> Text
+missingBucket ClaimShape {buckets} alias =
+  [text|
+    (${alias}.rate_limit_key IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM ${buckets} bucket WHERE bucket.rate_limit_key = ${alias}.rate_limit_key))
   |]
 
 -- | The cost of the job row @alias@, floored at 0 and capped at @maxExpr@.

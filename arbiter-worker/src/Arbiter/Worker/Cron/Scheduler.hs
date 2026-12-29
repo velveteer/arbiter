@@ -119,6 +119,9 @@ processCronCatchUp cronLog schemaName queueName jobs now = traverse_ processOneC
         when (isNothing mRow)
           $ logCron cronLog Warning
           $ cronLabel cron <> " has no schedule row and does not fire until a migration writes it"
+        when (any (> addUTCTime oneMinute currentTick) (mRow >>= CS.lastCheckedAt))
+          $ logCron cronLog Warning
+          $ cronLabel cron <> " was last checked at a minute ahead of this clock and does not fire until the clock reaches it"
         completed <- processOne mRow cron
         when completed $ void $ Ops.touchCronChecked schemaName [cronName cron] currentTick
     processOne mRow cron = case resolveAndParse cron mRow of

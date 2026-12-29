@@ -280,7 +280,7 @@ retryJobAfter
   :: forall payload m
    . (MonadArbiter m)
   => NominalDiffTime
-  -- ^ The delay before the retry, rounded up to whole seconds.
+  -- ^ The delay before the retry, rounded up to whole seconds, at most one year.
   -> Text
   -- ^ An error message to store with the job.
   -> JobRead payload
@@ -303,7 +303,7 @@ releaseJobAfter
   :: forall payload m
    . (MonadArbiter m)
   => NominalDiffTime
-  -- ^ The delay before the job is visible again, rounded up to whole seconds.
+  -- ^ The delay before the job is visible again, rounded up to whole seconds, at most one year.
   -> JobRead payload
   -> m Int64
 releaseJobAfter delay job = onJob job $ \schemaName tableName -> Ops.releaseJob schemaName tableName (Just delay) job
@@ -324,7 +324,7 @@ releaseJobsBatchAfter
   :: forall payload m
    . (MonadArbiter m)
   => NominalDiffTime
-  -- ^ The delay before the jobs are visible again, rounded up to whole seconds.
+  -- ^ The delay before the jobs are visible again, rounded up to whole seconds, at most one year.
   -> [JobRead payload]
   -> m [JobId payload]
 releaseJobsBatchAfter delay jobs =

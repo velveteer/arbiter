@@ -583,18 +583,17 @@ withoutGroupGaps =
 -- * Headroom
 
 -- | Concurrency headroom over a candidate row alias. Keeps a full key off the
--- bounded candidate window, in the ungrouped pool and at each group's head.
--- OFFSET 0 keeps the probe correlated.
+-- bounded candidate window, in the ungrouped pool and at each group's head. A key without a
+-- count row passes, so that the claim reports it as unseeded. OFFSET 0 keeps the probe correlated.
 concHeadroomPred :: Text -> Text -> Text -> Text
 concHeadroomPred concTbl policies alias =
   let effLimit = effectivePolicyCol "policy" "limit"
    in [text|
-        (${alias}.claimed_by IS NOT NULL OR ${alias}.concurrency_key IS NULL OR EXISTS (
+        (${alias}.claimed_by IS NOT NULL OR ${alias}.concurrency_key IS NULL OR NOT EXISTS (
           SELECT 1 FROM ${concTbl} counts
           LEFT JOIN ${policies} policy ON policy.prefix_id = counts.concurrency_prefix
           WHERE counts.concurrency_key = ${alias}.concurrency_key
-            AND (${effLimit} IS NULL
-                 OR counts.in_flight < ${effLimit})
+            AND counts.in_flight >= ${effLimit}
           OFFSET 0
         ))
       |]

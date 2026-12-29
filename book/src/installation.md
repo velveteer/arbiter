@@ -1,5 +1,7 @@
 # Installation
 
+Arbiter needs PostgreSQL 13 or later. CI tests 17 and 19.
+
 `cabal.project`:
 
 ```text

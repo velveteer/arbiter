@@ -446,7 +446,10 @@ runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
         migrateSchema conn schemaName tableAdmissions config seeds
   where
     tables = map fst tableAdmissions
-    validatePolicies = traverse_ validatePolicy (seedRateLimitPolicies seeds)
+    validatePolicies = do
+      traverse_ validatePolicy (seedRateLimitPolicies seeds)
+      validatePrefixes "rate-limit" policyPrefix policyParamsKey (seedRateLimitPolicies seeds)
+      validatePrefixes "concurrency" cpPrefix cpLimit (seedConcurrencyPolicies seeds)
     validatePolicy policy =
       traverse_
         (\problem -> Left ("Arbiter rate-limit policy " <> policyPrefix policy <> ": " <> problem))
@@ -458,6 +461,17 @@ runMigrationsTrackedForTables connStr schemaName tableAdmissions config seeds =
     validateRetired table
       | table `elem` tables = Left ("Arbiter queue is both registered and retired: " <> table)
       | otherwise = validateRegistryNames schemaName [table]
+
+-- | Refuse a policy prefix that contains the @:@ key separator or is declared with more than one
+-- parameter set.
+validatePrefixes :: (Ord params) => Text -> (row -> Text) -> (row -> params) -> [row] -> Either Text ()
+validatePrefixes kind prefixOf paramsOf rows = do
+  traverse_ (refuse "Its prefix contains ':', the key separator. Use a prefix without a colon.") $
+    find (T.isInfixOf ":") (map prefixOf rows)
+  traverse_ (refuse "Its prefix is declared with different settings. Give each policy a unique prefix.") $
+    listToMaybe (conflictingPrefixes prefixOf paramsOf rows)
+  where
+    refuse problem prefix = Left ("Arbiter " <> kind <> " policy " <> prefix <> ": " <> problem)
 
 -- | Return a synchronous exception, such as a refused connection or a failed statement, as
 -- 'MigrationError'.
@@ -804,7 +818,7 @@ ensureSchema conn schemaName =
 -- a deploy.
 reconcileRateLimitPolicies :: PG.Connection -> SchemaName -> [RateLimitPolicy] -> IO ()
 reconcileRateLimitPolicies =
-  reconcilePolicyRows "rate-limit policy" "parameters" policyPrefix policyParamsKey upsertRateLimitPolicyRowSQL
+  reconcilePolicyRows upsertRateLimitPolicyRowSQL
 
 -- | Rate-limit policy prefixes declared with more than one parameter set.
 conflictingPolicyPrefixes :: [RateLimitPolicy] -> [Text]
@@ -815,43 +829,17 @@ conflictingPolicyPrefixes = conflictingPrefixes policyPrefix policyParamsKey
 policyParamsKey :: RateLimitPolicy -> String
 policyParamsKey policy = show (policyMax policy, policyRefill policy, policyInterval policy)
 
--- | Upsert each policy's @default_limit@, leaving operator overrides intact. Two policies
--- with the same prefix but different limits fail the migration.
+-- | Upsert each policy's @default_limit@, leaving operator overrides intact.
 reconcileConcurrencyPolicies :: PG.Connection -> SchemaName -> [ConcurrencyPolicy] -> IO ()
 reconcileConcurrencyPolicies =
-  reconcilePolicyRows "concurrency policy" "limits" cpPrefix cpLimit upsertConcurrencyPolicyRowSQL
+  reconcilePolicyRows upsertConcurrencyPolicyRowSQL
 
--- | Upsert each policy row's @default_*@ params. Fails on a prefix that contains the
--- @:@ key separator or is declared with conflicting params. Idempotent. Operator
--- overrides and removed prefixes survive a deploy.
-reconcilePolicyRows
-  :: (Ord params)
-  => String
-  -> String
-  -> (row -> Text)
-  -> (row -> params)
-  -> (SchemaName -> row -> Text)
-  -> PG.Connection
-  -> SchemaName
-  -> [row]
-  -> IO ()
-reconcilePolicyRows label noun prefixOf paramsOf upsertSQL conn schemaName rows
-  | Just prefix <- find (T.isInfixOf ":") (map prefixOf rows) =
-      ioError
-        ( userError $
-            label
-              <> " prefix "
-              <> T.unpack prefix
-              <> " contains ':', the key separator, so its keys would alias another prefix's. Use a colon-free prefix."
-        )
-  | (prefix : _) <- conflictingPrefixes prefixOf paramsOf rows =
-      ioError
-        ( userError $
-            label <> " prefix " <> T.unpack prefix <> " is declared with conflicting " <> noun <> ". Give each a unique prefix."
-        )
-  | otherwise =
-      PG.withTransaction conn $
-        traverse_ (executeSQL conn . upsertSQL schemaName) rows
+-- | Upsert each policy row's @default_*@ params. Idempotent. Operator overrides and removed
+-- prefixes survive a deploy.
+reconcilePolicyRows :: (SchemaName -> row -> Text) -> PG.Connection -> SchemaName -> [row] -> IO ()
+reconcilePolicyRows upsertSQL conn schemaName rows =
+  PG.withTransaction conn $
+    traverse_ (executeSQL conn . upsertSQL schemaName) rows
 
 -- | Prefixes declared with more than one distinct parameter set.
 conflictingPrefixes :: (Ord params) => (row -> Text) -> (row -> params) -> [row] -> [Text]

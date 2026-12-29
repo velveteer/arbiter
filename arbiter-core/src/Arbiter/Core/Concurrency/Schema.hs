@@ -15,7 +15,6 @@ module Arbiter.Core.Concurrency.Schema
   , arbiterConcurrencyPoliciesTableName
 
     -- * SQL fragments
-  , concurrencyAdvisoryLockExpr
   , countSeedInsert
 
     -- * DDL
@@ -64,11 +63,6 @@ arbiterConcurrencyPoliciesTable schemaName = sharedTable schemaName arbiterConcu
 -- | Bare name of the concurrency policies table, for catalog lookups by relname.
 arbiterConcurrencyPoliciesTableName :: Text
 arbiterConcurrencyPoliciesTableName = "arbiter_concurrency_policies"
-
--- | The per-key advisory lock id.
-concurrencyAdvisoryLockExpr :: Text -> Text
-concurrencyAdvisoryLockExpr key =
-  "hashtextextended('arbiter_conc:' || " <> key <> ", 0)"
 
 -- | DDL for the concurrency policies table. @default_limit@ is migration-owned.
 -- @override_limit@ is management-owned. The effective cap is @COALESCE(override, default)@.
@@ -129,7 +123,7 @@ createConcurrencyTriggerFunctionsSQL schemaName tableName =
 -- | The version stamped on the functions 'createConcurrencyTriggerFunctionsSQL' installs. Raise it with
 -- any change to that SQL. The tracked migration takes its name from it.
 concurrencyTriggerFunctionsVersion :: Int
-concurrencyTriggerFunctionsVersion = 4
+concurrencyTriggerFunctionsVersion = 5
 
 -- | Insert the missing count rows of the source rows (aliased @n@), in key order.
 countSeedInsert :: Text -> Text -> Text
@@ -145,12 +139,11 @@ countSeedInsert concTbl source =
     ON CONFLICT (concurrency_key) DO NOTHING
   |]
 
--- | Seed a count row for a fresh key. A per-key shared advisory lock makes a
--- concurrent prune skip the key.
+-- | Seed a count row for a fresh key. A concurrent prune can delete the row of an existing key
+-- before this insert commits. The claim then reports the key as unseeded.
 concurrencyInsertFunction :: Text -> Text -> Text
 concurrencyInsertFunction funcName concTbl =
-  let lockExpr = concurrencyAdvisoryLockExpr "t.k"
-      seed = countSeedInsert concTbl "new_table n"
+  let seed = countSeedInsert concTbl "new_table n"
    in [text|
     CREATE OR REPLACE FUNCTION ${funcName}()
     RETURNS TRIGGER AS ${dollarQuote}
@@ -158,9 +151,6 @@ concurrencyInsertFunction funcName concTbl =
       IF NOT EXISTS (SELECT 1 FROM new_table WHERE concurrency_key IS NOT NULL LIMIT 1) THEN
         RETURN NULL;
       END IF;
-
-      PERFORM pg_advisory_xact_lock_shared(${lockExpr})
-      FROM (SELECT DISTINCT concurrency_key AS k FROM new_table WHERE concurrency_key IS NOT NULL) t;
 
       ${seed};
 

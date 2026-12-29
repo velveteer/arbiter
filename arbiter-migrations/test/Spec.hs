@@ -11,6 +11,7 @@
 -- @cabal test arbiter-migrations-tests --test-options=--accept@.
 module Main (main) where
 
+import Arbiter.Core.Concurrency.Spec (ConcurrencyPolicy (..))
 import Arbiter.Core.Cron
   ( OverlapPolicy (..)
   , schedule
@@ -445,6 +446,25 @@ migrationReconciliationTests connStr =
             [(unusable, 1, 1), (1, unusable, 1), (1 / 0, 1, 1), (-1, 1, 1), (1, 1, 0), (1e308, 1, 1), (1, 1e-300, 1), (1, 1, 1e300)]
             $ \(size, refill, interval) ->
               seeded (RateLimitPolicy "bad" size refill interval) >>= assertBool "refused" . refused
+    , testCase "rejects a policy prefix before it connects" $ do
+        let refused seeds reason =
+              runMigrationsTrackedForTables
+                "host=/nonexistent"
+                reconciliationSchema
+                [("migration_reconciliation_q", allTableAdmission)]
+                triggerOn
+                seeds
+                >>= (@?= MigrationError reason)
+            rateLimits policies = noRegistrySeeds {seedRateLimitPolicies = policies}
+            limits policies = noRegistrySeeds {seedConcurrencyPolicies = policies}
+            separator = "Its prefix contains ':', the key separator. Use a prefix without a colon."
+            conflict = "Its prefix is declared with different settings. Give each policy a unique prefix."
+        refused (rateLimits [RateLimitPolicy "a:b" 1 1 1]) ("Arbiter rate-limit policy a:b: " <> separator)
+        refused (limits [ConcurrencyPolicy "a:b" 1]) ("Arbiter concurrency policy a:b: " <> separator)
+        refused
+          (rateLimits [RateLimitPolicy "a" 1 1 1, RateLimitPolicy "a" 2 1 1])
+          ("Arbiter rate-limit policy a: " <> conflict)
+        refused (limits [ConcurrencyPolicy "a" 1, ConcurrencyPolicy "a" 2]) ("Arbiter concurrency policy a: " <> conflict)
     , repairs
         "repairs an event trigger with stale arguments"
         eventTriggerIsCurrent

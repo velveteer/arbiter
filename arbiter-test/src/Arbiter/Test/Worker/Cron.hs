@@ -35,10 +35,11 @@ import Arbiter.Worker.Cron
   , processRunRequests
   , runCronScheduler
   )
-import Arbiter.Worker.Logger (silentLogConfig)
+import Arbiter.Worker.Logger (LogConfig (..), LogDestination (..), defaultLogConfig, silentLogConfig)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (for_, traverse_)
+import Data.IORef (newIORef, readIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime, getCurrentTime)
@@ -50,7 +51,8 @@ import UnliftIO (newEmptyMVar, newTVarIO, putMVar, takeMVar)
 import UnliftIO.Async (wait, withAsync)
 
 import Arbiter.Test.Setup (mkTime, toQuery, withConn, writeCronRows)
-import Arbiter.Test.Worker.Backend (TestBackend (..))
+import Arbiter.Test.StateMachine.LockOrder (awaitBlockedBy, whileHeldThen)
+import Arbiter.Test.Worker.Backend (TestBackend (..), pushRef)
 
 -- | Write the rows of schedules on a queue.
 seedSchedules :: (MonadArbiter m) => Text -> Text -> [Cron payload] -> m ()
@@ -250,6 +252,23 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload jobs `shouldBe` map (mkSimple . formatMinute) [mkTime 2025 6 15 12 0 0, currentTick]
 
+      it "warns when the watermark is ahead of the clock" $ \env -> do
+        logged <- newIORef []
+        let cron = schedule "ahead" "* * * * *" (\_ -> defaultJob (mkSimple "ahead"))
+            capture _level msg _context = pushRef logged msg
+            tick = mkTime 2025 6 15 12 0 0
+            warnings = filter ("ahead of this clock" `T.isInfixOf`) <$> readIORef logged
+        cronLog <- newCronLog defaultLogConfig {logDestination = LogCallback capture}
+        runM env $ do
+          seedSchedules schema table [cron]
+          void $ Ops.touchCronChecked schema [cronName cron] (mkTime 2025 6 15 12 1 0)
+          processCronCatchUp cronLog schema table [cron] tick
+        warnings `shouldReturn` []
+        runM env $ do
+          void $ Ops.touchCronChecked schema [cronName cron] (mkTime 2025 6 15 13 0 0)
+          processCronCatchUp cronLog schema table [cron] tick
+        length <$> warnings `shouldReturn` 1
+
     describe "processRunRequests" $ do
       it "fires a requested schedule at a Manual tick, without advancing the gate" $ \env -> do
         let cron = setOverlap AllowOverlap $ schedule "run-nightly" "0 3 * * *" (defaultJob . mkSimple . T.pack . show)
@@ -325,6 +344,20 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         CS.runRequestedAt row `shouldBe` Nothing
 
         outcome <- runM env $ Ops.requestCronRun schema "run-expire"
+        outcome `shouldBe` Ops.RunReqStamped
+
+      it "stamps a request that waited for a pool to claim the last one" $ \env -> do
+        let cron = setOverlap AllowOverlap $ schedule "run-raced" "0 3 * * *" (\_ -> defaultJob (mkSimple "raced"))
+        runM env $ do
+          seedSchedules schema table [cron]
+          void $ Ops.requestCronRun schema "run-raced"
+        let claimRequest conn =
+              void $ PG.execute conn (cronUpdate schema "run_requested_at = NULL") (Only ("run-raced" :: Text))
+        outcome <- whileHeldThen (withConn connStr) claimRequest (const (pure ())) $ \holderPid release ->
+          withAsync (runM env (Ops.requestCronRun schema "run-raced")) $ \request -> do
+            awaitBlockedBy (withConn connStr) holderPid 1
+            putMVar release ()
+            wait request
         outcome `shouldBe` Ops.RunReqStamped
 
       it "AllowOverlap: a manual run keeps the builder's dedup key" $ \env -> do

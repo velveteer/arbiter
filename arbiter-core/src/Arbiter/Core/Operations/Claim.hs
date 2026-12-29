@@ -4,6 +4,7 @@
 -- | Claims, the statements a pool stages for them, and rows whose payload the type rejects.
 module Arbiter.Core.Operations.Claim
   ( Claimed (..)
+  , UnseededKey (..)
   , RejectedRow
   , seedUnseededKeys
   , trySeedUnseededKeys
@@ -25,7 +26,7 @@ import Control.Monad (void)
 import Data.Aeson (Value)
 import Data.Bifunctor (first)
 import Data.Coerce (coerce)
-import Data.Either (partitionEithers)
+import Data.Either (lefts, partitionEithers)
 import Data.Foldable (toList, traverse_)
 import Data.Functor (($>))
 import Data.Int (Int64)
@@ -33,7 +34,7 @@ import Data.IntMap qualified as IntMap
 import Data.List (partition, unfoldr)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Ord (Down (..))
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -41,17 +42,20 @@ import Data.Text (Text)
 import Data.Time (NominalDiffTime)
 import Data.UUID.Types (UUID)
 import Data.UUID.Types qualified as UUID
-import UnliftIO (tryAny)
+import UnliftIO (throwIO, tryAny)
 
-import Arbiter.Core.Codec (Col (CBool), col, jobRowCodec)
+import Arbiter.Core.Codec (Col (CBool), jobRowCodec, ncol)
+import Arbiter.Core.Concurrency.Spec (ConcurrencyKey)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types (JobRead, StoredJob, groupKey)
 import Arbiter.Core.Job.Types qualified as JT
 import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Ack (AckStatements (..), mkAckStatements)
+import Arbiter.Core.Operations.Concurrency (recreateConcurrencyCount)
 import Arbiter.Core.Operations.DLQ (moveToDLQ)
-import Arbiter.Core.Operations.RateLimit (seedRateLimitBucket, trySeedRateLimitBucket)
+import Arbiter.Core.Operations.Queues (schemaQueues)
+import Arbiter.Core.Operations.RateLimit (seedRateLimitBucket, withoutLockWait)
 import Arbiter.Core.Operations.Rows (decodeRow)
 import Arbiter.Core.Operations.Tree (TreeLocks (..))
 import Arbiter.Core.QueuePayload (QueuePayload (..))
@@ -68,39 +72,72 @@ data Claimed payload jobs = Claimed
   { claimedJobs :: jobs
   , rejectedRows :: [RejectedRow payload]
   -- ^ Claimed rows to dead-letter with 'deadLetterRejected'.
-  , unseededKeys :: Set RateLimitKey
-  -- ^ Keys with no bucket, to seed with 'seedUnseededKeys'. Their jobs were not claimed.
+  , unseededKeys :: Set UnseededKey
+  -- ^ Keys to seed with 'seedUnseededKeys'. Their jobs were not claimed.
   }
   deriving stock (Functor)
 
--- | A row of the claim statement, and whether it is a job left behind because its rate-limit
--- key has no bucket.
-type ClaimRow = (StoredJob Value, Bool)
+-- | A key that kept a job from a claim because its gate has no row for it.
+data UnseededKey
+  = -- | A concurrency key with no count row, and the queue of the job.
+    UnseededCount TableName ConcurrencyKey
+  | -- | A rate-limit key with no bucket.
+    UnseededBucket RateLimitKey
+  deriving stock (Eq, Ord, Show)
+
+-- | A row of the claim statement. A claimed job has no flags. A job left behind has them, and
+-- they tell which row its keys lack.
+data ClaimRow = ClaimRow
+  { claimRowJob :: StoredJob Value
+  , claimRowNoCount :: Maybe Bool
+  , claimRowNoBucket :: Maybe Bool
+  }
+
+-- | Whether the claim took the row's job.
+rowClaimed :: ClaimRow -> Bool
+rowClaimed row = isNothing (claimRowNoCount row) && isNothing (claimRowNoBucket row)
+
+-- | The keys that a row reports as unseeded.
+rowUnseeded :: ClaimRow -> [UnseededKey]
+rowUnseeded ClaimRow {claimRowJob = job, claimRowNoCount, claimRowNoBucket} =
+  [UnseededCount (JT.queueName job) key | Just True <- [claimRowNoCount], Just key <- [JT.jobConcurrencyKey keys]]
+    <> [UnseededBucket key | Just True <- [claimRowNoBucket], Just key <- [JT.jobRateLimitKey keys]]
+  where
+    keys = JT.payloadKeys job
 
 -- | Split the rows of a claim into decoded jobs, rejected rows and unseeded keys.
 decodeClaimed :: forall payload. (QueuePayload payload) => [ClaimRow] -> Claimed payload [JobRead payload]
 decodeClaimed found = Claimed {claimedJobs, rejectedRows, unseededKeys}
   where
-    (unseeded, held) = partition snd found
-    (rejectedRows, claimedJobs) = partitionEithers (map (decodeOne . coerce . fst) held)
-    unseededKeys = Set.fromList (mapMaybe (JT.jobRateLimitKey . JT.payloadKeys . fst) unseeded)
+    (held, unseeded) = partition rowClaimed found
+    (rejectedRows, claimedJobs) = partitionEithers (map (decodeOne . coerce . claimRowJob) held)
+    unseededKeys = Set.fromList (concatMap rowUnseeded unseeded)
     decodeOne row = first (row,) (decodeRow row)
 
--- | Give each key a full bucket, one transaction or savepoint per key. A key waits for an open
--- transaction that inserted the same key, and a claimed job's lease runs during the wait. Run
--- this when no claimed job waits for it. In a caller's transaction it can deadlock with the
--- transaction it waits for.
-seedUnseededKeys :: (MonadArbiter m) => Set RateLimitKey -> m ()
-seedUnseededKeys keys = do
+-- | Give each key a count row or a full bucket, one transaction or savepoint per key. A key waits
+-- for an open transaction that inserted the same key, and a claimed job's lease runs during the
+-- wait. Run this when no claimed job waits for it. In a caller's transaction it can deadlock with
+-- the transaction it waits for.
+seedUnseededKeys :: (MonadArbiter m) => Set UnseededKey -> m ()
+seedUnseededKeys = traverse_ (MA.withDbTransaction . seedUnseededKey)
+
+-- | Create the row that a key's gate lacks.
+seedUnseededKey :: (MonadArbiter m) => UnseededKey -> m ()
+seedUnseededKey unseeded = do
   schemaName <- MA.getSchema
-  traverse_ (MA.withDbTransaction . seedRateLimitBucket schemaName) keys
+  case unseeded of
+    UnseededCount queue key -> do
+      queues <- schemaQueues schemaName [queue]
+      recreateConcurrencyCount schemaName queues key
+    UnseededBucket key -> seedRateLimitBucket schemaName key
 
 -- | 'seedUnseededKeys' for a caller that has claimed jobs or a pool to serve. It never waits for
--- another transaction. A key it cannot seed is left for a later claim.
-trySeedUnseededKeys :: (MonadArbiter m) => Set RateLimitKey -> m ()
+-- another transaction. A key it cannot seed is left for a later claim. It tries every key, then
+-- throws the first failure.
+trySeedUnseededKeys :: (MonadArbiter m) => Set UnseededKey -> m ()
 trySeedUnseededKeys keys = do
-  schemaName <- MA.getSchema
-  traverse_ (tryAny . MA.withDbTransaction . trySeedRateLimitBucket schemaName) keys
+  failures <- lefts <$> traverse (tryAny . MA.withDbTransaction . withoutLockWait . seedUnseededKey) (toList keys)
+  traverse_ throwIO (listToMaybe failures)
 
 -- | Move a rejected row to the DLQ with its decode error.
 -- Returns the number of rows moved. Zero means the claim was voided first.
@@ -172,9 +209,7 @@ hasClaimableWork statements = or <$> MA.executeQueryPrepared (claimableWork stat
 settleRest :: (MonadArbiter m) => Claimed payload [job] -> m [job]
 settleRest claimed = do
   traverse_ (tryAny . deadLetterRejected) (rejectedRows claimed)
-  if null (claimedJobs claimed)
-    then void $ tryAny (seedUnseededKeys (unseededKeys claimed))
-    else trySeedUnseededKeys (unseededKeys claimed)
+  void . tryAny $ (if null (claimedJobs claimed) then seedUnseededKeys else trySeedUnseededKeys) (unseededKeys claimed)
   pure (claimedJobs claimed)
 
 -- | 'claimNextVisibleJobs' claiming at most @maxBatches@ batches of up to @batchSize@ jobs.
@@ -258,10 +293,14 @@ mkJobStatements schemaName tableName batchSize poolSize timeout workerId =
     }
   where
     admission = claimAdmissionFor @payload
-    unseeded
-      | Claim.admitRateLimited admission = col "unseeded" CBool
-      | otherwise = pure False
-    codec = (,) <$> jobRowCodec tableName <*> unseeded
+    flag rendered name
+      | rendered = ncol name CBool
+      | otherwise = pure Nothing
+    codec =
+      ClaimRow
+        <$> jobRowCodec tableName
+        <*> flag (Claim.admitConcurrent admission) "unseeded_count"
+        <*> flag (Claim.admitRateLimited admission) "unseeded_bucket"
     renderClaim capacity =
       Q.rows codec (Claim.claimJobsBatchedSQL schemaName tableName admission batchSize capacity timeout workerId)
     claims = IntMap.fromList [(capacity, renderClaim capacity) | capacity <- [1 .. poolSize]]

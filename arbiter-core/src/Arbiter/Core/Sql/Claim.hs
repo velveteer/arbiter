@@ -54,7 +54,14 @@ import Data.UUID.Types (UUID)
 import NeatInterpolation (text)
 
 import Arbiter.Core.Job.Schema (SchemaName, TableName, jobQueueGroupsTable, jobQueueTable)
-import Arbiter.Core.Sql.Claim.Admission (admittedCtes, gateCtes, rateSpendCtes, unseededRows)
+import Arbiter.Core.Sql.Claim.Admission
+  ( admittedCtes
+  , gateCtes
+  , missingBucket
+  , missingCount
+  , rateSpendCtes
+  , unseededRows
+  )
 import Arbiter.Core.Sql.Claim.Candidates
   ( concHeadroomPred
   , dueGroups
@@ -79,8 +86,9 @@ import Arbiter.Core.Sql.Query (Query, mwhen)
 -- | The batched claim, which at batch size 1 is the single-job claim. Takes
 -- any unsuspended, uncancelled, visible job within its attempt budget, rollup children
 -- and woken rollup parents included. Each gate's CTEs render from the 'ClaimAdmission' flags.
--- The caller attaches the row decoder. Under rate limiting, a row with @unseeded@ is a job that
--- the claim did not take because its key has no bucket.
+-- The caller attaches the row decoder. Each gate adds a flag column, @unseeded_count@ or
+-- @unseeded_bucket@. The flags are null on a claimed row. On a job that the claim left behind
+-- they tell whether its key has no count row or no bucket.
 claimJobsBatchedSQL :: SchemaName -> TableName -> ClaimAdmission -> Int -> Int -> NominalDiffTime -> UUID -> Query ()
 claimJobsBatchedSQL schemaName tableName gates size maxBatches timeoutSeconds claimant =
   [sql|
@@ -93,12 +101,16 @@ claimJobsBatchedSQL schemaName tableName gates size maxBatches timeoutSeconds cl
     shape = claimShape schemaName tableName gates size maxBatches
     admittedOnly = admittedOnlyFilter gates
     notUnseeded, unseeded :: Text
-    notUnseeded = mwhen (admitRateLimited gates) ", FALSE AS unseeded"
+    notUnseeded =
+      mwhen (admitConcurrent gates) ", NULL::boolean AS unseeded_count"
+        <> mwhen (admitRateLimited gates) ", NULL::boolean AS unseeded_bucket"
     unseeded =
-      mwhen (admitRateLimited gates) $
+      mwhen (isGated gates) $
         let table = jobs shape
             ids = unseededRows shape
-         in [text|UNION ALL SELECT ${jobReadColumns}, TRUE FROM ${table} job WHERE job.id = ANY(ARRAY(${ids}))|]
+            count = mwhen (admitConcurrent gates) (", " <> missingCount shape "job")
+            bucket = mwhen (admitRateLimited gates) (", " <> missingBucket shape "job")
+         in [text|UNION ALL SELECT ${jobReadColumns}${count}${bucket} FROM ${table} job WHERE job.id = ANY(ARRAY(${ids}))|]
     -- The judging walk of a gated claim is recursive.
     with
       | isGated gates = withRecursiveCtes

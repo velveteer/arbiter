@@ -94,7 +94,14 @@ maintainQueues logCfg config schema queues = do
           (\(queue, err) -> tryLog logCfg Warning $ maintenanceOpName operation <> " failed for queue " <> queue <> ": " <> err)
       reportSwept operation done =
         traverse_ (\(count, failed) -> reaped operation count >> reportFailed operation failed >> when (count > 0) (done count))
-      sweep operation every done = gated operation (reportSwept operation done) every
+      -- The work runs after its gate commits. Its locks last for its own transactions, not for the
+      -- pass over every queue.
+      afterGate :: MaintenanceOp -> (Maybe a -> m ()) -> NominalDiffTime -> m a -> m (Maybe MaintenanceOp)
+      afterGate operation emit every work =
+        let task = maintenanceOpName operation
+         in reaperGate logCfg task (Ops.runAfterGate schema task every work) >>= failedOp operation emit
+      sweep operation done work =
+        afterGate operation (reportSwept operation done) window (Ops.sweepBounded stmtTimeout work schema queues)
       refreshGroups =
         let task = maintenanceOpName RefreshGroups
          in reaperGate
@@ -102,40 +109,36 @@ maintainQueues logCfg config schema queues = do
               task
               (Ops.runGatedStateBounded schema task window stmtTimeout (Ops.refreshAllGroups schema queues . fold))
               >>= failedOp RefreshGroups (reportSwept RefreshGroups (const (pure ())))
-      -- The prune runs after the gate commits, so each of its batches frees its locks.
-      reconcilePruneConcurrency =
-        let task = maintenanceOpName ReconcilePruneConcurrency
-            reconcile =
-              Ops.runGatedBounded schema task sparseWindow stmtTimeout (Ops.reconcileConcurrencyCountsIfKeyed schema queues)
-            prune repaired = (repaired +) <$> Ops.pruneConcurrencyKeysBounded stmtTimeout schema queues
-         in reaperGate logCfg task (reconcile >>= traverse prune)
-              >>= failedOp ReconcilePruneConcurrency (traverse_ (reaped ReconcilePruneConcurrency))
+      reconcilePrune =
+        (+)
+          <$> Ops.reconcileConcurrencyCountsIfKeyedBounded stmtTimeout schema queues
+          <*> Ops.pruneConcurrencyKeysBounded stmtTimeout schema queues
   fmap catMaybes . sequence $
     [ refreshGroups
     , gatedCount SweepStaleWorkers window $ Ops.sweepStaleWorkers schema
     , sweep
         SweepExhaustedJobs
-        window
         (logSwept Warning "moved" "job(s) to the DLQ, exhausted ones and the rollup descendants they took")
-        $ Ops.sweepExhaustedJobs schema queues
+        Ops.sweepExhaustedJobs
     , sweep
         SweepCancelledJobs
-        window
         (logSwept Info "deleted" "orphaned cancelled job(s)")
-        $ Ops.sweepCancelledJobs schema queues
+        Ops.sweepCancelledJobs
     , gatedCount PruneRateLimitBuckets sparseWindow (Ops.pruneRateLimitBuckets schema (maintenanceBucketIdle config))
-    , gatedCount ReconcileConcurrencyStale window (Ops.reconcileConcurrencyCountsIfStale schema queues)
-    , reconcilePruneConcurrency
+    , afterGate
+        ReconcileConcurrencyStale
+        (traverse_ (reaped ReconcileConcurrencyStale))
+        window
+        (Ops.reconcileConcurrencyCountsIfStaleBounded stmtTimeout schema queues)
+    , afterGate ReconcilePruneConcurrency (traverse_ (reaped ReconcilePruneConcurrency)) sparseWindow reconcilePrune
     , sweep
         PurgeArchives
-        window
         (logSwept Info "purged" "archived job(s)")
-        $ Ops.purgeArchives schema queues
+        Ops.purgeArchives
     , sweep
         PurgeDLQ
-        window
         (logSwept Info "purged" "DLQ job(s)")
-        $ Ops.purgeDLQ schema queues
+        Ops.purgeDLQ
     , gatedCount PurgeDedupWindows window (Ops.purgeDedupWindows schema)
     ]
 

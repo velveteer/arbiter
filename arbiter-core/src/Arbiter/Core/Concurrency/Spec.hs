@@ -45,7 +45,7 @@ data ConcurrencyKey = ConcurrencyKey
   , ckSuffix :: Text
   -- ^ The per-key suffix, such as a recipient domain.
   }
-  deriving stock (Eq, Show)
+  deriving stock (Eq, Ord, Show)
 
 -- | A concurrency key from its prefix and suffix.
 toConcurrencyKey :: Text -> Text -> ConcurrencyKey

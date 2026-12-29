@@ -46,7 +46,7 @@ data BatchCallbacks m payload result = BatchCallbacks
   -- 'Arbiter.Core.Job.Types.onJobFailure', then 'Arbiter.Core.Job.Types.onJobRetry' or
   -- 'Arbiter.Core.Job.Types.onJobFailedAndMovedToDLQ'.
   , retryAfter :: JobRead payload -> NominalDiffTime -> Text -> m ()
-  -- ^ 'retry' after a delay in seconds in place of the backoff.
+  -- ^ 'retry' after a delay in seconds, at most one year, in place of the backoff.
   , deadLetter :: JobRead payload -> Text -> m ()
   -- ^ Straight to the DLQ. Fires 'Arbiter.Core.Job.Types.onJobFailure' and
   -- 'Arbiter.Core.Job.Types.onJobFailedAndMovedToDLQ'.
@@ -64,7 +64,7 @@ data BatchCallbacks m payload result = BatchCallbacks
   -- ^ Reprocess after the lease expires. Records no failure and consumes no attempt.
   -- Fires no hook unless the job is no longer this worker's.
   , releaseAfter :: JobRead payload -> NominalDiffTime -> m ()
-  -- ^ 'releaseAfterLease' with a delay in seconds in place of the lease's end. With no
+  -- ^ 'releaseAfterLease' with a delay in seconds, at most one year, in place of the lease's end. With no
   -- failed attempt, the job does not hold its group while it waits. 'retryAfter' holds the group.
   , spawn :: JobRead payload -> NonEmpty (JobWrite payload) -> m ()
   -- ^ Insert children under this job and suspend it, in one transaction. Fires

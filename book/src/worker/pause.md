@@ -24,6 +24,8 @@ _ <- Arb.resumeChildren (Arb.primaryKey parent)
 - Each call returns the number of rows changed.
 - `pauseChildren` skips in-flight and delayed jobs. `resumeChildren` leaves a
   finalizer suspended while its children are queued.
+- A paused worker that loses its database connection is still paused when it
+  reconnects.
 - With [`LISTEN/NOTIFY`](wakeups.md) a pause lands at once. Without it, at the
   next worker heartbeat.
 

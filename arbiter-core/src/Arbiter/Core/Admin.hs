@@ -822,7 +822,8 @@ setWorkerPaused workerId paused = onSchema $ \schemaName -> Ops.setWorkerPaused 
 listWorkers :: (MonadArbiter m) => Maybe Text -> Maybe NominalDiffTime -> m [WorkerRow]
 listWorkers queue liveSecs = onSchema $ \schemaName -> Ops.listWorkers schemaName queue liveSecs
 
--- | Delete workers whose last heartbeat is older than their stale threshold.
+-- | Delete workers whose last heartbeat is older than their stale threshold. A paused worker
+-- keeps its row, so that it stays paused when it comes back.
 sweepStaleWorkers :: (MonadArbiter m) => m Int64
 sweepStaleWorkers = onSchema Ops.sweepStaleWorkers
 

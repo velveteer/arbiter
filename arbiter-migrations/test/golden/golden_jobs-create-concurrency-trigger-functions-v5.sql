@@ -5,9 +5,6 @@ BEGIN
     RETURN NULL;
   END IF;
 
-  PERFORM pg_advisory_xact_lock_shared(hashtextextended('arbiter_conc:' || t.k, 0))
-  FROM (SELECT DISTINCT concurrency_key AS k FROM new_table WHERE concurrency_key IS NOT NULL) t;
-
   INSERT INTO "arbiter".arbiter_concurrency (concurrency_key, concurrency_prefix)
   SELECT n.concurrency_key, MAX(n.concurrency_prefix)
   FROM new_table n
@@ -136,7 +133,7 @@ BEGIN
   RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
-COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_concurrency_insert"() IS 'arbiter-trigger-functions:v4';
-COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_concurrency_delete"() IS 'arbiter-trigger-functions:v4';
-COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_concurrency_update"() IS 'arbiter-trigger-functions:v4';
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_concurrency_insert"() IS 'arbiter-trigger-functions:v5';
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_concurrency_delete"() IS 'arbiter-trigger-functions:v5';
+COMMENT ON FUNCTION "arbiter"."maintain_golden_jobs_concurrency_update"() IS 'arbiter-trigger-functions:v5';
 

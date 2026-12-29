@@ -106,6 +106,10 @@ instance QueuePayload CLPayload2 where
 
 type CLReg2 = Registry "arbiter" '[Queue "clq1" CLPayload, Queue "clq2" CLPayload2]
 
+-- | How long an ack stays open beside a claim that recreates its count row.
+openAckMicros :: Int
+openAckMicros = 300_000
+
 -- | The most time a prune may take next to an open enqueue.
 pruneTimeoutMicros :: Int
 pruneTimeoutMicros = 5_000_000
@@ -352,11 +356,10 @@ concurrencyLimitSpec runM = do
     ackAll env claimed
     inFlight env (fullKey "floor" "a") `shouldReturn` Just 0
 
-  it "prune skips a key held by an open enqueue transaction and the job still runs" $ \env -> do
+  it "a job enqueued while its key is pruned runs after the claim that finds it" $ \env -> do
     seed env 2
     enqueue env [job "skip" "a"]
     claimAs env >>= ackAll env
-    inFlight env (fullKey "skip" "a") `shouldReturn` Just 0
     entered <- newEmptyMVar
     release <- newEmptyMVar
     enqueuer <- async $ runM env $ withDbTransaction $ do
@@ -364,40 +367,63 @@ concurrencyLimitSpec runM = do
       liftIO $ putMVar entered ()
       liftIO $ takeMVar release
     takeMVar entered
-    -- The open enqueue holds the key's shared advisory lock. Prune returns without it.
-    pruned <- timeout pruneTimeoutMicros (prune env)
-    pruned `shouldBe` Just 0
-    inFlight env (fullKey "skip" "a") `shouldReturn` Just 0
+    -- The prune does not see the open enqueue and does not wait for it.
+    timeout pruneTimeoutMicros (prune env) `shouldReturn` Just 1
     putMVar release ()
     wait enqueuer
-    claimed <- claimAs env
-    length claimed `shouldBe` 1
-    ackAll env claimed
-    prune env `shouldReturn` 1
     inFlight env (fullKey "skip" "a") `shouldReturn` Nothing
+    claimAs env `shouldReturn` []
+    length <$> claimAs env `shouldReturn` 1
+    inFlight env (fullKey "skip" "a") `shouldReturn` Just 1
 
-  it "prune racing a multi-statement descending-key enqueue transaction does not deadlock" $ \env -> do
+  it "a claim that finds a truncated count recreates it from the claimed jobs" $ \env -> do
     seed env 2
-    enqueue env [job "dk" "a", job "dk" "b"]
-    claimAs env >>= ackAll env
-    entered <- newEmptyMVar
-    pruneDone <- newEmptyMVar
-    enqueuer <- async $ runM env $ withDbTransaction $ do
-      _ <- mapMaybe insertedJob <$> HL.insertJobsBatch [job "dk" "b"] :: m [JobRead CLPayload]
-      liftIO $ putMVar entered ()
-      liftIO $ takeMVar pruneDone
-      _ <- mapMaybe insertedJob <$> HL.insertJobsBatch [job "dk" "a"] :: m [JobRead CLPayload]
-      pure ()
-    takeMVar entered
-    -- Prune sees both keys dead. It takes a and skips the held b.
-    pruned <- timeout pruneTimeoutMicros (prune env)
-    pruned `shouldBe` Just 1
-    inFlight env (fullKey "dk" "a") `shouldReturn` Nothing
-    putMVar pruneDone ()
-    wait enqueuer
-    -- The second insert reseeds the pruned key. Both jobs stay claimable.
+    enqueue env (replicate 4 (job "crash" "a"))
+    length <$> claimAs env `shouldReturn` 2
+    truncateCounts env
+    claimAs env `shouldReturn` []
+    inFlight env (fullKey "crash" "a") `shouldReturn` Just 2
+    claimAs env `shouldReturn` []
+
+  it "does not run a job whose key has no prefix and no count row" $ \env -> do
+    seed env 2
+    enqueue env [job "bare" "a"]
+    void $ runM env $ do
+      schema <- getSchema
+      void $ execStatement ("UPDATE " <> jobQueueTable schema concurrencyTable <> " SET concurrency_prefix = NULL") []
+    truncateCounts env
+    claimAs env `shouldReturn` []
+
+  it "a count recreated beside an open ack leaves out the acked job" $ \env -> do
+    seed env 2
+    enqueue env (replicate 4 (job "crash" "ack"))
     claimed <- claimAs env
     length claimed `shouldBe` 2
+    truncateCounts env
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    acking <- async $ runM env $ withDbTransaction $ do
+      traverse_ HL.ackJob (take 1 claimed)
+      liftIO $ putMVar entered ()
+      liftIO $ takeMVar release
+    takeMVar entered
+    claiming <- async (claimAs env)
+    threadDelay openAckMicros
+    putMVar release ()
+    wait acking
+    wait claiming `shouldReturn` []
+    inFlight env (fullKey "crash" "ack") `shouldReturn` Just 1
+
+  it "an insert of many keys takes no advisory lock" $ \env -> do
+    let advisoryLocks =
+          execQuery
+            "SELECT count(*) AS held FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+            []
+            (col "held" CInt8)
+    held <- runM env $ withDbTransaction $ do
+      void (HL.insertJobsBatch [job "bulk" (tshow index) | index <- [1 .. 2000]] :: m [InsertResult CLPayload])
+      advisoryLocks
+    held `shouldBe` [0]
 
   it "preserves the concurrency cap through a DLQ round-trip" $ \env -> do
     seed env 1
