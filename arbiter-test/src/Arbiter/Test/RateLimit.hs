@@ -60,6 +60,9 @@ import Arbiter.Core.RateLimit.Stats
   , RateLimitPolicyView (..)
   )
 import Arbiter.Core.Selector (runSelector)
+import Arbiter.Worker.Config (WorkerConfig (..), transactionalWorkerConfig)
+import Arbiter.Worker.Logger (silentLogConfig)
+import Arbiter.Worker.Pool (runWorkerPool)
 import Control.Concurrent (threadDelay)
 import Control.Exception (finally)
 import Control.Monad (foldM_, void, when)
@@ -76,12 +79,13 @@ import Hedgehog (Gen, assert, check, evalIO, forAll, property, withTests, (===))
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Test.Hspec
-import UnliftIO (liftIO)
+import UnliftIO (liftIO, newIORef, readIORef)
 import UnliftIO.Async (mapConcurrently, wait, withAsync)
 import UnliftIO.MVar (newEmptyMVar, putMVar, takeMVar)
 import UnliftIO.Timeout (timeout)
 
 import Arbiter.Test.Ids (storedPayload)
+import Arbiter.Test.Poll (bumpRef, waitUntil, withLinkedAsync)
 import Arbiter.Test.Setup (drainWith, execQuery, execStatement, execute_, withConn)
 
 -- | A payload with its rate-limit key suffix and a per-job token cost.
@@ -320,6 +324,19 @@ rateLimitSpec runM = do
     whileSeeding env "held" $ do
       claimed <- timeout 3_000_000 (claim env)
       map (rlSuffix . payload) <$> claimed `shouldBe` Just ["free"]
+
+  it "keeps a pool claiming while an open transaction seeds the bucket of another job" $ \env -> do
+    enqueue env [job "held"]
+    deleteBuckets env
+    enqueue env [job "free"]
+    ran <- newIORef (0 :: Int)
+    config <- transactionalWorkerConfig 2 (\_ -> liftIO (bumpRef ran)) :: IO (WorkerConfig m RLPayload)
+    let pool = runWorkerPool config {pollInterval = 0.1, logConfig = silentLogConfig}
+        ranAtLeast count = waitUntil 5_000 ((>= count) <$> readIORef ran)
+    whileSeeding env "held" . withLinkedAsync (runM env pool) $ \_ -> do
+      ranAtLeast 1
+      enqueue env [job "free"]
+      ranAtLeast 2
 
   it "keeps the caller's transaction usable when a seed fails" $ \env -> do
     enqueue env [job "held"]

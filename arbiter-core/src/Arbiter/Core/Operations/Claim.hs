@@ -95,8 +95,8 @@ seedUnseededKeys keys = do
   schemaName <- MA.getSchema
   traverse_ (MA.withDbTransaction . seedRateLimitBucket schemaName) keys
 
--- | 'seedUnseededKeys' for a claim that returned jobs. It never waits for another transaction
--- while their leases run. A key it cannot seed is left for a later claim.
+-- | 'seedUnseededKeys' for a caller that has claimed jobs or a pool to serve. It never waits for
+-- another transaction. A key it cannot seed is left for a later claim.
 trySeedUnseededKeys :: (MonadArbiter m) => Set RateLimitKey -> m ()
 trySeedUnseededKeys keys = do
   schemaName <- MA.getSchema
