@@ -6,12 +6,18 @@ BEGIN
   END IF;
 
   INSERT INTO "arbiter".arbiter_concurrency (concurrency_key, concurrency_prefix)
-  SELECT n.concurrency_key, MAX(n.concurrency_prefix)
-  FROM new_table n
-  WHERE n.concurrency_key IS NOT NULL
-    AND NOT EXISTS (SELECT 1 FROM "arbiter".arbiter_concurrency c WHERE c.concurrency_key = n.concurrency_key)
-  GROUP BY n.concurrency_key
-  ORDER BY n.concurrency_key
+  WITH missing AS MATERIALIZED (
+    SELECT n.concurrency_key, MAX(n.concurrency_prefix) AS concurrency_prefix
+    FROM new_table n
+    WHERE n.concurrency_key IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM "arbiter".arbiter_concurrency c WHERE c.concurrency_key = n.concurrency_key)
+    GROUP BY n.concurrency_key
+  )
+  SELECT missing.concurrency_key, missing.concurrency_prefix
+  FROM missing
+  WHERE NOT EXISTS (SELECT 1 FROM "arbiter"."golden_jobs" held
+  WHERE held.concurrency_key BETWEEN missing.concurrency_key AND missing.concurrency_key AND held.claimed_by IS NOT NULL OFFSET 0)
+  ORDER BY missing.concurrency_key
   ON CONFLICT (concurrency_key) DO NOTHING;
 
   RETURN NULL;
@@ -116,7 +122,8 @@ BEGIN
     FROM deltas d
     WHERE a.concurrency_key = d.key;
 
-    -- Key move: add the row's in_flight to the new key, creating its row if absent.
+    -- Key move: add the row's in_flight to the new key, creating its row if absent. A key
+    -- with no row and other claimed jobs is left for the claim to report as unseeded.
     INSERT INTO "arbiter".arbiter_concurrency (concurrency_key, concurrency_prefix, in_flight)
     SELECT n.concurrency_key,
            MAX(n.concurrency_prefix),
@@ -124,6 +131,14 @@ BEGIN
     FROM new_table n JOIN old_table o ON o.id = n.id
     WHERE n.concurrency_key IS NOT NULL
       AND n.concurrency_key IS DISTINCT FROM o.concurrency_key
+      AND (
+        EXISTS (SELECT 1 FROM "arbiter".arbiter_concurrency c WHERE c.concurrency_key = n.concurrency_key)
+        OR NOT EXISTS (
+          SELECT 1 FROM "arbiter"."golden_jobs" held
+          WHERE held.concurrency_key BETWEEN n.concurrency_key AND n.concurrency_key AND held.claimed_by IS NOT NULL AND held.id NOT IN (SELECT id FROM new_table)
+          OFFSET 0
+        )
+      )
     GROUP BY n.concurrency_key
     ORDER BY n.concurrency_key
     ON CONFLICT (concurrency_key) DO UPDATE SET

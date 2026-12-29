@@ -111,12 +111,13 @@ createConcurrencyIndexSQL =
 createConcurrencyTriggerFunctionsSQL :: SchemaName -> TableName -> Text
 createConcurrencyTriggerFunctionsSQL schemaName tableName =
   let concTbl = arbiterConcurrencyTable schemaName
+      jobs = jobQueueTable schemaName tableName
       baseName = concurrencyTriggerBase tableName
       (funcInsert, funcDelete, funcUpdate) = maintenanceFunctionNames schemaName baseName
    in T.unlines
-        [ concurrencyInsertFunction funcInsert concTbl
+        [ concurrencyInsertFunction funcInsert concTbl jobs
         , concurrencyDeleteFunction funcDelete concTbl
-        , concurrencyUpdateFunction funcUpdate concTbl
+        , concurrencyUpdateFunction funcUpdate concTbl jobs
         , stampTriggerFunctionsSQL concurrencyTriggerFunctionsVersion [funcInsert, funcDelete, funcUpdate]
         ]
 
@@ -125,25 +126,43 @@ createConcurrencyTriggerFunctionsSQL schemaName tableName =
 concurrencyTriggerFunctionsVersion :: Int
 concurrencyTriggerFunctionsVersion = 5
 
--- | Insert the missing count rows of the source rows (aliased @n@), in key order.
-countSeedInsert :: Text -> Text -> Text
-countSeedInsert concTbl source =
-  [text|
+-- | Insert the missing count rows of the source rows (aliased @n@), in key order. A key with a
+-- claimed job in the queue table @jobs@ is left out, because its count is not zero. The claim
+-- reports that key as unseeded.
+countSeedInsert :: Text -> Text -> Text -> Text
+countSeedInsert concTbl jobs source =
+  let claimed = claimedOfKey jobs "missing.concurrency_key"
+   in [text|
     INSERT INTO ${concTbl} (concurrency_key, concurrency_prefix)
-    SELECT n.concurrency_key, MAX(n.concurrency_prefix)
-    FROM ${source}
-    WHERE n.concurrency_key IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM ${concTbl} c WHERE c.concurrency_key = n.concurrency_key)
-    GROUP BY n.concurrency_key
-    ORDER BY n.concurrency_key
+    WITH missing AS MATERIALIZED (
+      SELECT n.concurrency_key, MAX(n.concurrency_prefix) AS concurrency_prefix
+      FROM ${source}
+      WHERE n.concurrency_key IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM ${concTbl} c WHERE c.concurrency_key = n.concurrency_key)
+      GROUP BY n.concurrency_key
+    )
+    SELECT missing.concurrency_key, missing.concurrency_prefix
+    FROM missing
+    WHERE NOT EXISTS (${claimed} OFFSET 0)
+    ORDER BY missing.concurrency_key
     ON CONFLICT (concurrency_key) DO NOTHING
+  |]
+
+-- | The claimed jobs (aliased @held@) of the key @keyExpr@. The planner takes a range as
+-- selective and reads the key index. It takes an equality on a queue with one dominant key as
+-- unselective and reads the whole table.
+claimedOfKey :: Text -> Text -> Text
+claimedOfKey jobs keyExpr =
+  [text|
+    SELECT 1 FROM ${jobs} held
+    WHERE held.concurrency_key BETWEEN ${keyExpr} AND ${keyExpr} AND held.claimed_by IS NOT NULL
   |]
 
 -- | Seed a count row for a fresh key. A concurrent prune can delete the row of an existing key
 -- before this insert commits. The claim then reports the key as unseeded.
-concurrencyInsertFunction :: Text -> Text -> Text
-concurrencyInsertFunction funcName concTbl =
-  let seed = countSeedInsert concTbl "new_table n"
+concurrencyInsertFunction :: Text -> Text -> Text -> Text
+concurrencyInsertFunction funcName concTbl jobs =
+  let seed = countSeedInsert concTbl jobs "new_table n"
    in [text|
     CREATE OR REPLACE FUNCTION ${funcName}()
     RETURNS TRIGGER AS ${dollarQuote}
@@ -193,9 +212,10 @@ concurrencyDeleteFunction funcName concTbl =
     ${dollarQuote} LANGUAGE plpgsql;
   |]
 
-concurrencyUpdateFunction :: Text -> Text -> Text
-concurrencyUpdateFunction funcName concTbl =
-  [text|
+concurrencyUpdateFunction :: Text -> Text -> Text -> Text
+concurrencyUpdateFunction funcName concTbl jobs =
+  let claimed = claimedOfKey jobs "n.concurrency_key"
+   in [text|
     CREATE OR REPLACE FUNCTION ${funcName}()
     RETURNS TRIGGER AS ${dollarQuote}
     BEGIN
@@ -266,7 +286,8 @@ concurrencyUpdateFunction funcName concTbl =
         FROM deltas d
         WHERE a.concurrency_key = d.key;
 
-        -- Key move: add the row's in_flight to the new key, creating its row if absent.
+        -- Key move: add the row's in_flight to the new key, creating its row if absent. A key
+        -- with no row and other claimed jobs is left for the claim to report as unseeded.
         INSERT INTO ${concTbl} (concurrency_key, concurrency_prefix, in_flight)
         SELECT n.concurrency_key,
                MAX(n.concurrency_prefix),
@@ -274,6 +295,13 @@ concurrencyUpdateFunction funcName concTbl =
         FROM new_table n JOIN old_table o ON o.id = n.id
         WHERE n.concurrency_key IS NOT NULL
           AND n.concurrency_key IS DISTINCT FROM o.concurrency_key
+          AND (
+            EXISTS (SELECT 1 FROM ${concTbl} c WHERE c.concurrency_key = n.concurrency_key)
+            OR NOT EXISTS (
+              ${claimed} AND held.id NOT IN (SELECT id FROM new_table)
+              OFFSET 0
+            )
+          )
         GROUP BY n.concurrency_key
         ORDER BY n.concurrency_key
         ON CONFLICT (concurrency_key) DO UPDATE SET

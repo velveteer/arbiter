@@ -26,7 +26,8 @@ import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Insert (InsertResult (..), insertedJob)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
-  ( JobRead
+  ( DedupKey (..)
+  , JobRead
   , JobWrite
   , claimSeq
   , claimedBy
@@ -34,6 +35,7 @@ import Arbiter.Core.Job.Types
   , defaultJob
   , payload
   , primaryKey
+  , setDedupKey
   , setMaxAttempts
   , setPriority
   )
@@ -394,25 +396,43 @@ concurrencyLimitSpec runM = do
     truncateCounts env
     claimAs env `shouldReturn` []
 
-  it "a count recreated beside an open ack leaves out the acked job" $ \env -> do
-    seed env 2
-    enqueue env (replicate 4 (job "crash" "ack"))
-    claimed <- claimAs env
-    length claimed `shouldBe` 2
-    truncateCounts env
-    entered <- newEmptyMVar
-    release <- newEmptyMVar
-    acking <- async $ runM env $ withDbTransaction $ do
-      traverse_ HL.ackJob (take 1 claimed)
-      liftIO $ putMVar entered ()
-      liftIO $ takeMVar release
-    takeMVar entered
-    claiming <- async (claimAs env)
-    threadDelay openAckMicros
-    putMVar release ()
-    wait acking
-    wait claiming `shouldReturn` []
-    inFlight env (fullKey "crash" "ack") `shouldReturn` Just 1
+  for_
+    [ ("a claim", \env -> claimAs env `shouldReturn` [])
+    , ("a reconcile", reconcile)
+    ]
+    $ \(name, recreate) -> it ("a count that " <> name <> " recreates beside an open ack leaves out the acked job") $ \env -> do
+      seed env 2
+      enqueue env (replicate 4 (job "crash" "ack"))
+      claimed <- claimAs env
+      length claimed `shouldBe` 2
+      truncateCounts env
+      entered <- newEmptyMVar
+      release <- newEmptyMVar
+      acking <- async $ runM env $ withDbTransaction $ do
+        traverse_ HL.ackJob (take 1 claimed)
+        liftIO $ putMVar entered ()
+        liftIO $ takeMVar release
+      takeMVar entered
+      recreating <- async (recreate env)
+      threadDelay openAckMicros
+      putMVar release ()
+      wait acking
+      wait recreating
+      inFlight env (fullKey "crash" "ack") `shouldReturn` Just 1
+
+  for_
+    [ ("an enqueue", [])
+    , ("a dedup replacement", [setDedupKey (Just (ReplaceDuplicate "moved")) (job "crash" "other")])
+    ]
+    $ \(name, waiting) -> it ("keeps a key at its limit when " <> name <> " finds its count truncated") $ \env -> do
+      seed env 2
+      enqueue env (replicate 2 (job "crash" "held"))
+      length <$> claimAs env `shouldReturn` 2
+      enqueue env waiting
+      truncateCounts env
+      enqueue env [setDedupKey (Just (ReplaceDuplicate "moved")) (job "crash" "held")]
+      for_ [1, 2 :: Int] $ \_ -> claimAs env `shouldReturn` []
+      inFlight env (fullKey "crash" "held") `shouldReturn` Just 2
 
   it "an insert of many keys takes no advisory lock" $ \env -> do
     let advisoryLocks =
@@ -613,13 +633,12 @@ concurrencyLimitSpec runM = do
     reconcileIfStale env
     inFlight env (fullKey "stale" "a") `shouldReturn` Just 2
 
-  it "a stale rebuild still fires when a post-crash enqueue re-seeds a held key" $ \env -> do
+  it "a stale rebuild repairs a count below the claimed jobs" $ \env -> do
     seed env 2
     enqueue env (replicate 2 (job "stale" "a"))
     length <$> claimAs env `shouldReturn` 2
-    truncateCounts env
     enqueue env (replicate 2 (job "stale" "a"))
-    inFlight env (fullKey "stale" "a") `shouldReturn` Just 0
+    corrupt env (fullKey "stale" "a") 0
     reconcileIfStale env
     inFlight env (fullKey "stale" "a") `shouldReturn` Just 2
     length <$> claimAs env `shouldReturn` 0

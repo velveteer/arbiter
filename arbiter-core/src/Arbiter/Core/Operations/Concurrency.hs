@@ -16,9 +16,10 @@ module Arbiter.Core.Operations.Concurrency
   , reconcileAndPruneConcurrency
   ) where
 
-import Control.Monad (void)
+import Control.Monad (unless, void)
 import Data.Foldable (for_)
 import Data.Int (Int64)
+import Data.List (genericLength)
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import Data.Time (NominalDiffTime)
@@ -98,18 +99,27 @@ pruneBatchSize :: Int
 pruneBatchSize = 1000
 
 -- | Create the count row of a live key that has none, then lock the count rows and recount
--- those keys under the lock. A key seeded after the lock pass is left to its triggers. The two
--- steps are separate transactions, because the first can wait for an open transaction that
--- inserted the same key. Returns the rows created and repaired.
+-- those keys under the lock. A key seeded after the lock pass is left to its triggers. Each
+-- step has its own transaction, because the first can wait for an open transaction that
+-- inserted the same key. Between them it waits for each open ack of a created key. Such an ack
+-- can miss the new row, and the recount then leaves its job out. Returns the rows created and
+-- repaired.
 reconcileConcurrencyCounts :: (MonadArbiter m) => SchemaName -> [TableName] -> m Int64
 reconcileConcurrencyCounts = reconcileAfter (pure ())
 
 -- | 'reconcileConcurrencyCounts' with an action that starts each transaction.
 reconcileAfter :: (MonadArbiter m) => m () -> SchemaName -> [TableName] -> m Int64
 reconcileAfter _ _ [] = pure 0
-reconcileAfter begin schemaName tableNames = (+) <$> withDbTransaction (begin *> create) <*> withDbTransaction (begin *> recount)
+reconcileAfter begin schemaName tableNames = do
+  created <- withDbTransaction (begin *> create)
+  unless (null created) $
+    for_ tableNames $
+      \tableName -> withDbTransaction (begin *> awaitOpenAcks tableName created)
+  repaired <- withDbTransaction (begin *> recount)
+  pure (genericLength created + repaired)
   where
-    create = MA.executeStatement (Tmpl.recreateConcurrencyCountsSQL schemaName tableNames Nothing)
+    create = MA.executeQuery (Tmpl.recreateConcurrencyCountsSQL schemaName tableNames Nothing)
+    awaitOpenAcks tableName created = MA.executeQuery (Tmpl.lockClaimedOfKeysSQL schemaName tableName created)
     recount = do
       held <- MA.executeQuery (Tmpl.lockConcurrencyCountsSQL schemaName)
       countOr0 (Tmpl.reconcileConcurrencyCountsSQL schemaName tableNames held)
@@ -119,8 +129,8 @@ reconcileAfter begin schemaName tableNames = (+) <$> withDbTransaction (begin *>
 -- created does not change the count.
 recreateConcurrencyCount :: (MonadArbiter m) => SchemaName -> [TableName] -> ConcurrencyKey -> m ()
 recreateConcurrencyCount schemaName tableNames key = do
-  for_ tableNames $ \tableName -> MA.executeQuery (Tmpl.lockClaimedOfKeySQL schemaName tableName keyText)
-  void (MA.executeStatement (Tmpl.recreateConcurrencyCountsSQL schemaName tableNames (Just keyText)))
+  for_ tableNames $ \tableName -> MA.executeQuery (Tmpl.lockClaimedOfKeysSQL schemaName tableName [keyText])
+  void (MA.executeQuery (Tmpl.recreateConcurrencyCountsSQL schemaName tableNames (Just keyText)))
   where
     keyText = concurrencyKeyText key
 

@@ -150,7 +150,7 @@ insertJobTree schemaName tableName tree =
         when (admissionKeys > 1) $ do
           unless (Set.null counts)
             $ void
-            $ executeStatement (Concurrency.seedConcurrencyCountsSQL schemaName (Set.toAscList counts))
+            $ executeStatement (Concurrency.seedConcurrencyCountsSQL schemaName tableName (Set.toAscList counts))
           unless (Set.null buckets)
             $ void
             $ executeStatement (RateLimit.seedRateLimitBucketsSQL schemaName (Set.toAscList buckets))

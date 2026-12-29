@@ -11,7 +11,7 @@ module Arbiter.Core.Sql.Concurrency
   , lockDeadConcurrencyKeysSQL
   , pruneLockedConcurrencyKeysSQL
   , lockConcurrencyCountsSQL
-  , lockClaimedOfKeySQL
+  , lockClaimedOfKeysSQL
   , recreateConcurrencyCountsSQL
   , reconcileConcurrencyCountsSQL
   , concurrencyPoliciesSQL
@@ -56,11 +56,12 @@ updateConcurrencyPolicyOverridesSQL schemaName mLimit prefix =
         WHERE prefix_id = #{prefix :: CText}
       |]
 
--- | Create the missing count rows of the given @(key, prefix)@ pairs, in key order.
-seedConcurrencyCountsSQL :: SchemaName -> [(Text, Text)] -> Query ()
-seedConcurrencyCountsSQL schemaName pairs =
+-- | Create the missing count rows of the given @(key, prefix)@ pairs, in key order. A key with a
+-- claimed job in the queue is left out.
+seedConcurrencyCountsSQL :: SchemaName -> TableName -> [(Text, Text)] -> Query ()
+seedConcurrencyCountsSQL schemaName tableName pairs =
   let (keys, prefixes) = unzip pairs
-      seed = countSeedInsert (arbiterConcurrencyTable schemaName) "seeds n"
+      seed = countSeedInsert (arbiterConcurrencyTable schemaName) (jobQueueTable schemaName tableName) "seeds n"
    in [sql|
         WITH seeds (concurrency_key, concurrency_prefix) AS (
           SELECT * FROM unnest(#{keys :: [CText]}::text[], #{prefixes :: [CText]}::text[])
@@ -114,20 +115,21 @@ lockConcurrencyCountsSQL schemaName =
         SELECT @{concurrency_key :: CText} FROM ${concTbl} ORDER BY concurrency_key FOR UPDATE
       |]
 
--- | Lock a queue's claimed jobs of one concurrency key, descending by id.
-lockClaimedOfKeySQL :: SchemaName -> TableName -> Text -> Query Int64
-lockClaimedOfKeySQL schemaName tableName key =
+-- | Lock a queue's claimed jobs of the given concurrency keys, descending by id.
+lockClaimedOfKeysSQL :: SchemaName -> TableName -> [Text] -> Query Int64
+lockClaimedOfKeysSQL schemaName tableName keys =
   let tbl = jobQueueTable schemaName tableName
    in [sql|
         SELECT @{id :: CInt8} FROM ${tbl}
-        WHERE concurrency_key = #{key :: CText} AND claimed_by IS NOT NULL
+        WHERE concurrency_key = ANY(#{keys :: [CText]}) AND claimed_by IS NOT NULL
         ORDER BY id DESC
         FOR UPDATE
       |]
 
 -- | Create the missing count row of each live key, or of the one key given, at its count of
--- claimed jobs, in key order. No job of a key is claimed while the key has no row.
-recreateConcurrencyCountsSQL :: SchemaName -> [TableName] -> Maybe Text -> Query ()
+-- claimed jobs, in key order. No job of a key is claimed while the key has no row. Returns the
+-- keys created.
+recreateConcurrencyCountsSQL :: SchemaName -> [TableName] -> Maybe Text -> Query Text
 recreateConcurrencyCountsSQL schemaName tableNames mKey =
   let concTbl = arbiterConcurrencyTable schemaName
       union = keyedJobsUnion schemaName tableNames
@@ -141,6 +143,7 @@ recreateConcurrencyCountsSQL schemaName tableNames mKey =
         GROUP BY job.concurrency_key
         ORDER BY job.concurrency_key
         ON CONFLICT (concurrency_key) DO NOTHING
+        RETURNING @{concurrency_key :: CText}
       |]
 
 -- | The key, claimant and prefix of every keyed job, unioned across the queue tables.
