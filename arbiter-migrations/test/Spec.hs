@@ -323,7 +323,7 @@ migrationReconciliationTests connStr =
           migrate triggerOff
           count (functionsNamed conn ["notify_orders_created"]) >>= (@?= 1)
           count (triggersNamed conn ["orders_notify_trigger"]) >>= (@?= 1)
-    , testCase "leaves an unmarked event function alone" $
+    , testCase "leaves an unmarked event function alone with streaming off, and adopts it with streaming on" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOff
           _ <-
@@ -333,6 +333,11 @@ migrationReconciliationTests connStr =
               \RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql"
           migrate triggerOff
           count (functionsNamed conn ["notify_job_event"]) >>= (@?= 1)
+
+          -- Installs predating the marker have an unmarked function with an older body.
+          -- Enabling streaming replaces and stamps it.
+          migrate triggerOn
+          eventFunctionIsCurrent conn >>= (@?= True)
     , testCase "disables streaming with a leftover unmarked event trigger" $
         withFreshSchema connStr reconciliationSchema $ \conn -> do
           migrate triggerOn
@@ -345,18 +350,6 @@ migrationReconciliationTests connStr =
               \FOR EACH ROW EXECUTE FUNCTION arbiter_migration_reconciliation_test.notify_job_event('legacy_q', 'false')"
           migrate triggerOff
           count (triggersNamed conn optionalTriggers) >>= (@?= 0)
-    , -- Installs predating the marker have an unmarked function with an older body.
-      -- Enabling streaming replaces and stamps it.
-      testCase "adopts an unmarked event function" $
-        withFreshSchema connStr reconciliationSchema $ \conn -> do
-          migrate triggerOff
-          _ <-
-            PG.execute_
-              conn
-              "CREATE FUNCTION arbiter_migration_reconciliation_test.notify_job_event() \
-              \RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql"
-          migrate triggerOn
-          eventFunctionIsCurrent conn >>= (@?= True)
     , repairs
         "repairs a stale event function body"
         eventFunctionIsCurrent

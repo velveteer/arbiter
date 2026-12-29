@@ -89,31 +89,26 @@ gaugeConnections = 1
 spec :: ByteString -> Spec
 spec connStr = do
   describe "worker configuration" $ do
-    it "rejects a non-positive worker count" $ do
-      let handler :: JobRead WorkerTestPayload -> SimpleDb SizingTestRegistry IO ()
-          handler _job = pure ()
-      config <- transactionalWorkerConfig 0 handler :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
-      validateWorkerConfig config `shouldSatisfy` isLeft
-
-    it "rejects a non-positive handler batch size" $ do
-      config <-
-        batchedWorkerConfig 1 0 (\_ _ -> pure ())
-          :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
-      validateWorkerConfig config `shouldSatisfy` isLeft
-
-    it "rejects a heartbeat that can outlive visibility" $ do
-      let handler :: JobRead WorkerTestPayload -> SimpleDb SizingTestRegistry IO ()
-          handler _job = pure ()
-      config <- transactionalWorkerConfig 1 handler :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
-      validateWorkerConfig config {jobHeartbeatInterval = visibilityTimeout config} `shouldSatisfy` isLeft
+    let idle :: JobRead WorkerTestPayload -> SimpleDb SizingTestRegistry IO ()
+        idle _job = pure ()
+    for_
+      [ ("a non-positive worker count", transactionalWorkerConfig 0 idle)
+      , ("a non-positive handler batch size", batchedWorkerConfig 1 0 (\_ _ -> pure ()))
+      ,
+        ( "a heartbeat that can outlive visibility"
+        , (\config -> config {jobHeartbeatInterval = visibilityTimeout config}) <$> transactionalWorkerConfig 1 idle
+        )
+      ]
+      $ \(refused, mkConfig) ->
+        it ("rejects " <> refused) $ do
+          config <- mkConfig
+          validateWorkerConfig config `shouldSatisfy` isLeft
 
     it "adds a connection for a pool that fires cron schedules" $ do
-      let handler :: JobRead WorkerTestPayload -> SimpleDb SizingTestRegistry IO ()
-          handler _job = pure ()
-          cronHandler :: JobRead SizingCronPayload -> SimpleDb SizingCronRegistry IO ()
+      let cronHandler :: JobRead SizingCronPayload -> SimpleDb SizingCronRegistry IO ()
           cronHandler _job = pure ()
       plainConfig <-
-        transactionalWorkerConfig sizedWorkers handler
+        transactionalWorkerConfig sizedWorkers idle
           :: IO (WorkerConfig (SimpleDb SizingTestRegistry IO) WorkerTestPayload)
       cronConfig <-
         transactionalWorkerConfig sizedWorkers cronHandler

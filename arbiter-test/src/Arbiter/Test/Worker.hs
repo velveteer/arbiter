@@ -51,6 +51,7 @@ import Arbiter.Core.Job.Types
   , DeadLetterEvent (deadLetterError)
   , FailureEvent (failureFinishedAt, failureStartedAt)
   , JobRead
+  , JobWrite
   , ObservabilityHooks (..)
   , RetryEvent (retryDelay)
   , SuccessEvent (successFinishedAt, successStartedAt)
@@ -128,7 +129,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Time (UTCTime, addUTCTime, getCurrentTime)
+import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
 import Database.PostgreSQL.Simple (Only (..))
 import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.Types (Identifier (..))
@@ -269,19 +270,6 @@ workerSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} = before 
         maxActive `shouldSatisfy` (> 1)
         maxActive `shouldSatisfy` (<= 3)
 
-    it "archives a completed job when archiveFor is set" $ \env -> do
-      config <- mkConfig $ \_job -> pure ()
-      void
-        $ runM env
-        $ HL.insertJob (setArchiveFor (Just dayRetention) $ setGroupKey (Just "g1") $ defaultJob (mkSimple "arch-done"))
-
-      withAsync (runM env $ runWorkerPool config {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
-        waitUntil 10_000 $ isJust <$> archivedNamed env "arch-done"
-        arch <- archived env
-        map (payload . Archive.jobSnapshot) arch `shouldBe` [mkSimple "arch-done"]
-        map (jobKind . payloadKeys . Archive.jobSnapshot) arch
-          `shouldBe` [kindOf (mkSimple "arch-done" :: payload)]
-
     it "lists archived jobs by group key" $ \env -> do
       config <- mkConfig $ \_job -> pure ()
       let jobs =
@@ -331,25 +319,22 @@ workerSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} = before 
         -- On the retry it succeeds. archive_for survived the DLQ round-trip. The job is archived.
         waitUntil 10_000 $ isJust <$> archivedNamed env "dlq-arch"
 
-    it "archives the row but stores no result for a Nothing result" $ \env -> do
-      cfg :: WorkerConfig m payload <-
-        transactionalWorkerConfig 1 (\_job -> pure (Nothing :: Maybe [Text]))
-      void $ runM env $ HL.insertJob (setArchiveFor (Just dayRetention) $ defaultJob (mkSimple "null-result"))
+    for_
+      [ ("no result for a Nothing result", Nothing, Nothing)
+      , ("the wrapped value for a Just result", Just ["kept"], Just (toJSON ["kept" :: Text]))
+      ]
+      $ \(stored, result :: Maybe [Text], archivedValue) ->
+        it ("archives a completed job with its kind and " <> stored) $ \env -> do
+          cfg :: WorkerConfig m payload <- transactionalWorkerConfig 1 (\_job -> pure result)
+          let job = mkSimple "archived-result"
+          void $ runM env $ HL.insertJob (setArchiveFor (Just dayRetention) $ defaultJob job)
 
-      withAsync (runM env $ runWorkerPool cfg {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
-        waitUntil 10_000 $ isJust <$> archivedNamed env "null-result"
-        mine <- archivedNamed env "null-result"
-        (Archive.archivedResult =<< mine) `shouldBe` Nothing
-
-    it "stores the wrapped value for a Just result" $ \env -> do
-      cfg :: WorkerConfig m payload <-
-        transactionalWorkerConfig 1 (\_job -> pure (Just ["kept"] :: Maybe [Text]))
-      void $ runM env $ HL.insertJob (setArchiveFor (Just dayRetention) $ defaultJob (mkSimple "just-result"))
-
-      withAsync (runM env $ runWorkerPool cfg {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
-        waitUntil 10_000 $ isJust <$> archivedNamed env "just-result"
-        mine <- archivedNamed env "just-result"
-        (Archive.archivedResult =<< mine) `shouldBe` Just (toJSON ["kept" :: Text])
+          withAsync (runM env $ runWorkerPool cfg {workerCount = 1, pollInterval = 0.1}) $ \_ -> do
+            waitUntil 10_000 $ isJust <$> archivedNamed env "archived-result"
+            arch <- archived env
+            map (payload . Archive.jobSnapshot) arch `shouldBe` [job]
+            map (jobKind . payloadKeys . Archive.jobSnapshot) arch `shouldBe` [kindOf job]
+            map Archive.archivedResult arch `shouldBe` [archivedValue]
 
     it "stores a child's result in the tree and leaves its archive row bare" $ \env -> do
       cfg :: WorkerConfig m payload <-
@@ -517,38 +502,29 @@ workerSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} = before 
               HL.claimNextVisibleJobs (type payload) workerCnt 3
           length reclaimed `shouldBe` 0
 
-    it "completing a reclaimed job skips without firing onJobSuccess" $ \env -> do
-      successRef <- newIORef ([] :: [Int64])
-      let handler (job :| _) cbs = do
-            void $ HL.ackJob job
-            ack cbs job
-          hooks = defaultObservabilityHooks {onJobSuccess = \job _ -> pushRef successRef (jobKey job)}
-      void $ runM env $ HL.insertJob (defaultJob (mkSimple "ManualReclaimed"))
-      config <- mkBatchedConfig 1 1 handler
-      let manualConfig = config {pollInterval = 0.1, observabilityHooks = hooks}
+    for_
+      [ ("completing", ack)
+      , ("failing", \_cbs _job -> throwRetry "failed after the job was gone")
+      ]
+      $ \(ending, finish :: BatchCallbacks m payload (Maybe [Text]) -> JobRead payload -> m ()) ->
+        it (ending <> " a job acked elsewhere skips without firing onJobSuccess or onJobRetry") $ \env -> do
+          firedRef <- newIORef ([] :: [Int64])
+          let handler (job :| _) cbs = do
+                void $ HL.ackJob job
+                finish cbs job
+              hooks =
+                defaultObservabilityHooks
+                  { onJobSuccess = \job _ -> pushRef firedRef (jobKey job)
+                  , onJobRetry = \job _ -> pushRef firedRef (jobKey job)
+                  }
+          void $ runM env $ HL.insertJob (setMaxAttempts (Just 5) $ defaultJob (mkSimple "AckedElsewhere"))
+          config <- mkBatchedConfig 1 1 handler
 
-      withAsync (runM env $ runWorkerPool manualConfig) $ \_ -> do
-        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
-        threadDelay afterDrainMicros
+          withAsync (runM env $ runWorkerPool config {pollInterval = 0.1, observabilityHooks = hooks}) $ \_ -> do
+            waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
+            threadDelay afterDrainMicros
 
-      successes <- readIORef successRef
-      length successes `shouldBe` 0
-
-    it "failing a job acked elsewhere skips without firing onJobRetry" $ \env -> do
-      retryRef <- newIORef ([] :: [Int64])
-      let handler (job :| _) _cbs = do
-            void $ HL.ackJob job
-            throwRetry "failed after the job was gone"
-          hooks = defaultObservabilityHooks {onJobRetry = \job _ -> pushRef retryRef (jobKey job)}
-      void $ runM env $ HL.insertJob (setMaxAttempts (Just 5) $ defaultJob (mkSimple "FailedAfterGone"))
-      config <- mkBatchedConfig 1 1 handler
-      let manualConfig = config {pollInterval = 0.1, observabilityHooks = hooks}
-
-      withAsync (runM env $ runWorkerPool manualConfig) $ \_ -> do
-        waitUntil 10_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
-        threadDelay afterDrainMicros
-
-      readIORef retryRef `shouldReturn` []
+          readIORef firedRef `shouldReturn` []
 
     it "ackWith and ackAllWith store each result only on its own job's archive row" $ \env -> do
       let resultOf job = Just [T.pack (show (primaryKey job))]
@@ -710,52 +686,26 @@ workerSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} = before 
       readIORef successRef >>= (`shouldBe` 0)
 
     it "a failed job retries after its own backoff" $ \env -> do
-      retryRef <- newIORef []
-      let hooks = defaultObservabilityHooks {onJobRetry = \_ event -> pushRef retryRef (retryDelay event)}
-          hourly = withJitter NoJitter (constantBackoff 3600)
-      config <- mkConfig $ \_job -> throwRetry "boom"
-      void $ runM env $ HL.insertJob (setBackoff (Just hourly) $ defaultJob (mkSimple "own-backoff"))
-
-      withAsync (runM env $ runWorkerPool config {observabilityHooks = hooks, workerCount = 1, pollInterval = 0.1}) $ \_ ->
-        waitUntil 10_000 $ not . null <$> readIORef retryRef
-
-      readIORef retryRef `shouldReturn` [3600]
+      let hourly = withJitter NoJitter (constantBackoff 3600)
+      (delays, _) <- retriedOnce env (setBackoff (Just hourly) $ defaultJob (mkSimple "own-backoff")) (throwRetry "boom")
+      delays `shouldBe` [3600]
 
     it "throwRetryAfter retries after its delay in place of the backoff" $ \env -> do
-      retryRef <- newIORef []
-      let hooks = defaultObservabilityHooks {onJobRetry = \_ event -> pushRef retryRef (retryDelay event)}
-      config <- mkConfig $ \_job -> throwRetryAfter 3600 "rate limited"
-      Inserted inserted <-
-        runM env $
-          HL.insertJob (setMaxAttempts (Just 3) $ setBackoff (Just (constantBackoff 0)) $ defaultJob (mkSimple "retry-after"))
       before' <- getCurrentTime
-
-      withAsync
-        ( runM env $
-            runWorkerPool
-              config
-                { observabilityHooks = hooks
-                , workerCount = 1
-                , pollInterval = 0.1
-                }
-        )
-        $ \_ -> waitUntil 10_000 $ not . null <$> readIORef retryRef
-
-      readIORef retryRef `shouldReturn` [3600]
-      Just parked <- runM env (HL.getJobById @payload (primaryKey inserted))
+      (delays, parked) <-
+        retriedOnce
+          env
+          (setMaxAttempts (Just 3) $ setBackoff (Just (constantBackoff 0)) $ defaultJob (mkSimple "retry-after"))
+          (throwRetryAfter 3600 "rate limited")
+      delays `shouldBe` [3600]
       attempts parked `shouldBe` 1
       lastError parked `shouldBe` Just "rate limited"
       notVisibleUntil parked `shouldSatisfy` maybe False (> addUTCTime 3500 before')
 
     it "caps a retry delay at one year and keeps its message" $ \env -> do
-      retryRef <- newIORef []
-      let hooks = defaultObservabilityHooks {onJobRetry = \_ event -> pushRef retryRef (retryDelay event)}
-      config <- mkConfig $ \_job -> throwRetryAfter 1e13 "much later"
-      Inserted inserted <- runM env $ HL.insertJob (setMaxAttempts (Just 3) $ defaultJob (mkSimple "retry-far"))
-      withAsync (runM env $ runWorkerPool config {observabilityHooks = hooks, workerCount = 1, pollInterval = 0.1}) $ \_ ->
-        waitUntil 10_000 $ not . null <$> readIORef retryRef
-      readIORef retryRef `shouldReturn` [maxRetryDelay]
-      Just parked <- runM env (HL.getJobById @payload (primaryKey inserted))
+      (delays, parked) <-
+        retriedOnce env (setMaxAttempts (Just 3) $ defaultJob (mkSimple "retry-far")) (throwRetryAfter 1e13 "much later")
+      delays `shouldBe` [maxRetryDelay]
       lastError parked `shouldBe` Just "much later"
 
     it "throwReleaseAfter parks the job without using an attempt" $ \env -> do
@@ -1177,67 +1127,53 @@ workerSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} = before 
           dlq <- dlqAll env
           filter (== mkSimple "stolen-job") (map (storedPayload . DLQ.jobSnapshot) dlq) `shouldBe` []
 
-    it "an outer rollback after ack reprocesses the job" $ \env -> do
-      callsRef <- newIORef (0 :: Int)
-      let batchHandler jobs cbs = do
-            call <- liftIO $ atomicModifyIORef' callsRef (\count -> (count + 1, count + 1))
-            if call == 1
-              then withDbTransaction $ do
-                traverse_ (ack cbs) (toList jobs)
-                throwRetry "rolling back the ack"
-              else traverse_ (ack cbs) (toList jobs)
-      let jobs = [setMaxAttempts (Just 5) $ setGroupKey (Just "sp") $ defaultJob (mkSimple "sp-job")]
-      runM env $ traverse_ HL.insertJob jobs
-      config <- mkBatchedConfig 1 10 batchHandler
+    for_
+      [ ("bulk ack", ackAllWith)
+      , ("ack of each job", traverse_ . uncurry . ackWith)
+      ]
+      $ \(kind, settle :: BatchCallbacks m payload (Maybe [Text]) -> [(JobRead payload, Maybe [Text])] -> m ()) ->
+        it ("reprocesses a rolled-back " <> kind <> " and reports each savepoint release") $ \env -> do
+          callsRef <- newIORef (0 :: Int)
+          successesRef <- newIORef (0 :: Int)
+          batchSizesRef <- newIORef ([] :: [Int])
+          let hooks =
+                defaultObservabilityHooks
+                  { onJobSuccess = \_ _ ->
+                      liftIO $ bumpRef successesRef
+                  }
+              batchHandler jobs cbs = do
+                call <- liftIO $ atomicModifyIORef' callsRef (\count -> (count + 1, count + 1))
+                pushRef batchSizesRef (length jobs)
+                if call == 1
+                  then withDbTransaction $ do
+                    settle cbs [(job, Just ["rolled back"]) | job <- toList jobs]
+                    throwRetry "rolling back the batch"
+                  else settle cbs [(job, Just ["committed"]) | job <- toList jobs]
+          let archivedJob name = setArchiveFor (Just dayRetention) $ setGroupKey (Just "sp-bulk") $ defaultJob (mkSimple name)
+          runM env $ traverse_ (void . HL.insertJob . archivedJob) ["sp-bulk-1", "sp-bulk-2"]
+          config <- mkBatchedConfig 1 2 batchHandler
 
-      withAsync
-        (runM env $ runWorkerPool config {pollInterval = 0.1, visibilityTimeout = 2, jobHeartbeatInterval = 1})
-        $ \_ -> do
-          waitUntil 15_000 $ (>= 2) <$> readIORef callsRef
-          waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
+          withAsync
+            ( runM env $
+                runWorkerPool
+                  config
+                    { pollInterval = 0.1
+                    , visibilityTimeout = 2
+                    , jobHeartbeatInterval = 1
+                    , observabilityHooks = hooks
+                    }
+            )
+            $ \_ -> do
+              waitUntil 15_000 $ (>= 2) <$> readIORef callsRef
+              waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
+              waitUntil 5_000 $ (>= 4) <$> readIORef successesRef
 
-    it "reprocesses a rolled-back bulk ack and reports each savepoint release" $ \env -> do
-      callsRef <- newIORef (0 :: Int)
-      successesRef <- newIORef (0 :: Int)
-      batchSizesRef <- newIORef ([] :: [Int])
-      let hooks =
-            defaultObservabilityHooks
-              { onJobSuccess = \_ _ ->
-                  liftIO $ bumpRef successesRef
-              }
-          batchHandler jobs cbs = do
-            call <- liftIO $ atomicModifyIORef' callsRef (\count -> (count + 1, count + 1))
-            pushRef batchSizesRef (length jobs)
-            if call == 1
-              then withDbTransaction $ do
-                ackAllWith cbs [(job, Just ["rolled back"]) | job <- toList jobs]
-                throwRetry "rolling back the batch"
-              else ackAllWith cbs [(job, Just ["committed"]) | job <- toList jobs]
-      let archivedJob name = setArchiveFor (Just dayRetention) $ setGroupKey (Just "sp-bulk") $ defaultJob (mkSimple name)
-      runM env $ traverse_ (void . HL.insertJob . archivedJob) ["sp-bulk-1", "sp-bulk-2"]
-      config <- mkBatchedConfig 1 2 batchHandler
-
-      withAsync
-        ( runM env $
-            runWorkerPool
-              config
-                { pollInterval = 0.1
-                , visibilityTimeout = 2
-                , jobHeartbeatInterval = 1
-                , observabilityHooks = hooks
-                }
-        )
-        $ \_ -> do
-          waitUntil 15_000 $ (>= 2) <$> readIORef callsRef
-          waitUntil 15_000 $ (== 0) <$> runM env (Admin.countJobs (type payload))
-          waitUntil 5_000 $ (>= 4) <$> readIORef successesRef
-
-      arch <- archived env
-      let resultFor name = Archive.archivedResult =<< find ((== mkSimple name) . payload . Archive.jobSnapshot) arch
-      resultFor "sp-bulk-1" `shouldBe` Just (toJSON ["committed" :: Text])
-      resultFor "sp-bulk-2" `shouldBe` Just (toJSON ["committed" :: Text])
-      readIORef batchSizesRef `shouldReturn` [2, 2]
-      readIORef successesRef `shouldReturn` 4
+          arch <- archived env
+          let resultFor name = Archive.archivedResult =<< find ((== mkSimple name) . payload . Archive.jobSnapshot) arch
+          resultFor "sp-bulk-1" `shouldBe` Just (toJSON ["committed" :: Text])
+          resultFor "sp-bulk-2" `shouldBe` Just (toJSON ["committed" :: Text])
+          readIORef batchSizesRef `shouldReturn` [2, 2]
+          readIORef successesRef `shouldReturn` 4
 
     for_
       [ ("the batch's own cancelTree", \cbs job -> cancelTree cbs job "abort")
@@ -1658,6 +1594,18 @@ workerSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} = before 
   where
     mkConfig :: (JobRead payload -> m ()) -> IO (WorkerConfig m payload)
     mkConfig action = transactionalWorkerConfig 10 (\job -> action job >> pure (Nothing :: Maybe [Text]))
+    -- Runs one job to its first retry. Returns the retry delays and the stored row.
+    retriedOnce :: env -> JobWrite payload -> m () -> IO ([NominalDiffTime], JobRead payload)
+    retriedOnce env job failing = do
+      retryRef <- newIORef []
+      let hooks = defaultObservabilityHooks {onJobRetry = \_ event -> pushRef retryRef (retryDelay event)}
+      config <- mkConfig (const failing)
+      Inserted inserted <- runM env $ HL.insertJob job
+      withAsync (runM env $ runWorkerPool config {observabilityHooks = hooks, workerCount = 1, pollInterval = 0.1}) $ \_ ->
+        waitUntil 10_000 $ not . null <$> readIORef retryRef
+      Just stored <- runM env (HL.getJobById @payload (primaryKey inserted))
+      delays <- readIORef retryRef
+      pure (delays, stored)
     -- Runs one single-attempt job and returns its id and start time. The hooks record
     -- the job's start and end times.
     runTimed

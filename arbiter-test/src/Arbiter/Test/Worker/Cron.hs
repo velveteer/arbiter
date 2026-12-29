@@ -38,7 +38,7 @@ import Arbiter.Worker.Cron
 import Arbiter.Worker.Logger (silentLogConfig)
 import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime, getCurrentTime)
@@ -167,28 +167,34 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         recoveredJobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
         map payload recoveredJobs `shouldBe` [mkSimple "recovered"]
 
-      it "fires later backfill and live ticks after a tick keeps failing" $ \env -> do
-        let failedTick = mkTime 2025 6 15 12 0 0
-            currentTick = mkTime 2025 6 15 12 2 0
-            base =
-              setOverlap AllowOverlap $ schedule "partial-backfill" "* * * * *" $ \tick ->
-                if tick.time == failedTick
-                  then errorWithoutStackTrace "persistent builder failure"
-                  else defaultJob (mkSimple (formatMinute tick.time))
-            cron = setBackfill 600 base
-        runM env $ do
-          seedSchedules schema table [cron]
-          void $ Ops.touchCronChecked schema [cronName cron] (mkTime 2025 6 15 11 59 0)
-          catchUpAt schema table [cron] currentTick
+      for_
+        [ (AllowOverlap, ["2025-06-15T12:01", "2025-06-15T12:02"], ["2025-06-15T12:03"])
+        , -- The active job of the first fired tick holds back the later ones.
+          (SkipOverlap, ["2025-06-15T12:01"], [])
+        ]
+        $ \(policy, fired, firedNext) ->
+          it (show policy <> ": fires later ticks after the oldest backfill tick keeps failing") $ \env -> do
+            let failedTick = mkTime 2025 6 15 12 0 0
+                currentTick = mkTime 2025 6 15 12 2 0
+                base =
+                  setOverlap policy $ schedule "partial-backfill" "* * * * *" $ \tick ->
+                    if tick.time == failedTick
+                      then errorWithoutStackTrace "persistent builder failure"
+                      else defaultJob (mkSimple (formatMinute tick.time))
+                cron = setBackfill 600 base
+            runM env $ do
+              seedSchedules schema table [cron]
+              void $ Ops.touchCronChecked schema [cronName cron] (mkTime 2025 6 15 11 59 0)
+              catchUpAt schema table [cron] currentTick
 
-        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
-        map payload jobs `shouldBe` map (mkSimple . formatMinute) [mkTime 2025 6 15 12 1 0, currentTick]
-        Just row <- runM env $ Ops.getCronScheduleByName schema (cronName cron)
-        CS.lastCheckedAt row `shouldBe` Just currentTick
+            jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
+            map payload jobs `shouldBe` map mkSimple fired
+            Just row <- runM env $ Ops.getCronScheduleByName schema (cronName cron)
+            CS.lastCheckedAt row `shouldBe` Just currentTick
 
-        runM env $ catchUpAt schema table [cron] (mkTime 2025 6 15 12 3 0)
-        next <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
-        map payload next `shouldBe` [mkSimple "2025-06-15T12:03"]
+            runM env $ catchUpAt schema table [cron] (mkTime 2025 6 15 12 3 0)
+            next <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
+            map payload next `shouldBe` map mkSimple firedNext
 
       it "retries a failed newest backfill tick on the next pass" $ \env -> do
         let lastChecked = mkTime 2025 6 15 11 59 0
@@ -214,25 +220,6 @@ cronSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, runM} =
         map payload jobs `shouldBe` map (mkSimple . formatMinute) [mkTime 2025 6 15 12 0 0, failedTick, nextTick]
         Just row <- runM env $ Ops.getCronScheduleByName schema (cronName cron)
         CS.lastCheckedAt row `shouldBe` Just nextTick
-
-      it "fires a later SkipOverlap tick after the oldest backfill tick fails" $ \env -> do
-        let failedTick = mkTime 2025 6 15 12 0 0
-            currentTick = mkTime 2025 6 15 12 2 0
-            base =
-              schedule "skip-failed" "* * * * *" $ \tick ->
-                if tick.time == failedTick
-                  then errorWithoutStackTrace "persistent builder failure"
-                  else defaultJob (mkSimple (formatMinute tick.time))
-            cron = setBackfill 600 base
-        runM env $ do
-          seedSchedules schema table [cron]
-          void $ Ops.touchCronChecked schema [cronName cron] (mkTime 2025 6 15 11 59 0)
-          catchUpAt schema table [cron] currentTick
-
-        jobs <- runM env $ HL.claimNextVisibleJobs (type payload) 10 60
-        map payload jobs `shouldBe` [mkSimple "2025-06-15T12:01"]
-        Just row <- runM env $ Ops.getCronScheduleByName schema (cronName cron)
-        CS.lastCheckedAt row `shouldBe` Just currentTick
 
       it "retains the backfill watermark while another pool holds the leader lock" $ \env -> do
         let lastChecked = mkTime 2025 6 15 11 59 0

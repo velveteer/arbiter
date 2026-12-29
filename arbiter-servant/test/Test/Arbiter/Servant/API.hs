@@ -752,22 +752,17 @@ spec connStr = do
           pure (jobKey parent, jobKey child)
         suspendedChild childId = liftIO (fmap suspended <$> getStored childId)
 
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/pause-children pauses children" $ do
+    it "POST /api/queues/arbiter_servant_test/jobs/:id/pause-children then resume-children flips the children" $ do
       (parentId, childId) <- childTree
       post (rowPath "jobs" parentId "pause-children") "" `shouldRespondWith` 204
       suspendedChild childId >>= liftIO . (`shouldBe` Just True)
+      post (rowPath "jobs" parentId "resume-children") "" `shouldRespondWith` 204
+      suspendedChild childId >>= liftIO . (`shouldBe` Just False)
 
     for_ ["pause-children", "resume-children"] $ \verb ->
       it ("POST /api/queues/arbiter_servant_test/jobs/:id/" <> T.unpack verb <> " returns 204 for job with no children") $ do
         jobId <- insertedId (defaultJob (TestMessage "no children"))
         post (rowPath "jobs" jobId verb) "" `shouldRespondWith` 204
-
-    it "POST /api/queues/arbiter_servant_test/jobs/:id/resume-children resumes children" $ do
-      (parentId, childId) <- childTree
-      void . liftIO . runSimpleDb mkEnv $ Ops.pauseChildren testSchema testTable parentId
-      suspendedChild childId >>= liftIO . (`shouldBe` Just True)
-      post (rowPath "jobs" parentId "resume-children") "" `shouldRespondWith` 204
-      suspendedChild childId >>= liftIO . (`shouldBe` Just False)
 
   describe "DLQ API" $ with (cleanupDb >> pure app) $ do
     it "GET /api/queues/arbiter_servant_test/dlq supports pagination" $ do
@@ -1237,6 +1232,10 @@ spec connStr = do
       decode (encode overview) `shouldBe` Just overview
 
   describe "Consumer API" $ with (cleanupDb >> pure app) $ do
+    let claimOne write = do
+          liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob write
+          head . decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
+
     it "POST /claim keeps the decoded jobs and reports a rejected row it cannot dead-letter" $ liftIO @(WaiSession ()) $ do
       logged <- newIORef []
       let capturing = LogCallback (\_ msg _ -> atomicModifyIORef' logged (\seen -> (msg : seen, ())))
@@ -1265,19 +1264,15 @@ spec connStr = do
       messages `shouldSatisfy` any (T.isPrefixOf "Dead-letter undecodable job in arbiter_servant_test failed")
 
     it "POST /:id/ack completes a job the lease still holds" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "ack me"))
-      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-      let job = head claimed
+      job <- claimOne (defaultJob (TestMessage "ack me"))
 
       postJson (ackPath job) (leaseBody job) `shouldRespondWith` 204
 
       liftIO $ getStored (jobKey job) `shouldReturn` Nothing
 
     it "POST /:id/ack refuses a lease the caller does not hold" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "not yours"))
-      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-      let job = head claimed
-          forged = encode JobLease {jlClaimSeq = claimSeq job, jlClaimedBy = UUID.nil}
+      job <- claimOne (defaultJob (TestMessage "not yours"))
+      let forged = encode JobLease {jlClaimSeq = claimSeq job, jlClaimedBy = UUID.nil}
 
       postJson (ackPath job) forged `shouldRespondWith` 409
 
@@ -1302,10 +1297,8 @@ spec connStr = do
         Map.lookup (jobKey child) (Ops.rawResults raw) `shouldBe` Just (toJSON ["done" :: Text])
 
     it "POST /:id/ack refuses a result the queue's type does not accept" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "wrong result"))
-      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-      let job = head claimed
-          body = encode $ object ["claimSeq" .= claimSeq job, "claimedBy" .= claimedBy job, "result" .= (42 :: Int)]
+      job <- claimOne (defaultJob (TestMessage "wrong result"))
+      let body = encode $ object ["claimSeq" .= claimSeq job, "claimedBy" .= claimedBy job, "result" .= (42 :: Int)]
 
       postJson (ackPath job) body `shouldRespondWith` 400
 
@@ -1322,9 +1315,7 @@ spec connStr = do
         fmap primaryKey still `shouldBe` Just (primaryKey job)
 
     it "POST /:id/release hands the job back without spending an attempt" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "release me"))
-      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-      let job = head claimed
+      job <- claimOne (defaultJob (TestMessage "release me"))
 
       postJson (releasePath job) (leaseBody job) `shouldRespondWith` 204
 
@@ -1333,9 +1324,7 @@ spec connStr = do
         attempts back `shouldBe` attempts job - 1
 
     it "POST /:id/release hides the job for the delay it names" $ do
-      liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob (defaultJob (TestMessage "release me later"))
-      claimed <- decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-      let job = head claimed
+      job <- claimOne (defaultJob (TestMessage "release me later"))
       releasedAt <- liftIO getCurrentTime
       postJson (releasePath job) (encode (toReleaseRequest (jobLease job)) {rrRetryAfter = Just 600}) `shouldRespondWith` 204
 
@@ -1344,10 +1333,7 @@ spec connStr = do
         attempts back `shouldBe` attempts job - 1
         notVisibleUntil back `shouldSatisfy` maybe False (>= addUTCTime (600 - clockSlack) releasedAt)
 
-    let claimOne write = do
-          liftIO $ void $ runSimpleDb mkEnv $ HL.insertJob write
-          head . decodeClaim <$> postJson "/api/queues/arbiter_servant_test/claim" "{\"maxJobs\":1}"
-        stored :: JobRead ServantTestPayload -> WaiSession () (Maybe (StoredJob ServantTestPayload))
+    let stored :: JobRead ServantTestPayload -> WaiSession () (Maybe (StoredJob ServantTestPayload))
         stored = liftIO . getStored . jobKey
         deadLettered = do
           page :: DLQResponse ServantTestPayload <- liftIO . decodeBody =<< get (queuePath "dlq")
@@ -1703,7 +1689,7 @@ spec connStr = do
           woken <- runSimpleDb pacedEnv (HL.claimNextVisibleJobs (type RLPayload) 100 60)
           length woken `shouldBe` 2
 
-      it "POST /queues/:queue/claim seeds a missing bucket when it claims no job" $ do
+      it "POST /queues/:queue/claim seeds a missing bucket beside a job it claims" $ do
         let enqueue suffix =
               void (runSimpleDb pacedEnv (HL.insertJob (defaultJob (RLPayload suffix 1))) :: IO (InsertResult RLPayload))
             claimCount =
@@ -1716,8 +1702,7 @@ spec connStr = do
             PG.execute_ conn (fromString (T.unpack ("DELETE FROM " <> arbiterRateLimitsTable pacedSchema)))
           enqueue "free"
         claimCount >>= liftIO . (`shouldBe` 1)
-        liftIO (bucketKeys `shouldReturn` ["rl:free"])
-        claimCount >>= liftIO . (`shouldBe` 0)
+        liftIO (Set.fromList <$> bucketKeys `shouldReturn` Set.fromList ["rl:free", "rl:missing"])
         claimCount >>= liftIO . (`shouldBe` 1)
 
       it "POST /rate-limits/:prefix/buckets/:key/tokens refuses an unknown prefix and a key outside it" $ do

@@ -200,14 +200,19 @@ descendantsOfCte tbl jobIds =
 -- count rows of the claimed ones. Returns the named ids locked.
 lockJobTreesSQL :: SchemaName -> TableName -> Bool -> [Int64] -> Query (Maybe Int64)
 lockJobTreesSQL schemaName tableName withParents jobIds =
+  let walk = descendantsOfCte (jobQueueTable schemaName tableName) jobIds
+   in lockWalkedTreesSQL schemaName tableName withParents jobIds walk
+
+-- | Lock the rows that @walk@ binds to @descendants@, as 'lockJobTreesSQL' describes.
+lockWalkedTreesSQL :: SchemaName -> TableName -> Bool -> [Int64] -> Query () -> Query (Maybe Int64)
+lockWalkedTreesSQL schemaName tableName withParents jobIds walk =
   let tbl = jobQueueTable schemaName tableName
-      cte = descendantsOfCte tbl jobIds
       targets = targetsCte tbl withParents jobIds
       locked = lockRowsOfCte tbl "targets"
       groups = lockTreeGroupsCte (jobQueueGroupsTable schemaName tableName)
       counts = lockTreeCountsCte (arbiterConcurrencyTable schemaName)
    in [sql|
-        ${cte},
+        ${walk},
         ${targets},
         ${locked},
         ${groups},
@@ -268,24 +273,9 @@ lockTreeCountsCte countsTbl =
 lockJobTreesFromRootSQL :: SchemaName -> TableName -> [Int64] -> Query (Maybe Int64)
 lockJobTreesFromRootSQL schemaName tableName jobIds =
   let tbl = jobQueueTable schemaName tableName
-      cte = rootsFromCte tbl [sql|id = ANY(#{jobIds :: [CInt8]})|]
+      roots = rootsFromCte tbl [sql|id = ANY(#{jobIds :: [CInt8]})|]
       walk = descendantsAs tbl "UNION" [sql|id = ANY(#{jobIds :: [CInt8]}) OR id IN (SELECT id FROM roots)|]
-      targets = targetsCte tbl True jobIds
-      locked = lockRowsOfCte tbl "targets"
-      groups = lockTreeGroupsCte (jobQueueGroupsTable schemaName tableName)
-      counts = lockTreeCountsCte (arbiterConcurrencyTable schemaName)
-   in [sql|
-        ${cte},
-        ${walk},
-        ${targets},
-        ${locked},
-        ${groups},
-        ${counts}
-        SELECT locked.id AS @{id :: Maybe CInt8}
-        FROM (SELECT count(*) FROM tree_groups) held_groups
-        CROSS JOIN (SELECT count(*) FROM tree_counts) held_counts
-        LEFT JOIN locked ON locked.id = ANY(#{jobIds :: [CInt8]})
-      |]
+   in lockWalkedTreesSQL schemaName tableName True jobIds [sql|${roots}, ${walk}|]
 
 -- | Cancel a job and all its descendants recursively. Locks rows in descending id order.
 -- Returns the ids deleted.

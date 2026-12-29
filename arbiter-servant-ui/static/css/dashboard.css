@@ -193,11 +193,16 @@ label.queue-sort-label,
 }
 
 .filter-chip .filter-chip-x {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+/* The clear button of a filter chip and of the queue search. */
+.filter-chip .filter-chip-x,
+.queue-search-clear {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 1.1rem;
-  height: 1.1rem;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -208,7 +213,8 @@ label.queue-sort-label,
   cursor: pointer;
 }
 
-.filter-chip .filter-chip-x:hover {
+.filter-chip .filter-chip-x:hover,
+.queue-search-clear:hover {
   background-color: var(--arb-surface-hover);
   color: var(--arb-text);
 }
@@ -443,6 +449,8 @@ label.queue-sort-label,
    and glows on hover, and presses in on click. */
 .stat-card {
   position: relative;
+  height: 100%;
+  padding: 0.9rem 1.1rem;
   text-decoration: none;
   color: inherit;
   cursor: pointer;
@@ -466,11 +474,6 @@ label.queue-sort-label,
 
 .stat-card.is-danger {
   border-color: var(--arb-danger-border) !important;
-}
-
-.stat-card {
-  height: 100%;
-  padding: 0.9rem 1.1rem;
 }
 
 .stat-card-line {
@@ -696,7 +699,16 @@ label.queue-sort-label,
   text-shadow: 0 0 8px rgba(0, 212, 255, 0.25);
 }
 
-.nav-primary-link:focus-visible {
+.nav-primary-link:focus-visible,
+.queue-switch:focus-visible,
+.view-toggle-btn:focus-visible,
+.btn-row-actions:focus-visible,
+.drawer-nav-btn:focus-visible,
+.drawer-close:focus-visible,
+.delay-chip:focus-visible,
+.grant-btn:focus-visible,
+.grant-cancel:focus-visible,
+.policy-switch-link:focus-visible {
   outline: 2px solid var(--arb-focus-outline);
   outline-offset: 1px;
 }
@@ -749,11 +761,6 @@ label.queue-sort-label,
 
 .queue-switch-menu .dropdown-item {
   padding-inline: 0.6rem 1.25rem;
-}
-
-.queue-switch:focus-visible {
-  outline: 2px solid var(--arb-focus-outline);
-  outline-offset: 1px;
 }
 
 /* Breathing room below the last content row (matters most on mobile). */
@@ -923,7 +930,8 @@ label.queue-sort-label,
 .queue-card-hero:focus-visible,
 .queue-card-stat:focus-visible,
 .queue-card-workers:focus-visible,
-.queue-card-dlq:focus-visible {
+.queue-card-dlq:focus-visible,
+.queue-card-age:focus-visible {
   outline: 2px solid var(--arb-focus-outline);
   outline-offset: 3px;
   border-radius: 3px;
@@ -1148,12 +1156,6 @@ label.queue-sort-label,
   color: var(--arb-teal-on-bg);
 }
 
-.queue-card-age:focus-visible {
-  outline: 2px solid var(--arb-focus-outline);
-  outline-offset: 3px;
-  border-radius: 3px;
-}
-
 .is-zero {
   color: var(--arb-text-muted) !important;
 }
@@ -1237,24 +1239,8 @@ label.queue-sort-label,
 
 .queue-search-clear {
   flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   width: 1.05rem;
   height: 1.05rem;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--arb-text-muted);
-  font-size: 0.7rem;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.queue-search-clear:hover {
-  background-color: var(--arb-surface-hover);
-  color: var(--arb-text);
 }
 
 .queue-sort {
@@ -1361,11 +1347,6 @@ label.queue-sort-label,
   box-shadow: inset 0 0 0 1px var(--arb-teal-dim);
 }
 
-.view-toggle-btn:focus-visible {
-  outline: 2px solid var(--arb-focus-outline);
-  outline-offset: 1px;
-}
-
 /* Wrapped toolbar: controls fill the row rather than hugging the right edge. */
 @media (max-width: 640px) {
   .queue-search {
@@ -1463,7 +1444,8 @@ label.queue-sort-label,
   padding-left: 1.25rem;
 }
 
-.queue-row-name {
+.queue-row-name,
+.group-key-link {
   font-family: 'Electrolize', sans-serif;
   letter-spacing: 0.02em;
   color: var(--arb-teal-on-bg);
@@ -1611,11 +1593,6 @@ label.queue-sort-label,
 /* The glyph lifts out of the muted state once the row is under the pointer. */
 tr:hover .btn-row-actions:not(:disabled) {
   color: var(--arb-text);
-}
-
-.btn-row-actions:focus-visible {
-  outline: 2px solid var(--arb-focus-outline);
-  outline-offset: 1px;
 }
 
 /* ---- Badges ---- */
@@ -1780,13 +1757,11 @@ tr.policy-bad td:first-child::before {
 }
 
 /* ---- Status pip glow in dark mode ---- */
-[data-bs-theme="dark"] .status-pip.connected .status-dot,
 [data-bs-theme="dark"] .status-pip.ok .status-dot {
   background-color: var(--arb-ok-bright);
   box-shadow: 0 0 6px rgba(52, 211, 153, 0.5);
 }
 
-[data-bs-theme="dark"] .status-pip.disconnected .status-dot,
 [data-bs-theme="dark"] .status-pip.down .status-dot {
   border-color: #f87171;
   box-shadow: 0 0 6px rgba(248, 113, 113, 0.5);
@@ -2090,12 +2065,6 @@ tr.policy-bad td:first-child::before {
   background-color: var(--arb-surface-hover);
 }
 
-.drawer-nav-btn:focus-visible,
-.drawer-close:focus-visible {
-  outline: 2px solid var(--arb-focus-outline);
-  outline-offset: 1px;
-}
-
 /* Label/value rows with their own rhythm, rather than a bare definition list. */
 .detail-drawer .offcanvas-body {
   padding: 0.35rem 1.1rem 1.5rem;
@@ -2174,7 +2143,8 @@ tr.policy-bad td:first-child::before {
   margin: 0;
 }
 
-.arb-edit .form-check-label {
+.arb-edit .form-check-label,
+.arb-edit .edit-label {
   color: var(--arb-text-muted);
   font-weight: 500;
   font-size: 0.72rem;
@@ -2501,7 +2471,8 @@ a.gate-badge.is-empty {
   background: none;
 }
 
-.job-tree-row:focus-visible {
+.job-tree-row:focus-visible,
+th.sortable:focus-visible {
   outline: 2px solid var(--arb-focus-outline);
   outline-offset: -2px;
 }
@@ -2555,11 +2526,6 @@ th.sortable:hover .sort-caret:not(.asc, .desc) path {
 
 th.sortable:hover {
   color: var(--arb-teal-on-bg);
-}
-
-th.sortable:focus-visible {
-  outline: 2px solid var(--arb-focus-outline);
-  outline-offset: -2px;
 }
 
 .format-toggle-cell:focus-visible {
@@ -2672,7 +2638,6 @@ th.sortable:focus-visible {
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
   }
-  .status-pip.disconnected .status-dot,
   .status-pip.down .status-dot {
     animation: none;
   }
@@ -2854,14 +2819,6 @@ code {
 }
 
 /* ---- Payload editor in a drawer ---- */
-.arb-edit .edit-label {
-  color: var(--arb-text-muted);
-  font-weight: 500;
-  font-size: 0.72rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
 .payload-edit-text {
   min-height: 14rem;
   font-size: 0.85rem;
@@ -2918,11 +2875,6 @@ code {
   box-shadow: var(--arb-glow);
 }
 
-.delay-chip:focus-visible {
-  outline: 2px solid var(--arb-focus-outline);
-  outline-offset: 1px;
-}
-
 /* ---- Rate-limit bucket grant ---- */
 .grant-btn,
 .grant-cancel {
@@ -2949,12 +2901,6 @@ code {
 .grant-cancel:hover {
   color: var(--arb-teal-on-bg);
   border-color: var(--arb-teal-dim);
-}
-
-.grant-btn:focus-visible,
-.grant-cancel:focus-visible {
-  outline: 2px solid var(--arb-focus-outline);
-  outline-offset: 1px;
 }
 
 .grant-form {
@@ -3070,13 +3016,6 @@ code {
   padding-left: 1.5rem;
 }
 
-.group-key-link {
-  font-family: 'Electrolize', sans-serif;
-  letter-spacing: 0.02em;
-  color: var(--arb-teal-on-bg);
-  text-decoration: none;
-}
-
 .group-key-link:hover {
   text-decoration: underline;
 }
@@ -3160,11 +3099,6 @@ code {
 .policy-switch-link.active {
   color: var(--arb-teal-on-bg);
   border-bottom-color: var(--arb-teal-on-bg);
-}
-
-.policy-switch-link:focus-visible {
-  outline: 2px solid var(--arb-focus-outline);
-  outline-offset: 1px;
 }
 
 .has-result {

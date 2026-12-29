@@ -68,19 +68,20 @@ spec = do
           matches = filter (matchesInTimezone zone sched) ticks
       matches `shouldBe` []
 
-    it "nextRunInTimezone reports the tick the scheduler fires across a fall-back" $ do
-      -- 01:30 NY runs at 05:30 and 06:30 UTC. The scheduler fires the first.
-      let Right sched = parseCronSchedule "30 1 * * *"
-          zone = Just "America/New_York"
-          now = mkTime 2025 11 2 5 20 0
-      nextRunInTimezone zone sched now `shouldBe` Just (mkTime 2025 11 2 5 30 0)
-
-    it "nextRunInTimezone skips a spring-forward gap" $ do
-      -- Local 02:30 does not exist on 2025-03-09 in NY.
-      let Right sched = parseCronSchedule "30 2 * * *"
-          zone = Just "America/New_York"
-          now = mkTime 2025 3 9 6 0 0
-      nextRunInTimezone zone sched now `shouldBe` Just (mkTime 2025 3 10 6 30 0)
+    for_
+      [ -- 01:30 NY runs at 05:30 and 06:30 UTC. The scheduler fires the first.
+        ("reports the tick that fires across a fall-back", "30 1 * * *", mkTime 2025 11 2 5 20 0, mkTime 2025 11 2 5 30 0)
+      , -- Local 02:30 does not exist on 2025-03-09 in NY.
+        ("skips a spring-forward gap", "30 2 * * *", mkTime 2025 3 9 6 0 0, mkTime 2025 3 10 6 30 0)
+      , -- 01:30 EDT ran at 05:30. 01:30 EST is the same local minute and does not fire.
+        ("skips a fixed-time schedule's second pass", "30 1 * * *", mkTime 2025 11 2 5 35 0, mkTime 2025 11 3 6 30 0)
+      , -- 01:15 EST is a later tick than 01:15 EDT. A local-minute walk alone misses it.
+        ("reports a wildcard schedule's replayed minute", "*/15 1 * * *", mkTime 2025 11 2 6 0 0, mkTime 2025 11 2 6 15 0)
+      ]
+      $ \(name, expression, now, next) ->
+        it ("nextRunInTimezone " <> name) $ do
+          let Right sched = parseCronSchedule expression
+          nextRunInTimezone (Just "America/New_York") sched now `shouldBe` Just next
 
     it "nextRunInTimezone agrees with matchesInTimezone on an ordinary day" $ do
       let Right sched = parseCronSchedule "30 2 * * *"
@@ -103,20 +104,6 @@ spec = do
                   (matchesInTimezone zone sched)
                   (takeWhile (< next) (iterate (addUTCTime 60) (addUTCTime 60 now)))
       map earlierMatch starts `shouldBe` [Nothing, Nothing, Nothing]
-
-    it "nextRunInTimezone skips a fixed-time schedule's second pass" $ do
-      -- 01:30 EDT ran at 05:30. 01:30 EST is the same local minute and does not fire.
-      let Right sched = parseCronSchedule "30 1 * * *"
-          zone = Just "America/New_York"
-          now = mkTime 2025 11 2 5 35 0
-      nextRunInTimezone zone sched now `shouldBe` Just (mkTime 2025 11 3 6 30 0)
-
-    it "nextRunInTimezone reports a wildcard schedule's replayed minute" $ do
-      -- 01:15 EST is a later tick than 01:15 EDT. A local-minute walk alone misses it.
-      let Right sched = parseCronSchedule "*/15 1 * * *"
-          zone = Just "America/New_York"
-          now = mkTime 2025 11 2 6 0 0
-      nextRunInTimezone zone sched now `shouldBe` Just (mkTime 2025 11 2 6 15 0)
 
     it "DST fall-back: '30 1 * * *' in America/New_York matches once" $ do
       -- On 2025-11-02 in NY, clocks fall back 02:00 EDT -> 01:00 EST. Local

@@ -301,7 +301,9 @@ whileHeldThen withConn opening closing body = do
   withAsync holder $ \holding -> releasing release $ do
     link holding
     holderPid <- takeMVar held
-    body holderPid release
+    result <- body holderPid release
+    void (tryPutMVar release ())
+    result <$ wait holding
 
 -- | Queue two actions one after the other behind a transaction that ran @lock@, then let it
 -- commit. Neither action may fail.
@@ -1236,26 +1238,14 @@ lockedRowSql schema table idOf = \case
 -- | Run @statement@ while a transaction holds one row. Once the statement waits, the
 -- transaction takes a second row. Neither side may fail.
 besideHolder :: WithConn -> Text -> Text -> IO a -> IO a
-besideHolder withConn heldSql reachedSql statement = do
-  isHeld <- newEmptyMVar
-  reach <- newEmptyMVar
-  let lockRow conn sqlText = PG.query_ conn (toQuery sqlText) `shouldReturn` [Only (1 :: Int)]
-      holder = withConn $ \conn -> do
-        PG.begin conn
-        lockRow conn heldSql
-        PG.query_ conn "SELECT pg_backend_pid()" >>= traverse_ (putMVar isHeld . fromOnly)
-        takeMVar reach
-        lockRow conn reachedSql
-        PG.commit conn
-  withAsync (tryAny holder) $ \holding -> releasing reach $ do
-    holderPid <- takeMVar isHeld
-    withAsync (tryAny statement) $ \running -> releasing reach $ do
+besideHolder withConn heldSql reachedSql statement =
+  whileHeldThen withConn (lockRow heldSql) (lockRow reachedSql) $ \holderPid release ->
+    withAsync statement $ \running -> releasing release $ do
       awaitBlockedBy withConn holderPid 1
-      putMVar reach ()
-      heldOutcome <- wait holding
-      outcome <- wait running
-      [show err | Left err <- [heldOutcome, void outcome]] `shouldBe` []
-      either throwIO pure outcome
+      putMVar release ()
+      wait running
+  where
+    lockRow sqlText conn = PG.query_ conn (toQuery sqlText) `shouldReturn` [Only (1 :: Int)]
 
 -- | Deterministic guard for the claim-trigger lock inversion. A claim's throttle
 -- deferral row references a count row the claim never locked. The update trigger
@@ -1286,24 +1276,14 @@ deferralLockOrderGuard Harness {run, schema, table, withConn, reset} = do
           <> concTbl
           <> " (concurrency_key, concurrency_prefix, in_flight) VALUES ('cap-b:s', 'cap-b', 0) ON CONFLICT (concurrency_key) DO NOTHING"
       )
-  held <- newEmptyMVar
-  release <- newEmptyMVar
-  holder <- async $ withConn $ \conn -> do
-    PG.begin conn
-    lockConcurrencyKey conn concTbl "cap-b:s"
-    putMVar held ()
-    takeMVar release
-    PG.commit conn
-  takeMVar held
-  -- The ordered scan locks cap-a:s, then parks on the held cap-b:s.
-  reconciler <- async (void (run (Admin.reconcileConcurrencyCounts :: sm Int64)))
-  threadDelay parkMicros
-  claimer <- async (run (HL.claimNextVisibleJobsAs (type SMPayload) 10 60 smWorker :: sm [JobRead SMPayload]))
-  threadDelay parkMicros
-  putMVar release ()
-  wait holder
-  claimedJobs <- wait claimer
-  wait reconciler
+  claimedJobs <- whileHeld withConn (\conn -> lockConcurrencyKey conn concTbl "cap-b:s") $ \_ release -> do
+    -- The ordered scan locks cap-a:s, then parks on the held cap-b:s.
+    reconciler <- async (void (run (Admin.reconcileConcurrencyCounts :: sm Int64)))
+    threadDelay parkMicros
+    claimer <- async (run (HL.claimNextVisibleJobsAs (type SMPayload) 10 60 smWorker :: sm [JobRead SMPayload]))
+    threadDelay parkMicros
+    putMVar release ()
+    wait claimer <* wait reconciler
   length claimedJobs `shouldBe` 2
   countQuery withConn ("SELECT count(*) FROM " <> tbl <> " WHERE throttled_until IS NOT NULL") >>= (`shouldBe` 1)
 
@@ -1358,12 +1338,7 @@ deferralClaimedByFlipGuard Harness {run, schema, table, withConn, reset} = do
 -- | Lock one count row @FOR UPDATE@, like a claimer holding the key.
 lockConcurrencyKey :: PG.Connection -> Text -> Text -> IO ()
 lockConcurrencyKey conn concTbl key =
-  void
-    ( PG.query_
-        conn
-        (toQuery ("SELECT 1 FROM " <> concTbl <> " WHERE concurrency_key = '" <> key <> "' FOR UPDATE"))
-        :: IO [Only Int64]
-    )
+  selectRows ("SELECT 1 FROM " <> concTbl <> " WHERE concurrency_key = '" <> key <> "' FOR UPDATE") conn
 
 -- | Run one round of a deadlock guard, counting the deadlocks.
 countingDeadlocks :: IORef Int -> IO () -> IO ()

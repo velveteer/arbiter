@@ -495,25 +495,21 @@ concurrencyLimitSpec runM = do
     reconcile env
     inFlight env (fullKey "pausekid" "a") `shouldReturn` Just 0
 
-  it "reconcile repairs a drifted in_flight count" $ \env -> do
-    seed env 5
-    enqueue env (replicate 3 (job "recon" "a"))
-    claimed <- claimAs env
-    length claimed `shouldBe` 3
-    corrupt env (fullKey "recon" "a") 99
-    inFlight env (fullKey "recon" "a") `shouldReturn` Just 99
-    reconcile env
-    inFlight env (fullKey "recon" "a") `shouldReturn` Just 3
-
-  it "reconcile recreates a missing count row from live jobs" $ \env -> do
-    seed env 5
-    enqueue env (replicate 3 (job "reconm" "a"))
-    claimed <- claimAs env
-    length claimed `shouldBe` 3
-    deleteRow env (fullKey "reconm" "a")
-    inFlight env (fullKey "reconm" "a") `shouldReturn` Nothing
-    reconcile env
-    inFlight env (fullKey "reconm" "a") `shouldReturn` Just 3
+  for_
+    [ ("repairs a drifted in_flight count", \env key -> corrupt env key 99, Just 99)
+    , ("recreates a missing count row from live jobs", deleteRow, Nothing)
+    ]
+    $ \(name, damage, damaged) ->
+      it ("reconcile " <> name) $ \env -> do
+        let key = fullKey "recon" "a"
+        seed env 5
+        enqueue env (replicate 3 (job "recon" "a"))
+        claimed <- claimAs env
+        length claimed `shouldBe` 3
+        damage env key
+        inFlight env key `shouldReturn` damaged
+        reconcile env
+        inFlight env key `shouldReturn` Just 3
 
   it "reconcile against an in-flight claim does not overwrite the count below the truth" $ \env -> do
     -- Reconcile runs while the second job is claimed in an open transaction. It counts that job.
@@ -612,12 +608,6 @@ concurrencyLimitSpec runM = do
     reconcileIfStale env
     inFlight env (fullKey "healthy" "a") `shouldReturn` Just 99
 
-  it "caps across groups sharing one key" $ \env -> do
-    seed env 2
-    enqueue env [groupedJob ("g-" <> tshow index) "shared" "c" | index <- [1 .. 5]]
-    claimed <- claimAs env
-    length claimed `shouldBe` 2
-
   it "stalls a concurrency-blocked grouped head over a free-key sibling in batched mode" $ \env -> do
     -- With the head's key at its cap, a batched claim defers the whole group.
     seed env 1
@@ -649,27 +639,16 @@ concurrencyLimitSpec runM = do
     void (drainWith (claimAs env))
     traverse_ (\suffix -> inFlight env (fullKey "declpolicy" suffix) `shouldReturn` Just 2) keys
 
-  it "a full concurrency key does not starve admissible ungrouped jobs behind it" $ \env -> do
-    -- Fill the hot key to its cap, then flood it past the bounded candidate window.
-    -- The cold job on another key still claims.
-    seed env 2
-    enqueue env (replicate 150 (job "declpolicy" "hot"))
-    filled <- claimAs env
-    length filled `shouldBe` 2
-    enqueue env [job "declpolicy" "cold"]
-    _ <- claimAs env
-    inFlight env (fullKey "declpolicy" "cold") `shouldReturn` Just 1
-
-  it "a full concurrency key does not starve admissible grouped jobs behind it" $ \env -> do
-    -- Each blocked group takes a slot in the bounded window. A flood of groups on
-    -- one full key leaves room for a cold group behind them.
-    seed env 2
-    enqueue env [groupedJob ("hotg-" <> tshow index) "declpolicy" "ghot" | index <- [1 .. 150]]
-    filled <- claimAs env
-    length filled `shouldBe` 2
-    enqueue env [groupedJob "coldg" "declpolicy" "gcold"]
-    _ <- claimAs env
-    inFlight env (fullKey "declpolicy" "gcold") `shouldReturn` Just 1
+  -- The flood is larger than the bounded candidate window. Each blocked group takes a slot in it.
+  for_ [("ungrouped", const job), ("grouped", groupedJob)] $ \(name, jobIn) ->
+    it ("a full concurrency key does not starve admissible " <> name <> " jobs behind it") $ \env -> do
+      seed env 2
+      enqueue env [jobIn ("hotg-" <> tshow index) "declpolicy" "hot" | index <- [1 .. 150]]
+      filled <- claimAs env
+      length filled `shouldBe` 2
+      enqueue env [jobIn "coldg" "declpolicy" "cold"]
+      _ <- claimAs env
+      inFlight env (fullKey "declpolicy" "cold") `shouldReturn` Just 1
 
   for_ [False, True] $ \due ->
     it ("finds an admissible group beyond a capacity-one candidate window (" <> (if due then "due" else "ready") <> ")") $ \env -> do
