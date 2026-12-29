@@ -40,6 +40,7 @@ module Arbiter.Core.Operations
   , deadLetterRejected
   , Claimed (..)
   , seedUnseededKeys
+  , trySeedUnseededKeys
 
     -- * Row decoding
   , decodeRow
@@ -69,6 +70,8 @@ module Arbiter.Core.Operations
   , reconcileConcurrencyCounts
   , reconcileConcurrencyCountsIfStale
   , reconcileAndPruneConcurrency
+  , reconcileConcurrencyCountsIfKeyed
+  , pruneConcurrencyKeysBounded
 
     -- * Ack, release and visibility
   , ackJob

@@ -834,9 +834,10 @@ claimJobsHandler tableName config req = liftIO $ do
             (Ops.mkJobStatements @payload schemaName tableName Ops.singleJobBatchSize Ops.noStagedCapacities leaseSecs claimant)
             wanted
         traverse_ deadLetter rejectedRows
-        -- A seed can wait for another transaction while the lease of a claimed job runs.
-        when (null jobs && not (null unseededKeys)) . void $
-          reported ("Seed rate-limit buckets for " <> tableName) (Ops.seedUnseededKeys unseededKeys)
+        -- A seed that waits for another transaction would use up the lease of a claimed job.
+        unless (null unseededKeys) . void
+          $ reported ("Seed rate-limit buckets for " <> tableName)
+          $ (if null jobs then Ops.seedUnseededKeys else Ops.trySeedUnseededKeys) unseededKeys
         pure jobs
   pure ClaimResponse {jobs = claimed}
   where

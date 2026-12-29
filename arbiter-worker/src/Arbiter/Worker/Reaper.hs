@@ -102,6 +102,14 @@ maintainQueues logCfg config schema queues = do
               task
               (Ops.runGatedStateBounded schema task window stmtTimeout (Ops.refreshAllGroups schema queues . fold))
               >>= failedOp RefreshGroups (reportSwept RefreshGroups (const (pure ())))
+      -- The prune runs after the gate commits, so each of its batches frees its locks.
+      reconcilePruneConcurrency =
+        let task = maintenanceOpName ReconcilePruneConcurrency
+            reconcile =
+              Ops.runGatedBounded schema task sparseWindow stmtTimeout (Ops.reconcileConcurrencyCountsIfKeyed schema queues)
+            prune repaired = (repaired +) <$> Ops.pruneConcurrencyKeysBounded stmtTimeout schema queues
+         in reaperGate logCfg task (reconcile >>= traverse prune)
+              >>= failedOp ReconcilePruneConcurrency (traverse_ (reaped ReconcilePruneConcurrency))
   fmap catMaybes . sequence $
     [ refreshGroups
     , gatedCount SweepStaleWorkers window $ Ops.sweepStaleWorkers schema
@@ -117,7 +125,7 @@ maintainQueues logCfg config schema queues = do
         $ Ops.sweepCancelledJobs schema queues
     , gatedCount PruneRateLimitBuckets sparseWindow (Ops.pruneRateLimitBuckets schema (maintenanceBucketIdle config))
     , gatedCount ReconcileConcurrencyStale window (Ops.reconcileConcurrencyCountsIfStale schema queues)
-    , gatedCount ReconcilePruneConcurrency sparseWindow (Ops.reconcileAndPruneConcurrency schema queues)
+    , reconcilePruneConcurrency
     , sweep
         PurgeArchives
         window

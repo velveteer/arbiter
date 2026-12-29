@@ -1,9 +1,11 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE QuasiQuotes #-}
 
 -- | Rate-limit buckets and policies.
 module Arbiter.Core.Operations.RateLimit
   ( addRateLimitTokens
   , seedRateLimitBucket
+  , trySeedRateLimitBucket
   , pruneRateLimitBuckets
   , resetRateLimitBuckets
   , wakeThrottledJobs
@@ -27,6 +29,7 @@ import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Rows (queryOne)
 import Arbiter.Core.RateLimit.Spec (RateLimitKey (..), policyRangeError, rateLimitKeyText)
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyUpdate (..), RateLimitPolicyView)
+import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.RateLimit qualified as Tmpl
 
 -- | Add tokens to a key's bucket, clamped to @[0, max]@. A no-op without a bucket or a
@@ -43,6 +46,26 @@ seedRateLimitBucket schemaName key =
   void $
     MA.executeStatement
       (Tmpl.seedRateLimitBucketsSQL schemaName [(rateLimitKeyText key, rlkPrefix key)])
+
+-- | 'seedRateLimitBucket' that fails instead of waiting for another transaction. Run it in a
+-- transaction or savepoint of its own. The caller's @lock_timeout@ is put back after the seed.
+trySeedRateLimitBucket :: (MonadArbiter m) => SchemaName -> RateLimitKey -> m ()
+trySeedRateLimitBucket schemaName key = do
+  previous <- queryOne "trySeedRateLimitBucket" [sql|SELECT current_setting('lock_timeout') AS @{setting :: CText}|]
+  setLocalLockTimeout shortestLockTimeout
+  seedRateLimitBucket schemaName key
+  setLocalLockTimeout previous
+
+-- | Set the @lock_timeout@ of the current transaction.
+setLocalLockTimeout :: (MonadArbiter m) => Text -> m ()
+setLocalLockTimeout setting =
+  void $
+    MA.executeQuery
+      [sql|SELECT set_config('lock_timeout', #{setting :: CText}, true) AS @{set_config :: CText}|]
+
+-- | The shortest @lock_timeout@ Postgres takes. Zero waits without bound.
+shortestLockTimeout :: Text
+shortestLockTimeout = "1ms"
 
 -- | Delete full, idle rate-limit buckets. Returns the number pruned.
 pruneRateLimitBuckets :: (MonadArbiter m) => SchemaName -> NominalDiffTime -> m Int64

@@ -75,6 +75,7 @@ import Data.ByteString.Lazy qualified as LB
 import Data.Foldable (find, for_, toList)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
+import Data.List (sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, mapMaybe)
@@ -1702,7 +1703,7 @@ spec connStr = do
             PG.execute_ conn (fromString (T.unpack ("DELETE FROM " <> arbiterRateLimitsTable pacedSchema)))
           enqueue "free"
         claimCount >>= liftIO . (`shouldBe` 1)
-        liftIO (Set.fromList <$> bucketKeys `shouldReturn` Set.fromList ["rl:free", "rl:missing"])
+        liftIO (sort <$> bucketKeys `shouldReturn` ["rl:free", "rl:missing"])
         claimCount >>= liftIO . (`shouldBe` 1)
 
       it "POST /rate-limits/:prefix/buckets/:key/tokens refuses an unknown prefix and a key outside it" $ do
