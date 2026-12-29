@@ -4,7 +4,7 @@
 
 module Test.Arbiter.Hasql.Worker (spec) where
 
-import Arbiter.Core.Exceptions (InternalException (..))
+import Arbiter.Core.Exceptions (CommitUnanswered (..), InternalException (..))
 import Arbiter.Core.Job.Types (JobRead)
 import Arbiter.Core.Listen (withChannels)
 import Arbiter.Core.MonadArbiter (getListener, withDbTransaction)
@@ -175,6 +175,11 @@ transportListenerSpec connStr =
       env <- createHasqlEnv UnitRegistry (nativeConnect connStr)
       let failing = runHasqlDb env (withDbTransaction (void (tryAny (runHasqlCommand "SELECT 1 / 0"))))
       failing `shouldThrow` \(InternalException _) -> True
+      destroyHasqlEnv env
+    it "reports a transaction that its action already committed" $ do
+      env <- createHasqlEnv UnitRegistry (testConnect connStr)
+      let ending = runHasqlDb env (withDbTransaction (runHasqlCommand "COMMIT"))
+      ending `shouldThrow` \(CommitUnanswered _) -> True
       destroyHasqlEnv env
     it "stops on deregistration when the session cleanup fails" $ do
       pool <- createHasqlPoolWith refusingCancelConnect 2 connStr

@@ -67,7 +67,7 @@ workerLoop config guard mode effectsFor workQueue =
               | isAsyncException exception -> liftIO (E.throwIO exception)
               | otherwise -> do
                   tryLog (batchLog config jobBatch) Error $ "Worker exception: " <> displayEx exception
-                  threadDelay (micros exceptionPause)
+                  absorbing (batchLog config jobBatch) (threadDelay (micros exceptionPause))
     process `finally` atomically (finishWork workQueue)
 
 -- | Run an action, and run it again when the late failure of an async that an earlier

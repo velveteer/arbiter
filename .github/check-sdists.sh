@@ -24,7 +24,7 @@ done
   cd "$project"
   if [[ $(ghc --numeric-version) == 9.14.* ]]; then
     cabal build all --disable-tests --disable-benchmarks \
-      --allow-newer=postgresql-simple:base,postgresql-simple:template-haskell,insert-ordered-containers:base \
+      --allow-newer=postgresql-simple:base,postgresql-simple:template-haskell \
       "$@"
   else
     cabal build all --disable-tests --disable-benchmarks "$@"

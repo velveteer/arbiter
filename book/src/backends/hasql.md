@@ -41,5 +41,10 @@ env <- ArbH.useDedicatedListener direct =<< ArbH.createHasqlEnv AppRegistry viaB
 ArbH.inTransactionWith AppRegistry (ArbH.setPreparedStatements False) conn action
 ```
 
+> Do not run `BEGIN` or `COMMIT` on the `withConn` connection inside a transaction, also not
+> through hasql-transaction. It commits the outer transaction early. The writes then stay when
+> the job fails, and a job that succeeds is reported as unavailable. Use
+> `Arb.withDbTransaction`.
+
 Other constructors:
 [arbiter-hasql Haddocks](https://arbiterq.dev/arbiter-hasql/Arbiter-Hasql.html).

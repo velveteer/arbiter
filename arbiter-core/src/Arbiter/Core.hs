@@ -80,6 +80,7 @@ import Arbiter.Core.Exceptions hiding
   , namedJobIds
   , orThrowInternal
   , orThrowParsing
+  , refuseAborted
   , throwInternal
   , throwJobGone
   , throwJobGoneIds
@@ -118,6 +119,7 @@ import Arbiter.Core.MonadArbiter hiding
   , mkQuery
   , queryAny
   , queryMaybe
+  , refuseNul
   , runCodec
   , storedBytes
   )

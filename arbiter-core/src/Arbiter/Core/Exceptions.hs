@@ -180,7 +180,8 @@ instance Exception JobDeadlineExceeded where
   backtraceDesired _ = False
   displayException (JobDeadlineExceeded msg) = T.unpack msg
 
--- | A commit got no answer in time. The transaction may have committed.
+-- | A commit got no answer in time, or the action had already ended the transaction. The
+-- writes may have committed.
 newtype CommitUnanswered = CommitUnanswered Text
   deriving stock (Eq, Generic, Show)
 

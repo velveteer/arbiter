@@ -23,5 +23,11 @@ ArbS.withConn $ \conn ->
   liftIO $ PG.execute conn "INSERT INTO orders (id) VALUES (?)" (PG.Only orderId)
 ```
 
-Nested transactions are savepoints.
+Nested `Arb.withDbTransaction` calls are savepoints.
+
+> Do not call `PG.withTransaction` on the `withConn` connection inside a transaction. It
+> commits the outer transaction early. The writes then stay when the job fails, and a job
+> that succeeds is reported as unavailable. Use `Arb.withDbTransaction` or
+> `PG.withSavepoint`.
+
 Other constructors: [arbiter-simple Haddocks](https://arbiterq.dev/arbiter-simple/Arbiter-Simple.html).

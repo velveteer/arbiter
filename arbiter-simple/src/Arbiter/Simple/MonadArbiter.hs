@@ -29,7 +29,14 @@ module Arbiter.Simple.MonadArbiter
   , simpleWithHeldConnection
   ) where
 
-import Arbiter.Core.Backend (HasPoolState, awaitCommit, pinConnection, withConn, withSavepointTransaction)
+import Arbiter.Core.Backend
+  ( HasPoolState
+  , TransactionState (..)
+  , awaitCommit
+  , pinConnection
+  , withConn
+  , withSavepointTransaction
+  )
 import Arbiter.Core.MonadArbiter
   ( Col (..)
   , NullCol (..)
@@ -114,10 +121,14 @@ simpleWithDbTransaction
 simpleWithDbTransaction =
   withSavepointTransaction
     (\conn sql -> void (PG.execute_ conn (Query sql)))
-    isAborted
+    transactionState
     beginCommitOrRollback
   where
-    isAborted conn = (== PQ.TransInError) <$> withConnection conn PQ.transactionStatus
+    transactionState conn = judge <$> withConnection conn PQ.transactionStatus
+    judge = \case
+      PQ.TransInError -> TransactionAborted
+      PQ.TransIdle -> TransactionEnded
+      _ -> TransactionOpen
 
 beginCommitOrRollback :: Connection -> IO a -> IO a
 beginCommitOrRollback conn action = mask $ \restore -> do

@@ -35,7 +35,7 @@ import Data.Aeson.KeyMap (elems, keys)
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Foldable (toList)
-import Data.HashMap.Strict.InsOrd qualified as InsOrd
+import Data.HashMap.Strict.InsOrd.Compat qualified as InsOrd
 import Data.List ((\\))
 import Data.OpenApi (Schema (..), ToSchema, toSchema)
 import Data.Proxy (Proxy (..))

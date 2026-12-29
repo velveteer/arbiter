@@ -65,7 +65,7 @@ import Arbiter.Servant.Types.Internal
 import Control.Applicative ((<|>))
 import Data.Aeson (ToJSON (..), Value (Null))
 import Data.Char (isAsciiLower, isDigit, ord, toUpper)
-import Data.HashMap.Strict.InsOrd qualified as InsOrd
+import Data.HashMap.Strict.InsOrd.Compat qualified as InsOrd
 import Data.HashSet.InsOrd qualified as InsOrdSet
 import Data.Int (Int32, Int64)
 import Data.Map.Strict (Map)

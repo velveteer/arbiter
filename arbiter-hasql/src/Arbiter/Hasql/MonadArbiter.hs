@@ -42,7 +42,7 @@ import Hasql.Session qualified as Session
 import Hasql.Statement qualified as S
 import UnliftIO (MonadUnliftIO, mask, tryAny)
 
-import Arbiter.Hasql.Compat (commitSQL, connectionAborted, connectionInTransaction, runSQL)
+import Arbiter.Hasql.Compat (commitSQL, connectionInTransaction, connectionTransactionState, runSQL)
 import Arbiter.Hasql.Decode qualified as Decode
 import Arbiter.Hasql.Encode qualified as Encode
 import Arbiter.Hasql.Error (orThrowHasql)
@@ -85,7 +85,7 @@ runStatement conn stmt = Hasql.use conn (Session.statement () stmt) >>= orThrowH
 -- | Transaction bracket at @READ COMMITTED@, whatever the session's default. Nests via
 -- savepoints.
 hasqlWithDbTransaction :: (HasPoolState Hasql.Connection m, MonadUnliftIO m) => m a -> m a
-hasqlWithDbTransaction = withSavepointTransaction runSQL connectionAborted beginCommitOrRollback
+hasqlWithDbTransaction = withSavepointTransaction runSQL connectionTransactionState beginCommitOrRollback
 
 beginCommitOrRollback :: Hasql.Connection -> IO a -> IO a
 beginCommitOrRollback conn action = mask $ \restore -> do

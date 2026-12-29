@@ -39,11 +39,10 @@ extra-deps:
 
 ## GHC 9.14
 
-Until `postgresql-simple` and `insert-ordered-containers` widen their bounds:
+Until `postgresql-simple` widens its bounds:
 
 ```text
 allow-newer:
-  insert-ordered-containers:base,
   postgresql-simple:base,
   postgresql-simple:template-haskell
 ```

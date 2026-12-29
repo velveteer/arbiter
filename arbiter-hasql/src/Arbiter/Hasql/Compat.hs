@@ -10,7 +10,7 @@ module Arbiter.Hasql.Compat
   , commitSQL
   , connectionIdle
   , connectionInTransaction
-  , connectionAborted
+  , connectionTransactionState
   , withHasqlListenConn
   , hasqlSettings
   , HasqlSettings
@@ -21,6 +21,7 @@ module Arbiter.Hasql.Compat
   , withDedicatedListenConn
   ) where
 
+import Arbiter.Core.Backend (TransactionState (..))
 import Arbiter.Core.Exceptions (throwInternal)
 import Arbiter.Core.Listen (ListenConfig, ListenConn (..), Notification (..))
 import Arbiter.Core.Listen.Driver
@@ -90,9 +91,12 @@ withDedicatedListenConn config (HasqlConnect adapter connStr _) = withDriverList
 connectionInTransaction :: Hasql.Connection -> IO Bool
 connectionInTransaction = checkStatus txStatusNeedsRollback
 
--- | Whether the connection is in an aborted transaction block.
-connectionAborted :: Hasql.Connection -> IO Bool
-connectionAborted = checkStatus (== PQ.TransInError)
+-- | Where the connection's transaction stands. Open when the connection is lost.
+connectionTransactionState :: Hasql.Connection -> IO TransactionState
+connectionTransactionState = withStatus TransactionOpen $ \case
+  PQ.TransInError -> TransactionAborted
+  PQ.TransIdle -> TransactionEnded
+  _ -> TransactionOpen
 
 -- | Whether the connection is open and idle, outside a transaction block.
 connectionIdle :: Hasql.Connection -> IO Bool
@@ -100,13 +104,17 @@ connectionIdle = checkStatus (== PQ.TransIdle)
 
 -- | Test the transaction status. False when the connection is lost.
 checkStatus :: (PQ.TransactionStatus -> Bool) -> Hasql.Connection -> IO Bool
-checkStatus test conn =
-  fromRight False
+checkStatus = withStatus False
+
+-- | Judge the transaction status. The first argument stands for a lost connection.
+withStatus :: a -> (PQ.TransactionStatus -> a) -> Hasql.Connection -> IO a
+withStatus lost judge conn =
+  fromRight lost
     <$> Hasql.use
       conn
       ( Session.onLibpqConnection $ \libpq -> do
           status <- PQ.transactionStatus libpq
-          pure (Right (test status), libpq)
+          pure (Right (judge status), libpq)
       )
 
 -- | Run the listener loop on the connection's driver handle. The loop runs outside the

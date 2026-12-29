@@ -28,6 +28,7 @@ module Arbiter.Core.Backend
   , withConn
   , pinConnection
   , withSavepointTransaction
+  , TransactionState (..)
   , awaitCommit
   , awaitCommitWithin
   ) where
@@ -233,17 +234,28 @@ pinConnection action = do
     Just _ -> action
     Nothing -> withConn $ \conn -> localPoolState (\s -> s {pinned = Just (conn, noTransactionDepth)}) action
 
--- | Transaction bracket over the backend's own statement runner, aborted check and
+-- | Where a connection's transaction stands when its action returns.
+data TransactionState
+  = -- | It can commit. A lost connection counts as open, because its commit reports the loss.
+    TransactionOpen
+  | -- | A failed statement aborted it.
+    TransactionAborted
+  | -- | The action committed it or rolled it back.
+    TransactionEnded
+  deriving stock (Eq, Show)
+
+-- | Transaction bracket over the backend's own statement runner, transaction state and
 -- bracket. The bracket commits through 'awaitCommit'. Nests via savepoints. Fails when the
--- action caught the error of a statement that aborted the transaction.
+-- action caught the error of a statement that aborted the transaction. Throws
+-- 'CommitUnanswered' when the action ended the transaction itself.
 withSavepointTransaction
   :: (HasPoolState conn m, MonadUnliftIO m)
   => (conn -> ByteString -> IO ())
-  -> (conn -> IO Bool)
+  -> (conn -> IO TransactionState)
   -> (conn -> IO a -> IO a)
   -> m a
   -> m a
-withSavepointTransaction runSql isAborted transaction action = do
+withSavepointTransaction runSql transactionState transaction action = do
   st <- getPoolState
   case pinned st of
     Just (conn, depth) | depth > noTransactionDepth -> withRunInIO $ \run -> mask $ \restore -> do
@@ -260,8 +272,11 @@ withSavepointTransaction runSql isAborted transaction action = do
     release conn spName = runSql conn ("RELEASE SAVEPOINT " <> spName)
     runAt conn depth = do
       result <- localPoolState (\s -> s {pinned = Just (conn, depth)}) action
-      liftIO (isAborted conn) >>= refuseAborted
-      pure result
+      liftIO (transactionState conn) >>= \case
+        TransactionOpen -> pure result
+        TransactionAborted -> result <$ refuseAborted True
+        TransactionEnded -> throwIO endedEarly
+    endedEarly = CommitUnanswered "the action ended its own transaction"
 
 -- | 'awaitCommitWithin' the default limit.
 awaitCommit :: IO a -> IO a

@@ -575,6 +575,20 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
             dead <- runM env (Admin.listDLQJobs (type payload) 10 0)
             map (lastError . DLQ.jobSnapshot) dead `shouldBe` [Just recorded]
 
+      it "survives a linked async that fails in the pause after a failed settle" $ \env -> do
+        finished <- newIORef (0 :: Int)
+        let handler :: JobRead payload -> m ()
+            handler job
+              | payload job == mkSimple "unsettled" = liftIO $ do
+                  helper <- Async.async (threadDelay 500_000 >> throwIO (userError "helper failed"))
+                  Async.link helper
+                  throwIO Unprintable
+              | otherwise = liftIO (bumpRef finished)
+        void $ runM env (HL.insertJobsBatch (map (defaultJob . mkSimple) ["unsettled", "after-pause"]))
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 1 (noResult handler)
+        withLinkedAsync (runM env $ runWorkerPool config {pollInterval = 0.1}) $ \_ ->
+          waitUntil 10_000 $ (== 1) <$> readIORef finished
+
       it "records no failure for a job whose pool is cancelled" $ \env -> do
         started <- newEmptyMVar
         let handler :: JobRead payload -> m ()
@@ -1592,6 +1606,14 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)) AND query LIKE '%ready_groups%')"
             (Only (holder :: Int))
         pure waiting
+
+-- | A failure with no message, so the write that stores its message throws.
+data Unprintable = Unprintable
+
+instance Show Unprintable where
+  show Unprintable = error "no message"
+
+instance Exception Unprintable
 
 -- | Block on a linked helper that throws.
 linkedTo :: (Exception e) => e -> IO ()

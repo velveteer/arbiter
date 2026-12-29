@@ -13,7 +13,14 @@ import GHC.Clock (getMonotonicTime)
 import System.Timeout (timeout)
 import Test.Hspec
 
-import Arbiter.Core.Backend (Db, Driver (..), awaitCommitWithin, inTransaction, withSavepointTransaction)
+import Arbiter.Core.Backend
+  ( Db
+  , Driver (..)
+  , TransactionState (..)
+  , awaitCommitWithin
+  , inTransaction
+  , withSavepointTransaction
+  )
 import Arbiter.Core.Exceptions (CommitUnanswered (..))
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..))
 
@@ -33,7 +40,7 @@ savepointSpec = describe "withSavepointTransaction" $ do
 
 -- | A nested transaction whose action throws, over a connection that runs only the rollback.
 nested :: IO () -> IO ()
-nested rollback = inTransaction driver () (withSavepointTransaction runSql (\_ -> pure False) (\_ -> id) failing)
+nested rollback = inTransaction driver () (withSavepointTransaction runSql (\_ -> pure TransactionOpen) (\_ -> id) failing)
   where
     runSql :: () -> ByteString -> IO ()
     runSql _ sql = when ("ROLLBACK" `BS.isPrefixOf` sql) rollback

@@ -5,6 +5,7 @@ module Test.Arbiter.Simple.Operations (spec) where
 
 import Arbiter.Core.Codec (Col (..), col, pval)
 import Arbiter.Core.DedupWindows (arbiterDedupWindowsTable)
+import Arbiter.Core.Exceptions (CommitUnanswered (..))
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Types
@@ -25,7 +26,7 @@ import Database.PostgreSQL.Simple qualified as PG
 import Test.Hspec
 import UnliftIO.Exception (throwIO, tryAny)
 
-import Arbiter.Simple.SimpleDb (createSimpleEnvWithPool, inTransaction, runSimpleDb)
+import Arbiter.Simple.SimpleDb (createSimpleEnvWithPool, inTransaction, runSimpleDb, withConn)
 
 testSchema :: Text
 testSchema = registrySchema SimpleOpsTestRegistry
@@ -99,6 +100,10 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         claimed <- runSimpleDb env (HL.claimNextVisibleJobs TestPayload 10 60)
         map payload claimed `shouldBe` []
+
+      it "reports a transaction that its action already committed" $ \env -> do
+        let ending = withDbTransaction (withConn (\conn -> liftIO (PG.withTransaction conn (pure ()))))
+        runSimpleDb env ending `shouldThrow` \(CommitUnanswered _) -> True
 
       it "rolls back both user operations and job when transaction fails" $ \env -> do
         let job = setGroupKey (Just "g1") $ defaultJob (TestMessage "BothRollback")
