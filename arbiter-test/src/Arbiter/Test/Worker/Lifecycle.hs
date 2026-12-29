@@ -73,7 +73,7 @@ import Arbiter.Worker.Pool (runWorkerPool, runWorkerPoolWithCron)
 import Arbiter.Worker.Reaper (tryReaperOp)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (AsyncException (StackOverflow), Exception, SomeException, finally, throwIO, try)
+import Control.Exception (AsyncException (StackOverflow), Exception, SomeException, bracket, finally, throwIO, try)
 import Control.Monad (replicateM, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson qualified as Aeson
@@ -133,7 +133,7 @@ lifecycleSpec
      )
   => TestBackend payload m env
   -> Spec
-lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, runCommand, runM} =
+lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, mkFreshEnv, destroyEnv, runCommand, runM} =
   before mkEnv $ do
     describe "Maintenance pass" $ do
       let everyPass =
@@ -416,6 +416,37 @@ lifecycleSpec TestBackend {schema, table, connStr, mkSimple, mkEnv, pollOnly, ru
             let deregistered = notElem (workerId cfg) . map WR.workerId <$> runM env (Admin.listWorkers Nothing Nothing)
             waitUntil blockedShutdownMillis deregistered `finally` PG.rollback lockConn
             Async.wait worker
+
+      it "graceful shutdown returns while another session locks the registry row" $ \env -> do
+        config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult (\_ -> pure ()))
+        let cfg = config {workerCount = 1, gracefulShutdownTimeout = Just 1}
+            -- The first heartbeat has landed, so none waits on the lock.
+            beaten row = WR.workerId row == workerId cfg && WR.lastHeartbeat row > WR.startedAt row
+        withConn connStr $ \lockConn ->
+          withLinkedAsync (runM env $ runWorkerPoolWithCron [] cfg) $ \worker -> do
+            waitUntil 10_000 $ any beaten <$> runM env (Admin.listWorkers Nothing Nothing)
+            PG.begin lockConn
+            execute_ lockConn ("UPDATE " <> WR.arbiterWorkersTable schema <> " SET worker_count = worker_count")
+            shutdownWorkerPool cfg
+            waitUntil stuckDeregisterMillis (isJust <$> Async.poll worker) `finally` PG.rollback lockConn
+            Async.wait worker
+
+      it "graceful shutdown cancels handlers that hold every connection, then deregisters" $ \_ ->
+        bracket mkFreshEnv destroyEnv $ \env -> do
+          startedRef <- newIORef False
+          let handler :: JobRead payload -> m ()
+              handler _job = liftIO $ writeIORef startedRef True >> threadDelay overrunJobMicros
+          void . runM env $ HL.insertJobsBatch (replicate starvingWorkers (defaultJob (mkSimple "holds-connection")))
+          config :: WorkerConfig m payload <- transactionalWorkerConfig 10 (noResult handler)
+          let cfg = config {workerCount = starvingWorkers, gracefulShutdownTimeout = Just 1}
+          withLinkedAsync (runM env $ runWorkerPoolWithCron [] cfg) $ \worker -> do
+            waitUntil 10_000 $ readIORef startedRef
+            threadDelay shutdownSignalMicros
+            shutdownWorkerPool cfg
+            waitUntil stuckDeregisterMillis (isJust <$> Async.poll worker)
+            Async.wait worker
+          rows <- runM env (Admin.listWorkers Nothing Nothing)
+          map WR.workerId rows `shouldNotContain` [workerId cfg]
 
     describe "Admin" $ do
       it "getAllQueueStats covers the registered queue" $ \env -> do
@@ -1630,6 +1661,14 @@ overrunJobMicros = 10_000_000
 -- | Past the graceful-shutdown timeout of a pool with a blocked claim.
 blockedShutdownMillis :: Int
 blockedShutdownMillis = 5_000
+
+-- | Past the graceful-shutdown timeout and both tries to deregister, and short of a long handler run.
+stuckDeregisterMillis :: Int
+stuckDeregisterMillis = 8_000
+
+-- | More handler threads than a test pool has connections.
+starvingWorkers :: Int
+starvingWorkers = 40
 
 -- | A DLQ retention older than the earliest timestamp PostgreSQL holds.
 unrepresentableRetention :: NominalDiffTime

@@ -23,7 +23,7 @@ import Arbiter.Core.Job.Schema (SchemaName)
 import Arbiter.Core.Job.Schema qualified as Schema
 import Arbiter.Core.JobResult
 import Arbiter.Core.Listen qualified as Listen
-import Arbiter.Core.MonadArbiter (MonadArbiter (..), getSchema)
+import Arbiter.Core.MonadArbiter (MonadArbiter (..), getSchema, withDbTransaction)
 import Arbiter.Core.Operations qualified as Ops
 import Arbiter.Core.QueuePayload (QueuePayload (cronSchedules))
 import Arbiter.Core.Threads (micros)
@@ -55,6 +55,7 @@ import UnliftIO
   , readTVarIO
   , registerDelay
   , takeTMVar
+  , timeout
   , tryAny
   , writeTVar
   )
@@ -90,7 +91,8 @@ poolSpanShape = toConsumeShape . handlerBatchSize
 
 -- | Run a worker pool until 'shutdownWorkerPool', then drain within
 -- 'gracefulShutdownTimeout'. A blocked claim does not extend the drain, but the return
--- waits for a running statement that the driver cannot cancel.
+-- waits for a running statement that the driver cannot cancel. The writes to the
+-- worker's registry row have a short time limit of their own.
 -- Throws 'WorkerConfigException' for an invalid config.
 -- When a pool thread dies while the pool runs, the pool drains the same way, then throws
 -- 'WorkerPoolCrashed'. A thread that dies during the drain is only logged.
@@ -157,7 +159,7 @@ runWorkerPoolWithCron schedules cfg = do
         Info
         ("Cron scheduling is off for this pool, schedules: " <> T.intercalate ", " (map cronName schedules))
 
-    evalContT $ do
+    (firstEnded, deregistered) <- evalContT $ do
       withLivenessFile config
       mListener <- lift getListener
       listenerReady <- case mListener of
@@ -198,15 +200,20 @@ runWorkerPoolWithCron schedules cfg = do
           (Just <$> Async.waitAnyCatchSTM threads) `orElse` (Nothing <$ shutdownRequested)
       lift $ traverse_ (logDeath . snd) firstEnded
 
-      lift $
-        shutdownPool
-          config
-          schemaName
-          workQueue
-          (void (Async.waitCatchSTM dispatcher))
-          (traverse_ Async.waitCatchSTM workers)
+      deregistered <-
+        lift $
+          shutdownPool
+            config
+            schemaName
+            workQueue
+            (void (Async.waitCatchSTM dispatcher))
+            (traverse_ Async.waitCatchSTM workers)
       lift $ traverse_ (Async.poll >=> traverse_ logDeath) (filter ((/= fmap fst firstEnded) . Just) threads)
-      traverse_ (either (liftIO . E.throwIO . WorkerPoolCrashed) pure . snd) firstEnded
+      pure (firstEnded, deregistered)
+
+    -- The ended threads no longer hold the pool's connections.
+    unless deregistered . void $ deregister config schemaName
+    traverse_ (either (liftIO . E.throwIO . WorkerPoolCrashed) pure . snd) firstEnded
 
 -- | Spawn a thread, and set the flag before the end of the scope cancels it.
 flaggingExit :: (MonadUnliftIO m) => TVar Bool -> (m () -> ContT r m a) -> m () -> ContT r m a
@@ -276,8 +283,8 @@ registerSelf config schemaName queueName =
     (workerStaleThreshold config)
     (workerMetadata config)
 
--- | Mark shutting-down, drain, then deregister. Every write is best-effort and logged
--- when it fails.
+-- | Mark shutting-down, drain, then 'deregister', and tell whether the row's delete ran. Every
+-- write is best-effort and logged when it fails.
 shutdownPool
   :: (MonadArbiter m)
   => WorkerConfig n payload
@@ -287,14 +294,35 @@ shutdownPool
   -- ^ Retries until the dispatcher has stopped claiming.
   -> STM ()
   -- ^ Retries until every worker thread has died.
-  -> m ()
+  -> m Bool
 shutdownPool config schemaName workQueue claimsStopped workersDead = do
   shutdownWorkerPool config
   let wid = workerId config
       logCfg = logConfig config
-      markShuttingDown = tryWarn logCfg "Failed to mark worker shutting down" (Ops.markWorkerShuttingDown schemaName wid)
+      markShuttingDown =
+        tryWarn logCfg "Failed to mark worker shutting down" . withRegistryLimit $
+          Ops.markWorkerShuttingDown schemaName wid
   drainPool logCfg (gracefulShutdownTimeout config) markShuttingDown workQueue claimsStopped workersDead
-  tryWarn logCfg "Failed to deregister worker" (Ops.deregisterWorker schemaName wid)
+  deregister config schemaName
+
+-- | Delete the worker's registry row within 'registryWriteLimit', and tell whether the delete ran.
+deregister :: (MonadArbiter m) => WorkerConfig n payload -> SchemaName -> m Bool
+deregister config schemaName =
+  tryWarnWith logCfg "Failed to deregister worker" (Just False) (timeout (micros registryWriteLimit) delete)
+    >>= maybe expired pure
+  where
+    logCfg = logConfig config
+    delete = True <$ withRegistryLimit (Ops.deregisterWorker schemaName (workerId config))
+    expired = False <$ tryLog logCfg Warning "Deregistering the worker timed out"
+
+-- | Run a registry write under a statement timeout of 'registryWriteLimit'. The server ends a
+-- lock wait that the driver cannot cancel.
+withRegistryLimit :: (MonadArbiter m) => m a -> m a
+withRegistryLimit write = withDbTransaction (Ops.setLocalStatementTimeout registryWriteLimit *> write)
+
+-- | Time limit for one registry write of the shutdown.
+registryWriteLimit :: NominalDiffTime
+registryWriteLimit = 2
 
 -- | How often an unbounded drain logs its progress.
 drainProgressInterval :: NominalDiffTime
