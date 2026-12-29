@@ -1,10 +1,10 @@
 # Maintenance
 
 ```haskell
--- Defaults. A run has one reaper, whatever its number of pools.
+-- Defaults. Each runWorkerPools call runs one maintenance thread for all its pools.
 let maintenance cfg =
       cfg
-        { Worker.maintenanceInterval = 300        -- group refresh, sweeps, archive, DLQ and dedup window purges
+        { Worker.maintenanceInterval = 300        -- group refresh, sweeps, concurrency count repair, purges
         , Worker.maintenanceSparseInterval = 3600 -- rate-limit bucket and concurrency key prunes
         , Worker.maintenanceBucketIdle = 300      -- idle age before a full bucket is pruned
         , Worker.maintenanceTimeout = 300         -- statement timeout

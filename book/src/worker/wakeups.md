@@ -30,6 +30,9 @@ let polling = emailConfig {Worker.pollInterval = 1}  -- the longest wait between
 | pause, force-cancel | at once | next heartbeat |
 | cron run-now | at once | next cron minute |
 
+- The wakeup triggers come from `enableNotifications` in the [migration
+  config](../quick-start.md#migrations), on by default. With it off, new jobs wait for the
+  next poll.
 - When ready jobs are locked or over a limit, the worker polls again after 50 ms and doubles
   the wait up to `pollInterval`.
 - With `pqi-native`, `listenReplyTimeout` limits the full connect.

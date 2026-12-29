@@ -40,6 +40,14 @@ curl -X POST http://localhost:8080/arbiter/api/queues/email_queue/jobs/batch \
 
 Only `payload` is required.
 
+`dedupKey` is one of these. See [Deduplication](features/deduplication.md):
+
+```json
+{"key": "welcome-alice", "strategy": "ignore"}
+{"key": "welcome-alice", "strategy": "replace"}
+{"key": "welcome-alice", "strategy": "within", "windowSeconds": 86400}
+```
+
 ```json
 // POST jobs
 {"outcome": "inserted", "job": {"primaryKey": 7, ...}}
@@ -128,11 +136,11 @@ POST /arbiter/api/queues/image_queue/jobs/41/fail
 # Go straight to the DLQ
 {"claimSeq": 7, "claimedBy": "0f5e...c31", "error": "corrupt image", "retryable": false}
 
-# Give it back without spending the attempt
+# Give it back without spending the attempt. It is claimable when its lease ends
 POST /arbiter/api/queues/image_queue/jobs/41/release
 {"claimSeq": 7, "claimedBy": "0f5e...c31"}
 
-# The same, claimable again after a set delay
+# The same, claimable after a set delay. Use 0 to make it claimable now
 {"claimSeq": 7, "claimedBy": "0f5e...c31", "retryAfterSeconds": 30}
 ```
 
@@ -142,8 +150,8 @@ POST /arbiter/api/queues/image_queue/jobs/41/release
 
 ## Maintenance
 
-With no worker pools running, run the [reaper pass](worker/maintenance.md)
-from cron:
+With no workers running, run a [maintenance](worker/maintenance.md) pass from
+cron:
 
 ```bash
 */5 * * * * curl -fsS -X POST http://arbiter:8080/arbiter/api/maintenance

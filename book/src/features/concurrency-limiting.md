@@ -2,6 +2,7 @@
 
 ```haskell
 import Arbiter.Concurrency
+import Arbiter.Core (QueuePayload (..))
 
 -- At most 2 syncs per store at once, across every queue in the registry
 syncPolicy :: ConcurrencyPolicy
@@ -22,6 +23,8 @@ void $ clearConcurrencyLimit syncPolicy  -- back to the declared limit
 
 - Run migrations before you deploy a new or changed policy. A policy with no row does not limit its jobs.
 - A job stores its key when it is written. A new `concurrencyFor` does not change jobs already in the queue.
+- After a PostgreSQL crash, a key that several queues share can pass its limit until the next
+  [maintenance](../worker/maintenance.md) pass, 5 minutes by default.
 
 ## A Limit from IO
 
@@ -52,5 +55,6 @@ refreshSeats _job = do
 ```
 
 > [!IMPORTANT]
-> A job holds its slot from claim until ack, retry, release, suspend or reclaim. A
-> lease expiry does not release it. A later claim in the job's group does.
+> A job holds its slot from its claim until its ack, retry, release or suspend. A job
+> whose lease expired keeps its slot until a worker claims it again, or claims
+> another job of its group.

@@ -1,6 +1,7 @@
 # Installation
 
-Arbiter needs PostgreSQL 13 or later. CI tests 17 and 19.
+Arbiter needs GHC 9.10 or later and PostgreSQL 13 or later. CI tests GHC 9.10,
+9.12 and 9.14, and PostgreSQL 17 and 19.
 
 `cabal.project`:
 
@@ -46,3 +47,9 @@ allow-newer:
   postgresql-simple:base,
   postgresql-simple:template-haskell
 ```
+
+## Upgrading
+
+1. Change the `tag` or `commit` for every Arbiter package.
+2. Run the [migrations](quick-start.md#migrations) from the new version.
+3. Deploy the new workers and producers.

@@ -1,5 +1,17 @@
 # Quick Start
 
+The guide uses these import names:
+
+```haskell
+import Arbiter.Core qualified as Arb
+import Arbiter.Core.Admin qualified as Admin
+import Arbiter.Hasql qualified as ArbH      -- or your backend
+import Arbiter.Migrations qualified as Mig
+import Arbiter.Orville qualified as ArbO
+import Arbiter.Simple qualified as ArbS
+import Arbiter.Worker qualified as Worker
+```
+
 ## Payload and Result Types
 
 ```haskell
@@ -92,7 +104,7 @@ CREATE SCHEMA IF NOT EXISTS arbiter;
 GRANT USAGE, CREATE ON SCHEMA arbiter TO your_app_user;
 ```
 
-- Rerun after changing the registry, a rate limit or concurrency policy, a cron schedule, `enableNotifications`, `enableEventStreaming` or `rateLimitDurability`.
+- Rerun after an [upgrade](installation.md#upgrading), and after changing the registry, a rate limit or concurrency policy, a cron schedule, `enableNotifications`, `enableEventStreaming` or `rateLimitDurability`.
 - Never edit the migration history.
 - Replicas can migrate at the same time, except through a transaction-mode pooler. `migrationLockTimeout` bounds the wait.
 

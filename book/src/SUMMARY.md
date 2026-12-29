@@ -44,3 +44,4 @@
   - [arbiter-orville](backends/orville.md)
   - [arbiter-hasql](backends/hasql.md)
   - [Writing a Backend](backends/custom.md)
+- [Benchmarks](benchmarks.md)

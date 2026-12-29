@@ -7,7 +7,7 @@ import Arbiter.Core.Admin qualified as Admin
 _ <- Admin.setQueuePaused EmailPayload True
 _ <- Admin.setQueuePaused EmailPayload False
 
--- Pause one pool
+-- Pause one worker
 _ <- Admin.setWorkerPaused (Worker.workerId emailConfig) True
 
 -- Find one user's jobs and hold them
@@ -23,9 +23,10 @@ _ <- Arb.resumeChildren (Arb.primaryKey parent)
 - A pause stops new claims. In-flight jobs finish.
 - Each call returns the number of rows changed.
 - `pauseChildren` skips in-flight and delayed jobs. `resumeChildren` leaves a
-  finalizer suspended while its children are queued.
+  parent suspended while its children are queued.
 - A paused worker that loses its database connection is still paused when it
-  reconnects.
+  reconnects. A restarted process gets a new worker id and is not paused. Pause the
+  queue for a pause that lasts.
 - With [`LISTEN/NOTIFY`](wakeups.md) a pause lands at once. Without it, at the
   next worker heartbeat.
 

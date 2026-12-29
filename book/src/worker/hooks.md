@@ -1,7 +1,7 @@
 # Observability Hooks
 
 ```haskell
--- Job duration, DLQ alerts and running time
+-- Job duration, handler dead-letter alerts and running time
 myHooks = Arb.defaultObservabilityHooks
   { Arb.onJobSuccess = \_job event ->
       liftIO $ recordHistogram "jobs.duration" (diffUTCTime (Arb.successFinishedAt event) (Arb.successStartedAt event))
@@ -24,6 +24,10 @@ let instrumented = config {Worker.observabilityHooks = Arb.hoistObservabilityHoo
 
 - Each hook takes the job and its own event record.
 - A throwing hook is logged and ignored.
+- `onJobFailedAndMovedToDLQ` fires only after a handler failure. A payload that fails to
+  decode and a job that [maintenance](maintenance.md) dead-letters fire no hook. To alert on
+  every DLQ entry, watch the [DLQ depth metric](../opentelemetry.md#metrics) or
+  `Admin.countDLQJobs`.
 - A released job, an unsettled job and a job still running at shutdown fire no outcome hook.
 
 Orville: `orvilleHooks` in [arbiter-orville](../backends/orville.md).

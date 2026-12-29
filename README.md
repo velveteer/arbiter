@@ -16,6 +16,9 @@ A PostgreSQL job queue for Haskell applications.
 
 ## Installation
 
+Arbiter needs GHC 9.10 or later and PostgreSQL 13 or later. GHC 9.14 also needs the
+`allow-newer` lines in the [installation guide](https://arbiterq.dev/docs/installation.html).
+
 Add the repository to your project. Replace `arbiter-simple` with
 `arbiter-orville` or `arbiter-hasql` in the lists below to use that backend.
 Orville keeps `arbiter-libpq` for the listener. Hasql drops `arbiter-libpq` and

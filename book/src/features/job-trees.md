@@ -25,6 +25,7 @@ for_ (NE.nonEmpty (chunksOf 1000 rowIds)) $ \chunks -> do
     Left conflict -> liftIO (logConflict conflict)
     Right _ -> pure ()
 
+-- For transactionalWorkerConfig: return the result, throw to fail
 handler job = case Arb.payload job of
   MigrateChunk ids -> do
     rowCount <- migrateRows ids
@@ -49,6 +50,7 @@ tree = rollup (Arb.defaultJob Aggregate)
              (leaf (Arb.defaultJob (ProcessChunk "2a")) :| []) ]
   )
 
+-- For transactionalWorkerConfig, on a queue with a [Text] result
 handler job = case Arb.payload job of
   ProcessChunk name -> pure ["processed: " <> name]
   -- Returns the value for the level above
@@ -74,7 +76,7 @@ Arb.throwCancelBranch "section bad"
 ## Spawning Children at Runtime
 
 ```haskell
--- Discover chunks while the job runs, then run again once they finish.
+-- transactionalWorkerConfig: discover chunks, then run again once they finish.
 -- Return mempty from a round that spawns. Each spawn deletes the previous round's results.
 handler job = do
   (results, _) <- Worker.mergedChildResults job

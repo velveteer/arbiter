@@ -45,7 +45,7 @@ Worker.deadLetterAll cbs rejected "bad input"
 > [!IMPORTANT]
 > An ack inside a transaction that later rolls back has already fired
 > `onJobSuccess`. The job is redelivered and the hook fires again. Put
-> once-only effects in the transaction, not in a hook.
+> once-only effects in the transaction.
 
 > [!IMPORTANT]
 > A job the handler returns without settling is redelivered after its lease

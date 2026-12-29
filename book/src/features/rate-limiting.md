@@ -1,6 +1,7 @@
 # Rate Limiting
 
 ```haskell
+import Arbiter.Core (QueuePayload (..))
 import Arbiter.RateLimit
 
 -- Cap sends per recipient domain, with a tighter budget for bulk mail

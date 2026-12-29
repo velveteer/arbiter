@@ -56,7 +56,7 @@ jobs:
 
       - name: Cook the haddocks
         run: |
-          kedgeree ./haddocks --landing "Arbiter" --landing-description "Distributed job processing in Haskell, backed by your own PostgreSQL database"
+          kedgeree ./haddocks --landing "Arbiter" --landing-description "A PostgreSQL job queue for Haskell"
 
       - name: Add the landing page
         run: |

@@ -20,6 +20,7 @@ handler job = do
 ```
 
 - A retry on the last attempt also dead-letters.
+- Dead-lettered jobs move to the [dead-letter queue](features/dead-letter-queue.md) (DLQ).
 - Rate and concurrency limits apply at claim, across every pool, process and [REST](rest-api.md) client.
 - `transactionalWorkerConfig` runs the whole handler as a `Commit`, and settles by return or throw. Use it for database work.
 

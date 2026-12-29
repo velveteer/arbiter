@@ -23,8 +23,9 @@ pure (Worker.Done (Just report))
 -- Batched handlers
 Worker.ackWith cbs job (Just report)
 
--- A job you claimed yourself, with no worker
-Arb.ackJobWith job (Just report)
+-- With no worker: claim up to 10 jobs for 60 seconds, then ack each one
+jobs <- Arb.claimNextVisibleJobs SyncPayload 10 60
+for_ jobs $ \job -> Arb.ackJobWith job (Just report)
 
 -- A parent reads its children's results
 (total, dlqFailures) <- Worker.mergedChildResults job  -- merged with <>
@@ -34,7 +35,7 @@ Arb.ackJobWith job (Just report)
 | Job | Its result goes to |
 | --- | --- |
 | child | its parent |
-| root with `setArchiveFor` | its [archive](archiving.md) entry |
+| root (a job with no parent) with `setArchiveFor` | its [archive](archiving.md) entry |
 | root | nowhere |
 
 Examples: [Job Trees](job-trees.md).

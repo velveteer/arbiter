@@ -1,5 +1,7 @@
 # Dead-Letter Queue
 
+The dead-letter queue (DLQ) holds failed jobs that do not retry on their own.
+
 ```haskell
 import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Job.DLQ qualified as DLQ
@@ -25,7 +27,8 @@ _ <- Admin.deleteDLQJobsBatch (map DLQ.dlqPrimaryKey entries)
 ```
 
 - A retry clears attempts and error, and restores the entry's whole tree in one transaction.
-- An entry whose parent has left the main queue is not restored.
+- An entry whose parent is also in the DLQ is restored with its parent. An entry whose
+  parent is in neither place is not restored.
 
 > [!IMPORTANT]
 > A retry drops the deduplication key. Once a job is in the DLQ, a new insert
