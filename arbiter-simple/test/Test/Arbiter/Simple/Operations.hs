@@ -8,19 +8,22 @@ import Arbiter.Core.DedupWindows (arbiterDedupWindowsTable)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Types
-import Arbiter.Core.MonadArbiter (executeQuery)
+import Arbiter.Core.MonadArbiter (executeQuery, withDbTransaction)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult, registrySchema)
 import Arbiter.Core.Sql.Query qualified as Query
 import Arbiter.Test.Fixtures (TestPayload (..))
 import Arbiter.Test.Operations (operationsSpec)
 import Arbiter.Test.Setup (cleanupData, createSharedPool, execute_, setupOnce)
-import Control.Exception (SomeException, catch, throwIO)
+import Control.Exception (SomeException, catch)
 import Control.Monad (void)
+import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
+import Data.Either (isLeft)
 import Data.Pool (withResource)
 import Data.Text (Text)
 import Database.PostgreSQL.Simple qualified as PG
 import Test.Hspec
+import UnliftIO.Exception (throwIO, tryAny)
 
 import Arbiter.Simple.SimpleDb (createSimpleEnvWithPool, inTransaction, runSimpleDb)
 
@@ -78,6 +81,24 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         claimed <- runSimpleDb env (HL.claimNextVisibleJobs TestPayload 1 60)
         map payload claimed `shouldBe` [TestMessage "SharedTx"]
+
+      it "rolls back a nested transaction after an inner inTransaction on its connection fails" $ \env -> do
+        let failing = withDbTransaction $ do
+              void (HL.insertJob (defaultJob (TestMessage "inner")))
+              throwIO (userError "inner")
+            joined conn = inTransaction SimpleOpsTestRegistry conn
+            failed = isLeft :: Either SomeException () -> Bool
+
+        withResource sharedPool $ \conn -> PG.withTransaction conn $ do
+          outer <- tryAny . joined conn . withDbTransaction $ do
+            void (HL.insertJob (defaultJob (TestMessage "outer")))
+            inner <- tryAny (liftIO (joined conn failing))
+            liftIO (inner `shouldSatisfy` failed)
+            throwIO (userError "outer")
+          outer `shouldSatisfy` failed
+
+        claimed <- runSimpleDb env (HL.claimNextVisibleJobs TestPayload 10 60)
+        map payload claimed `shouldBe` []
 
       it "rolls back both user operations and job when transaction fails" $ \env -> do
         let job = setGroupKey (Just "g1") $ defaultJob (TestMessage "BothRollback")

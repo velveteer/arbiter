@@ -252,11 +252,12 @@ withSavepointTransaction runSql isAborted transaction action = do
       -- Base onException. UnliftIO's masks the handler uninterruptibly.
       result <-
         restore (run (runAt conn (depth + 1)))
-          `Exception.onException` tryAny (runSql conn ("ROLLBACK TO SAVEPOINT " <> spName))
-      runSql conn ("RELEASE SAVEPOINT " <> spName)
+          `Exception.onException` tryAny (runSql conn ("ROLLBACK TO SAVEPOINT " <> spName) *> release conn spName)
+      release conn spName
       pure result
     _ -> withConn $ \conn -> withRunInIO $ \run -> transaction conn (run (runAt conn outermostDepth))
   where
+    release conn spName = runSql conn ("RELEASE SAVEPOINT " <> spName)
     runAt conn depth = do
       result <- localPoolState (\s -> s {pinned = Just (conn, depth)}) action
       liftIO (isAborted conn) >>= refuseAborted
