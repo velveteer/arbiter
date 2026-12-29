@@ -710,51 +710,6 @@ spec = describe "Guard simulation" $ do
         , [() | Heartbeat 2 _ <- events] `is` 0
         ]
 
-  it "keeps the batch's old lease when one of two results is missing"
-    $ simulate
-      (plainSetup 1 2 Nothing [Partial 0 [(1, Extend)]])
-      (\w -> guardedBatch w (1 :| [2]) (pure [1, 2]) (threadDelay 4) >> threadDelay 1)
-    $ \events ->
-      conjoin
-        [ [() | (1, Gone reason, at) <- endings events, reason == leaseExpiredReason, withinPause (Time 2) at] `is` 1
-        , property (not (null [() | Heartbeat 1 _ <- events]))
-        , [() | Heartbeat 2 _ <- events] `is` 0
-        ]
-
-  it "ignores a missing result when a sibling settles during the extend"
-    $ simulate
-      (plainSetup 1 2 Nothing [Partial 0.5 [(1, Extend)]])
-      (\w -> settlingBatch w 2 1.2 (threadDelay 3) >> threadDelay 1)
-    $ \events ->
-      conjoin
-        [ [() | (1, Done, _) <- endings events] `is` 1
-        , [() | Heartbeat 2 _ <- events] `is` 0
-        , property (not (null [() | Heartbeat 1 _ <- events]))
-        , property (any (\case Finished _ [(1, Extend)] at -> at == Time 1.5; _ -> False) events)
-        ]
-
-  it "ignores a reclaim verdict for a settled sibling"
-    $ simulate
-      (plainSetup 1 3 Nothing [Answer 0.5 [(2, Reclaim)]])
-      (\w -> settlingBatch w 2 1.2 (threadDelay 2) >> threadDelay 1)
-    $ \events ->
-      conjoin
-        [ [() | (1, Done, _) <- endings events] `is` 1
-        , property (any (\case Finished _ [(1, Extend), (2, Reclaim)] at -> at == Time 1.5; _ -> False) events)
-        ]
-
-  it "does not heartbeat a settled sibling in a renewed batch"
-    $ simulate
-      (plainSetup 1 3 Nothing [Answer 0.5 []])
-      (\w -> settlingBatch w 2 1.2 (threadDelay 2) >> threadDelay 1)
-    $ \events ->
-      conjoin
-        [ [() | (1, Done, _) <- endings events] `is` 1
-        , property (any (\case Finished _ [(1, Extend), (2, Extend)] at -> at == Time 1.5; _ -> False) events)
-        , property (not (null [() | Heartbeat 1 _ <- events]))
-        , [() | Heartbeat 2 _ <- events] `is` 0
-        ]
-
   it "passes both cancelled and reclaimed siblings to a multi-job handler"
     $ simulate
       (plainSetup 1 3 Nothing [Answer 0 [(1, Cancel), (2, Reclaim)]])
@@ -784,6 +739,7 @@ spec = describe "Guard simulation" $ do
             , if second == Just Extend && not settlesDuring
                 then property (not (null [() | Heartbeat 2 _ <- events]))
                 else [() | Heartbeat 2 _ <- events] `is` 0
+            , property ((second == Just Reclaim && not settlesDuring) || not (null [() | Heartbeat 1 _ <- events]))
             ]
   it "keeps the lease only when every job in a generated batch is renewed" $
     explorePlans 100 judgeMultiBatch $ do

@@ -6,4 +6,5 @@ cabal.project.freeze
 haddocks
 book/book
 node_modules
+arbiter-servant-ui/types/api.d.ts
 .disabled.mutations/

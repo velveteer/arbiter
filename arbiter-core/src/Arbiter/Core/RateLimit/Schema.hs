@@ -38,11 +38,10 @@ import Arbiter.Core.Job.Schema
   ( SchemaName
   , TableName
   , dropTriggerSQL
-  , indexSQL
   , jobQueueDLQTable
   , jobQueueTable
   , maintenanceFunctionNames
-  , queueIndexName
+  , queueIndexSQL
   , stampTriggerFunctionsSQL
   , statementTriggerSQL
   )
@@ -243,10 +242,10 @@ createRateLimitBucketTriggersSQL schemaName tableName =
 -- | Index backing the throttle wake and per-prefix count. The
 -- prefix leads and @rate_limit_key@ trails.
 createThrottledIndexSQL :: SchemaName -> TableName -> Text
-createThrottledIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "throttled")
-    (jobQueueTable schemaName tableName)
+createThrottledIndexSQL =
+  queueIndexSQL
+    jobQueueTable
+    "throttled"
     "rate_limit_prefix, rate_limit_key"
     (Just "throttled_until IS NOT NULL")
 

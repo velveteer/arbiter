@@ -192,17 +192,11 @@ statement rows run = do
   now <- getMonotonicTime
   atomically (stateTVar rows (run now))
 
--- | Ack: delete the row the token still matches.
-ackRow :: Job -> Statement Bool
-ackRow job _ rows = case Map.lookup (jobId job) rows of
+-- | Ack or dead-letter: delete the row the token still matches.
+deleteRow :: Job -> Statement Bool
+deleteRow job _ rows = case Map.lookup (jobId job) rows of
   Just row
     | rowSeq row == jobSeq job -> (True, Map.delete (jobId job) rows)
-  _ -> (False, rows)
-
--- | Dead-letter: delete the row the token still matches.
-dlqRow :: Job -> Statement Bool
-dlqRow job _ rows = case Map.lookup (jobId job) rows of
-  Just row | rowSeq row == jobSeq job -> (True, Map.delete (jobId job) rows)
   _ -> (False, rows)
 
 -- | Retry: park the row and release the claim when the token matches.
@@ -303,7 +297,7 @@ failWrite (_, kind) job now rows
   | cancelsTree kind =
       let (deleted, rows') = cancelTreeRows now rows
        in ((Right (TreeCancelled deleted), [(gone, Deleted) | gone <- deleted]), rows')
-  | kind == PermanentFailure = write Dlqed DeadLettered dlqRow unwrittenDlq
+  | kind == PermanentFailure = write Dlqed DeadLettered deleteRow unwrittenDlq
   | RetryAfterFailure delay <- kind = write Retried (Retrying delay) retryRow unwrittenRetry
   | otherwise = write Retried (Retrying modelBackoff) retryRow unwrittenRetry
   where
@@ -375,7 +369,7 @@ landedIds rows recorder op run jobs = do
 -- | The ack inside the pool's transaction. Throws for a job held elsewhere.
 ackOrGone :: Rows s -> Recorder s Event -> Job -> IOSim s ()
 ackOrGone rows recorder job = do
-  acked <- landing rows recorder Acked ackRow job
+  acked <- landing rows recorder Acked deleteRow job
   unless acked (throwIO (JobGoneException reclaimedReason [jobId job]))
 
 modelEffects :: Rows s -> Recorder s Event -> Effects (IOSim s) () Job () ()
@@ -386,7 +380,7 @@ modelEffects rows recorder =
     , effectAck = \() job _ -> ackOrGone rows recorder job
     , effectAckAll = \() pairs -> do
         let jobs = map fst pairs
-        acked <- landedIds rows recorder Acked ackRow jobs
+        acked <- landedIds rows recorder Acked deleteRow jobs
         pure (partition ((`Set.member` acked) . jobId) jobs)
     , effectFail = \() failure job -> failRow failure job
     , effectFailAll = \() failure unhandled unowned -> do

@@ -2,16 +2,7 @@
 {-# LANGUAGE RequiredTypeArguments #-}
 {-# LANGUAGE TypeFamilies #-}
 
-module Test.Arbiter.Simple.Worker
-  ( spec
-  , listenerSpec
-  , multiQueueSpec
-  , deadlineSpec
-  , cronSpec
-  , reclaimSpec
-  , connectionRecoverySpec
-  , lifecycleSpec
-  ) where
+module Test.Arbiter.Simple.Worker (spec) where
 
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Types (JobRead, attempts, defaultJob, setGroupKey)
@@ -28,7 +19,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Pool (Pool, withResource)
-import Data.Text (Text, pack)
+import Data.Text (Text)
 import Database.PostgreSQL.Simple (Connection)
 import GHC.TypeLits (KnownSymbol)
 import Test.Hspec (Spec, afterAll_, beforeAll, describe, it, runIO, shouldBe, shouldReturn)
@@ -76,7 +67,6 @@ simpleBackend connStr pool env =
     , table = schema
     , connStr
     , mkSimple = SimpleTask
-    , mkFailing = FailingTask
     , mkEnv = emptied >> pure env
     , pollOnly = disableListener
     , mkFreshEnv = emptied >> createSimpleEnv registry connStr
@@ -88,28 +78,32 @@ simpleBackend connStr pool env =
     schema = registrySchema registry
     emptied = withResource pool (cleanupData schema schema)
 
-type WorkerTestRegistry =
+-- | Each suite rebuilds its schema, so the suites share two registries, one per result type.
+type ResultRegistry =
   Registry
-    "arbiter_worker_test"
-    '[QueueWithResult "arbiter_worker_test" WorkerTestPayload (Maybe [Text])]
+    "arbiter_simple_worker_test"
+    '[QueueWithResult "arbiter_simple_worker_test" WorkerTestPayload (Maybe [Text])]
+
+type UnitRegistry =
+  Registry
+    "arbiter_simple_worker_unit_test"
+    '[Queue "arbiter_simple_worker_unit_test" WorkerTestPayload]
 
 spec :: ByteString -> Spec
-spec connStr = withSimpleBackend WorkerTestRegistry connStr TestKit.workerSpec
-
-listenSchema :: Text
-listenSchema = registrySchema ListenTestRegistry
-
-type ListenTestRegistry =
-  Registry
-    "arbiter_worker_listen_test"
-    '[Queue "arbiter_worker_listen_test" WorkerTestPayload]
-
-listenerSpec :: ByteString -> Spec
-listenerSpec connStr =
-  withSimpleBackend ListenTestRegistry connStr $ \backend -> do
+spec connStr = do
+  describe "Arbiter.Simple.Worker" $ withSimpleBackend ResultRegistry connStr TestKit.workerSpec
+  describe "Arbiter.Simple.Listener" $ withSimpleBackend UnitRegistry connStr $ \backend -> do
     TestKit.listenerSpec backend
     dedicatedListenerSpec connStr
     poolWaitSpec connStr
+  describe "Arbiter.Simple.MultiQueueListener" $ multiQueueSpec connStr
+  describe "Arbiter.Simple.Deadline" $ withSimpleBackend UnitRegistry connStr TestKit.deadlineSpec
+  describe "Arbiter.Simple.Cron" $ withSimpleBackend UnitRegistry connStr TestKit.cronSpec
+  describe "Arbiter.Simple.ConnectionRecovery" $ withSimpleBackend UnitRegistry connStr TestKit.connectionRecoverySpec
+  describe "Arbiter.Simple.Lifecycle" $ withSimpleBackend ResultRegistry connStr TestKit.lifecycleSpec
+
+unitSchema :: Text
+unitSchema = registrySchema UnitRegistry
 
 -- | A pause for the worker to start its poll loop.
 workerStartMicros :: Int
@@ -123,15 +117,15 @@ poolWaitSpec :: ByteString -> Spec
 poolWaitSpec connStr =
   describe "claim that waits for a pool connection" $
     it "starts the lease after the wait" $ do
-      cleanupOnce connStr listenSchema listenSchema
+      cleanupOnce connStr unitSchema unitSchema
       pool <- createPoolOf 1 connStr
-      env <- disableListener <$> createSimpleEnvWithPool ListenTestRegistry pool
+      env <- disableListener <$> createSimpleEnvWithPool UnitRegistry pool
       ran <- newIORef []
-      let handler :: JobRead WorkerTestPayload -> SimpleDb ListenTestRegistry IO ()
+      let handler :: JobRead WorkerTestPayload -> SimpleDb UnitRegistry IO ()
           handler job = liftIO $ modifyIORef' ran (attempts job :)
       config <- transactionalWorkerConfig 1 handler
       let workerConfig = config {pollInterval = 0.1, visibilityTimeout = 1, jobHeartbeatInterval = 0.5}
-      insertEnv <- createSimpleEnv ListenTestRegistry connStr
+      insertEnv <- createSimpleEnv UnitRegistry connStr
       withLinkedAsync (runSimpleDb env (runWorkerPool workerConfig)) $ \_ -> do
         threadDelay workerStartMicros
         withResource pool $ \_ -> do
@@ -146,11 +140,11 @@ dedicatedListenerSpec :: ByteString -> Spec
 dedicatedListenerSpec connStr =
   describe "dedicated listener" $
     it "wakes the dispatcher on a size-1 pool the pool listener would starve" $ do
-      cleanupOnce connStr listenSchema listenSchema
+      cleanupOnce connStr unitSchema unitSchema
       pool <- createPoolOf 1 connStr
-      env <- useDedicatedListener connStr =<< createSimpleEnvWithPool ListenTestRegistry pool
+      env <- useDedicatedListener connStr =<< createSimpleEnvWithPool UnitRegistry pool
       ref <- newIORef (0 :: Int)
-      let handler :: JobRead WorkerTestPayload -> SimpleDb ListenTestRegistry IO ()
+      let handler :: JobRead WorkerTestPayload -> SimpleDb UnitRegistry IO ()
           handler _job = liftIO $ bumpRef ref
       config <- transactionalWorkerConfig 1 handler
       let workerConfig = config {workerCount = 1, pollInterval = 300}
@@ -184,7 +178,7 @@ mqTableB = "mq_listen_b"
 multiQueueSpec :: ByteString -> Spec
 multiQueueSpec connStr =
   beforeAll (setupOnce connStr mqSchema mqTableA True >> addQueueTable connStr mqSchema mqTableB True) $
-    TestKit.multiQueueListenerSpec backend mqTableB QueueBPayload
+    TestKit.multiQueueListenerSpec backend QueueBPayload
   where
     backend =
       TestKit.TestBackend
@@ -192,7 +186,6 @@ multiQueueSpec connStr =
         , table = mqTableA
         , connStr
         , mkSimple = QueueAPayload
-        , mkFailing = QueueAPayload . pack . show
         , mkEnv = freshEnv
         , pollOnly = disableListener
         , mkFreshEnv = freshEnv
@@ -204,44 +197,3 @@ multiQueueSpec connStr =
       cleanupOnce connStr mqSchema mqTableA
       cleanupOnce connStr mqSchema mqTableB
       createSimpleEnv MultiQRegistry connStr
-
-type DeadlineRegistry =
-  Registry
-    "arbiter_worker_deadline_test"
-    '[Queue "arbiter_worker_deadline_test" WorkerTestPayload]
-
-deadlineSpec :: ByteString -> Spec
-deadlineSpec connStr = withSimpleBackend DeadlineRegistry connStr TestKit.deadlineSpec
-
-type CronRegistry =
-  Registry
-    "arbiter_cron_test"
-    '[Queue "arbiter_cron_test" WorkerTestPayload]
-
-cronSpec :: ByteString -> Spec
-cronSpec connStr = withSimpleBackend CronRegistry connStr TestKit.cronSpec
-
-type ReclaimRegistry =
-  Registry
-    "arbiter_worker_concurrency_test"
-    '[Queue "arbiter_worker_concurrency_test" WorkerTestPayload]
-
-reclaimSpec :: ByteString -> Spec
-reclaimSpec connStr = withSimpleBackend ReclaimRegistry connStr TestKit.reclaimSpec
-
-type RecoveryRegistry =
-  Registry
-    "arbiter_worker_recovery_test"
-    '[Queue "arbiter_worker_recovery_test" WorkerTestPayload]
-
-connectionRecoverySpec :: ByteString -> Spec
-connectionRecoverySpec connStr =
-  withSimpleBackend RecoveryRegistry connStr TestKit.connectionRecoverySpec
-
-type LifecycleRegistry =
-  Registry
-    "arbiter_worker_lifecycle_test"
-    '[QueueWithResult "arbiter_worker_lifecycle_test" WorkerTestPayload (Maybe [Text])]
-
-lifecycleSpec :: ByteString -> Spec
-lifecycleSpec connStr = withSimpleBackend LifecycleRegistry connStr TestKit.lifecycleSpec

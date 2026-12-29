@@ -7,7 +7,6 @@ module Arbiter.Core.Operations.RateLimit
   , pruneRateLimitBuckets
   , resetRateLimitBuckets
   , wakeThrottledJobs
-  , wakeThrottledJobsForKey
   , listRateLimitPolicies
   , getRateLimitPolicy
   , rateLimitPolicyExists
@@ -43,7 +42,7 @@ seedRateLimitBucket :: (MonadArbiter m) => SchemaName -> RateLimitKey -> m ()
 seedRateLimitBucket schemaName key =
   void $
     MA.executeStatement
-      (Tmpl.seedRateLimitBucketSQL schemaName (rlkPrefix key) (rateLimitKeyText key))
+      (Tmpl.seedRateLimitBucketsSQL schemaName [(rateLimitKeyText key, rlkPrefix key)])
 
 -- | Delete full, idle rate-limit buckets. Returns the number pruned.
 pruneRateLimitBuckets :: (MonadArbiter m) => SchemaName -> NominalDiffTime -> m Int64
@@ -57,21 +56,12 @@ resetRateLimitBuckets schemaName prefix =
   MA.executeStatement
     (Tmpl.resetRateLimitBucketsSQL schemaName prefix)
 
--- | Make a prefix's throttled jobs claimable again across the given queue tables,
--- in one statement. Returns the number woken.
-wakeThrottledJobs :: (MonadArbiter m) => SchemaName -> [TableName] -> Text -> m Int64
-wakeThrottledJobs _ [] _ = pure 0
-wakeThrottledJobs schemaName tableNames prefix =
-  queryOne "wakeThrottledJobs" (Tmpl.wakeThrottledJobsSQL schemaName tableNames prefix)
-
--- | Wake one key's throttled jobs across the given tables, in one statement.
--- Returns the number woken.
-wakeThrottledJobsForKey :: (MonadArbiter m) => SchemaName -> [TableName] -> RateLimitKey -> m Int64
-wakeThrottledJobsForKey _ [] _ = pure 0
-wakeThrottledJobsForKey schemaName tableNames key =
-  queryOne
-    "wakeThrottledJobsForKey"
-    (Tmpl.wakeThrottledJobsForKeySQL schemaName tableNames (rlkPrefix key) (rateLimitKeyText key))
+-- | Make a prefix's throttled jobs, or one key's, claimable again across the given queue
+-- tables, in one statement. Returns the number woken.
+wakeThrottledJobs :: (MonadArbiter m) => SchemaName -> [TableName] -> Text -> Maybe RateLimitKey -> m Int64
+wakeThrottledJobs _ [] _ _ = pure 0
+wakeThrottledJobs schemaName tableNames prefix mKey =
+  queryOne "wakeThrottledJobs" (Tmpl.wakeThrottledJobsSQL schemaName tableNames prefix (rateLimitKeyText <$> mKey))
 
 -- | List every policy with its default/override params, bucket aggregates, and
 -- live throttled count across the given queue tables.

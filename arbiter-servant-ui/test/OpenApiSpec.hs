@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- Pins the dashboard's OpenAPI document. Regenerate with --accept, then npm run types.
+-- Pins the dashboard's OpenAPI document. Regenerate with --accept.
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult)
 import Arbiter.Servant.OpenApi (openApiSpec)
 import Data.Aeson (Value)

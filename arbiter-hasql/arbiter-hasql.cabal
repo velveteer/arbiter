@@ -77,11 +77,8 @@ test-suite arbiter-hasql-tests
   main-is:        Spec.hs
   ghc-options:    -threaded -rtsopts -with-rtsopts=-N
   other-modules:
-    Test.Arbiter.Hasql.Concurrency
-    Test.Arbiter.Hasql.ConcurrencyLimit
     Test.Arbiter.Hasql.Operations
-    Test.Arbiter.Hasql.RateLimit
-    Test.Arbiter.Hasql.StateMachine
+    Test.Arbiter.Hasql.Suites
     Test.Arbiter.Hasql.TestHelpers
     Test.Arbiter.Hasql.Worker
 
@@ -94,7 +91,6 @@ test-suite arbiter-hasql-tests
     , bytestring         >=0.10.12 && <0.13
     , hasql              >=2.1     && <2.3
     , hspec              >=2.8     && <2.12
-    , postgresql-simple  >=0.6     && <0.8
     , pqi                >=1.0     && <1.2
     , pqi-ffi            >=1.0     && <1.1
     , pqi-native         >=1.0     && <1.1

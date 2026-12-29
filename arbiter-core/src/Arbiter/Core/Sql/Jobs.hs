@@ -36,7 +36,6 @@ module Arbiter.Core.Sql.Jobs
   , enqueuedAgainValsEditing
   , jobReadColumns
   , insertJobSQL
-  , insertJobReplaceSQL
   , insertJobsBatchSQL
   , insertJobsBatchKeysSQL
   , insertJobsBatchSQL_
@@ -540,34 +539,17 @@ replaceableGuard tbl dlqTbl =
       AND NOT EXISTS (SELECT 1 FROM ${dlqTbl} dlq_child WHERE dlq_child.parent_id = ${tbl}.id)
   |]
 
--- | Insert a job. The write fragment carries the column list and parameters.
-insertJobSQL :: SchemaName -> TableName -> Query () -> Query (StoredJob payload)
-insertJobSQL schemaName tableName valuesFrag =
+-- | Insert a job. The write fragment carries the column list and parameters. A replace
+-- fires the groups UPDATE trigger, which maintains a cross-group move.
+insertJobSQL :: SchemaName -> TableName -> OnHeldKey -> Query () -> Query (StoredJob payload)
+insertJobSQL schemaName tableName held valuesFrag =
   let tbl = jobQueueTable schemaName tableName
+      onHeldKey = heldKeyAction schemaName tableName held
    in rows
         (jobRowCodec tableName)
         [sql|
           INSERT INTO ${tbl} ${valuesFrag}
-          ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
-          RETURNING ${jobReadColumns}
-        |]
-
--- | Insert under the replace dedup strategy. Replaces an existing job that is idle
--- and childless in the main queue and the DLQ. @ON CONFLICT DO UPDATE@ fires the
--- groups UPDATE trigger, which maintains a cross-group move.
-insertJobReplaceSQL :: SchemaName -> TableName -> Query () -> Query (StoredJob payload)
-insertJobReplaceSQL schemaName tableName valuesFrag =
-  let tbl = jobQueueTable schemaName tableName
-      dlqTbl = jobQueueDLQTable schemaName tableName
-      guard = replaceableGuard tbl dlqTbl
-      dedupSet = dedupUpdateSet tbl
-   in rows
-        (jobRowCodec tableName)
-        [sql|
-          INSERT INTO ${tbl} ${valuesFrag}
-          ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO UPDATE SET
-            ${dedupSet}
-          WHERE ${guard}
+          ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL ${onHeldKey}
           RETURNING ${jobReadColumns}
         |]
 

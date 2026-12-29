@@ -216,7 +216,7 @@ updateRateLimitPolicyOverrides
 updateRateLimitPolicyOverrides prefix upd = onRegistry $ \schemaName queues -> do
   affected <- Ops.updateRateLimitPolicyOverrides schemaName prefix upd
   -- Wake after the override commits.
-  when (affected > 0) $ void $ Ops.wakeThrottledJobs schemaName queues prefix
+  when (affected > 0) $ void $ Ops.wakeThrottledJobs schemaName queues prefix Nothing
   pure affected
 
 -- | 'Arbiter.Core.HighLevel.resetRateLimitBuckets' for a policy named by its prefix. An
@@ -228,7 +228,7 @@ resetRateLimitBucketsByPrefix
   -> m Int64
 resetRateLimitBucketsByPrefix prefix =
   withDbTransaction $ onRegistry $ \schemaName queues ->
-    Ops.resetRateLimitBuckets schemaName prefix <* Ops.wakeThrottledJobs schemaName queues prefix
+    Ops.resetRateLimitBuckets schemaName prefix <* Ops.wakeThrottledJobs schemaName queues prefix Nothing
 
 -- | List every concurrency policy with its default\/override limit and live key and
 -- in-flight aggregates.
@@ -519,7 +519,9 @@ retryFromDLQWithPayload
   -> m (Maybe (JobRead payload))
 retryFromDLQWithPayload dlqId replacement = onQueue @payload $ \schemaName tableName ->
   withDbTransaction
-    (Ops.retryFromDLQWithPayload schemaName tableName (unDLQId dlqId) (Just replacement) >>= traverse Ops.typedRow)
+    ( Ops.retryFromDLQEditing schemaName tableName (unDLQId dlqId) (Just (Ops.payloadEdit replacement))
+        >>= traverse Ops.typedRow
+    )
 
 -- | 'retryFromDLQ' over several DLQ rows, each tree in its own transaction. A row
 -- restored with an earlier row's tree is skipped. Returns the number of rows whose
@@ -636,7 +638,8 @@ reEnqueueFromArchive
   => ArchiveId payload
   -> m (Maybe (JobRead payload))
 reEnqueueFromArchive archiveId = onQueue @payload $ \schemaName tableName ->
-  withDbTransaction (Ops.reEnqueueFromArchive schemaName tableName (unArchiveId archiveId) >>= traverse Ops.typedRow)
+  withDbTransaction
+    (Ops.reEnqueueFromArchive schemaName tableName (unArchiveId archiveId) Nothing >>= traverse Ops.typedRow)
 
 -- | 'reEnqueueFromArchive' with a replacement payload. The columns the payload
 -- derives are derived again from it.
@@ -648,7 +651,7 @@ reEnqueueFromArchiveWithPayload
   -> m (Maybe (JobRead payload))
 reEnqueueFromArchiveWithPayload archiveId replacement = onQueue @payload $ \schemaName tableName ->
   withDbTransaction
-    ( Ops.reEnqueueFromArchiveWithPayload schemaName tableName (unArchiveId archiveId) (Just replacement)
+    ( Ops.reEnqueueFromArchive schemaName tableName (unArchiveId archiveId) (Just (Ops.payloadEdit replacement))
         >>= traverse Ops.typedRow
     )
 

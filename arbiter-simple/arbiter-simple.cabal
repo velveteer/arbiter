@@ -77,8 +77,7 @@ test-suite arbiter-simple-tests
     Test.Arbiter.Simple.Operations
     Test.Arbiter.Simple.PlainResult
     Test.Arbiter.Simple.PoolSizing
-    Test.Arbiter.Simple.RateLimit
-    Test.Arbiter.Simple.StateMachine
+    Test.Arbiter.Simple.Suites
     Test.Arbiter.Simple.Testing
     Test.Arbiter.Simple.TypeErrors
     Test.Arbiter.Simple.Worker

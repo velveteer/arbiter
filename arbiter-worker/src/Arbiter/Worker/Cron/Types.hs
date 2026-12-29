@@ -1,16 +1,11 @@
-{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE OverloadedStrings #-}
 
--- | The schedules a worker runs, validation, and timezone calculations.
+-- | Schedule validation and timezone calculations.
 module Arbiter.Worker.Cron.Types
-  ( queueCronJobs
-  , CronJob (name, cronExpression, overlap, backfill, timezone, initiallyEnabled, builder)
-  , OverlapPolicy (..)
-  , BackfillPolicy (..)
+  ( OverlapPolicy (..)
   , Tick (..)
   , TickKind (..)
-  , cronJob
-  , cronJobInTimezone
+  , cronName
   , validateCronScheduleUpdate
   , updateCronScheduleChecked
   , resolveTZ
@@ -24,19 +19,10 @@ module Arbiter.Worker.Cron.Types
   ) where
 
 import Arbiter.Core.Admin qualified as Admin
-import Arbiter.Core.Cron
-  ( Cron
-  , CronDeclaration (..)
-  , Tick (..)
-  , TickKind (..)
-  , cronBuilder
-  , cronDeclaration
-  )
+import Arbiter.Core.Cron (Cron, CronDeclaration (..), Tick (..), TickKind (..), cronDeclaration)
 import Arbiter.Core.CronSchedule (OverlapPolicy (..))
 import Arbiter.Core.CronSchedule qualified as CS
-import Arbiter.Core.Job.Types (JobWrite)
 import Arbiter.Core.MonadArbiter (MonadArbiter)
-import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Control.Applicative ((<|>))
 import Control.Monad (join, unless)
 import Data.Either (isRight)
@@ -60,18 +46,12 @@ import Data.Time
   )
 import Data.Time.Zones (LocalToUTCResult (..), TZ, localTimeToUTCFull, utcToLocalTimeTZ)
 import Data.Time.Zones.All (fromTZName, tzByLabel)
-import GHC.Generics (Generic)
 import System.Cron (CronSchedule, nextMatch, parseCronSchedule, scheduleMatches)
 import System.Cron.Types qualified as Cron
 
--- | Bound on replay of missed ticks. Applies at startup and mid-flight.
-data BackfillPolicy
-  = -- | Drop missed minutes silently. Default.
-    NoBackfill
-  | -- | Replay minutes missed in the last given number of seconds. A 'SkipOverlap'
-    -- schedule replays only the earliest one.
-    Backfill NominalDiffTime
-  deriving stock (Eq, Generic, Show)
+-- | A schedule's name, unique in the schema.
+cronName :: Cron payload -> Text
+cronName = declaredName . cronDeclaration
 
 -- | Check a cron patch before it is written. At tick time a bad override stops firing.
 validateCronScheduleUpdate :: CS.CronScheduleUpdate -> Either Text ()
@@ -93,95 +73,6 @@ updateCronScheduleChecked
   -> m (Either Text Int64)
 updateCronScheduleChecked scheduleName upd =
   traverse (const (Admin.updateCronScheduleUnchecked scheduleName upd)) (validateCronScheduleUpdate upd)
-
--- | The schedules a worker for the payload's queue runs, from its 'cronSchedules'.
-queueCronJobs :: forall payload. (QueuePayload payload) => [CronJob payload]
-queueCronJobs = map declaredCronJob (cronSchedules @payload)
-
--- | A declared schedule with its builder.
-declaredCronJob :: Cron payload -> CronJob payload
-declaredCronJob cron =
-  CronJob
-    { name = declaredName decl
-    , cronExpression = declaredExpression decl
-    , overlap = declaredOverlap decl
-    , backfill = maybe NoBackfill (Backfill . fromIntegral) (declaredBackfillSeconds decl)
-    , timezone = declaredTimezone decl
-    , initiallyEnabled = declaredEnabled decl
-    , builder = cronBuilder cron
-    }
-  where
-    decl = cronDeclaration cron
-
--- | A cron schedule at runtime, read from the payload's 'cronSchedules'. 'cronJob' and
--- 'cronJobInTimezone' build one directly for tests.
-data CronJob payload = CronJob
-  { name :: Text
-  -- ^ Name for logs and dedup keys, unique in the schema.
-  , cronExpression :: Text
-  -- ^ The cron expression the schedule row stores.
-  , overlap :: OverlapPolicy
-  -- ^ How to handle overlapping ticks.
-  , backfill :: BackfillPolicy
-  -- ^ How to replay missed ticks, at startup and mid-flight. Default: 'NoBackfill'.
-  , timezone :: Maybe Text
-  -- ^ IANA tz name (e.g. @\"America\/New_York\"@). 'Nothing' means UTC.
-  -- The @override_timezone@ DB column wins if set.
-  , initiallyEnabled :: Bool
-  -- ^ Default: 'True'. 'False' registers the schedule disabled.
-  , builder :: Tick -> JobWrite payload
-  -- ^ Build a job for the given tick.
-  }
-  deriving stock (Generic)
-
--- | Build a 'CronJob' evaluated in UTC. A bad expression returns @Left@.
--- 'cronJobInTimezone' is the local-time form. Set 'backfill' and 'initiallyEnabled' by
--- record update.
---
--- @
--- cronJob "nightly-report" "0 3 * * *" SkipOverlap
---   (\\_ -> defaultJob (GenerateReport "nightly"))
--- @
-cronJob
-  :: Text
-  -- ^ Schedule name (used in dedup keys and logging)
-  -> Text
-  -- ^ Cron expression (5-field: minute hour day-of-month month day-of-week)
-  -> OverlapPolicy
-  -- ^ Overlap policy
-  -> (Tick -> JobWrite payload)
-  -- ^ Job builder
-  -> Either String (CronJob payload)
-cronJob cronName expr overlapPolicy build =
-  CronJob
-    { name = cronName
-    , cronExpression = expr
-    , overlap = overlapPolicy
-    , backfill = NoBackfill
-    , timezone = Nothing
-    , initiallyEnabled = True
-    , builder = build
-    }
-    <$ parseCronSchedule expr
-
--- | Like 'cronJob' but evaluated in a specific timezone. The tz name is
--- validated eagerly against the bundled @tzdata@ database.
-cronJobInTimezone
-  :: Text
-  -- ^ Schedule name
-  -> Text
-  -- ^ IANA tz name (e.g. @\"America\/New_York\"@)
-  -> Text
-  -- ^ Cron expression (5-field)
-  -> OverlapPolicy
-  -- ^ Overlap policy
-  -> (Tick -> JobWrite payload)
-  -- ^ Job builder
-  -> Either String (CronJob payload)
-cronJobInTimezone cronName tzName expr overlapPolicy build =
-  case resolveTZ tzName of
-    Nothing -> Left $ "Unknown timezone: " <> T.unpack tzName
-    Just _ -> fmap (\job -> job {timezone = Just tzName}) (cronJob cronName expr overlapPolicy build)
 
 -- | Look up an IANA tz name in the bundled @tzdata@ database.
 resolveTZ :: Text -> Maybe TZ

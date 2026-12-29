@@ -28,6 +28,7 @@ import Arbiter.Core.HighLevel qualified as Arb
 import Arbiter.Core.JobResult (EncodeJobResult)
 import Arbiter.Core.MonadArbiter (MonadArbiter (..), ResultOf)
 import Arbiter.Core.PoolConfig (PoolConfig (..), defaultPoolConfig)
+import Arbiter.Core.QueuePayload (QueuePayload (cronSchedules))
 import Arbiter.Core.QueueRegistry (RegistryTables, TableForPayload)
 import Arbiter.Core.Threads (labelArbiterThread)
 import Control.Exception qualified as E
@@ -56,7 +57,6 @@ import Arbiter.Worker.Config
   , validateMaintenanceConfig
   , workerStateVar
   )
-import Arbiter.Worker.Cron.Types (queueCronJobs)
 import Arbiter.Worker.EnabledQueues (WorkerPoolSelectionException (..), requestedQueues)
 import Arbiter.Worker.Logger (LogLevel (..), tryLog, withIdentity, (.=))
 import Arbiter.Worker.Pool (runWorkerPool, throwIfInvalid)
@@ -440,7 +440,7 @@ poolConnections :: NamedWorkerPool m -> Int
 poolConnections (NamedWorkerPool _ (cfg :: WorkerConfig m payload)) =
   connectionsPerWorker * workerCount cfg
     + backgroundConnections
-    + (if cronEnabled cfg && not (null (queueCronJobs @payload)) then cronConnections else 0)
+    + (if cronEnabled cfg && not (null (cronSchedules @payload)) then cronConnections else 0)
 
 -- | The pools @ARBITER_ENABLED_QUEUES@ selects, or every pool when it is unset or
 -- blank. Throws for a bad selection or an invalid selected config.

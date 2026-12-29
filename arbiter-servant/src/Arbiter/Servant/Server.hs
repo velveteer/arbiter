@@ -287,8 +287,7 @@ mutateJob tableName config jobId mutate refuse =
 
 -- | Run a mutation over a parent's subtree. When it changes no row, it succeeds, unless the parent is gone.
 mutateChildren
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -302,8 +301,7 @@ mutateChildren tableName config jobId mutate =
 -- | Create an 'ArbiterServerConfig' over a backend runner. SSE needs the
 -- @enableEventStreaming@ migration option and a backend with a listener.
 createArbiterServer
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => (forall a. m a -> IO a)
   -> IO (ArbiterServerConfig m)
 createArbiterServer run = do
@@ -486,8 +484,7 @@ getJobHandler tableName config jobId =
 
 -- | Promote a job (make it immediately visible).
 promoteJobHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -508,8 +505,7 @@ heldReason job status
 -- | Set when a job next becomes visible. Refuses an in-flight, suspended,
 -- cancel-flagged or exhausted job.
 rescheduleJobHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -524,8 +520,7 @@ rescheduleJobHandler tableName config jobId request =
 
 -- | Move a job to the dead letter queue.
 moveToDLQHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -543,8 +538,7 @@ moveToDLQHandler tableName config jobId =
 
 -- | Suspend a job (make it unclaimable).
 suspendJobHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -559,8 +553,7 @@ suspendJobHandler tableName config jobId =
 -- | Resume a suspended job, making it claimable again. Refuses a finalizer with children
 -- still running.
 resumeJobHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -651,7 +644,7 @@ retryFromDLQHandler tableName config dlqId edit =
   where
     schemaName = serverSchema config
     retried =
-      Ops.retryFromDLQWithPayload schemaName tableName dlqId (editPayload <$> edit)
+      Ops.retryFromDLQEditing schemaName tableName dlqId (Ops.payloadEdit . editPayload <$> edit)
         >>= traverse (typedOrRefuse @payload)
         >>= maybe missing (const (pure (Right ())))
     missing = refuse <$> Ops.dlqJobExists schemaName tableName dlqId
@@ -730,15 +723,14 @@ reEnqueueArchiveHandler
   -> Handler (JobResponse (Job.JobRead payload))
 reEnqueueArchiveHandler tableName config archiveId edit = do
   let schemaName = serverSchema config
-      reEnqueue = Ops.reEnqueueFromArchiveWithPayload schemaName tableName archiveId (editPayload <$> edit)
+      reEnqueue = Ops.reEnqueueFromArchive schemaName tableName archiveId (Ops.payloadEdit . editPayload <$> edit)
   requeued <-
     either throwError pure =<< runRefusing config (withDbTransaction (reEnqueue >>= traverse (typedOrRefuse @payload)))
   maybe (throwError archivedJobNotFound) (pure . JobResponse) requeued
 
 -- | Get queue statistics.
 getStatsHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> [Text]
@@ -754,8 +746,7 @@ getStatsHandler tableName config kinds =
 
 -- | Every queue's stats in one request, for the landing overview.
 getAllStatsHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> [(Text, [Text])]
   -> Handler AllStatsResponse
@@ -787,8 +778,7 @@ tableServer table config =
 
 -- | A page of a queue's open groups, largest first.
 listGroupsHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Maybe PageLimit
@@ -871,8 +861,7 @@ ackClaimedJobHandler tableName config jobId req =
 -- | Restore the attempt used by a claim. The job becomes available when its
 -- lease expires, or after the delay in the request.
 releaseClaimedJobHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -887,8 +876,7 @@ releaseClaimedJobHandler tableName config jobId req =
 -- | Record a held job's failure. Retry it, or move it to the DLQ when it is permanent
 -- or out of attempts.
 failClaimedJobHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -922,8 +910,7 @@ failClaimedJobHandler tableName config jobId req =
 
 -- | Set a held HTTP lease to end the requested time from now.
 extendClaimedJobHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => Text
   -> ArbiterServerConfig m
   -> Int64
@@ -976,8 +963,7 @@ withHeldJob tableName config jobId lease finalize =
 -- exclude each other across callers. An operation another caller is running is
 -- skipped and absent from the response.
 maintenanceHandler
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Handler MaintenanceResponse
 maintenanceHandler config = liftIO $ do
@@ -1003,8 +989,7 @@ queuesServer config =
 
 -- | Set a queue's DLQ retention. 400 for a retention that is not positive.
 setDLQRetentionHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> DLQRetentionRequest
@@ -1016,8 +1001,7 @@ setDLQRetentionHandler config queue (DLQRetentionRequest retention) = do
 
 -- | Flip the @paused@ flag for a queue, creating its @arbiter_queues@ row when missing.
 setQueuePausedHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> Bool
@@ -1032,8 +1016,7 @@ setQueuePausedHandler config queue pauseFlag =
 -- event once its channel is subscribed. If 'enableSSE' is false or the backend
 -- has no listener, send one @disabled@ event and close the stream.
 eventsServer
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Tagged Handler Application
 eventsServer config = Tagged $ \_req sendResponse -> do
@@ -1079,8 +1062,7 @@ eventStreamingChannel = encodeUtf8 . Schema.eventStreamingChannel
 
 -- | Cron API handlers.
 cronServer
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> CronAPI (AsServerT Handler)
 cronServer config =
@@ -1092,8 +1074,7 @@ cronServer config =
 
 -- | List cron schedules, optionally scoped to a queue.
 listCronSchedulesHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Maybe Text
   -> Handler CronSchedulesResponse
@@ -1115,8 +1096,7 @@ cronScheduleView now row@CS.CronScheduleRow {CS.enabled = isEnabled} =
 
 -- | Update a cron schedule.
 updateCronScheduleHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> CronScheduleUpdate
@@ -1135,8 +1115,7 @@ updateCronScheduleHandler config name update = do
 -- | Request an out-of-band run of a cron schedule. A disabled schedule is
 -- refused. A schedule with a run already pending is refused.
 runCronScheduleHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> Handler NoContent
@@ -1151,8 +1130,7 @@ runCronScheduleHandler config name = do
 
 -- | Workers API handlers.
 workersServer
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> WorkersAPI (AsServerT Handler)
 workersServer config =
@@ -1168,8 +1146,7 @@ workersServer config =
 
 -- | List workers, optionally scoped to a queue and/or to recent heartbeats.
 listWorkersHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Maybe Text
   -> Maybe Double
@@ -1182,8 +1159,7 @@ listWorkersHandler config mQueue mLiveSecs = do
 
 -- | Rate-limit management/observability handlers.
 rateLimitsServer
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> RateLimitsAPI (AsServerT Handler)
 rateLimitsServer config =
@@ -1198,8 +1174,7 @@ rateLimitsServer config =
 
 -- | Liveness and readiness handlers.
 healthServer
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> HealthAPI (AsServerT Handler)
 healthServer config =
@@ -1211,8 +1186,7 @@ healthServer config =
 -- | Readiness for probes and the dashboard. An unreachable database is a 503.
 -- Both answers carry the same body.
 healthHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Handler HealthResponse
 healthHandler config = do
@@ -1228,8 +1202,7 @@ healthHandler config = do
 
 -- | Timed database health probe. Cancellation propagates.
 probeHealth
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> IO HealthResponse
 probeHealth config = cachedFor healthCacheTtl (healthCache config) $ do
@@ -1321,8 +1294,7 @@ cachedRead config cell wrap action = liftIO $ cachedFor (statsCacheTtl config) c
 
 -- | List policies with bucket stats and currently-throttled job counts.
 listRateLimitsHandler
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Handler RateLimitPoliciesResponse
 listRateLimitsHandler config =
@@ -1334,8 +1306,7 @@ listRateLimitsHandler config =
 
 -- | List a prefix's buckets with fill levels, paginated.
 listRateLimitBucketsHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> Maybe KeyPageLimit
@@ -1368,8 +1339,7 @@ orNotFound config notFound action =
 
 -- | Set or clear a policy's override params, then return the updated view.
 updateRateLimitPolicyHandler
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Text
   -> RateLimitPolicyUpdate
@@ -1384,8 +1354,7 @@ updateRateLimitPolicyHandler config prefix upd@(RateLimitPolicyUpdate mMax mRefi
 
 -- | Refill every bucket for a prefix to full. Returns the number reset. 404s an unknown prefix.
 resetRateLimitBucketsHandler
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Text
   -> Handler RateLimitResetResponse
@@ -1402,8 +1371,7 @@ onRateLimitPolicy prefix action =
 -- | Add tokens to one bucket, named by its full key as the bucket listing shows it,
 -- and wake the key's throttled jobs. 404s an unknown prefix. 400s a key outside it.
 addRateLimitTokensHandler
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Text
   -> Text
@@ -1422,8 +1390,7 @@ addRateLimitTokensHandler config prefix key request = do
 
 -- | Delete full buckets idle for @idle@ seconds, the maintenance idle age by default.
 pruneRateLimitBucketsHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Maybe Double
   -> Handler PruneResponse
@@ -1436,8 +1403,7 @@ pruneRateLimitBucketsHandler config mIdle = do
 
 -- | Concurrency management/observability handlers.
 concurrencyServer
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> ConcurrencyAPI (AsServerT Handler)
 concurrencyServer config =
@@ -1451,8 +1417,7 @@ concurrencyServer config =
 
 -- | List concurrency policies with their default/override limit and live key/in-flight stats.
 listConcurrencyHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Handler ConcurrencyPoliciesResponse
 listConcurrencyHandler config =
@@ -1464,8 +1429,7 @@ listConcurrencyHandler config =
 
 -- | List a prefix's keys with in-flight fill levels, paginated.
 listConcurrencyKeysHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> Maybe KeyPageLimit
@@ -1478,8 +1442,7 @@ listConcurrencyKeysHandler config prefix =
 
 -- | Set or clear a concurrency policy's override limit, then return the updated view.
 updateConcurrencyPolicyHandler
-  :: forall m
-   . (MonadArbiter m)
+  :: (MonadArbiter m)
   => ArbiterServerConfig m
   -> Text
   -> ConcurrencyPolicyUpdate
@@ -1493,8 +1456,7 @@ updateConcurrencyPolicyHandler config prefix upd@(ConcurrencyPolicyUpdate mLimit
 
 -- | Recompute every key's in-flight count from live jobs. Returns rows repaired.
 reconcileConcurrencyHandler
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Handler ConcurrencyReconcileResponse
 reconcileConcurrencyHandler config =
@@ -1503,8 +1465,7 @@ reconcileConcurrencyHandler config =
 
 -- | Delete drained concurrency keys with no live job. Returns rows deleted.
 pruneConcurrencyKeysHandler
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Handler PruneResponse
 pruneConcurrencyKeysHandler config =
@@ -1513,8 +1474,7 @@ pruneConcurrencyKeysHandler config =
 
 -- | Server for the shared top-level routes.
 sharedServer
-  :: forall m
-   . (MonadArbiter m, RegistryTables (RegistryOf m))
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> ServerT SharedAPI Handler
 sharedServer config =

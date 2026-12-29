@@ -14,6 +14,7 @@ module Arbiter.Worker.Pool
   , runWorkerPoolWithCron
   ) where
 
+import Arbiter.Core.Cron (Cron)
 import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Exceptions (displayEx)
 import Arbiter.Core.HighLevel (QueueOperation)
@@ -24,6 +25,7 @@ import Arbiter.Core.JobResult
 import Arbiter.Core.Listen qualified as Listen
 import Arbiter.Core.MonadArbiter (MonadArbiter (..), getSchema)
 import Arbiter.Core.Operations qualified as Ops
+import Arbiter.Core.QueuePayload (QueuePayload (cronSchedules))
 import Arbiter.Core.Threads (micros)
 import Arbiter.Core.Trace (ConsumeShape, consumeSpanFor, toConsumeShape)
 import Control.Exception qualified as E
@@ -67,7 +69,7 @@ import Arbiter.Worker.ChannelHandlers
   )
 import Arbiter.Worker.Config
 import Arbiter.Worker.Cron.Scheduler (runCronScheduler)
-import Arbiter.Worker.Cron.Types (CronJob (..), queueCronJobs)
+import Arbiter.Worker.Cron.Types (cronName)
 import Arbiter.Worker.Dispatcher
 import Arbiter.Worker.Heartbeat (PoolGuard, newHeartbeatGuard, runHeartbeatGuard)
 import Arbiter.Worker.Logger
@@ -101,7 +103,7 @@ runWorkerPool
      )
   => WorkerConfig m payload
   -> m ()
-runWorkerPool = runWorkerPoolWithCron (queueCronJobs @payload)
+runWorkerPool = runWorkerPoolWithCron (cronSchedules @payload)
 
 -- | 'runWorkerPool' with the given cron schedules in place of the payload's
 -- 'Arbiter.Core.QueuePayload.cronSchedules'. For tests. A schedule fires only when its row exists.
@@ -110,7 +112,7 @@ runWorkerPoolWithCron
    . ( EncodeJobResult (ResultOf m payload)
      , QueueOperation m payload
      )
-  => [CronJob payload]
+  => [Cron payload]
   -> WorkerConfig m payload
   -> m ()
 runWorkerPoolWithCron schedules cfg = do
@@ -145,15 +147,15 @@ runWorkerPoolWithCron schedules cfg = do
       (registerSelf config schemaName queueName)
       >>= traverse_ (atomically . writePause config)
 
-    dispatcherNotifVar <- newTVarIO Nothing
+    jobsNotified <- newTVarIO False
     cronRunVar <- newTVarIO False
-    let handlers = poolChannels config cronJobs guard schemaName queueName dispatcherNotifVar cronRunVar
+    let handlers = poolChannels config cronJobs guard schemaName queueName jobsNotified cronRunVar
 
     unless (cronEnabled config || null schedules) $
       tryLog
         (logConfig config)
         Info
-        ("Cron scheduling is off for this pool, schedules: " <> T.intercalate ", " (map name schedules))
+        ("Cron scheduling is off for this pool, schedules: " <> T.intercalate ", " (map cronName schedules))
 
     evalContT $ do
       withLivenessFile config
@@ -175,7 +177,7 @@ runWorkerPoolWithCron schedules cfg = do
           void (runHeartbeatGuard guard)
       dispatcher <-
         spawn "Dispatcher" $
-          runDispatcher config workerCap statements workQueue dispatcherNotifVar
+          runDispatcher config workerCap statements workQueue jobsNotified
       workers <-
         replicateM workerCap
           $ flaggingExit leaving (spawn "Worker thread")
@@ -226,15 +228,15 @@ containCancelled leaving mode jobs callbacks =
 poolChannels
   :: (MonadIO m)
   => WorkerConfig n payload
-  -> [CronJob payload]
+  -> [Cron payload]
   -> PoolGuard payload
   -> SchemaName
   -> Text
-  -> TVar (Maybe Listen.Notification)
+  -> TVar Bool
   -> TVar Bool
   -> [(ByteString, Listen.Notification -> m ())]
-poolChannels config cronJobs guard schemaName queueName dispatcherNotifVar cronRunVar =
-  [ (createChannel, atomically . writeTVar dispatcherNotifVar . Just)
+poolChannels config cronJobs guard schemaName queueName jobsNotified cronRunVar =
+  [ (createChannel, const (atomically (writeTVar jobsNotified True)))
   , (pauseChannel, handlePauseNotif config)
   , (cancelChannel, handleCancelNotif config guard)
   ]
@@ -244,7 +246,7 @@ poolChannels config cronJobs guard schemaName queueName dispatcherNotifVar cronR
     pauseChannel = TE.encodeUtf8 (Schema.pauseNotifyChannel schemaName queueName)
     cancelChannel = TE.encodeUtf8 (Schema.cancelNotifyChannel schemaName queueName)
     cronRunChannel = TE.encodeUtf8 (Schema.cronRunNotifyChannel schemaName)
-    cronNames = Set.fromList (map name cronJobs)
+    cronNames = Set.fromList (map cronName cronJobs)
 
 -- | Flip 'listenerReadyVar' once the pool's channels are subscribed. Runs
 -- alongside the pool. Startup does not wait on it.

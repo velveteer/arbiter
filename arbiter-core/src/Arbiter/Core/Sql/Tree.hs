@@ -38,7 +38,6 @@ module Arbiter.Core.Sql.Tree
   , detachDLQChildrenSQL
   , getDLQChildErrorsByParentSQL
   , persistParentStateSQL
-  , getParentStateSnapshotSQL
   , readChildResultsSQL
   ) where
 
@@ -630,12 +629,6 @@ persistParentStateSQL schemaName tableName jobId parentState =
    in [sql|
         UPDATE ${tbl} SET parent_state = #{parentState :: CJsonb}, updated_at = NOW() WHERE id = #{jobId :: CInt8}
       |]
-
--- | Read a job's raw @parent_state@ snapshot.
-getParentStateSnapshotSQL :: SchemaName -> TableName -> Int64 -> Query (Maybe Value)
-getParentStateSnapshotSQL schemaName tableName jobId =
-  let tbl = jobQueueTable schemaName tableName
-   in [sql|SELECT @{parent_state :: Maybe CJsonb} FROM ${tbl} WHERE id = #{jobId :: CInt8}|]
 
 -- | A rollup finalizer's child results, DLQ child errors, and @parent_state@ snapshot in
 -- one query, tagged @r@, @e@ and @s@ respectively.

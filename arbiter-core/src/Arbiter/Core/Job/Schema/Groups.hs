@@ -47,6 +47,7 @@ import Arbiter.Core.Job.Schema
   , maintenanceFunctionNames
   , qualifiedName
   , queueIndexName
+  , queueIndexSQL
   , stampTriggerFunctionsSQL
   )
 import Arbiter.Core.SqlLiterals (addColumnSQL, attemptsLeftSQL, dollarQuote, lockGroupKeyOnConflictSQL, quoteIdentifier)
@@ -54,10 +55,10 @@ import Arbiter.Core.SqlLiterals (addColumnSQL, attemptsLeftSQL, dollarQuote, loc
 -- | Partial index over @(group_key, priority, id)@, read by the claim's LATERAL
 -- subqueries and by the maintenance triggers recomputing a group's minima.
 createJobQueueGroupKeyIndexSQL :: SchemaName -> TableName -> Text
-createJobQueueGroupKeyIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "group_key")
-    (jobQueueTable schemaName tableName)
+createJobQueueGroupKeyIndexSQL =
+  queueIndexSQL
+    jobQueueTable
+    "group_key"
     "group_key, priority ASC, id ASC"
     (Just "group_key IS NOT NULL")
 
@@ -65,30 +66,30 @@ createJobQueueGroupKeyIndexSQL schemaName tableName =
 -- read wherever a claim takes a group's rows in claim order. Retried rows rank ahead of
 -- the rest. The claim merges this run with the @(group_key, priority, id)@ scan.
 createJobQueueGroupRetriedIndexSQL :: SchemaName -> TableName -> Text
-createJobQueueGroupRetriedIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "group_retried")
-    (jobQueueTable schemaName tableName)
+createJobQueueGroupRetriedIndexSQL =
+  queueIndexSQL
+    jobQueueTable
+    "group_retried"
     "group_key, attempts DESC, priority ASC, id ASC"
     (Just "group_key IS NOT NULL AND attempts > 0")
 
 -- | Parked grouped jobs (scheduled, backoff or leased) by visibility deadline. Group
 -- maintenance uses this index to replace @next_due@ with one point lookup.
 createJobQueueGroupedDueIndexSQL :: SchemaName -> TableName -> Text
-createJobQueueGroupedDueIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "grouped_due")
-    (jobQueueTable schemaName tableName)
+createJobQueueGroupedDueIndexSQL =
+  queueIndexSQL
+    jobQueueTable
+    "grouped_due"
     "group_key, not_visible_until ASC"
     (Just "group_key IS NOT NULL AND not_visible_until IS NOT NULL AND NOT suspended")
 
 -- | Possible in-flight grouped jobs by descending lease deadline. The query
 -- applies the time-dependent part of the predicate at runtime.
 createJobQueueGroupInFlightIndexSQL :: SchemaName -> TableName -> Text
-createJobQueueGroupInFlightIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "group_in_flight")
-    (jobQueueTable schemaName tableName)
+createJobQueueGroupInFlightIndexSQL =
+  queueIndexSQL
+    jobQueueTable
+    "group_in_flight"
     "group_key, not_visible_until DESC NULLS LAST"
     ( Just
         "group_key IS NOT NULL AND not_visible_until IS NOT NULL AND NOT suspended AND (attempts > 0 OR throttled_until IS NOT NULL)"
@@ -197,10 +198,10 @@ migrateGroupsReadyRankSQL schemaName tableName =
 
 -- | Index over the summary rows the maintenance triggers emptied in place.
 createGroupsEmptiedIndexSQL :: SchemaName -> TableName -> Text
-createGroupsEmptiedIndexSQL schemaName tableName =
-  indexSQL
-    (queueIndexName tableName "groups_emptied")
-    (jobQueueGroupsTable schemaName tableName)
+createGroupsEmptiedIndexSQL =
+  queueIndexSQL
+    jobQueueGroupsTable
+    "groups_emptied"
     "group_key"
     (Just "job_count = 0")
 

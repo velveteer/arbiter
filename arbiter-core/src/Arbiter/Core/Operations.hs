@@ -20,7 +20,6 @@ module Arbiter.Core.Operations
   , getResultsByParent
   , getDLQChildErrorsByParent
   , persistParentState
-  , getParentStateSnapshot
   , ChildResultsRaw (..)
   , readChildResultsRaw
   , mergeRawChildResults
@@ -46,6 +45,7 @@ module Arbiter.Core.Operations
   , decodeRow
   , typedRow
   , typedArchiveRow
+  , payloadEdit
 
     -- * Rate-limit operations
   , addRateLimitTokens
@@ -53,7 +53,6 @@ module Arbiter.Core.Operations
   , pruneRateLimitBuckets
   , resetRateLimitBuckets
   , wakeThrottledJobs
-  , wakeThrottledJobsForKey
   , listRateLimitPolicies
   , getRateLimitPolicy
   , rateLimitPolicyExists
@@ -105,7 +104,7 @@ module Arbiter.Core.Operations
   , moveToDLQFields
   , moveToDLQBatch
   , retryFromDLQ
-  , retryFromDLQWithPayload
+  , retryFromDLQEditing
   , dlqJobExists
   , deleteDLQJob
   , deleteDLQJobsBatch
@@ -122,7 +121,6 @@ module Arbiter.Core.Operations
   , deleteArchiveJob
   , deleteArchiveJobsBatch
   , reEnqueueFromArchive
-  , reEnqueueFromArchiveWithPayload
   , updateArchiveResult
   , updateArchiveResultsBatch
 
@@ -196,7 +194,6 @@ module Arbiter.Core.Operations
   , sweepCancelledJobs
 
     -- * Cron schedule operations
-  , upsertCronDefault
   , listCronSchedules
   , getCronScheduleByName
   , updateCronSchedule

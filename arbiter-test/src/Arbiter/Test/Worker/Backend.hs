@@ -18,8 +18,6 @@ data TestBackend payload m env = TestBackend
   -- ^ For raw side connections.
   , mkSimple :: Text -> payload
   -- ^ A payload told apart by its text.
-  , mkFailing :: Int -> payload
-  -- ^ A payload tagged by an @Int@, for jobs a suite's handler fails.
   , mkEnv :: IO env
   -- ^ The suite's shared env over an emptied queue table.
   , pollOnly :: env -> env

@@ -427,7 +427,7 @@ addRateLimitTokens key amount =
     -- before the wake. An insert waits on a new bucket while it holds its group, so a missing
     -- one is created after the wake has locked the groups.
     Ops.addRateLimitTokens schemaName key amount
-      *> Ops.wakeThrottledJobsForKey schemaName queues key
+      *> Ops.wakeThrottledJobs schemaName queues (rlkPrefix key) (Just key)
       <* Ops.seedRateLimitBucket schemaName key
 
 -- | Reset every bucket of a policy to full and wake its throttled jobs. Returns

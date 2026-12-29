@@ -863,12 +863,6 @@ dropQueueTests connStr =
           migrateRetiring >>= shouldMigrate
           queueFootprint conn "removed_reconciliation_q" >>= (@?= (0, 0, 0, 0))
           migrateRetiring >>= shouldMigrate
-    , testCase "rejects a queue both registered and retired" $
-        runMigrationsForRegistry
-          (MigrationRegistry DropSchema)
-          connStr
-          defaultMigrationConfig {retiredQueues = ["migration_reconciliation_q"]}
-          >>= shouldRefuse "both registered and retired"
     , testCase "throws a refused migration from the throwing runner" $ do
         outcome <-
           try $

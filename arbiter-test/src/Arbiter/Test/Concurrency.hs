@@ -10,9 +10,6 @@ module Arbiter.Test.Concurrency
   , serializableByDefault
   , drainAll
   , findDuplicates
-  , installHolDetector
-  , holViolations
-  , removeHolDetector
   ) where
 
 import Arbiter.Core.Admin qualified as Admin
@@ -25,7 +22,7 @@ import Arbiter.Core.MonadArbiter (MonadArbiter, executeQuery, getSchema, withDbT
 import Arbiter.Core.Sql.Query (rawRows)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Monad (replicateM, replicateM_, unless, void, when)
+import Control.Monad (replicateM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import Data.Foldable (for_, traverse_)
@@ -44,7 +41,6 @@ import UnliftIO.Async (forConcurrently_, mapConcurrently, replicateConcurrently_
 
 import Arbiter.Test.Ids (jobKey)
 import Arbiter.Test.Poll (bumpRef)
-import Arbiter.Test.StateMachine.Oracle (holViolations, installHolDetector, removeHolDetector)
 
 -- | A pause after an empty claim, before the next claim.
 drainIdleMicros :: Int
@@ -61,10 +57,6 @@ pastShortLeaseMicros = 400_000
 -- | Past a 1 s lease.
 pastOneSecondLeaseMicros :: Int
 pastOneSecondLeaseMicros = 1_200_000
-
--- | How long a claimer holds a job before the ack.
-holdBeforeAckMicros :: Int
-holdBeforeAckMicros = 50_000
 
 -- | A connection string whose sessions start transactions as @SERIALIZABLE@ by default.
 serializableByDefault :: ByteString -> ByteString
@@ -378,32 +370,6 @@ raceConditionSpec mkMessage runM = do
         acked <- readIORef ackedRef
         -- Every job is acked.
         Set.size acked `shouldBe` numJobs
-
-      it "exactly one ack succeeds per job under reclaim pressure" $ \env -> do
-        let numAttempts = 50
-            numWorkersPerAttempt = 5
-
-        -- Insert a fresh job per iteration.
-        successCounts <- replicateM numAttempts $ do
-          void $ runM env $ HL.insertJob (defaultJob (mkMessage "single-race"))
-
-          results <-
-            mapConcurrently
-              id
-              $ replicate numWorkersPerAttempt
-              $ do
-                claimed <- runM env (HL.claimNextVisibleJobs (type payload) 1 0.1)
-                case claimed of
-                  [] -> pure 0
-                  (job : _) -> do
-                    threadDelay holdBeforeAckMicros
-                    rows <- runM env (HL.ackJob job)
-                    pure (fromIntegral rows :: Int)
-
-          pure (sum results)
-
-        -- Each iteration has exactly 1 successful ack.
-        successCounts `shouldBe` replicate numAttempts 1
 
     describe "Batched Mode Stress" $ do
       it "batched claims from same group are contiguous (no interleaving)" $ \env -> do

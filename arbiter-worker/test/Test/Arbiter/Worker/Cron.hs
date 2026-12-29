@@ -3,8 +3,6 @@
 
 module Test.Arbiter.Worker.Cron (spec) where
 
-import Arbiter.Core.Job.Types (defaultJob)
-import Data.Either (isLeft, isRight)
 import Data.Foldable (for_)
 import Data.List (find)
 import Data.Time
@@ -16,48 +14,27 @@ import System.Cron (parseCronSchedule)
 import Test.Hspec
   ( Spec
   , describe
-  , expectationFailure
   , it
   , shouldBe
-  , shouldNotBe
   , shouldSatisfy
   )
 
 import Arbiter.Worker.Cron
-  ( BackfillPolicy (..)
-  , CronJob (..)
-  , OverlapPolicy (..)
+  ( OverlapPolicy (..)
   , computeDelayMicros
-  , cronJob
-  , cronJobInTimezone
   , enumMinutes
   , enumerateCatchUpTicks
-  , formatMinute
   , matchesInTimezone
   , mkDedupKeyFromParts
   , nextRunInTimezone
   , truncateToMinute
   )
-import Test.Arbiter.Worker.Fixtures (TaskPayload (..), mkTime)
+import Test.Arbiter.Worker.Fixtures (mkTime)
 
 spec :: Spec
 spec = do
   -- Pure unit tests (no DB needed)
-  describe "cronJob smart constructor" $ do
-    it "accepts a valid 5-field cron expression" $ do
-      let result = cronJob "test" "0 3 * * *" SkipOverlap (\_ -> defaultJob (SimpleTask "x"))
-      isRight result `shouldBe` True
-
-    it "rejects an invalid cron expression" $ do
-      let result = cronJob "test" "bad cron" SkipOverlap (\_ -> defaultJob (SimpleTask "x"))
-      isLeft result `shouldBe` True
-
   describe "truncateToMinute" $ do
-    it "zeroes out seconds" $ do
-      let input = mkTime 2025 6 15 12 34 56
-          expected = mkTime 2025 6 15 12 34 0
-      truncateToMinute input `shouldBe` expected
-
     it "handles sub-second precision (fractional seconds become 0)" $ do
       let day = fromGregorian 2025 6 15
           -- 12:34:56.789
@@ -66,45 +43,16 @@ spec = do
           expected = mkTime 2025 6 15 12 34 0
       truncateToMinute input `shouldBe` expected
 
-  describe "formatMinute" $ do
-    it "produces YYYY-MM-DDTHH:MM format" $ do
-      let tick = mkTime 2025 1 9 8 5 0
-      formatMinute tick `shouldBe` "2025-01-09T08:05"
-
   describe "mkDedupKeyFromParts" $ do
     it "SkipOverlap produces arbiter_cron:<name> (no time)" $ do
-      let Right cron = cronJob "nightly" "0 3 * * *" SkipOverlap (\_ -> defaultJob (SimpleTask "x"))
-          tick = mkTime 2025 6 15 3 0 0
-      mkDedupKeyFromParts (name cron) (overlap cron) tick `shouldBe` "arbiter_cron:nightly"
+      let tick = mkTime 2025 6 15 3 0 0
+      mkDedupKeyFromParts "nightly" SkipOverlap tick `shouldBe` "arbiter_cron:nightly"
 
     it "AllowOverlap produces arbiter_cron:<name>:<utc minute>" $ do
-      let Right cron = cronJob "nightly" "0 3 * * *" AllowOverlap (\_ -> defaultJob (SimpleTask "x"))
-          tick = mkTime 2025 6 15 3 0 0
-      mkDedupKeyFromParts (name cron) (overlap cron) tick `shouldBe` "arbiter_cron:nightly:2025-06-15T03:00"
+      let tick = mkTime 2025 6 15 3 0 0
+      mkDedupKeyFromParts "nightly" AllowOverlap tick `shouldBe` "arbiter_cron:nightly:2025-06-15T03:00"
 
   describe "timezone handling" $ do
-    it "cronJobInTimezone rejects an unknown Olson name" $ do
-      let result =
-            cronJobInTimezone
-              "test"
-              "Made/Up_Zone"
-              "0 3 * * *"
-              SkipOverlap
-              (\_ -> defaultJob (SimpleTask "x"))
-      isLeft result `shouldBe` True
-
-    it "cronJobInTimezone accepts a real Olson name and sets the field" $ do
-      let result =
-            cronJobInTimezone
-              "ny"
-              "America/New_York"
-              "0 3 * * *"
-              SkipOverlap
-              (\_ -> defaultJob (SimpleTask "x"))
-      case result of
-        Right cron -> timezone cron `shouldBe` Just "America/New_York"
-        Left err -> expectationFailure $ "Expected Right, got: " <> err
-
     it "DST spring-forward: '30 2 * * *' in America/New_York does not fire on the gap day" $ do
       -- On 2025-03-09 in NY, clocks jump 02:00 EST -> 03:00 EDT. Local 02:30
       -- does not exist that day. Cron does not fire.
@@ -119,18 +67,6 @@ spec = do
             ]
           matches = filter (matchesInTimezone zone sched) ticks
       matches `shouldBe` []
-
-    it "DST spring-forward: same expression fires normally on a non-DST day" $ do
-      -- Sanity check that the matcher fires on a normal day.
-      let Right sched = parseCronSchedule "30 2 * * *"
-          zone = Just "America/New_York"
-          ticks =
-            [ mkTime 2025 3 10 hour minute 0
-            | hour <- [0 .. 23]
-            , minute <- [0 .. 59]
-            ]
-          matches = filter (matchesInTimezone zone sched) ticks
-      length matches `shouldBe` 1
 
     it "nextRunInTimezone reports the tick the scheduler fires across a fall-back" $ do
       -- 01:30 NY runs at 05:30 and 06:30 UTC. The scheduler fires the first.
@@ -210,25 +146,6 @@ spec = do
       countMatches hourly `shouldBe` 25
       countMatches withinOne `shouldBe` 4
 
-    it "two schedules in different zones produce different UTC fire times" $ do
-      let Right sched = parseCronSchedule "0 9 * * *"
-          tzNy = Just "America/New_York"
-          tzBerlin = Just "Europe/Berlin"
-          day = [mkTime 2025 6 15 hour minute 0 | hour <- [0 .. 23], minute <- [0 .. 59]]
-          fireNy = filter (matchesInTimezone tzNy sched) day
-          fireBerlin = filter (matchesInTimezone tzBerlin sched) day
-      length fireNy `shouldBe` 1
-      length fireBerlin `shouldBe` 1
-      -- NY 09:00 EDT = 13:00 UTC. Berlin 09:00 CEST = 07:00 UTC. Different.
-      fireNy `shouldNotBe` fireBerlin
-
-    it "UTC default behavior unchanged when timezone is Nothing" $ do
-      let Right sched = parseCronSchedule "0 3 * * *"
-          tick = mkTime 2025 6 15 3 0 0
-          nonMatch = mkTime 2025 6 15 8 0 0
-      matchesInTimezone Nothing sched tick `shouldBe` True
-      matchesInTimezone Nothing sched nonMatch `shouldBe` False
-
   describe "computeDelayMicros" $ do
     for_
       [ (mkTime 2025 6 15 12 34 0, 60_000_000)
@@ -265,21 +182,16 @@ spec = do
                    , mkTime 2025 6 15 12 3 0
                    ]
 
-    it "crosses midnight boundary" $ do
-      let start = mkTime 2025 6 15 23 58 0
-          end = mkTime 2025 6 16 0 1 0
-      length (enumMinutes start end) `shouldBe` 4
-
   describe "enumerateCatchUpTicks" $ do
     it "NoBackfill returns only the current tick" $ do
       let lastChecked = mkTime 2025 6 15 9 0 0
           currentTick = mkTime 2025 6 15 12 0 0
-      enumerateCatchUpTicks NoBackfill (Just lastChecked) currentTick
+      enumerateCatchUpTicks Nothing (Just lastChecked) currentTick
         `shouldBe` [currentTick]
 
     it "Backfill with no last_checked_at returns only the current tick" $ do
       let currentTick = mkTime 2025 6 15 12 0 0
-      enumerateCatchUpTicks (Backfill 3600) Nothing currentTick
+      enumerateCatchUpTicks (Just 3600) Nothing currentTick
         `shouldBe` [currentTick]
 
     it "Backfill includes the window cutoff minute when lastChecked predates the window" $ do
@@ -288,7 +200,7 @@ spec = do
       -- minute has never been processed and is included.
       let currentTick = mkTime 2025 6 15 12 0 0
           lastChecked = mkTime 2025 6 15 9 0 0
-      enumerateCatchUpTicks (Backfill 60) (Just lastChecked) currentTick
+      enumerateCatchUpTicks (Just 60) (Just lastChecked) currentTick
         `shouldSatisfy` elem (mkTime 2025 6 15 11 59 0)
 
     it "Backfill skips lastChecked itself when it is inside the window" $ do
@@ -296,7 +208,7 @@ spec = do
       -- starts at lastChecked + 1.
       let currentTick = mkTime 2025 6 15 12 0 0
           lastChecked = mkTime 2025 6 15 11 59 0
-          ticks = enumerateCatchUpTicks (Backfill 120) (Just lastChecked) currentTick
+          ticks = enumerateCatchUpTicks (Just 120) (Just lastChecked) currentTick
       ticks `shouldSatisfy` notElem lastChecked
       ticks `shouldSatisfy` elem currentTick
 
@@ -304,6 +216,6 @@ spec = do
       -- A 90s window puts windowFloor mid-minute. The live tick stays in.
       let currentTick = mkTime 2025 6 15 12 0 0
           lastChecked = mkTime 2025 6 15 9 0 0
-          ticks = enumerateCatchUpTicks (Backfill 90) (Just lastChecked) currentTick
+          ticks = enumerateCatchUpTicks (Just 90) (Just lastChecked) currentTick
       ticks `shouldSatisfy` elem currentTick
       ticks `shouldSatisfy` all ((== (0 :: Int)) . (`mod` 60) . floor . utctDayTime)

@@ -6,8 +6,7 @@
 --
 -- Cron SQL templates.
 module Arbiter.Core.Sql.Cron
-  ( upsertCronDefaultSQL
-  , listCronSchedulesSQL
+  ( listCronSchedulesSQL
   , getCronScheduleByNameSQL
   , updateCronScheduleSQL
   , touchCronCheckedSQL
@@ -29,7 +28,6 @@ import Arbiter.Core.Codec (codecColumns, cronScheduleRowCodec, joinColumns)
 import Arbiter.Core.CronSchedule
   ( CronScheduleRow
   , CronScheduleUpdate (..)
-  , OverlapPolicy
   , cronSchedulesTable
   , overlapPolicyToText
   )
@@ -48,28 +46,6 @@ cronReadColumns = joinColumns (map readCol (codecColumns cronScheduleRowCodec))
   where
     readCol "run_requested_at" = "(CASE WHEN " <> cronRunPending <> " THEN run_requested_at END) AS run_requested_at"
     readCol name = name
-
--- | Upsert a cron schedule's default values, preserving @override_*@ columns on conflict.
--- An unchanged schedule is left alone. @initialEnabled@ applies only to a row this
--- statement creates. An existing row keeps the enabled state it already has.
-upsertCronDefaultSQL :: SchemaName -> Text -> Text -> Text -> OverlapPolicy -> Maybe Text -> Bool -> Query ()
-upsertCronDefaultSQL schemaName name queueName defaultExpr overlap defaultTz initialEnabled =
-  let tbl = cronSchedulesTable schemaName
-      defaultOv = overlapPolicyToText overlap
-   in [sql|
-        INSERT INTO ${tbl} (name, queue_name, default_expression, default_overlap, default_timezone, enabled)
-        VALUES (#{name :: CText}, #{queueName :: CText}, #{defaultExpr :: CText},
-                #{defaultOv :: CText}, #{defaultTz :: Maybe CText}, #{initialEnabled :: CBool})
-        ON CONFLICT (name) DO UPDATE SET
-          queue_name = EXCLUDED.queue_name,
-          default_expression = EXCLUDED.default_expression,
-          default_overlap = EXCLUDED.default_overlap,
-          default_timezone = EXCLUDED.default_timezone,
-          updated_at = NOW()
-        WHERE (${tbl}.queue_name, ${tbl}.default_expression, ${tbl}.default_overlap, ${tbl}.default_timezone)
-          IS DISTINCT FROM (EXCLUDED.queue_name, EXCLUDED.default_expression,
-                            EXCLUDED.default_overlap, EXCLUDED.default_timezone)
-      |]
 
 -- | List cron schedules ordered by name, optionally filtered by queue.
 listCronSchedulesSQL :: SchemaName -> Maybe Text -> Query (Either Text CronScheduleRow)

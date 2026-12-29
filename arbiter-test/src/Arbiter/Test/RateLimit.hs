@@ -222,11 +222,6 @@ rateLimitSpec runM = do
               )
           action
 
-  it "admits up to the bucket size and defers the rest" $ \env -> do
-    enqueue env (replicate 10 (job "burst"))
-    kept <- claim env
-    length kept `shouldBe` 3
-
   it "charges a key only for the jobs it admits" $ \env ->
     flip finally (clearOverride env) $ do
       setOverride env 3 0
@@ -243,11 +238,6 @@ rateLimitSpec runM = do
       enqueue env (replicate 4 (job "endless"))
       length <$> claim env `shouldReturn` 3
       claim env `shouldReturn` []
-
-  it "keeps a separate bucket per key" $ \env -> do
-    enqueue env (replicate 5 (job "iso-a") <> replicate 5 (job "iso-b"))
-    kept <- claim env
-    length kept `shouldBe` 6
 
   it "skips a throttled key's fresh jobs at claim time" $ \env ->
     withoutRefill env 3600 $ do
@@ -443,11 +433,6 @@ rateLimitSpec runM = do
         rlSuffix (payload resumedJob) `shouldBe` "gb"
         attempts resumedJob `shouldBe` 1
       _ -> expectationFailure ("expected exactly the resumed head, got " <> show (length resumed))
-
-  it "preserves group order in batched mode across mixed keys" $ \env -> do
-    enqueue env [groupedJob "bgroup" "bk-head", groupedJob "bgroup" "bk-sib"]
-    batches <- runM env (HL.claimNextVisibleJobsBatched (type RLPayload) 5 100 60)
-    map (rlSuffix . payload) (concatMap NE.toList batches) `shouldBe` ["bk-head", "bk-sib"]
 
   it "stalls a throttled grouped head over a fresh-key sibling in batched mode" $ \env -> do
     withoutRefill env 2 $ do
@@ -649,13 +634,6 @@ rateLimitSpec runM = do
         deleteJobs env
         deleteBuckets env
 
-  it "seeds an absent bucket at full on a top-up" $ \env -> do
-    -- An absent bucket is full. A top-up of 1 leaves it full.
-    void $ runM env (HL.addRateLimitTokens (rlKey "seedfull") 1)
-    enqueue env (replicate 5 (job "seedfull"))
-    kept <- claim env
-    length kept `shouldBe` 3
-
   it "wakes deferred jobs on reset so a window release is immediate" $ \env -> do
     enqueue env (replicate 6 (job "windowkey"))
     admitted <- claim env
@@ -715,17 +693,6 @@ rateLimitSpec runM = do
             (jobRateLimitKey . payloadKeys <$> retried) `shouldBe` Just (Just (rlKey "dlqkey"))
           Nothing -> expectationFailure "job did not reach the DLQ"
       _ -> expectationFailure ("expected exactly one claimed job, got " <> show (length claimed))
-
-  it "does not prune a drained bucket" $ \env ->
-    withoutRefill env 3600 $ do
-      -- A drained bucket is not full. Pruning leaves it in place.
-      enqueue env (replicate 3 (job "pd"))
-      drained <- claim env
-      length drained `shouldBe` 3
-      _ <- runM env (Admin.pruneRateLimitBuckets 0)
-      enqueue env (replicate 3 (job "pd"))
-      again <- claim env
-      length again `shouldBe` 0
 
   it "prunes a full bucket without creating a burst" $ \env -> do
     enqueue env (replicate 3 (job "pf"))

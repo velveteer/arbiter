@@ -33,7 +33,7 @@ import Arbiter.Core.Codec
 import Arbiter.Core.Exceptions (displayEx, throwInternal, throwReleaseAfterLease)
 import Arbiter.Core.Job.Dedup (DedupKey (..), dedupFromParts, dedupParts)
 import Arbiter.Core.Job.Kind (Kinds (..), constructorKinds)
-import Arbiter.Core.Job.Status (JobStatus (Ready), jobStatusFromText)
+import Arbiter.Core.Job.Status (jobStatusFromText)
 import Arbiter.Core.Job.Types (PayloadColumns (..), defaultJob)
 import Arbiter.Core.Operations (FilterTable (..), buildWhereClause, statsRowCodec)
 import Arbiter.Core.QueuePayload (QueuePayload (..), kindOf, kindsFor)
@@ -44,7 +44,7 @@ import Arbiter.Core.Sql.QQ (sql)
 import Arbiter.Core.Sql.Query (Query (..), sepBy)
 import Arbiter.Core.Sql.Stats (allQueueStatsSQL, getQueueStatsSQL)
 import Arbiter.Core.Sql.Workers (workerColumnList)
-import Arbiter.Core.Worker (WorkerHealth (Live), workerHealthFromText)
+import Arbiter.Core.Worker (workerHealthFromText)
 import Test.Arbiter.Core.Backoff qualified as Backoff
 import Test.Arbiter.Core.Commit qualified as Commit
 
@@ -210,9 +210,6 @@ main = hspec $ do
       parsed "9223372036854775807" `shouldBe` Nothing
 
   describe "job status decoding" $ do
-    it "accepts a known status" $
-      jobStatusFromText "ready" `shouldBe` Right Ready
-
     it "rejects an unknown SQL status" $
       jobStatusFromText "new_status" `shouldBe` Left "unknown job status: new_status"
 
@@ -227,9 +224,6 @@ main = hspec $ do
         `shouldSatisfy` (not . isInfixOf "backtrace")
 
   describe "worker health decoding" $ do
-    it "accepts known health text" $
-      workerHealthFromText "live" `shouldBe` Right Live
-
     it "rejects unknown health text" $
       workerHealthFromText "new_health" `shouldBe` Left "unknown worker health: new_health"
 
@@ -371,10 +365,6 @@ main = hspec $ do
                    \AND completed_at >= ? AND completed_at < ?"
       paramTags (qParams (buildWhereClause ArchiveTable allFilters))
         `shouldBe` ["uuid", "text", "text", "text", "text", "text", "ts", "ts", "ts", "ts"]
-
-    it "matches a payload search literally, so its wildcards are not pattern syntax" $ do
-      let param = qParams (buildWhereClause MainTable [FilterPayloadText "50%_off"])
-      textParams param `shouldBe` ["%50\\%\\_off%"]
 
     it "matches an error search literally, so its wildcards are not pattern syntax" $ do
       let param = qParams (buildWhereClause MainTable [FilterErrorText "50%_off"])

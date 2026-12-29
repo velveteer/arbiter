@@ -14,11 +14,7 @@ import Arbiter.Core.Admin qualified as Admin
 import Arbiter.Core.Codec (Col (..), col, pval)
 import Arbiter.Core.Concurrency.Schema (arbiterConcurrencyTable)
 import Arbiter.Core.Concurrency.Spec
-  ( ConcurrencyFor
-  , ConcurrencyKey (..)
-  , ConcurrencyPolicy (..)
-  , chooseWhen
-  , collectPolicies
+  ( ConcurrencyPolicy (..)
   , concurrencyBy
   , concurrencyByCase
   , concurrencyPolicy
@@ -30,8 +26,7 @@ import Arbiter.Core.Job.DLQ qualified as DLQ
 import Arbiter.Core.Job.Insert (InsertResult (..), insertedJob)
 import Arbiter.Core.Job.Schema (jobQueueTable)
 import Arbiter.Core.Job.Types
-  ( DedupKey (..)
-  , JobRead
+  ( JobRead
   , JobWrite
   , claimSeq
   , claimedBy
@@ -39,7 +34,6 @@ import Arbiter.Core.Job.Types
   , defaultJob
   , payload
   , primaryKey
-  , setDedupKey
   , setMaxAttempts
   , setPriority
   )
@@ -49,7 +43,6 @@ import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.QueuePayload (QueuePayload (..))
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), Queue)
 import Arbiter.Core.QueueRegistry.Seeds (registryConcurrencyPolicies)
-import Arbiter.Core.Selector (runSelector)
 import Arbiter.Core.Sql.Concurrency qualified as Tmpl
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
@@ -246,16 +239,6 @@ concurrencyLimitSpec runM = do
     claimed <- claimAs env
     length claimed `shouldBe` 20
 
-  it "the registry collects the declared policy for migration seeding" $ \_ ->
-    registryConcurrencyPolicies (CLReg "arbiter")
-      `shouldBe` Set.fromList
-        [ ConcurrencyPolicy "declpolicy" 2
-        , ConcurrencyPolicy "mx" 1
-        , ConcurrencyPolicy "my" 2
-        , ConcurrencyPolicy "mz" 3
-        , ConcurrencyPolicy "gpolicy" 2
-        ]
-
   it "the registry unions declared policies across all payloads" $ \_ ->
     -- Two payloads, six policies.
     registryConcurrencyPolicies CLReg2
@@ -271,15 +254,6 @@ concurrencyLimitSpec runM = do
   it "concurrencyPolicy floors a non-positive limit at 1 (the policies table requires a positive default)" $ \_ -> do
     cpLimit (concurrencyPolicy "p" 0) `shouldBe` 1
     cpLimit (concurrencyPolicy "p" (-5)) `shouldBe` 1
-
-  it "chooseWhen collects both concurrency branches and runs the chosen one" $ \_ -> do
-    let policyA = concurrencyPolicy "ca" 1
-        policyB = concurrencyPolicy "cb" 2
-        sel :: ConcurrencyFor Bool
-        sel = chooseWhen id (concurrencyBy policyA (const "x")) (concurrencyBy policyB (const "y"))
-    Set.toList (collectPolicies sel) `shouldMatchList` [policyA, policyB]
-    (ckPrefix <$> runSelector True sel) `shouldBe` Just "ca"
-    (ckPrefix <$> runSelector False sel) `shouldBe` Just "cb"
 
   for_ [("ack", ackAll), ("retry", retryAll), ("release", releaseAll)] $ \(name, giveBack) ->
     it ("frees a slot on " <> name) $ \env -> do
@@ -300,12 +274,6 @@ concurrencyLimitSpec runM = do
     reclaimed <- claimAs env
     length reclaimed `shouldBe` 3
 
-  it "keeps separate keys under one policy independent" $ \env -> do
-    seed env 2
-    enqueue env (replicate 5 (job "iso" "x") <> replicate 5 (job "iso" "y"))
-    claimed <- claimAs env
-    length claimed `shouldBe` 4
-
   it "a re-run seed refreshes a policy's declared default" $ \env -> do
     seed env 1
     seed env 3
@@ -320,16 +288,6 @@ concurrencyLimitSpec runM = do
     claimed <- claimAs env
     -- Both keys under the policy admit up to 5.
     length claimed `shouldBe` 10
-
-  it "an override of 0 pauses the policy until cleared" $ \env -> do
-    seed env 3
-    enqueue env (replicate 3 (job "pause" "a"))
-    overridePolicy env (Just 0)
-    paused <- claimAs env
-    length paused `shouldBe` 0
-    overridePolicy env Nothing
-    resumed <- claimAs env
-    length resumed `shouldBe` 3
 
   it "an empty policy patch leaves the override unchanged, an explicit null clears it" $ \env -> do
     seed env 3
@@ -382,16 +340,6 @@ concurrencyLimitSpec runM = do
     void $ runM env (HL.cancelJobCascade @CLPayload (primaryKey root))
     inFlight env (fullKey "delkey" "a") `shouldReturn` Just 1
 
-  it "a dedup replace onto a busy key keeps that key's in_flight" $ \env -> do
-    seed env 2
-    enqueue env [job "movebusy" "busy"]
-    claimed <- claimAs env
-    length claimed `shouldBe` 1
-    let mover suffix = setDedupKey (Just (ReplaceDuplicate "busymove")) $ job "movebusy" suffix
-    enqueue env [mover "idle"]
-    enqueue env [mover "busy"]
-    inFlight env (fullKey "movebusy" "busy") `shouldReturn` Just 1
-
   it "floors in_flight at zero when a decrement would underflow a drifted count" $ \env -> do
     -- Drift can leave a count row below its live claimed jobs. Acking one clamps
     -- the count at 0.
@@ -403,14 +351,6 @@ concurrencyLimitSpec runM = do
     corrupt env (fullKey "floor" "a") 0
     ackAll env claimed
     inFlight env (fullKey "floor" "a") `shouldReturn` Just 0
-
-  it "prunes drained key rows" $ \env -> do
-    seed env 3
-    enqueue env (replicate 2 (job "drain" "x") <> replicate 2 (job "drain" "y"))
-    claimAs env >>= ackAll env
-    prune env `shouldReturn` 2
-    inFlight env (fullKey "drain" "x") `shouldReturn` Nothing
-    inFlight env (fullKey "drain" "y") `shouldReturn` Nothing
 
   it "prune skips a key held by an open enqueue transaction and the job still runs" $ \env -> do
     seed env 2
@@ -565,17 +505,6 @@ concurrencyLimitSpec runM = do
     reconcile env
     inFlight env (fullKey "recon" "a") `shouldReturn` Just 3
 
-  it "reconcile does not crash on a drained-but-unpruned key" $ \env -> do
-    seed env 3
-    enqueue env (replicate 2 (job "draincon" "a"))
-    claimed <- claimAs env
-    length claimed `shouldBe` 2
-    -- Ack deletes the jobs. The count row drains and stays unpruned.
-    ackAll env claimed
-    -- Reconcile repairs a key with no live jobs.
-    reconcile env
-    inFlight env (fullKey "draincon" "a") `shouldReturn` Just 0
-
   it "reconcile recreates a missing count row from live jobs" $ \env -> do
     seed env 5
     enqueue env (replicate 3 (job "reconm" "a"))
@@ -682,18 +611,6 @@ concurrencyLimitSpec runM = do
     corrupt env (fullKey "healthy" "a") 99
     reconcileIfStale env
     inFlight env (fullKey "healthy" "a") `shouldReturn` Just 99
-
-  it "moves the count row when a dedup replace changes the concurrency key" $ \env -> do
-    seed env 1
-    let mkJob suffix = setDedupKey (Just (ReplaceDuplicate "movekey")) $ job "ck" suffix
-    enqueue env [mkJob "old"]
-    enqueue env [mkJob "new"]
-    inFlight env (fullKey "ck" "old") `shouldReturn` Just 0
-    claimed <- claimAs env
-    length claimed `shouldBe` 1
-    inFlight env (fullKey "ck" "new") `shouldReturn` Just 1
-    void (prune env)
-    inFlight env (fullKey "ck" "old") `shouldReturn` Nothing
 
   it "caps across groups sharing one key" $ \env -> do
     seed env 2

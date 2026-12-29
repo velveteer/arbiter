@@ -118,9 +118,8 @@ insertJobSource
 insertJobSource schemaName tableName source = do
   let job = sourceJob source
       valuesFrag = insertFrag (jobCodec tableName) source
-      query
-        | isReplaceDuplicate (JT.dedupKey job) = Tmpl.insertJobReplaceSQL schemaName tableName valuesFrag
-        | otherwise = Tmpl.insertJobSQL schemaName tableName valuesFrag
+      onHeldKey = if isReplaceDuplicate (JT.dedupKey job) then ReplaceJob else SkipRow
+      query = Tmpl.insertJobSQL schemaName tableName onHeldKey valuesFrag
 
   withDbTransaction $ do
     inserted <- writeRows schemaName tableName insertedRow [job] (const (MA.executeQuery query))

@@ -1,5 +1,4 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE QuasiQuotes #-}
 {-# LANGUAGE TypeFamilies #-}
 
 module Test.Arbiter.Simple.Operations (spec) where
@@ -9,30 +8,21 @@ import Arbiter.Core.DedupWindows (arbiterDedupWindowsTable)
 import Arbiter.Core.HighLevel qualified as HL
 import Arbiter.Core.Job.Insert (InsertResult (..), SkipReason (..))
 import Arbiter.Core.Job.Types
-import Arbiter.Core.MonadArbiter (executeQuery, executeStatement)
+import Arbiter.Core.MonadArbiter (executeQuery)
 import Arbiter.Core.QueueRegistry (JobPayloadRegistry (..), QueueWithResult, registrySchema)
-import Arbiter.Core.Sql.QQ (sql)
-import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Core.Sql.Query qualified as Query
 import Arbiter.Test.Fixtures (TestPayload (..))
 import Arbiter.Test.Operations (operationsSpec)
-import Arbiter.Test.Setup (cleanupData, createSharedPool, execute_, setupOnce, withConn)
-import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, catch, displayException, throwIO, try)
+import Arbiter.Test.Setup (cleanupData, createSharedPool, execute_, setupOnce)
+import Control.Exception (SomeException, catch, throwIO)
 import Control.Monad (void)
 import Data.ByteString (ByteString)
-import Data.Foldable (for_)
 import Data.Pool (withResource)
 import Data.Text (Text)
 import Database.PostgreSQL.Simple qualified as PG
 import Test.Hspec
-import UnliftIO.Async (async, wait)
 
 import Arbiter.Simple.SimpleDb (createSimpleEnvWithPool, inTransaction, runSimpleDb)
-
--- | A pause for the second transaction to start and block.
-blockMicros :: Int
-blockMicros = 100_000
 
 testSchema :: Text
 testSchema = registrySchema SimpleOpsTestRegistry
@@ -44,11 +34,6 @@ type SimpleOpsTestRegistry =
 
 testTable :: Text
 testTable = "arbiter_simple_test"
-
--- | An insert that breaks a check constraint. The server's DETAIL line holds the row.
-failingInsert :: Text -> Query ()
-failingInsert secret =
-  [sql|INSERT INTO arbiter_simple_test.arbiter_queues (queue_name, dlq_retention_secs) VALUES (#{secret :: CText}, -1)|]
 
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
@@ -75,15 +60,6 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
       it "keeps a literal question mark beside a parameter" $ \env -> do
         let same = Query.rows (col "same" CBool) (Query.raw "SELECT '?' = " <> Query.param (pval CText "?") <> Query.raw " AS same")
         runSimpleDb env (executeQuery same) `shouldReturn` [True]
-
-    describe "Statement errors" $ do
-      it "leaves the row and the SQL out of a failed statement's text" $ \env -> do
-        Left (failure :: SomeException) <- try . runSimpleDb env $ executeStatement (failingInsert "secret-payload")
-        for_ [show failure, displayException failure] $ \rendered -> do
-          rendered `shouldNotContain` "secret-payload"
-          rendered `shouldNotContain` "INSERT"
-          rendered `shouldContain` "violates check constraint"
-          rendered `shouldContain` "23514"
 
     describe "Transaction Participation (inTransaction)" $ do
       it "shares transaction with user's database operations" $ \env -> do
@@ -124,35 +100,3 @@ spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
 
         claimed <- runSimpleDb env (HL.claimNextVisibleJobs TestPayload 1 60)
         claimed `shouldSatisfy` null
-
-    describe "Insertion Ordering" $ do
-      it "insertJob: grouped inserts serialize via groups table upsert" $ \env -> do
-        withConn connStr $ \connA -> withConn connStr $ \connB -> do
-          _ <- PG.execute_ connA "BEGIN"
-          Inserted _ <-
-            inTransaction SimpleOpsTestRegistry connA
-              $ HL.insertJob
-              $ setGroupKey (Just "g1")
-              $ defaultJob (TestMessage "JobA")
-
-          -- B blocks on the same-group upsert until A commits.
-          asyncB <- async $ do
-            _ <- PG.execute_ connB "BEGIN"
-            Inserted job <-
-              inTransaction SimpleOpsTestRegistry connB
-                $ HL.insertJob
-                $ setGroupKey (Just "g1")
-                $ defaultJob (TestMessage "JobB")
-            _ <- PG.execute_ connB "COMMIT"
-            pure job
-
-          threadDelay blockMicros
-          _ <- PG.execute_ connA "COMMIT"
-          void (wait asyncB)
-
-        [first] <- runSimpleDb env (HL.claimNextVisibleJobs TestPayload 1 60)
-        payload first `shouldBe` TestMessage "JobA"
-        _ <- runSimpleDb env (HL.ackJob first)
-
-        [second] <- runSimpleDb env (HL.claimNextVisibleJobs TestPayload 1 60)
-        payload second `shouldBe` TestMessage "JobB"

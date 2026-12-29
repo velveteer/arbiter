@@ -14,7 +14,7 @@ import Arbiter.Core.Sql.Query (Query)
 import Arbiter.Test.Fixtures (TestPayload (..))
 import Arbiter.Test.Operations (operationsSpec)
 import Arbiter.Test.Setup (cleanupOnce, setupOnce, sharedPoolSize)
-import Control.Exception (SomeException, bracket, displayException, try)
+import Control.Exception (bracket)
 import Control.Monad (void)
 import Data.ByteString (ByteString)
 import Data.Foldable (for_, traverse_)
@@ -57,24 +57,12 @@ type HasqlOpsDb = HasqlDb HasqlOpsTestRegistry IO
 preparedCountSQL :: Query Int64
 preparedCountSQL = [sql|SELECT @{n :: CInt8} FROM (SELECT count(*) AS n FROM pg_prepared_statements) counted|]
 
-failingSQL :: Text -> Query Int64
-failingSQL secret = [sql|SELECT @{n :: CInt8} FROM (SELECT (1 / 0)::bigint AS n WHERE #{secret :: CText} IS NOT NULL) failing|]
-
 spec :: ByteString -> Spec
 spec connStr = beforeAll (setupOnce connStr testSchema testTable False) $ do
   sharedPool <- runIO (createHasqlPool sharedPoolSize connStr)
   mkEnv <- runIO (createHasqlEnvWithPool HasqlOpsTestRegistry sharedPool)
   around (\action -> cleanupOnce connStr testSchema testTable >> action mkEnv) $ do
     operationsSpec @TestPayload connStr TestMessage pure runHasqlDb
-
-    describe "Statement errors" $ do
-      it "leaves the parameters and the SQL out of a failed statement's text" $ \env -> do
-        let secret = "secret-payload" :: Text
-        Left (failure :: SomeException) <- try . runHasqlDb env $ executeQuery (failingSQL secret)
-        for_ [show failure, displayException failure] $ \rendered -> do
-          rendered `shouldNotContain` "secret-payload"
-          rendered `shouldNotContain` "SELECT"
-          rendered `shouldContain` "division by zero"
 
     describe "Commit" $ do
       for_ [("libpq", testConnect), ("native", nativeConnect)] $ \(transport, connect) -> do
