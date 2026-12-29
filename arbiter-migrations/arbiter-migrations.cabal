@@ -28,6 +28,7 @@ extra-doc-files:
 extra-source-files:
   test/golden/*.sql
   test/golden/*.txt
+
 homepage:           https://github.com/velveteer/arbiter
 bug-reports:        https://github.com/velveteer/arbiter/issues
 
@@ -51,16 +52,16 @@ library
   hs-source-dirs:  src
   exposed-modules: Arbiter.Migrations
   build-depends:
-    , arbiter-core          >=0.1  && <0.2
-    , base                  >=4.20 && <5
+    , arbiter-core          >=0.1     && <0.2
+    , base                  >=4.20    && <5
     , bytestring            >=0.10.12 && <0.13
-    , containers            >=0.6  && <0.9
-    , postgresql-libpq      >=0.10 && <0.12
-    , postgresql-migration  >=0.2  && <0.3
-    , postgresql-simple     >=0.6  && <0.8
-    , text                  >=1.2  && <2.2
-    , time                  >=1.12 && <1.17
-    , unliftio              >=0.2  && <0.3
+    , containers            >=0.6     && <0.9
+    , postgresql-libpq      >=0.10    && <0.12
+    , postgresql-migration  >=0.2     && <0.3
+    , postgresql-simple     >=0.6     && <0.8
+    , text                  >=1.2     && <2.2
+    , time                  >=1.12    && <1.17
+    , unliftio              >=0.2     && <0.3
 
 test-suite arbiter-migrations-tests
   import:         shared-properties
@@ -68,16 +69,16 @@ test-suite arbiter-migrations-tests
   hs-source-dirs: test
   main-is:        Spec.hs
   build-depends:
-    , aeson                 >=2.2  && <2.4
-    , arbiter-core          >=0.1  && <0.2
+    , aeson               >=2.2     && <2.4
+    , arbiter-core        >=0.1     && <0.2
     , arbiter-migrations
-    , async                 >=2.2  && <2.3
-    , base                  >=4.20 && <5
-    , bytestring            >=0.10.12 && <0.13
-    , filepath              >=1.4  && <1.6
-    , postgresql-simple     >=0.6  && <0.8
-    , tasty                 >=1.4  && <1.6
-    , tasty-golden          >=2.3  && <2.4
-    , tasty-hunit           >=0.10 && <0.11
-    , text                  >=1.2  && <2.2
-    , tz                    >=0.1  && <0.2
+    , async               >=2.2     && <2.3
+    , base                >=4.20    && <5
+    , bytestring          >=0.10.12 && <0.13
+    , filepath            >=1.4     && <1.6
+    , postgresql-simple   >=0.6     && <0.8
+    , tasty               >=1.4     && <1.6
+    , tasty-golden        >=2.3     && <2.4
+    , tasty-hunit         >=0.10    && <0.11
+    , text                >=1.2     && <2.2
+    , tz                  >=0.1     && <0.2

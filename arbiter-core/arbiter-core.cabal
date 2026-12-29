@@ -49,8 +49,8 @@ library
     Arbiter.Core
     Arbiter.Core.Admin
     Arbiter.Core.Admission
-    Arbiter.Core.Backoff
     Arbiter.Core.Backend
+    Arbiter.Core.Backoff
     Arbiter.Core.Codec
     Arbiter.Core.Concurrency.Schema
     Arbiter.Core.Concurrency.Spec
@@ -58,16 +58,17 @@ library
     Arbiter.Core.Cron
     Arbiter.Core.Cron.Spec
     Arbiter.Core.CronSchedule
+    Arbiter.Core.DedupWindows
     Arbiter.Core.Enum
     Arbiter.Core.Exceptions
     Arbiter.Core.FailureGate
-    Arbiter.Core.DedupWindows
     Arbiter.Core.Gates
     Arbiter.Core.Health
     Arbiter.Core.HighLevel
     Arbiter.Core.Job.Archive
     Arbiter.Core.Job.Dedup
     Arbiter.Core.Job.DLQ
+    Arbiter.Core.Job.Event.Internal
     Arbiter.Core.Job.Id
     Arbiter.Core.Job.Insert
     Arbiter.Core.Job.Kind
@@ -75,7 +76,6 @@ library
     Arbiter.Core.Job.Schema.Groups
     Arbiter.Core.Job.Status
     Arbiter.Core.Job.TraceContext
-    Arbiter.Core.Job.Event.Internal
     Arbiter.Core.Job.Types
     Arbiter.Core.Job.Types.Internal
     Arbiter.Core.JobResult
@@ -99,8 +99,8 @@ library
     Arbiter.Core.Sql.Claim
     Arbiter.Core.Sql.Concurrency
     Arbiter.Core.Sql.Cron
-    Arbiter.Core.Sql.DLQ
     Arbiter.Core.Sql.DedupWindows
+    Arbiter.Core.Sql.DLQ
     Arbiter.Core.Sql.Gates
     Arbiter.Core.Sql.Groups
     Arbiter.Core.Sql.Health
@@ -121,14 +121,13 @@ library
     Arbiter.RateLimit
 
   other-modules:
-    Arbiter.Core.QueueScope
     Arbiter.Core.Operations.Ack
     Arbiter.Core.Operations.Archive
     Arbiter.Core.Operations.Claim
     Arbiter.Core.Operations.Concurrency
     Arbiter.Core.Operations.Cron
-    Arbiter.Core.Operations.DLQ
     Arbiter.Core.Operations.DedupWindows
+    Arbiter.Core.Operations.DLQ
     Arbiter.Core.Operations.Gates
     Arbiter.Core.Operations.Groups
     Arbiter.Core.Operations.Insert
@@ -144,6 +143,7 @@ library
     Arbiter.Core.Operations.Tree
     Arbiter.Core.Operations.Visibility
     Arbiter.Core.Operations.Workers
+    Arbiter.Core.QueueScope
     Arbiter.Core.Sql.Claim.Admission
     Arbiter.Core.Sql.Claim.Candidates
     Arbiter.Core.Sql.Claim.Reserve
@@ -151,28 +151,28 @@ library
     Arbiter.Core.Sql.Cte
 
   build-depends:
-    , aeson                            >=2.2  && <2.4
-    , base                             >=4.20 && <5
+    , aeson                            >=2.2     && <2.4
+    , base                             >=4.20    && <5
     , bytestring                       >=0.10.12 && <0.13
-    , containers                       >=0.6  && <0.9
-    , cronic                           >=0.1  && <0.2
-    , exceptions                       >=0.10 && <0.11
-    , free                             >=5.1  && <5.3
-    , hs-opentelemetry-api             >=1.0  && <1.1
-    , hs-opentelemetry-propagator-w3c  >=1.0  && <1.1
-    , mtl                              >=2.2  && <2.4
-    , neat-interpolation               >=0.5  && <0.6
-    , random                           >=1.2  && <1.4
-    , resource-pool                    >=0.4  && <0.6
-    , selective                        >=0.5  && <0.8
-    , stm                              >=2.5  && <2.6
-    , template-haskell                 >=2.22 && <2.25
-    , text                             >=1.2  && <2.2
-    , time                             >=1.12 && <1.17
-    , tz                               >=0.1  && <0.2
-    , unliftio                         >=0.2  && <0.3
-    , unordered-containers             >=0.2  && <0.3
-    , uuid-types                       >=1.0  && <1.1
+    , containers                       >=0.6     && <0.9
+    , cronic                           >=0.1     && <0.2
+    , exceptions                       >=0.10    && <0.11
+    , free                             >=5.1     && <5.3
+    , hs-opentelemetry-api             >=1.0     && <1.1
+    , hs-opentelemetry-propagator-w3c  >=1.0     && <1.1
+    , mtl                              >=2.2     && <2.4
+    , neat-interpolation               >=0.5     && <0.6
+    , random                           >=1.2     && <1.4
+    , resource-pool                    >=0.4     && <0.6
+    , selective                        >=0.5     && <0.8
+    , stm                              >=2.5     && <2.6
+    , template-haskell                 >=2.22    && <2.25
+    , text                             >=1.2     && <2.2
+    , time                             >=1.12    && <1.17
+    , tz                               >=0.1     && <0.2
+    , unliftio                         >=0.2     && <0.3
+    , unordered-containers             >=0.2     && <0.3
+    , uuid-types                       >=1.0     && <1.1
 
 test-suite arbiter-core-tests
   import:         shared-properties

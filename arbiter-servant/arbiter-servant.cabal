@@ -77,6 +77,7 @@ test-suite arbiter-servant-tests
   other-modules:
     Test.Arbiter.Servant.API
     Test.Arbiter.Servant.Client
+
   ghc-options:    -threaded -rtsopts -with-rtsopts=-N
   build-depends:
     , aeson                >=2.2     && <2.4

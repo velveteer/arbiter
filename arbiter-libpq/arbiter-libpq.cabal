@@ -43,7 +43,7 @@ library
   hs-source-dirs:  src
   exposed-modules: Arbiter.LibPQ
   build-depends:
-    , arbiter-core      >=0.1  && <0.2
-    , base              >=4.20 && <5
+    , arbiter-core      >=0.1     && <0.2
+    , base              >=4.20    && <5
     , bytestring        >=0.10.12 && <0.13
-    , postgresql-libpq  >=0.10 && <0.12
+    , postgresql-libpq  >=0.10    && <0.12
