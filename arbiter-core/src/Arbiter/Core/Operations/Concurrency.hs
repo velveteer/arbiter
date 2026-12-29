@@ -9,6 +9,7 @@ module Arbiter.Core.Operations.Concurrency
   , pruneConcurrencyKeysBounded
   , reconcileConcurrencyCounts
   , recreateConcurrencyCount
+  , awaitOpenAcks
   , reconcileConcurrencyCountsIfKeyed
   , reconcileConcurrencyCountsIfKeyedBounded
   , reconcileConcurrencyCountsIfStale
@@ -112,17 +113,23 @@ reconcileAfter :: (MonadArbiter m) => m () -> SchemaName -> [TableName] -> m Int
 reconcileAfter _ _ [] = pure 0
 reconcileAfter begin schemaName tableNames = do
   created <- withDbTransaction (begin *> create)
-  unless (null created) $
-    for_ tableNames $
-      \tableName -> withDbTransaction (begin *> awaitOpenAcks tableName created)
+  unless (null created) $ awaitOpenAcks begin schemaName tableNames created
   repaired <- withDbTransaction (begin *> recount)
   pure (genericLength created + repaired)
   where
     create = MA.executeQuery (Tmpl.recreateConcurrencyCountsSQL schemaName tableNames Nothing)
-    awaitOpenAcks tableName created = MA.executeQuery (Tmpl.lockClaimedOfKeysSQL schemaName tableName created)
     recount = do
       held <- MA.executeQuery (Tmpl.lockConcurrencyCountsSQL schemaName)
       countOr0 (Tmpl.reconcileConcurrencyCountsSQL schemaName tableNames held)
+
+-- | Wait for each open ack of the keys' claimed jobs. Each wait has its own transaction, started
+-- by the given action, and locks one job, so the other jobs can renew their leases.
+awaitOpenAcks :: (MonadArbiter m) => m () -> SchemaName -> [TableName] -> [Text] -> m ()
+awaitOpenAcks begin schemaName tableNames keys =
+  for_ tableNames $ \tableName -> do
+    claimed <- withDbTransaction (begin *> MA.executeQuery (Tmpl.claimedOfKeysSQL schemaName tableName keys))
+    for_ claimed $ \jobId ->
+      withDbTransaction (begin *> MA.executeQuery (Tmpl.lockClaimedJobSQL schemaName tableName jobId))
 
 -- | Create the count row of one live key that has none, from its jobs in the given tables. Run it
 -- in a transaction. It locks the claimed jobs first, because an ack that is open when the row is

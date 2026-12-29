@@ -171,7 +171,7 @@ import Arbiter.Core.RateLimit.Spec
   )
 import Arbiter.Core.SchemaTables (sharedArbiterTables)
 import Arbiter.Core.Sql.Workers (workerStaleSQL)
-import Arbiter.Core.SqlLiterals (maxIdentifierBytes, quoteIdentifier)
+import Arbiter.Core.SqlLiterals (dollarQuote, maxIdentifierBytes, quoteIdentifier)
 import Arbiter.Core.Worker (arbiterWorkersTable, createWorkersTableSQL)
 import Control.Exception (Exception (..), bracket, bracket_, catch, throwIO, try)
 import Control.Monad (filterM, unless, void, when)
@@ -380,13 +380,18 @@ renderedIdentifiers table =
 
 -- | Reject an empty or over-long schema name, and queue names that are empty, exceed
 -- 'maxQueueNameBytes', generate a schema-wide arbiter table, or generate the same
--- object or channel name as another queue.
+-- object or channel name as another queue. Reject any name that contains @?@, a parameter
+-- of the migration queries, or @$$@, the quote of the generated function bodies.
 validateRegistryNames :: SchemaName -> [TableName] -> Either Text ()
 validateRegistryNames schemaName tables
   | T.null schemaName = Left "Arbiter schema name must not be empty"
   | byteLength schemaName > maxIdentifierBytes =
       Left ("Arbiter schema name exceeds PostgreSQL's " <> showText maxIdentifierBytes <> "-byte identifier limit")
+  | Just forbidden <- forbiddenIn schemaName =
+      Left ("Arbiter schema name must not contain " <> forbidden <> ": " <> schemaName)
   | any T.null tables = Left "Arbiter queue name must not be empty"
+  | (table, forbidden) : _ <- [(table, forbidden) | table <- tables, Just forbidden <- [forbiddenIn table]] =
+      Left ("Arbiter queue name must not contain " <> forbidden <> ": " <> table)
   | Just table <- find ((> maxQueueNameBytes) . byteLength) tables =
       Left
         ( "Arbiter queue name exceeds the "
@@ -403,6 +408,7 @@ validateRegistryNames schemaName tables
   | otherwise = Right ()
   where
     byteLength = BS.length . encodeUtf8
+    forbiddenIn name = find (`T.isInfixOf` name) ["?", dollarQuote]
     generatedCollision =
       sharedName [(generated, table) | table <- tables, generated <- queueTableNames table]
     reservedCollision =

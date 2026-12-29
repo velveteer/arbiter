@@ -684,9 +684,17 @@ rateLimitSpec runM = do
           Nothing -> expectationFailure "job did not reach the DLQ"
       _ -> expectationFailure ("expected exactly one claimed job, got " <> show (length claimed))
 
+  it "keeps the full bucket of a live job when it prunes" $ \env -> do
+    enqueue env [job "live"]
+    -- A top-up creates the bucket of a key that has no job.
+    void $ runM env (HL.addRateLimitTokens (rlKey "idle") 1)
+    runM env (Admin.pruneRateLimitBuckets 0) `shouldReturn` 1
+    map (rlSuffix . payload) <$> claim env `shouldReturn` ["live"]
+
   it "prunes a full bucket without creating a burst" $ \env -> do
     enqueue env (replicate 3 (job "pf"))
     _ <- claim env
+    deleteJobs env
     fastForward env 3
     pruned <- runM env (Admin.pruneRateLimitBuckets 0)
     pruned `shouldSatisfy` (>= 1)

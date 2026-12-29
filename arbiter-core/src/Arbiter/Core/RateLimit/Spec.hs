@@ -30,7 +30,6 @@ module Arbiter.Core.RateLimit.Spec
 import Control.Applicative (asum)
 import Data.Aeson (FromJSON (..), ToJSON (..))
 import Data.Text (Text)
-import Data.Text qualified as T
 import Data.Time (NominalDiffTime)
 
 import Arbiter.Core.Admission
@@ -41,6 +40,7 @@ import Arbiter.Core.Admission
   , selectBy
   , selectNone
   )
+import Arbiter.Core.Enum (showText)
 import Arbiter.Core.Selector (Selector, chooseWhen, collectPolicies, selectByCase)
 
 -- | Whether the rate-limit bucket table is WAL-logged. Set by the migration config.
@@ -135,7 +135,7 @@ policyRangeError size refill interval =
       | otherwise = Just ("interval must be " <> bounds shortest <> " seconds")
     shortest = realToFrac minRefillInterval
     inRange low value = value >= low && value <= maxPolicyValue
-    bounds low = "from " <> T.show low <> " to " <> T.show maxPolicyValue
+    bounds low = "from " <> showText low <> " to " <> showText maxPolicyValue
 
 -- | A selective description of the rate-limit key for a payload. Evaluation
 -- returns the job key. Static inspection returns the reachable policies.

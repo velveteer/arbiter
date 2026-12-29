@@ -124,7 +124,7 @@ maintainQueues logCfg config schema queues = do
         SweepCancelledJobs
         (logSwept Info "deleted" "orphaned cancelled job(s)")
         Ops.sweepCancelledJobs
-    , gatedCount PruneRateLimitBuckets sparseWindow (Ops.pruneRateLimitBuckets schema (maintenanceBucketIdle config))
+    , gatedCount PruneRateLimitBuckets sparseWindow (Ops.pruneRateLimitBuckets schema queues (maintenanceBucketIdle config))
     , afterGate
         ReconcileConcurrencyStale
         (traverse_ (reaped ReconcileConcurrencyStale))

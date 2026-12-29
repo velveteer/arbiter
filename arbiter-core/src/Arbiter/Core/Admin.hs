@@ -155,14 +155,14 @@ import Arbiter.Core.Queues (QueueRow (..))
 import Arbiter.Core.RateLimit.Stats (RateLimitBucketView, RateLimitPolicyUpdate (..), RateLimitPolicyView)
 import Arbiter.Core.Worker (WorkerHealth (..), WorkerRow (..), workerHealthFromText, workerHealthToText)
 
--- | Delete reclaimable idle (full) buckets. Returns the number pruned. The worker
--- pool reaper runs this. A full bucket re-seeds at full on next use.
+-- | Delete idle full buckets whose key has no live job. Returns the number pruned. The
+-- worker pool reaper runs this. A pruned bucket re-seeds at full on next use.
 pruneRateLimitBuckets
   :: forall m
-   . (MonadArbiter m)
+   . (MonadArbiter m, RegistryTables (RegistryOf m))
   => NominalDiffTime
   -> m Int64
-pruneRateLimitBuckets idle = onSchema $ \schemaName -> Ops.pruneRateLimitBuckets schemaName idle
+pruneRateLimitBuckets idle = onSchemaQueues $ \schemaName queues -> Ops.pruneRateLimitBuckets schemaName queues idle
 
 -- | List every rate-limit policy with its params, bucket stats, and a live count
 -- of currently-throttled jobs per prefix across the registry's queues.

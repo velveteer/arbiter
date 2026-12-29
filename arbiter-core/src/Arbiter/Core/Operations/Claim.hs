@@ -45,14 +45,14 @@ import Data.UUID.Types qualified as UUID
 import UnliftIO (throwIO, tryAny)
 
 import Arbiter.Core.Codec (Col (CBool), jobRowCodec, ncol)
-import Arbiter.Core.Concurrency.Spec (ConcurrencyKey)
+import Arbiter.Core.Concurrency.Spec (ConcurrencyKey, concurrencyKeyText)
 import Arbiter.Core.Job.Schema (SchemaName, TableName)
 import Arbiter.Core.Job.Types (JobRead, StoredJob, groupKey)
 import Arbiter.Core.Job.Types qualified as JT
 import Arbiter.Core.MonadArbiter (MonadArbiter)
 import Arbiter.Core.MonadArbiter qualified as MA
 import Arbiter.Core.Operations.Ack (AckStatements (..), mkAckStatements)
-import Arbiter.Core.Operations.Concurrency (recreateConcurrencyCount)
+import Arbiter.Core.Operations.Concurrency (awaitOpenAcks, recreateConcurrencyCount)
 import Arbiter.Core.Operations.DLQ (moveToDLQ)
 import Arbiter.Core.Operations.Queues (schemaQueues)
 import Arbiter.Core.Operations.RateLimit (seedRateLimitBucket, withoutLockWait)
@@ -119,7 +119,18 @@ decodeClaimed found = Claimed {claimedJobs, rejectedRows, unseededKeys}
 -- wait. Run this when no claimed job waits for it. In a caller's transaction it can deadlock with
 -- the transaction it waits for.
 seedUnseededKeys :: (MonadArbiter m) => Set UnseededKey -> m ()
-seedUnseededKeys = traverse_ (MA.withDbTransaction . seedUnseededKey)
+seedUnseededKeys = traverse_ $ \unseeded -> do
+  awaitCountedAcks unseeded
+  MA.withDbTransaction (seedUnseededKey unseeded)
+
+-- | Wait for the open acks that a count row must leave out. The seed locks every claimed job of
+-- the key at once, so this keeps it from holding them through a wait.
+awaitCountedAcks :: (MonadArbiter m) => UnseededKey -> m ()
+awaitCountedAcks (UnseededBucket _) = pure ()
+awaitCountedAcks (UnseededCount queue key) = do
+  schemaName <- MA.getSchema
+  queues <- schemaQueues schemaName [queue]
+  awaitOpenAcks (pure ()) schemaName queues [concurrencyKeyText key]
 
 -- | Create the row that a key's gate lacks.
 seedUnseededKey :: (MonadArbiter m) => UnseededKey -> m ()

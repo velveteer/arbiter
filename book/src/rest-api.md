@@ -218,7 +218,7 @@ Global, under `/arbiter/api/`:
 | `PATCH` | `rate-limits/:prefix` | Set or clear an override |
 | `POST` | `rate-limits/:prefix/reset` | Reset buckets |
 | `POST` | `rate-limits/:prefix/buckets/:key/tokens` | Add tokens to a bucket |
-| `POST` | `rate-limits/prune` | Delete idle full buckets |
+| `POST` | `rate-limits/prune` | Delete idle full buckets with no jobs |
 | `GET` | `concurrency` | Policies with in-flight stats |
 | `GET` | `concurrency/:prefix/keys` | Per-key in-flight counts |
 | `PATCH` | `concurrency/:prefix` | Set or clear an override limit |

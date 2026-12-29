@@ -6,7 +6,7 @@ let maintenance cfg =
       cfg
         { Worker.maintenanceInterval = 300        -- group refresh, sweeps, concurrency count repair, purges
         , Worker.maintenanceSparseInterval = 3600 -- rate-limit bucket and concurrency key prunes
-        , Worker.maintenanceBucketIdle = 300      -- idle age before a full bucket is pruned
+        , Worker.maintenanceBucketIdle = 300      -- idle age before a full bucket with no jobs is pruned
         , Worker.maintenanceTimeout = 300         -- statement timeout
         }
 Worker.runWorkerPoolsIn (ArbS.withSimpleDb AppRegistry connStr) $

@@ -53,6 +53,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON, ToJSON)
 import Data.Foldable (for_, traverse_)
 import Data.Int (Int32, Int64)
+import Data.List (sortOn)
 import Data.List.NonEmpty qualified as NE
 import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Set qualified as Set
@@ -400,24 +401,27 @@ concurrencyLimitSpec runM = do
     [ ("a claim", \env -> claimAs env `shouldReturn` [])
     , ("a reconcile", reconcile)
     ]
-    $ \(name, recreate) -> it ("a count that " <> name <> " recreates beside an open ack leaves out the acked job") $ \env -> do
+    $ \(name, recreate) -> it ("a count that " <> name <> " recreates beside an open ack leaves out the acked job and lets the other renew") $ \env -> do
       seed env 2
       enqueue env (replicate 4 (job "crash" "ack"))
-      claimed <- claimAs env
+      claimed <- sortOn primaryKey <$> claimAs env
       length claimed `shouldBe` 2
+      let (acked, others) = splitAt 1 claimed
       truncateCounts env
       entered <- newEmptyMVar
       release <- newEmptyMVar
       acking <- async $ runM env $ withDbTransaction $ do
-        traverse_ HL.ackJob (take 1 claimed)
+        traverse_ HL.ackJob acked
         liftIO $ putMVar entered ()
         liftIO $ takeMVar release
       takeMVar entered
       recreating <- async (recreate env)
       threadDelay openAckMicros
+      renewed <- runM env (HL.setVisibilityTimeoutBatch 120 others)
       putMVar release ()
       wait acking
       wait recreating
+      renewed `shouldBe` map (HL.VisibilityExtended . primaryKey) others
       inFlight env (fullKey "crash" "ack") `shouldReturn` Just 1
 
   for_

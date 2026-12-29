@@ -131,7 +131,7 @@ data MaintenanceOp
     SweepExhaustedJobs
   | -- | Delete force-cancelled jobs whose lease has lapsed.
     SweepCancelledJobs
-  | -- | Delete idle rate-limit buckets that are full.
+  | -- | Delete idle rate-limit buckets that are full and whose key has no live job.
     PruneRateLimitBuckets
   | -- | Rebuild the concurrency counts after a crash truncated them.
     ReconcileConcurrencyStale
@@ -440,8 +440,8 @@ data MaintenanceConfig m = MaintenanceConfig
   -- ^ Gap in seconds between runs of 'PruneRateLimitBuckets' and
   -- 'ReconcilePruneConcurrency'. Default: @3600@.
   , maintenanceBucketIdle :: NominalDiffTime
-  -- ^ Idle age in seconds at which a pass prunes a full rate-limit bucket.
-  -- Default: @300@.
+  -- ^ Idle age in seconds at which a pass prunes a full rate-limit bucket whose key has
+  -- no live job. Default: @300@.
   , maintenanceTimeout :: NominalDiffTime
   -- ^ Abort any single maintenance statement that runs longer than this many
   -- seconds. Default: @300@.

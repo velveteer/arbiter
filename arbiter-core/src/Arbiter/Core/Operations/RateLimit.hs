@@ -67,11 +67,13 @@ setLocalLockTimeout setting =
 shortestLockTimeout :: Text
 shortestLockTimeout = "1ms"
 
--- | Delete full, idle rate-limit buckets. Returns the number pruned.
-pruneRateLimitBuckets :: (MonadArbiter m) => SchemaName -> NominalDiffTime -> m Int64
-pruneRateLimitBuckets schemaName idle =
+-- | Delete full, idle rate-limit buckets whose key has no live job in the given queue tables.
+-- Returns the number pruned.
+pruneRateLimitBuckets :: (MonadArbiter m) => SchemaName -> [TableName] -> NominalDiffTime -> m Int64
+pruneRateLimitBuckets _ [] _ = pure 0
+pruneRateLimitBuckets schemaName tableNames idle =
   MA.executeStatement
-    (Tmpl.pruneRateLimitBucketsSQL schemaName (realToFrac idle))
+    (Tmpl.pruneRateLimitBucketsSQL schemaName tableNames (realToFrac idle))
 
 -- | Refill every bucket under a prefix to full. Returns the number refilled.
 resetRateLimitBuckets :: (MonadArbiter m) => SchemaName -> Text -> m Int64

@@ -1389,9 +1389,10 @@ addRateLimitTokensHandler config prefix key request = do
   invalidating (rateLimitPoliciesCache config) $
     AddTokensResponse <$> orNotFound config rateLimitPolicyNotFound (onRateLimitPolicy prefix grant)
 
--- | Delete full buckets idle for @idle@ seconds, the maintenance idle age by default.
+-- | Delete full buckets idle for @idle@ seconds, the maintenance idle age by default. A bucket
+-- whose key has a live job stays.
 pruneRateLimitBucketsHandler
-  :: (MonadArbiter m)
+  :: (MonadArbiter m, RegistryTables (RegistryOf m))
   => ArbiterServerConfig m
   -> Maybe Double
   -> Handler PruneResponse

@@ -11,6 +11,8 @@ module Arbiter.Core.Sql.Concurrency
   , lockDeadConcurrencyKeysSQL
   , pruneLockedConcurrencyKeysSQL
   , lockConcurrencyCountsSQL
+  , claimedOfKeysSQL
+  , lockClaimedJobSQL
   , lockClaimedOfKeysSQL
   , recreateConcurrencyCountsSQL
   , reconcileConcurrencyCountsSQL
@@ -113,6 +115,26 @@ lockConcurrencyCountsSQL schemaName =
   let concTbl = arbiterConcurrencyTable schemaName
    in [sql|
         SELECT @{concurrency_key :: CText} FROM ${concTbl} ORDER BY concurrency_key FOR UPDATE
+      |]
+
+-- | A queue's claimed jobs of the given concurrency keys, descending by id, without a lock.
+claimedOfKeysSQL :: SchemaName -> TableName -> [Text] -> Query Int64
+claimedOfKeysSQL schemaName tableName keys =
+  let tbl = jobQueueTable schemaName tableName
+   in [sql|
+        SELECT @{id :: CInt8} FROM ${tbl}
+        WHERE concurrency_key = ANY(#{keys :: [CText]}) AND claimed_by IS NOT NULL
+        ORDER BY id DESC
+      |]
+
+-- | Lock one job if it is claimed.
+lockClaimedJobSQL :: SchemaName -> TableName -> Int64 -> Query Int64
+lockClaimedJobSQL schemaName tableName jobId =
+  let tbl = jobQueueTable schemaName tableName
+   in [sql|
+        SELECT @{id :: CInt8} FROM ${tbl}
+        WHERE id = #{jobId :: CInt8} AND claimed_by IS NOT NULL
+        FOR UPDATE
       |]
 
 -- | Lock a queue's claimed jobs of the given concurrency keys, descending by id.

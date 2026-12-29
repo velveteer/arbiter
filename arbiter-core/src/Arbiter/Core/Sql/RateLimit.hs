@@ -72,18 +72,24 @@ seedRateLimitBucketsSQL schemaName pairs =
         ${seed}
       |]
 
--- | Delete idle buckets that have refilled to max.
-pruneRateLimitBucketsSQL :: SchemaName -> Double -> Query ()
-pruneRateLimitBucketsSQL schemaName idleSeconds =
+-- | Delete idle buckets that have refilled to max and whose key has no live job in the queue
+-- tables.
+pruneRateLimitBucketsSQL :: SchemaName -> [TableName] -> Double -> Query ()
+pruneRateLimitBucketsSQL schemaName tableNames idleSeconds =
   let buckets = arbiterRateLimitsTable schemaName
       policies = arbiterRateLimitPoliciesTable schemaName
       effMax = effectivePolicyCol "policy" "max_tokens"
+      live = unionAllOverQueueTables schemaName tableNames $ \_ table ->
+        [text|SELECT rate_limit_key FROM ${table} WHERE rate_limit_key IS NOT NULL|]
    in [sql|
         DELETE FROM ${buckets} bucket
         USING ${policies} policy
         WHERE policy.prefix_id = bucket.policy_prefix
           AND bucket.last_refill < NOW() - (#{idleSeconds :: CFloat8}::float8 * interval '1 second')
           AND ${refilledBucketTokens} >= ${effMax}
+          AND NOT EXISTS (
+            SELECT 1 FROM ( ${live} ) live WHERE live.rate_limit_key = bucket.rate_limit_key
+          )
       |]
 
 -- | Refill a prefix's buckets to full. The fixed-window reset, which also wakes jobs,

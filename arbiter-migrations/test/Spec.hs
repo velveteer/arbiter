@@ -118,7 +118,17 @@ registryNameTests =
         @?= Left "Arbiter queue name exceeds the 35-byte generated-identifier limit: abcdefghijklmnopqrstuvwxyz0123456789"
   , testCase "accepts a queue name at the limit" $
       validateRegistryNames "arbiter" ["abcdefghijklmnopqrstuvwxyz012345678"] @?= Right ()
+  , testCase "accepts a queue name with a single dollar sign" $
+      validateRegistryNames "arbiter" ["jobs$1"] @?= Right ()
   ]
+    <> [ testCase ("rejects a schema or queue name with " <> T.unpack sequence') $ do
+           let name = "a" <> sequence' <> "b"
+           validateRegistryNames name ["jobs"]
+             @?= Left ("Arbiter schema name must not contain " <> sequence' <> ": " <> name)
+           validateRegistryNames "arbiter" [name]
+             @?= Left ("Arbiter queue name must not contain " <> sequence' <> ": " <> name)
+       | sequence' <- ["?", "$$"]
+       ]
     <> [ testCase ("rejects a queue named after " <> owner) $
            validateRegistryNames "arbiter" [reserved]
              @?= Left ("Arbiter queue name generates a reserved arbiter table: " <> reserved)
