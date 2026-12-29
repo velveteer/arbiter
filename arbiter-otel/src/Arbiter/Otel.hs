@@ -32,6 +32,7 @@ module Arbiter.Otel
   , runWorkerPools
   , runWorkerPoolsIn
   , runSelectedWorkerPools
+  , runSelectedWorkerPoolsIn
 
     -- * Gauges
   , withGauges
@@ -132,11 +133,31 @@ runWorkerPoolsIn
   -> pools
   -> IO ()
 runWorkerPoolsIn tel withDb pools =
-  Worker.runWorkerPoolsIn
-    ( \poolCfg body ->
-        withDb poolCfg (\run -> body (run . withGauges tel (poolsLogConfig pools)))
-    )
-    (instrumentPools tel pools)
+  Worker.runWorkerPoolsIn (withGaugesIn tel withDb pools) (instrumentPools tel pools)
+
+-- | 'Arbiter.Worker.runSelectedWorkerPoolsIn' with the pools instrumented and the gauges
+-- running.
+runSelectedWorkerPoolsIn
+  :: forall m pools
+   . (MonadArbiter m, RegistryTables (RegistryOf m), WorkerPools m pools)
+  => Telemetry
+  -> [Text]
+  -> Worker.DbBracket m
+  -> pools
+  -> IO ()
+runSelectedWorkerPoolsIn tel enabled withDb pools =
+  Worker.runSelectedWorkerPoolsIn enabled (withGaugesIn tel withDb pools) (instrumentPools tel pools)
+
+-- | A database bracket that also runs the gauges around its body.
+withGaugesIn
+  :: forall m pools
+   . (MonadArbiter m, RegistryTables (RegistryOf m), WorkerPools m pools)
+  => Telemetry
+  -> Worker.DbBracket m
+  -> pools
+  -> Worker.DbBracket m
+withGaugesIn tel withDb pools poolCfg body =
+  withDb poolCfg (\run -> body (run . withGauges tel (poolsLogConfig pools)))
 
 -- | The first pool's log config, used as the gauge loop's base.
 poolsLogConfig :: (WorkerPools m pools) => pools -> LogConfig

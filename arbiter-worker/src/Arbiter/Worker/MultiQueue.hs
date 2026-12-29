@@ -19,6 +19,7 @@ module Arbiter.Worker.MultiQueue
   , runSelectedWorkerPools
   , DbBracket
   , runWorkerPoolsIn
+  , runSelectedWorkerPoolsIn
   , poolConfigForWorkers
   ) where
 
@@ -350,6 +351,24 @@ runSelectedWorkerPools enabled pools = do
   traverse_ throwIfInvalidNamed selected
   throwIfInvalidMaintenance maintenance
   runPools maintenance selected
+  where
+    maintenance = workerPoolsMaintenance pools
+
+-- | 'runSelectedWorkerPools' over a database pool sized for the named pools.
+-- @ARBITER_ENABLED_QUEUES@ is not read. Throws as 'runSelectedWorkerPools' does. A bad
+-- selection or config throws before the bracket opens.
+runSelectedWorkerPoolsIn
+  :: forall m pools
+   . (MonadUnliftIO m, RegistryTables (RegistryOf m), WorkerPools m pools)
+  => [Text]
+  -> DbBracket m
+  -> pools
+  -> IO ()
+runSelectedWorkerPoolsIn enabled withDb pools = do
+  selected <- either E.throwIO pure (selectPools enabled (poolList pools))
+  traverse_ throwIfInvalidNamed selected
+  throwIfInvalidMaintenance maintenance
+  withDb (poolConfigFor selected) (\run -> run (runPools maintenance selected))
   where
     maintenance = workerPoolsMaintenance pools
 
